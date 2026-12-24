@@ -350,6 +350,14 @@ struct Call {
     since: Instant,
 }
 
+/// A recording a session replays.
+struct Replay {
+    /// Its number: a replay that was ended finds another's here, or none.
+    n: u64,
+    /// The recording's.
+    tid: u64,
+}
+
 #[derive(Default)]
 struct State {
     /// Voice stops ([`Hub::finish_recordings`]): no talk starts any more.
@@ -364,8 +372,11 @@ struct State {
     /// (spoken to, from) keys → when: instant talk to answer back into.
     answerable: HashMap<(String, String), Instant>,
     /// Sessions replaying a recording now (one each: a replay reads its file whole; a bug
-    /// round).
-    replaying: std::collections::HashSet<Sid>,
+    /// round). Who takes one out tells its `replay_end` ([`Hub::end_replay_locked`]): told
+    /// once, however it ends.
+    replaying: HashMap<Sid, Replay>,
+    /// The next replay's number ([`Replay::n`]).
+    next_replay: u64,
     settings: Settings,
     /// Channels whose member list changed since the last tick: sent then, once (a list to
     /// each member at each join made 200 joining cost 40,000 lists, profile round 8).
@@ -442,7 +453,8 @@ pub struct Hub {
     pub store: Store,
     /// The one thread writing every recording's file (§V.7), made with the hub.
     recorder: record::Writer,
-    /// The sender of recordings to the site's bucket, when they go to one.
+    /// The sender of recordings to the site's bucket, which reads and removes those put
+    /// elsewhere too; none when they go to none and no other place can be opened.
     clips: Option<crate::clips::Clips>,
     /// Where recordings are kept, as the status names it.
     recordings_store: &'static str,
@@ -599,17 +611,26 @@ impl Hub {
         host: Arc<dyn Host>,
         log_name: Option<String>,
     ) -> std::io::Result<Arc<Hub>> {
-        Hub::with_recordings(store, dir, host, log_name, crate::Recordings::Database)
+        Hub::with_recordings(
+            store,
+            dir,
+            host,
+            log_name,
+            crate::Recordings::Database,
+            None,
+        )
     }
 
     /// [`new`](Self::new) with its recordings kept as `recordings` says: sent to a bucket
-    /// once each talk has ended, those not sent before a stop sent now.
+    /// once each talk has ended, those not sent before a stop sent now; `places` opens where
+    /// earlier ones were put ([`crate::VoiceConfig::places`]).
     pub fn with_recordings(
         store: Store,
         dir: PathBuf,
         host: Arc<dyn Host>,
         log_name: Option<String>,
         recordings: crate::Recordings,
+        places: Option<crate::ClipPlaces>,
     ) -> std::io::Result<Arc<Hub>> {
         // Exports cut short by a stop: their files removed.
         if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -621,16 +642,27 @@ impl Hub {
             }
         }
         let recordings_store = recordings.name();
-        let clips = match recordings {
-            crate::Recordings::Bucket(cfg) => Some(crate::clips::Clips::start(
-                cfg,
-                dir.clone(),
-                log_name.clone(),
-            )?),
-            crate::Recordings::Database | crate::Recordings::Folder => None,
+        let (into, settings) = match recordings {
+            crate::Recordings::Bucket(cfg) => (Some((cfg.store, cfg.place)), cfg.settings),
+            // (Nothing is sent then; what was put elsewhere before is read and removed there.)
+            crate::Recordings::Database | crate::Recordings::Folder => {
+                let settings = crate::ClipSettings {
+                    name: recordings_store,
+                    ..Default::default()
+                };
+                (None, settings)
+            }
+        };
+        let sends = into.is_some();
+        let clips = if sends || places.is_some() {
+            let log_name = log_name.clone();
+            let c = crate::clips::Clips::start(into, settings, places, dir.clone(), log_name)?;
+            Some(c)
+        } else {
+            None
         };
         // Each recording indexed from now on is marked and queued to be sent.
-        if let Some(c) = &clips {
+        if let Some(c) = clips.as_ref().filter(|_| sends) {
             store.on_recorded(c.uploader());
         }
         let channels: BTreeMap<u32, Channel> =
@@ -729,13 +761,14 @@ impl Hub {
             .map(|_| ExportSlot(self.clone()))
     }
 
-    /// The sender of recordings to the site's bucket, when they go to one.
+    /// The sender of recordings to the site's bucket, and the reader of those put elsewhere.
     pub(crate) fn clips(&self) -> Option<&crate::clips::Clips> {
         self.clips.as_ref()
     }
 
-    /// Recordings whose file the disk didn't take whole since the start (each one kept is
-    /// marked `cut_short`).
+    /// Recordings whose sound ends before their talk did, since the start: the disk didn't
+    /// take the file whole, or the program had ended during the talk and the recording was
+    /// listed at this start (each one kept is marked `cut_short`).
     pub fn recordings_cut_short(&self) -> u64 {
         self.recorder.cut_short()
     }
@@ -752,24 +785,26 @@ impl Hub {
                 last_error: None,
                 uploaded: 0,
                 delete_failed: 0,
+                delete_waiting: 0,
             },
         }
     }
 
-    /// A recording's frames from its object in the bucket (on a thread that may wait):
-    /// each packet timed from the samples before it.
-    pub(crate) fn bucket_frames(&self, key: &str) -> Result<Vec<(u32, Vec<u8>)>, String> {
+    /// Recording `id`'s frames from its object (on a thread that may wait): each packet
+    /// timed from the samples before it.
+    pub(crate) fn bucket_frames(
+        &self,
+        id: u64,
+        at: &store::ClipAt,
+    ) -> std::io::Result<Vec<(u32, Vec<u8>)>> {
         let c = self
             .clips
             .as_ref()
-            .ok_or("its sound is in the site's bucket, and no bucket is set")?;
-        match c.fetch_blocking(key) {
-            Ok(Some(file)) => crate::ogg::packets(&file)
-                .map(crate::ogg::timed)
-                .map_err(|e| format!("the bucket's copy: {e}")),
-            Ok(None) => Err("its sound is gone from the site's bucket".into()),
-            Err(e) => Err(format!("the site's bucket: {e}")),
-        }
+            .ok_or_else(|| crate::clips::not_open(at))?;
+        let file = c.fetch_blocking(id, at)?;
+        crate::ogg::packets(&file)
+            .map(crate::ogg::timed)
+            .map_err(|e| std::io::Error::other(format!("the bucket's copy: {e}")))
     }
 
     /// A client's sound datagram not taken: counted (no lock).

@@ -32,12 +32,14 @@ const FIX_SERVER: &str = "Check its address, that it runs, and that TCP to it is
 /// What to do when mDNS can't be sent.
 const FIX_INTERFACE: &str =
     "Choose the interface by this machine's address (the interface option).";
-/// The machine has no network ([`off_network`]).
+/// The machine has no network ([`off_network`]), nor an address.
 const NO_NETWORK: &str =
     "this machine is not on a network: no interface other than loopback has an IPv4 address";
 /// What to do then.
 const FIX_NO_NETWORK: &str =
     "Connect it to the AV network (a cable to the switch) and check it gets an address.";
+/// What to do about a card that has its address but no link.
+const FIX_LINK_DOWN: &str = "Connect it to the AV network: a cable to a switch port that is on, or the Wi-Fi. The address is already set.";
 
 /// Whether `links` (the machine's, loopback aside) leave it without a network: none is up
 /// and carrying. Queries sent then reach nobody, though the system takes them without an
@@ -46,14 +48,58 @@ pub(crate) fn off_network(links: &[Link]) -> bool {
     !links.iter().any(|l| l.up && !l.addr.is_loopback())
 }
 
-/// What an mDNS search gave: a machine without a network (`off`) that heard nothing had
-/// nobody to ask, which is said as that. What it did find (its own sources) counts.
-pub(crate) fn heard<T>(found: std::io::Result<Vec<T>>, off: bool) -> Result<Vec<T>, String> {
-    match found {
-        Ok(v) if v.is_empty() && off => Err(format!("could not send mDNS queries: {NO_NETWORK}")),
-        Err(_) if off => Err(format!("could not send mDNS queries: {NO_NETWORK}")),
-        Ok(v) => Ok(v),
-        Err(e) => Err(format!("could not send mDNS queries: {e}")),
+/// Why `links` leave the machine without a network, and what to do about it; `None` when
+/// it has one. A card with an address but no link is named (it read that no interface had
+/// an address).
+pub(crate) fn why_off(links: &[Link]) -> Option<(String, &'static str)> {
+    if !off_network(links) {
+        return None;
+    }
+    let named = |physical: bool| -> Vec<String> {
+        links
+            .iter()
+            .filter(|l| !l.addr.is_loopback() && l.physical == physical)
+            .map(|l| format!("{} ({})", l.name, l.addr))
+            .collect()
+    };
+    let (cards, others) = (named(true), named(false));
+    Some(match (cards.as_slice(), others.is_empty()) {
+        ([], true) => (NO_NETWORK.to_owned(), FIX_NO_NETWORK),
+        ([], false) => (
+            format!(
+                "this machine is not on a network: no network card has an IPv4 address, only virtual interfaces that are down: {}",
+                others.join(", ")
+            ),
+            FIX_NO_NETWORK,
+        ),
+        ([card], _) => (
+            format!(
+                "this machine is not on a network: {card} has an IPv4 address, but its link is down"
+            ),
+            FIX_LINK_DOWN,
+        ),
+        (cards, _) => (
+            format!(
+                "this machine is not on a network: {} have IPv4 addresses, but their links are down",
+                cards.join(", ")
+            ),
+            FIX_LINK_DOWN,
+        ),
+    })
+}
+
+/// What an mDNS search gave: a machine without a network (`off`: why, [`why_off`]) that
+/// heard nothing had nobody to ask, which is said as that. What it did find (its own
+/// sources) counts.
+pub(crate) fn heard<T>(
+    found: std::io::Result<Vec<T>>,
+    off: Option<&str>,
+) -> Result<Vec<T>, String> {
+    match (found, off) {
+        (Ok(v), Some(why)) if v.is_empty() => Err(format!("could not send mDNS queries: {why}")),
+        (Err(_), Some(why)) => Err(format!("could not send mDNS queries: {why}")),
+        (Ok(v), _) => Ok(v),
+        (Err(e), None) => Err(format!("could not send mDNS queries: {e}")),
     }
 }
 
@@ -198,11 +244,7 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
 
     /// What to do when mDNS gave nothing to go on.
     fn fix_mdns(&self) -> &'static str {
-        if off_network(&self.links) {
-            FIX_NO_NETWORK
-        } else {
-            FIX_INTERFACE
-        }
+        why_off(&self.links).map_or(FIX_INTERFACE, |(_, fix)| fix)
     }
 
     fn network(&mut self) {
@@ -226,17 +268,8 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
             })
             .collect();
         let up: Vec<_> = links.iter().filter(|l| l.up).collect();
-        if off_network(&links) {
-            self.add(
-                Check::new(
-                    g,
-                    NETWORK_UP,
-                    "Network connection",
-                    Status::Failed,
-                    NO_NETWORK,
-                )
-                .fix(FIX_NO_NETWORK),
-            );
+        if let Some((why, fix)) = why_off(&links) {
+            self.add(Check::new(g, NETWORK_UP, "Network connection", Status::Failed, why).fix(fix));
         }
         let physical: Vec<_> = up.iter().filter(|l| l.physical).collect();
         if physical.is_empty() && !up.is_empty() {
@@ -521,7 +554,8 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
         let title = "Phones and TVs on the AV network";
         let id = ids::SHARED_NETWORK_DEVICES;
         let types = discovery::service_types(self.opts.service_types_time, &self.browse_opts());
-        let c = match heard(types, off_network(&self.links)) {
+        let off = why_off(&self.links).map(|(why, _)| why);
+        let c = match heard(types, off.as_deref()) {
             Ok(types) => {
                 self.mdns_deaf = types.is_empty();
                 self.report.facts.mdns_service_types = Some(types.len());
@@ -585,7 +619,7 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
                 .map_err(|e| e.to_string()),
             None => heard(
                 discovery::browse(self.opts.discovery_time, &self.browse_opts()),
-                off_network(&self.links),
+                why_off(&self.links).map(|(why, _)| why).as_deref(),
             ),
         };
         if let Ok(s) = &found {

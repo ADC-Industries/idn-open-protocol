@@ -19,7 +19,7 @@ pub(super) struct MintBody {
 /// [`crate::site_api::site_admin::token_mint`].
 pub(super) async fn mint(State(app): State<App>, c: Caller, Json(b): Json<MintBody>) -> Response {
     // Changes the site: the role for it (the API key has every role).
-    if let Err(e) = c.need(&app, Role::Admin) {
+    if let Err(e) = c.need(&app, link_needs("POST", "tokens")) {
         return e;
     }
     let ask = crate::site_api::site_admin::MintAsk {
@@ -124,7 +124,7 @@ fn engine_token_for(app: &App, c: Caller, h: &HeaderMap, peer: &str, body: &[u8]
 /// `GET /api/tokens` (admins): [`crate::site_api::site_admin::tokens_list`].
 pub(super) async fn tokens(State(app): State<App>, h: HeaderMap) -> Response {
     // Tokens are admin's (Was any signed-in user, a viewer too.)
-    if let Err(e) = require(&app, &h, Role::Admin) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "tokens")) {
         return e;
     }
     match crate::site_api::site_admin::tokens_list(&app.sm) {
@@ -136,7 +136,7 @@ pub(super) async fn tokens(State(app): State<App>, h: HeaderMap) -> Response {
 /// `GET /api/waiting` (admins): everything that waits for a person's answer, as the LAN
 /// API's `GET /api/v1/waiting` ([`crate::waiting`]).
 pub(super) async fn waiting(State(app): State<App>, h: HeaderMap) -> Response {
-    if let Err(e) = require(&app, &h, Role::Admin) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "waiting")) {
         return e;
     }
     let r = crate::site_api::messages::off_workers(&app.sm, |sm| {
@@ -169,7 +169,11 @@ pub(super) async fn refuse(
 
 async fn decide(app: App, h: HeaderMap, id: String, admit: bool) -> Response {
     // Changes the site: the role for it (the API key has every role).
-    let c = match require(&app, &h, Role::Admin) {
+    let c = match require(
+        &app,
+        &h,
+        link_needs("POST", if admit { "token_admit" } else { "token_refuse" }),
+    ) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -186,7 +190,7 @@ pub(super) async fn withdraw(
     Path(id): Path<String>,
 ) -> Response {
     // Changes the site: the role for it (the API key has every role).
-    let c = match require(&app, &h, Role::Admin) {
+    let c = match require(&app, &h, link_needs("DELETE", "tokens")) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -228,7 +232,7 @@ pub(super) async fn revoke(
     Path(fp): Path<String>,
 ) -> Response {
     // Changes the site: the role for it (the API key has every role).
-    let c = match require(&app, &h, Role::Admin) {
+    let c = match require(&app, &h, link_needs("POST", "revoke")) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -274,7 +278,7 @@ pub(super) async fn command(
     Json(b): Json<CommandBody>,
 ) -> Response {
     // Changes the site: the role for it (the API key has every role).
-    if let Err(e) = c.need(&app, Role::Operator) {
+    if let Err(e) = c.need(&app, link_needs("POST", "command")) {
         return e;
     }
     match crate::site_api::messages::command_send(
@@ -315,7 +319,7 @@ pub(super) async fn send_to(
     Json(b): Json<DownBody>,
 ) -> Response {
     // Writes to the plant: an operator's role, as a command is.
-    if let Err(e) = c.need(&app, Role::Operator) {
+    if let Err(e) = c.need(&app, link_needs("POST", "to_machine")) {
         return e;
     }
     let d = crate::site_api::messages::DownMessage {
@@ -337,7 +341,7 @@ pub(super) async fn down_list(
     h: HeaderMap,
     Path(fp): Path<String>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Operator) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "to_machine")) {
         return e;
     }
     match crate::site_api::messages::down_list(&app.sm, fp).await {
@@ -354,7 +358,7 @@ pub(super) async fn down_drop(
     h: HeaderMap,
     Path((fp, id)): Path<(String, String)>,
 ) -> Response {
-    let c = match require(&app, &h, Role::Admin) {
+    let c = match require(&app, &h, link_needs("DELETE", "to_machine")) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -378,7 +382,7 @@ pub(super) async fn inbox(
     Query(q): Query<InboxQuery>,
 ) -> Response {
     // The plant's data: operators (Was any signed-in user, a viewer too.)
-    if let Err(e) = require(&app, &h, Role::Operator) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "inbox")) {
         return e;
     }
     match crate::site_api::messages::inbox_list(&app.sm, q.after, q.limit).await {
@@ -394,7 +398,7 @@ pub(super) async fn inbox_done(
     Path(seq): Path<u64>,
 ) -> Response {
     // Changes the site: the role for it (the API key has every role).
-    let c = match require(&app, &h, Role::Admin) {
+    let c = match require(&app, &h, link_needs("POST", "inbox_done")) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -425,7 +429,7 @@ pub(super) async fn request_answer(
     Path(id): Path<String>,
     Json(b): Json<RequestAnswer>,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Operator) {
+    if let Err(e) = c.need(&app, link_needs("POST", "request_answer")) {
         return e;
     }
     let r = crate::site_api::messages::answer_payload(b.payload_b64, b.payload).and_then(|p| {

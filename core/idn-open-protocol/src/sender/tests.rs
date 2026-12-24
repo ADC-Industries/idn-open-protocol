@@ -1340,3 +1340,37 @@ fn an_encoder_missing_the_gpu_leaves_the_others_on_it() {
     assert!(hardware.may_try() && hardware.ready());
     assert!(!cpu.may_try() && !cpu.ready());
 }
+
+/// The frames skipped are the sender's total since it started: they stay counted when the
+/// receiver goes (the total fell, and a graph of it read that as a new start). A connection
+/// that never became a receiver adds none.
+#[test]
+fn skipped_frames_stay_counted_when_a_receiver_leaves() {
+    use super::{ClientShared, ClientSlot};
+    use std::sync::atomic::Ordering;
+    let sender = sender_with("HOST (SKIPS)", None);
+    let join = |skipped: u64, active: bool| {
+        let shared = Arc::new(ClientShared {
+            totals: sender.totals.clone(),
+            ..Default::default()
+        });
+        shared.skipped.store(skipped, Ordering::Relaxed);
+        shared.active.store(active, Ordering::Relaxed);
+        let tx = Arc::new(FrameQueue::default());
+        sender.clients.lock_ok().push(ClientSlot {
+            tx: tx.clone(),
+            shared,
+        });
+        tx
+    };
+    let first = join(7, true);
+    let _second = join(3, true);
+    let probe = join(100, false);
+    assert_eq!(sender.status().skipped, 10);
+    first.close();
+    probe.close();
+    assert_eq!(sender.status().skipped, 10, "ended, still listed");
+    sender.send(MediaFrame::default());
+    assert_eq!(sender.clients.lock_ok().len(), 1);
+    assert_eq!(sender.status().skipped, 10, "taken off the list");
+}

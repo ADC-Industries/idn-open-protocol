@@ -503,7 +503,7 @@ impl Direct {
                 serde_json::to_vec(&serde_json::json!({ "addr": addr.to_string() }))
                     .unwrap_or_default(),
             ),
-            Err(e) => (wire::ST_ERROR, e.to_string().into_bytes()),
+            Err(e) => wire::refused(wire::ST_ERROR, e),
         }
     }
 }

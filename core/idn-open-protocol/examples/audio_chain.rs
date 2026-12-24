@@ -50,6 +50,7 @@ struct Run {
     delays_us: Vec<i64>,
     target_ms: u32,
     jitter_ms: f64,
+    card_late_ms: f64,
     underruns: u64,
     blocks_in: u64,
     secs: f64,
@@ -171,6 +172,7 @@ fn run(
         delays_us: d,
         target_ms: st.target_ms,
         jitter_ms: st.jitter_ms,
+        card_late_ms: st.card_late_ms,
         underruns: st.underruns,
         blocks_in: st.blocks_in - b0,
         secs,
@@ -250,7 +252,7 @@ fn main() {
                     / 1000.0
             };
             println!(
-                "{n:>4} samples ({:.2} ms), {name:<14}: delay median {:.2} / p99 {:.2} / max {:.2} ms ({} clicks), target {} ms, jitter {:.2} ms, underruns {}, {:.0} packets/s, CPU {:.1}%",
+                "{n:>4} samples ({:.2} ms), {name:<14}: delay median {:.2} / p99 {:.2} / max {:.2} ms ({} clicks), target {} ms, jitter {:.2} ms, reader late {:.2} ms, underruns {}, {:.0} packets/s, CPU {:.1}%",
                 n as f64 * 1000.0 / RATE as f64,
                 q(0.5),
                 q(0.99),
@@ -258,6 +260,7 @@ fn main() {
                 r.delays_us.len(),
                 r.target_ms,
                 r.jitter_ms,
+                r.card_late_ms,
                 r.underruns,
                 r.blocks_in as f64 / r.secs,
                 r.cpu * 100.0

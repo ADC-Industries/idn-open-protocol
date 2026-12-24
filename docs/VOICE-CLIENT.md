@@ -321,7 +321,7 @@ no driver hearing another (§4.4).
 | `message` | `message` {MESSAGE} | a text message for you |
 | `history` | `to` {`channel`, `user`}, `messages` [MESSAGE] | answer to `history` (the newest 100) |
 | `missed` | `transmissions` [TRANSMISSION] | answer to `missed` (200 at most) |
-| `replay_end` | `id` | a replay's last frame was sent, or it was stopped: the session is another person now (a handset's new driver), or may no longer hear the recording (a channel left, the dispatch permission lost) |
+| `replay_end` | `id` | a replay's last frame was sent, or it was stopped: the session is another person now (a handset's new driver), may no longer hear the recording (a channel left, the dispatch permission lost), or is ending (sent before its `bye`). Once for each replay. A handset whose connection was lost, or that resumed on another, gets it after the `hello` of its resume (ask for the `replay` again to hear the rest); after a fresh `hello` (`resumed: false`) none comes for a replay of the session before: count it as over |
 | `settings` | `settings` {`instant_from`} (with `instant_fixed`: true where the assignment sets it) | answer to `settings` |
 | `settings` | `latency`, `frame_ms`, `link` {as `hello`'s} (no `settings` field) | the site's sound settings changed (then `channels` with each channel's mode and jitter in effect): the frame length from your next talk (a talk on keeps its own), whether it goes as datagrams and the `link` block's jitter settings at once |
 | `users` | `all` [name] | the site's users (signed-in sessions) |
@@ -350,8 +350,8 @@ handset sent it, `from_id` when a handset or a person did: `from` is then the na
 `from_id` its key).
 **TRANSMISSION**: `{"id", "channel" (or none: a call or instant talk), "to" [keys],
 "from", "from_id", "start_ms", "end_ms", "frames", "handset"}`, and `cut_short: true` where
-the recording's sound ends before the talk did (a full disk; left out otherwise; `end_ms`
-is where the sound ends). `missed` leaves out what is for administrators: its waveform,
+the recording's sound ends before the talk did (a full disk, the server killed during the
+talk; left out otherwise; `end_ms` is where the sound ends). `missed` leaves out what is for administrators: its waveform,
 where its sound lies in the site's bucket, and who protected it (`GET /api/recordings`,
 §10, has them).
 
@@ -715,12 +715,12 @@ Administrators (a site user's session) or the API key:
 | `GET /api/people` | | [{`id`, `name`, `key`, `roles`, `channels`, `dispatch`, `talk_default`, `direct`, `since_ms`, `expires_ms`, `connected`}] |
 | `GET /api/sos`, `POST /api/sos/{id}/ack` | | §9 |
 | `GET /api/settings`, `POST /api/settings` | the fields to change | §11 |
-| `GET /api/status` | | sessions, `users`, talking, calls, channels, `handsets`, `people`, `frames_dropped`, `frame_bytes`, `budget_dropped`, `datagrams_dropped`, `stream_sound_dropped`, `sos`, `recordings` (`{store, waiting, waiting_bytes, last_error, uploaded, delete_failed}`: see "Recordings and backups" below), `store` (`{waiting, failing_since_ms, last_error, lost}`), `set_aside` (`{files, bytes, moved}`), `recordings_cut_short`, `settings_error` (text or null): see "When the store fails" below |
+| `GET /api/status` | | sessions, `users`, talking, calls, channels, `handsets`, `people`, `frames_dropped`, `frame_bytes`, `budget_dropped`, `datagrams_dropped`, `stream_sound_dropped`, `sos`, `recordings` (`{store, waiting, waiting_bytes, last_error, uploaded, delete_failed, delete_waiting}`: see "Recordings and backups" below), `store` (`{waiting, failing_since_ms, last_error, lost}`), `set_aside` (`{files, bytes, moved}`), `recordings_cut_short`, `settings_error` (text or null): see "When the store fails" below |
 | `GET /api/presence` | | the same |
-| `GET /api/recordings` | query, all optional: `since_ms`, `until_ms` (started from, and before), `channel` (id or name), `from_id` (who talked: `driver:…`, `handset:…`, `person:…` or a user's name), `handset` (id or name), `conversation` (a dispatch line's, by its driver's key, §4.4), `protected` (`1`: the protected ones only), `peaks` (`1`: each with its waveform), `limit` (200; at most 1000), `before_id` (only ids below it, for the next page back), `order` (`asc`, `desc`) | [TRANSMISSION + `duration_ms`, `loudness_db` (always there; `null` for silence or before it is worked out), and `bytes` (its file's size while its file is there, else its object's in the bucket); `object` (its key in the bucket) once it was sent there; `transcripts` (the languages of the transcripts kept of it, `[]` for none); `conversation` and `conversation_name` (always there; `null` outside a dispatch line and for an announcement); `peaks` only with `peaks=1`]: the newest `limit` that match, oldest first; newest first with `order=desc` or `before_id` (page back with the last id you got). 400 for a channel name that isn't one |
-| `GET /api/recordings/{id}/sound` | `?format=raw` (optional) | the recording as an Ogg Opus file (`audio/ogg; codecs=opus`, `inline; filename="voice-ID.opus"`): a browser's `<audio>` or any player plays it. Sent as it is read, the whole file each time (no `Range`). `format=raw`: its Opus packets as stored, each a u16 LE length then the packet (`application/octet-stream`). Read from its file while there is one, else from the bucket. 404 for an unknown id, or a recording whose file and object are gone (or whose object is in a bucket no longer set); 502 when the bucket can't be read now |
-| `DELETE /api/recordings/{id}` | | `{}` (its index entry and file gone at once; its object in the bucket removed, tried a few times (default 3) and then left there: see below); 409 while it is protected |
-| `POST /api/recordings/{id}/analyse` | | the recording with `peaks` and `loudness_db`, made now from its sound and kept (one from before they were made); 404 for an unknown id or sound that is gone, 502 when the bucket can't be read, 501 on a server built without Opus |
+| `GET /api/recordings` | query, all optional: `since_ms`, `until_ms` (started from, and before), `channel` (id or name), `from_id` (who talked: `driver:…`, `handset:…`, `person:…` or a user's name), `handset` (id or name), `conversation` (a dispatch line's, by its driver's key, §4.4), `protected` (`1`: the protected ones only), `peaks` (`1`: each with its waveform), `limit` (200; at most 1000), `before_id` (only ids below it, for the next page back), `order` (`asc`, `desc`) | [TRANSMISSION + `duration_ms`, `loudness_db` (always there; `null` for silence or before it is worked out), and `bytes` (its file's size while its file is there, else its object's in the bucket); `object` (its key in the bucket) once it was sent there; `place` (always there: `{location, folder}`, the storage location's id and the folder its object was put in; `null` while its sound is on the Site Manager's machine, and with an `object`: the place was never noted, see below); `transcripts` (the languages of the transcripts kept of it, `[]` for none); `conversation` and `conversation_name` (always there; `null` outside a dispatch line and for an announcement); `peaks` only with `peaks=1`]: the newest `limit` that match, oldest first; newest first with `order=desc` or `before_id` (page back with the last id you got). 400 for a channel name that isn't one |
+| `GET /api/recordings/{id}/sound` | `?format=raw` (optional) | the recording as an Ogg Opus file (`audio/ogg; codecs=opus`, `inline; filename="voice-ID.opus"`): a browser's `<audio>` or any player plays it. Sent as it is read, the whole file each time (no `Range`). `format=raw`: its Opus packets as stored, each a u16 LE length then the packet (`application/octet-stream`). Read from its file while there is one, else from the `place` it was put in, whatever the setting says now. 404 for an unknown id, a recording whose file and object are gone, one whose location isn't in the list now, or one whose place was never noted and that isn't in the store in use (`error` says which); 502 when its place can't be read now |
+| `DELETE /api/recordings/{id}` | | `{}` (its index entry and file gone at once; its object removed from the `place` it was put in, tried until that can be reached; one refused there is tried a few times (default 3) and then left: see below); 409 while it is protected |
+| `POST /api/recordings/{id}/analyse` | | the recording with `peaks` and `loudness_db`, made now from its sound and kept (one from before they were made); 404 as for `/sound`, 502 when the bucket can't be read, 501 on a server built without Opus |
 | `POST /api/recordings/{id}/protect`, `DELETE …/protect` | | the recording, `protected` true with `protected_by` and `protected_ms`, or unprotected; 404 for an unknown id |
 | `POST /api/recordings/{id}/listened` | `who`, `ms` (optional: how much was played) | the record kept: `{seq, id, who, at_ms, ms}`; 404 for an unknown recording, 422 without `who`, 400 for an empty one or one over 200 characters |
 | `GET /api/recordings/listened` | query, all optional: `id`, `who`, `since_ms`, `until_ms`, `limit` (200; at most 1000), `before` (only `seq` below it, paging back) | [`{seq, id, who, at_ms, ms}`], newest first |
@@ -784,11 +784,12 @@ the bucket). Where the sound is kept is the host's setting, one of two:
 | Store | Where the sound is | In the database's copy of the folder |
 |---|---|---|
 | `database` (the default) | a file `<data>/voice/rec/ID.vfr` | yes, with the other state files (with a database store; else the folder is the store) |
-| `location` | a file in a storage location the host names: a folder, an S3-compatible store, an SMB share, a Google Drive (docs/MEDIA-API.md, "Storage locations"). They lie there as plain `.opus` files. Called *the bucket* below, whatever it is | no: `voice/rec/` is left out, and what the database held of it is taken out at its next pass |
+| `location` | a file in a storage location the host names: a folder, an S3-compatible store, an SMB share, a Google Drive (docs/MEDIA-API.md, "Storage locations"). They lie there as plain `.opus` files. Called *the bucket* below, whatever it is | only the files of recordings whose sound is still in the folder: those made before with `database`, those waiting to be sent, and `unlisted/` |
 
 With `location`, a talk still records to `voice/rec/ID.vfr`; once it has ended and its entry is
 written, the file is made into an Ogg Opus file and sent to the bucket, and the file is
-removed only once the bucket has confirmed it. The entry then carries `object`, the key:
+removed only once the bucket has confirmed it. The entry then carries `place` (the location's
+id and the folder in it) and `object`, the key:
 `<site>/<yyyy-mm-dd>/<channel name or "direct">/<HHMMSS>-<who>-<id>.opus` (the
 date and time UTC, from the talk's start; `who` the talker's stable id, never the name
 shown: its `from_id` (`person:ab12` → `person-ab12`, `driver:…`, `handset:…`), a site
@@ -799,19 +800,33 @@ reached, recordings wait in `voice/rec/` and are tried again (5 s at first, twic
 each time up to 5 minutes; also after a restart). One the bucket keeps refusing waits by
 itself in the same steps, and the others go on. `GET /api/status` says how it goes:
 `recordings` is `{"store", "waiting", "waiting_bytes", "last_error", "uploaded",
-"delete_failed"}` (`waiting`: recordings in the folder not yet sent, `waiting_bytes` their
+"delete_failed", "delete_waiting"}` (`waiting`: recordings in the folder not yet sent, `waiting_bytes` their
 files' size; `last_error`: the bucket's last failure, until a call works again;
-`uploaded`: sent since the start; `delete_failed`: objects left in the bucket, below),
+`uploaded`: sent since the start; `delete_failed`: objects left in the bucket, below;
+`delete_waiting`: objects of removed recordings still to be taken out of their place),
 and the Site Manager's `GET /api/health` gives the same as `voice_recordings`. Removing a
 recording (`DELETE`, `keep_days`) removes its entry and file at once; its object is
-removed from the bucket too, but a bucket with versioning or an object lock may refuse
-that (or only hide it): a removal that fails is tried a few times (the host's setting,
-default 3, after the same waits) and then the object is left there for good, counted in
-`delete_failed` and said once in the log. Playing a recording (`/sound`, `format=raw`, a message's
+removed too, from the place it was put in, whichever is in use now. While that place can't be
+reached, it refuses the sign-in, or its location isn't in the list, the removal is
+owed: counted in `delete_waiting` and tried again (after the same waits, also after a restart) until it is done. A bucket with
+versioning or an object lock may refuse it (or only hide the object): a removal refused is
+tried a few times (the host's setting, default 3) and then the object is left there for good,
+counted in `delete_failed` and said once in the log. Playing a recording (`/sound`, `format=raw`, a message's
 replay) reads its file while there is one, else its object; an object's sound has no gaps
 where the talk paused (its packets play one after another). Changing the store later
-leaves recordings where they were put: those in the folder stay there, those in the
-bucket are still read from it while it is set.
+leaves recordings where they were put, and they are played and removed there: those in
+`voice/rec/` from there (a database store keeps its copy of their files as long as their
+entries are there, and a start on an empty folder writes them back), the others from their `place`, as long as that location is
+in the host's list.
+
+**Recordings with no place noted** (`object` there and `place` null: a version that didn't
+note it made them). At each start with a location, they are looked for in the location and
+folder now set, in the background, and those found there have their place noted; one played from
+there has too. Recordings made in several places: start once with the store set to each of
+them. Until then such a recording answers 404 and its `error` says so; its removal is owed
+(`delete_waiting`), also when the store refuses to say whether it is there (S3 does for a
+missing object when the key may not list), and tried again at the next start. The log has one
+line for each start with such recordings: how many were found, how many are left.
 
 Backups: the Site Manager's own backup file (§SM.8) leaves `voice/rec/` out (it is large
 and written while talks are recorded): copy that folder beside it, or back the data folder
@@ -912,7 +927,15 @@ While a talk is recorded, and until its entry is in the store, a note of whose i
 beside its sound file (`voice/rec/ID.talk`, JSON). A recording whose entry never reached the
 store (the database gone at the stop, a crash) is listed at the next start from that note
 and the file: it ends where its sound does, and has `cut_short: true` when the program ended
-without a stop.
+without a stop. Sound is written to the file every 200 ms, so a killed program loses at most
+about that much of a talk. It isn't synced to the disk: a power cut also loses what the
+operating system hadn't put there yet (some seconds, up to about half a minute, by the
+system's own settings).
+
+`recordings_cut_short` in the status counts the recordings whose sound ends before their talk
+did, since the start: those the disk didn't take whole (kept with `cut_short: true`, or not
+kept at all when nothing could be written) and those listed with `cut_short: true` at this
+start.
 
 A recording's file with neither an entry nor a note that can be read (an older database put
 back), or with no sound in it that can be read, is moved to

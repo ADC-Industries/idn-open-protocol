@@ -1,27 +1,44 @@
 //! This Site Manager's own part of the cloud backup: what it wants copied and the folders
 //! it has ([`Here`], the [`Program`] of its [`idn_cloud::Runner`]): the scheduled site
-//! backups, the library the hosting program serves here, Voice's recordings.
+//! backups, the library the hosting program serves here, Voice's recordings, and the folders
+//! of this machine's programs (their recordings, the daily copies of their settings), which
+//! its Node hands over ([`idn_open_protocol::node::folders::hand_over`]): this machine is sent
+//! no plan of its own.
 
 use super::*;
 use idn_cloud::verify::{Only, Report};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Voice's recordings, in the Site Manager's folder (`voice/rec`, §SM.12).
 const VOICE_RECORDINGS: [&str; 2] = ["voice", "rec"];
 /// Why Voice's recordings aren't copied while each is sent to a storage location.
 const VOICE_SENDS: &str = "nothing to copy: Voice sends its recordings to a storage location";
 
+/// Why a program's folder isn't copied: the site's keys are there, or could be.
+const AROUND_THE_SITE: &str =
+    "nothing to copy: the Site Manager's own folder, or one in or around it, is never copied";
+
 /// This Site Manager as the runner sees it: nothing is wanted until its state is there
 /// ([`Cloud::begin`]), nor after.
 #[derive(Default)]
-pub(super) struct Here(std::sync::OnceLock<Weak<State>>);
+pub(super) struct Here {
+    of: std::sync::OnceLock<Weak<State>>,
+    /// This machine's Node had handed its programs' folders over at the last look.
+    told: AtomicBool,
+}
 
 impl Here {
     pub(super) fn is(&self, state: &Arc<State>) {
-        let _ = self.0.set(Arc::downgrade(state));
+        let _ = self.of.set(Arc::downgrade(state));
     }
 
     pub(super) fn state(&self) -> Option<Arc<State>> {
-        self.0.get()?.upgrade()
+        self.of.get()?.upgrade()
+    }
+
+    /// Whether what is copied here is with this machine's programs' folders.
+    pub(super) fn told(&self) -> bool {
+        self.told.load(Ordering::Relaxed)
     }
 }
 
@@ -126,6 +143,37 @@ impl State {
         link.and_then(|l| l.served_library())
     }
 
+    /// The folders of this machine's programs, as its Node handed them over; `None`: it
+    /// handed over none.
+    fn programs_folders(&self) -> Option<Vec<Folder>> {
+        let told =
+            idn_open_protocol::node::folders::handed_over(&self.dir).unwrap_or_else(|e| {
+                self.log_named(&format!("cloud backup: this machine's folders: {e}"));
+                None
+            })?;
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+        let own = real(&self.dir);
+        let folder = |f: idn_open_protocol::node::folders::OwnFolder| {
+            let at = real(&f.path);
+            let mut one = Folder::of_program(&f.name, f.path, &f.leave_out)?;
+            if at.starts_with(&own) || own.starts_with(&at) {
+                one.note = AROUND_THE_SITE.to_owned();
+            }
+            Some(one)
+        };
+        // (Voice's name is taken here.)
+        let named = told.into_iter().filter(|f| f.name != VOICE_JOB);
+        Some(named.filter_map(folder).collect())
+    }
+
+    /// The copy of this machine's program folder `job`, if its Node handed that one over.
+    pub(super) fn program_job(&self, job: &str) -> Option<idn_cloud::Job> {
+        self.programs_folders()?
+            .into_iter()
+            .find(|f| f.job.name == job && f.note.is_empty())
+            .map(|f| f.job)
+    }
+
     fn folders_here(&self) -> Vec<Folder> {
         let mut all = vec![self.site_folder()];
         all.extend(
@@ -144,6 +192,12 @@ impl State {
             f.note = VOICE_SENDS.to_owned();
         }
         all.extend(rec);
+        let programs = self.programs_folders();
+        self.cloud
+            .here
+            .told
+            .store(programs.is_some(), Ordering::Relaxed);
+        all.extend(programs.unwrap_or_default());
         all
     }
 }

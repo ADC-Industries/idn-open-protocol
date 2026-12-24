@@ -108,6 +108,12 @@ pub(crate) fn note_this_machine(dir: &Path, fingerprint: Option<&str>) -> io::Re
     }
 }
 
+/// The fingerprint noted in [`THIS_MACHINE`].
+pub(crate) fn this_machine(dir: &Path) -> Option<String> {
+    let s = std::fs::read_to_string(dir.join(THIS_MACHINE)).ok()?;
+    Some(s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
 /// A service of this machine joined by its host ([`OWN_SERVICES`]); already noted: kept.
 /// An error when the list there can't be read: written anew it would lose the others, which
 /// then count as machines that joined ([`machines_joined`]).
@@ -544,6 +550,15 @@ fn send_again_at(s: &Schedule) -> u64 {
     s.send_tried_at + wait
 }
 
+/// When backups that couldn't be sent are tried again, for the location's health: `None` when
+/// none wait to be, or when that isn't after `now` (they are due then).
+fn next_send(s: &Schedule, now: u64) -> Option<u64> {
+    let at = send_again_at(s);
+    let waits = !s.location.is_empty() && s.unsent && s.send_tries > 0;
+    // (Tried in the future: the clock was ahead then, and they are due.)
+    (waits && s.send_tried_at <= now && at > now).then_some(at)
+}
+
 /// Whether a scheduled backup is due at `now` (seconds since 1970): `every_hours` after the
 /// last one made, and after one that failed not before a wait that grows with each
 /// ([`idn_cloud::backup::retry_wait`]; never longer than `every_hours`). A time in the
@@ -629,6 +644,23 @@ pub(super) struct Backups {
     stop: AtomicBool,
     /// The round of sending under way (one at a time), ended by this.
     sending: Mutex<Option<Arc<AtomicBool>>>,
+    /// The next try, as the location's health has it from here.
+    told: Mutex<Option<Told>>,
+}
+
+/// When a location is tried again, told to its health.
+struct Told {
+    storage: Arc<idn_storage::Storage>,
+    location: String,
+    at: u64,
+}
+
+impl Told {
+    /// No longer so (another feature's time since is left).
+    fn end(self) {
+        let mut said = Some(self.at);
+        idn_cloud::backup::say_retry(&self.storage, &self.location, &mut said, None);
+    }
 }
 
 impl Backups {
@@ -636,6 +668,41 @@ impl Backups {
     pub(super) fn tell_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         self.let_go();
+        if let Some(t) = self.told.lock_ok().take() {
+            t.end();
+        }
+    }
+
+    /// The health of `location` told when it is tried again (`None`: a try begins, or none
+    /// comes by itself), in place of what was told before, of whichever location. Another
+    /// feature's time there is left as it is.
+    fn say_next(&self, storage: &Arc<idn_storage::Storage>, location: &str, next: Option<u64>) {
+        let mut told = self.told.lock_ok();
+        let same = |t: &Told| t.location == location && Some(t.at) == next;
+        if told.as_ref().is_some_and(same) && storage.health(location).next_retry == next {
+            return;
+        }
+        if let Some(t) = told.take() {
+            t.end();
+        }
+        let Some(at) = next.filter(|_| !self.stop.load(Ordering::SeqCst)) else {
+            return;
+        };
+        idn_cloud::backup::say_retry(storage, location, &mut None, next);
+        // (Not taken, for another's time or a location that doesn't fail: said again at the
+        // next look.)
+        if storage.health(location).next_retry == next {
+            *told = Some(Told {
+                storage: storage.clone(),
+                location: location.to_owned(),
+                at,
+            });
+        }
+    }
+
+    /// Whether the time told has come: the try begins now, not at the next look.
+    fn told_is_over(&self, now: u64) -> bool {
+        self.told.lock_ok().as_ref().is_some_and(|t| t.at <= now)
     }
 
     /// The round of sending under way ends.
@@ -680,7 +747,10 @@ pub(super) fn begin_every(
         }
         let round = s.upgrade().and_then(|s| {
             let asked = s.backups.send.swap(false, Ordering::Relaxed);
-            (due || asked).then(|| s.backups_due(asked)).flatten()
+            let again = s.backups.told_is_over(idn_common::epoch::secs());
+            (due || asked || again)
+                .then(|| s.backups_due(asked))
+                .flatten()
         });
         // (The state isn't held meanwhile: a place that never answers would keep the site's
         // files open after its stop.)
@@ -776,6 +846,21 @@ impl Round {
     }
 }
 
+/// Whether `v`, a `backup_schedule`'s body, has none of the fields it sets: it only asks how
+/// the schedule is ([`State::backups_state`]).
+pub(super) fn sets_nothing(v: &serde_json::Value) -> bool {
+    [
+        "on",
+        "every_hours",
+        "keep",
+        "location",
+        "folder",
+        "passphrase",
+    ]
+    .iter()
+    .all(|k| v[*k].is_null())
+}
+
 /// Whether the transfers of `storage`'s program are paused now.
 fn paused(storage: &idn_storage::Storage) -> bool {
     storage
@@ -787,7 +872,7 @@ impl State {
     /// `backup_schedule {on?, every_hours?, keep?, location?, folder?, passphrase?}`
     /// (admins): the fields given; a passphrase is needed (at least 8 characters) to turn it
     /// on. `location`: a storage location's id ("" none: the backups stay here), `folder` a
-    /// path in it ("" its top).
+    /// path in it ("" its top). (One with nothing to set doesn't come here: [`sets_nothing`].)
     pub(super) fn backup_schedule(&self, v: &serde_json::Value) -> Result<(), SiteError> {
         let (s, moved) = {
             let _one = self.backups.schedule.lock_ok();
@@ -799,6 +884,7 @@ impl State {
                 // (Those made before go to the new place too.)
                 s.unsent = !s.location.is_empty();
                 (s.sent_at, s.send_tried_at, s.send_tries) = (0, 0, 0);
+                self.backups.say_next(&self.storage.here, &s.location, None);
             }
             if v["passphrase"].is_string() {
                 store_passphrase(&self.dir, &s.passphrase)
@@ -968,7 +1054,8 @@ impl State {
     /// A round that sends the backups not in the location yet there, and removes the oldest
     /// there beyond `keep`: when there may be some and, unless `asked`, when that is due
     /// after a try that failed. None while one is under way, nor while transfers are paused:
-    /// a later look begins it.
+    /// a later look begins it. The location's health is told when that is, and nothing once it
+    /// begins.
     fn backups_due(&self, asked: bool) -> Option<Round> {
         // (A change of the place comes before this, or finds the round to end.)
         let _one = self.backups.schedule.lock_ok();
@@ -977,7 +1064,11 @@ impl State {
         // (Tried ahead of its time in the future: the clock was ahead then.)
         let due = asked || s.send_tried_at > now || now >= send_again_at(&s);
         let storage = self.storage.here.clone();
-        if s.location.is_empty() || !s.unsent || !due || paused(&storage) {
+        let held = paused(&storage);
+        if s.location.is_empty() || !s.unsent || !due || held {
+            // (Held by a pause, when it is tried isn't known.)
+            let next = next_send(&s, now).filter(|_| !held);
+            self.backups.say_next(&storage, &s.location, next);
             return None;
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -988,6 +1079,7 @@ impl State {
             }
             *sending = Some(stop.clone());
         }
+        self.backups.say_next(&storage, &s.location, None);
         // (Told to stop just before: whoever comes later finds this round.)
         if self.backups.stop.load(Ordering::SeqCst) {
             stop.store(true, Ordering::SeqCst);
@@ -1034,7 +1126,8 @@ impl State {
             }
             Err(e) => {
                 n.send_tries = n.send_tries.saturating_add(1);
-                storage.retry_at(&s.location, Some(send_again_at(&n)));
+                let next = next_send(&n, n.send_tried_at);
+                self.backups.say_next(storage, &s.location, next);
                 self.log(&format!("backups: not sent to the storage location: {e}"));
             }
         }
@@ -1124,6 +1217,30 @@ impl State {
 mod tests {
     use super::*;
 
+    /// A schedule's body with none of its fields, or only nulls, asks; any field given sets.
+    #[test]
+    fn a_body_without_a_field_sets_nothing() {
+        use serde_json::json;
+        for v in [
+            json!({}),
+            json!(null),
+            json!({"on": null, "folder": null}),
+            json!({"other": 1}),
+        ] {
+            assert!(sets_nothing(&v), "{v}");
+        }
+        for v in [
+            json!({"on": false}),
+            json!({"every_hours": 24}),
+            json!({"keep": 7}),
+            json!({"location": ""}),
+            json!({"folder": ""}),
+            json!({"passphrase": ""}),
+        ] {
+            assert!(!sets_nothing(&v), "{v}");
+        }
+    }
+
     /// This machine's own services are noted one a line, each once; a list that can't be
     /// read is left as it is.
     #[test]
@@ -1197,6 +1314,85 @@ mod tests {
             to_place(&[n(3)], &[old(1), old(2)], site, 2),
             (vec![n(3)], vec![old(1)])
         );
+    }
+
+    /// The next try is one still to come of backups that wait to be sent.
+    #[test]
+    fn the_next_try_to_send_is_one_still_to_come() {
+        let now = 1_765_000_000;
+        let first = idn_cloud::backup::retry_wait(1).as_secs();
+        let waits = Schedule {
+            location: "loc-a".into(),
+            unsent: true,
+            send_tries: 1,
+            send_tried_at: now,
+            ..Schedule::default()
+        };
+        assert_eq!(next_send(&waits, now), Some(now + first));
+        assert_eq!(next_send(&waits, now + first), None, "due");
+        assert_eq!(next_send(&waits, now - 60), None, "the clock was ahead");
+        for none in [
+            Schedule {
+                unsent: false,
+                ..waits.clone()
+            },
+            Schedule {
+                send_tries: 0,
+                ..waits.clone()
+            },
+            Schedule {
+                location: String::new(),
+                ..waits.clone()
+            },
+        ] {
+            assert_eq!(next_send(&none, now), None);
+        }
+    }
+
+    /// The health's next try is the backups' to change only while it is the one they told.
+    #[test]
+    fn the_next_try_told_is_the_backups_own() {
+        use idn_storage::{Location, SITE_MANAGER};
+        let d = idn_common::testing::TempDir::new("idn-sm-backups-next-try");
+        let storage = idn_storage::Storage::at(d.path());
+        let gone = |e: &str| std::io::Error::new(std::io::ErrorKind::NotConnected, e.to_owned());
+        for id in ["loc-a", "loc-b"] {
+            let v = serde_json::json!({"id": id, "name": id,
+                "remote": {"kind": "folder", "path": d.join(id).display().to_string()}});
+            let l = Location::from_call(&v, SITE_MANAGER).unwrap();
+            storage.locations().add(l).unwrap();
+            storage.report_failed(id, &gone("away"));
+        }
+        let next = |id: &str| storage.health(id).next_retry;
+        let b = Backups::default();
+        b.say_next(&storage, "loc-a", Some(50));
+        assert_eq!(next("loc-a"), Some(50));
+        assert!(!b.told_is_over(49) && b.told_is_over(50));
+        b.say_next(&storage, "loc-a", Some(60));
+        assert_eq!(next("loc-a"), Some(60));
+        // A try begins; another location; the end.
+        b.say_next(&storage, "loc-a", None);
+        assert_eq!(next("loc-a"), None);
+        assert!(!b.told_is_over(u64::MAX));
+        b.say_next(&storage, "loc-a", Some(70));
+        b.say_next(&storage, "loc-b", Some(80));
+        assert_eq!((next("loc-a"), next("loc-b")), (None, Some(80)));
+        // Another feature's: neither taken over nor taken away.
+        storage.retry_at("loc-b", Some(90));
+        b.say_next(&storage, "loc-b", None);
+        assert_eq!(next("loc-b"), Some(90));
+        b.say_next(&storage, "loc-b", Some(100));
+        b.say_next(&storage, "loc-b", None);
+        assert_eq!(next("loc-b"), Some(90));
+        // It works: nothing waits for it.
+        storage.report_ok("loc-b");
+        b.say_next(&storage, "loc-b", Some(110));
+        assert_eq!(next("loc-b"), None);
+        b.say_next(&storage, "loc-a", Some(120));
+        b.tell_stop();
+        assert_eq!(next("loc-a"), None);
+        b.say_next(&storage, "loc-a", Some(130));
+        assert_eq!(next("loc-a"), None, "stopped");
     }
 
     /// A last run in the future (the clock was ahead then) doesn't stop the schedule until

@@ -17,7 +17,7 @@ impl Sender {
         if on.is_loopback() {
             cfg.link = None;
         }
-        let (l, mut twin) = if on.is_loopback() {
+        let (l, twin) = if on.is_loopback() {
             (TcpListener::bind((on, port))?, None)
         } else if port == 0 {
             media_listener(cfg.link.is_some())?
@@ -29,36 +29,7 @@ impl Sender {
         // The link listens on UDP at the same port number (§E.11.1). If that port is
         // taken, the sender doesn't announce `link/1` (§E.11.2).
         let (link_tx, link_rx) = std::sync::mpsc::channel::<crate::link::Accepted>();
-        let link = match &cfg.link {
-            Some(lc) => {
-                let tx = Mutex::new(link_tx);
-                // (The UDP twin kept from the check, not bound again: another program took
-                // it in between, and the sender ran without the link.)
-                let sock = match twin.take() {
-                    Some(s) => Ok(s),
-                    None => std::net::UdpSocket::bind((on, port)),
-                };
-                match sock.and_then(|sock| {
-                    crate::link::LinkServer::bind_socket(
-                        sock,
-                        lc.clone(),
-                        cfg.secure.clone(),
-                        move |a| {
-                            let _ = tx.lock_ok().send(a);
-                        },
-                    )
-                }) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        crate::log::log(&format!(
-                            "link: UDP port {port} unavailable ({e}); IDN receivers use TCP"
-                        ));
-                        None
-                    }
-                }
-            }
-            None => None,
-        };
+        let link = link_server(&cfg, on, port, twin, link_tx);
         if link.is_none() {
             cfg.link = None;
         }
@@ -71,29 +42,7 @@ impl Sender {
         let identify_in: IdentifyQueue = Default::default();
         let mc_demand: Arc<Mutex<(usize, usize)>> = Default::default();
         let cache: Arc<EncodeCache> = Default::default();
-        // Hardware encoders, if the machine has one (§E.18.1); the CPU's only for
-        // receivers that take compressed video only.
-        let codec_hub = cfg.codec.clone().and_then(|out| {
-            let offered = out.encoder.codecs();
-            let cpu = out.encoder.cpu_codecs();
-            if offered.is_empty() && cpu.is_empty() {
-                crate::log::log("no video encoder: SpeedHQ only");
-                return None;
-            }
-            Some(Arc::new(CodecHub {
-                out,
-                offered,
-                cpu,
-                scaled: cache.scaled.planes.clone(),
-                slots: Mutex::default(),
-                coded: Mutex::default(),
-                plain: Default::default(),
-                passed: Default::default(),
-                encoded: Default::default(),
-                #[cfg(feature = "gpu")]
-                gpu: Mutex::default(),
-            }))
-        });
+        let codec_hub = codec_hub(&cfg, &cache);
         if let Some(h) = &codec_hub {
             let _ = cache.codec.set(h.clone());
         }
@@ -111,136 +60,25 @@ impl Sender {
             (None, None)
         };
         let mc_group = announcement.as_ref().and_then(|a| a.group.clone());
-        let accepting = {
-            let (clients, stop, metadata, mc_demand, cache, totals) = (
-                clients.clone(),
-                stop.clone(),
-                metadata.clone(),
-                mc_demand.clone(),
-                cache.clone(),
-                totals.clone(),
-            );
-            let (identify_in, color) = (identify_in.clone(), color.clone());
-            let by_ip: Arc<Mutex<BTreeMap<IpAddr, usize>>> = Default::default();
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    // TCP connections and link sessions (§E.11) alike.
-                    let (s, peer, link) = match l.accept() {
-                        Ok((s, peer)) => (s, peer, None),
-                        Err(_) => match link_rx.try_recv() {
-                            Ok(a) => {
-                                let keys = cfg.link.as_ref().map(|l| l.keys.clone());
-                                let session = keys.map(|keys| LinkSession {
-                                    conn: a.conn,
-                                    mode: a.mode,
-                                    peer_fingerprint: a.peer_fingerprint,
-                                    peer_cert: a.peer_cert,
-                                    keys,
-                                });
-                                (a.control, a.peer, session)
-                            }
-                            Err(_) => {
-                                std::thread::sleep(Duration::from_millis(20));
-                                continue;
-                            }
-                        },
-                    };
-                    // Bounded: sessions in all and per address (each costs two threads
-                    // and, once media flows, an encode).
-                    // Per address as every server counts (an IPv6 host by its /64).
-                    let key = crate::access::limits::address_key(peer.ip());
-                    {
-                        let mut m = by_ip.lock_ok();
-                        let total: usize = m.values().sum();
-                        let mine = m.entry(key).or_default();
-                        let local = total < MAX_SESSIONS
-                            && *mine >= MAX_SESSIONS_PER_ADDRESS
-                            && idn_common::net::path_to(peer.ip()) == idn_common::net::Path::Local;
-                        if let Some(why) = session_refused(total, *mine, local) {
-                            if *mine == 0 {
-                                m.remove(&key);
-                            }
-                            crate::log::log(&format!("receiver {peer}: refused, {why}"));
-                            // The receiver told why (it said only "the source closes the
-                            // connection at once (refused?)"): in the link's
-                            // close, or an IDN receiver's x_idn_refused (§E.8.5).
-                            match &link {
-                                Some(ls) => ls.conn.close(crate::link::code::REFUSED, &why),
-                                None => super::tell_refused_later(s, why),
-                            }
-                            continue;
-                        }
-                        *mine += 1;
-                    }
-                    let leave = {
-                        let by_ip = by_ip.clone();
-                        move || {
-                            let mut m = by_ip.lock_ok();
-                            if let Some(n) = m.get_mut(&key) {
-                                *n -= 1;
-                                if *n == 0 {
-                                    m.remove(&key);
-                                }
-                            }
-                        }
-                    };
-                    let _ = s.set_nonblocking(false);
-                    let tx = Arc::new(FrameQueue::default());
-                    let rx = FrameRx(tx.clone());
-                    let shared = Arc::new(ClientShared {
-                        totals: totals.clone(),
-                        link: Mutex::new(link.as_ref().map(|l| l.conn.clone())),
-                        tally_hub: tally_hub.clone(),
-                        identify_in: identify_in.clone(),
-                        color: color.clone(),
-                        ..Default::default()
-                    });
-                    tally_hub.join(&shared);
-                    {
-                        // Ended sessions' slots go here too: only sending a frame took
-                        // them out, so a router or a paused output kept every one a
-                        // reconnecting display ever made.
-                        let mut held = clients.lock_ok();
-                        held.retain(|c| !c.tx.is_closed());
-                        held.push(ClientSlot {
-                            tx,
-                            shared: shared.clone(),
-                        });
-                    }
-                    let start = SessionStart {
-                        sock: s,
-                        peer,
-                        cfg: cfg.clone(),
-                        frames: rx,
-                        stop: stop.clone(),
-                        metadata: metadata.clone(),
-                        multicast_announcement: announcement.clone(),
-                        mc_demand: mc_demand.clone(),
-                        cache: cache.clone(),
-                        client: shared,
-                        link,
-                    };
-                    let leave2 = leave.clone();
-                    let spawned = std::thread::Builder::new().spawn(move || {
-                        if let Err(e) = serve(start) {
-                            if e.kind() == io::ErrorKind::PermissionDenied {
-                                log_refusal(&format!("receiver {peer}: {e}"));
-                            } else {
-                                crate::log::log(&format!("receiver {peer}: {e}"));
-                            }
-                        }
-                        leave2();
-                    });
-                    if let Err(e) = spawned {
-                        // Out of threads: refuse this one (its slot closes with its queue)
-                        // and keep accepting.
-                        crate::log::log(&format!("receiver {peer}: refused ({e})"));
-                        leave();
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                }
-            })
+        let door = Door {
+            listener: l,
+            links: link_rx,
+            by_ip: Default::default(),
+            output: Shared {
+                cfg,
+                clients: clients.clone(),
+                stop: stop.clone(),
+                metadata: metadata.clone(),
+                announcement,
+                mc_demand,
+                cache: cache.clone(),
+                totals: totals.clone(),
+                tally_hub,
+                identify_in: identify_in.clone(),
+                color: color.clone(),
+            },
         };
+        let accepting = std::thread::spawn(move || door.run());
         let departing = Arc::new(AtomicBool::new(false));
         let on_signal = {
             let (clients, stop, departing) = (clients.clone(), stop.clone(), departing.clone());
@@ -255,7 +93,7 @@ impl Sender {
             multicast,
             mc_group,
             codec_hub,
-            cache: cache.clone(),
+            cache,
             taps: Mutex::default(),
             tap_wanted: Mutex::default(),
             taps_422: Mutex::default(),
@@ -279,6 +117,248 @@ impl Sender {
     }
 }
 
+/// The link's server, on UDP at the listener's port number (§E.11.1): on `twin` when the
+/// port was bound with the listener's. `None` without a link wanted, or when that port is
+/// taken (said in the log).
+fn link_server(
+    cfg: &SenderConfig,
+    on: std::net::Ipv4Addr,
+    port: u16,
+    twin: Option<std::net::UdpSocket>,
+    accepted: std::sync::mpsc::Sender<crate::link::Accepted>,
+) -> Option<crate::link::LinkServer> {
+    let lc = cfg.link.as_ref()?;
+    let tx = Mutex::new(accepted);
+    // (The UDP twin kept from the check, not bound again: another program took it in
+    // between, and the sender ran without the link.)
+    let sock = match twin {
+        Some(s) => Ok(s),
+        None => std::net::UdpSocket::bind((on, port)),
+    };
+    sock.and_then(|sock| {
+        crate::link::LinkServer::bind_socket(sock, lc.clone(), cfg.secure.clone(), move |a| {
+            let _ = tx.lock_ok().send(a);
+        })
+    })
+    .inspect_err(|e| {
+        crate::log::log(&format!(
+            "link: UDP port {port} unavailable ({e}); IDN receivers use TCP"
+        ));
+    })
+    .ok()
+}
+
+/// Hardware encoders, if the machine has one (§E.18.1); the CPU's only for receivers that
+/// take compressed video only.
+fn codec_hub(cfg: &SenderConfig, cache: &EncodeCache) -> Option<Arc<CodecHub>> {
+    let out = cfg.codec.clone()?;
+    let offered = out.encoder.codecs();
+    let cpu = out.encoder.cpu_codecs();
+    if offered.is_empty() && cpu.is_empty() {
+        crate::log::log("no video encoder: SpeedHQ only");
+        return None;
+    }
+    Some(Arc::new(CodecHub {
+        out,
+        offered,
+        cpu,
+        scaled: cache.scaled.planes.clone(),
+        slots: Mutex::default(),
+        coded: Mutex::default(),
+        plain: Default::default(),
+        passed: Default::default(),
+        encoded: Default::default(),
+        #[cfg(feature = "gpu")]
+        gpu: Mutex::default(),
+    }))
+}
+
+/// What an output's sessions share with it: each session is made from this
+/// ([`Shared::session`]) and what is its own.
+struct Shared {
+    cfg: SenderConfig,
+    clients: Arc<Mutex<Vec<ClientSlot>>>,
+    stop: Arc<AtomicBool>,
+    metadata: Arc<Mutex<Vec<(String, String, Trust)>>>,
+    announcement: Option<Arc<McOffer>>,
+    mc_demand: Arc<Mutex<(usize, usize)>>,
+    cache: Arc<EncodeCache>,
+    totals: Arc<SendTotals>,
+    tally_hub: Arc<TallyHub>,
+    identify_in: IdentifyQueue,
+    color: Arc<Mutex<crate::ext::ColorInfo>>,
+}
+
+impl Shared {
+    /// A receiver's session, all of it new: its frame queue, its state, and its place among
+    /// the output's receivers.
+    fn session(
+        &self,
+        sock: TcpStream,
+        peer: SocketAddr,
+        link: Option<LinkSession>,
+    ) -> SessionStart {
+        let tx = Arc::new(FrameQueue::default());
+        let frames = FrameRx(tx.clone());
+        let client = Arc::new(ClientShared {
+            totals: self.totals.clone(),
+            link: Mutex::new(link.as_ref().map(|l| l.conn.clone())),
+            tally_hub: self.tally_hub.clone(),
+            identify_in: self.identify_in.clone(),
+            color: self.color.clone(),
+            ..Default::default()
+        });
+        self.tally_hub.join(&client);
+        {
+            // Ended sessions' slots go here too: only sending a frame took
+            // them out, so a router or a paused output kept every one a
+            // reconnecting display ever made.
+            let mut held = self.clients.lock_ok();
+            held.retain(|c| {
+                let ended = c.tx.is_closed();
+                if ended {
+                    c.gone();
+                }
+                !ended
+            });
+            held.push(ClientSlot {
+                tx,
+                shared: client.clone(),
+            });
+        }
+        SessionStart {
+            sock,
+            peer,
+            cfg: self.cfg.clone(),
+            frames,
+            stop: self.stop.clone(),
+            metadata: self.metadata.clone(),
+            multicast_announcement: self.announcement.clone(),
+            mc_demand: self.mc_demand.clone(),
+            cache: self.cache.clone(),
+            client,
+            link,
+        }
+    }
+}
+
+/// Sessions running, per address ([`crate::access::limits::address_key`]).
+type ByAddress = Arc<Mutex<BTreeMap<IpAddr, usize>>>;
+
+/// A session's place among those of its address, given back when it goes.
+struct Place {
+    by_ip: ByAddress,
+    key: IpAddr,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut m = self.by_ip.lock_ok();
+        if let Some(n) = m.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Where receivers come in, over TCP and the link (§E.11), and what they are served.
+struct Door {
+    listener: TcpListener,
+    links: std::sync::mpsc::Receiver<crate::link::Accepted>,
+    by_ip: ByAddress,
+    output: Shared,
+}
+
+impl Door {
+    fn run(self) {
+        while !self.output.stop.load(Ordering::Relaxed) {
+            match self.next() {
+                Some((sock, peer, link)) => self.serve(sock, peer, link),
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    /// The next receiver waiting, if there is one: TCP connections and link sessions alike.
+    fn next(&self) -> Option<(TcpStream, SocketAddr, Option<LinkSession>)> {
+        if let Ok((s, peer)) = self.listener.accept() {
+            return Some((s, peer, None));
+        }
+        let a = self.links.try_recv().ok()?;
+        let keys = self.output.cfg.link.as_ref().map(|l| l.keys.clone());
+        let session = keys.map(|keys| LinkSession {
+            conn: a.conn,
+            mode: a.mode,
+            peer_fingerprint: a.peer_fingerprint,
+            peer_cert: a.peer_cert,
+            keys,
+        });
+        Some((a.control, a.peer, session))
+    }
+
+    /// A place for a session with `peer`, or why there is none. Bounded: sessions in all and
+    /// per address (each costs two threads and, once media flows, an encode).
+    fn place(&self, peer: SocketAddr) -> Result<Place, String> {
+        // Per address as every server counts (an IPv6 host by its /64).
+        let key = crate::access::limits::address_key(peer.ip());
+        let mut m = self.by_ip.lock_ok();
+        let total: usize = m.values().sum();
+        let mine = m.entry(key).or_default();
+        let local = total < MAX_SESSIONS
+            && *mine >= MAX_SESSIONS_PER_ADDRESS
+            && idn_common::net::path_to(peer.ip()) == idn_common::net::Path::Local;
+        if let Some(why) = session_refused(total, *mine, local) {
+            if *mine == 0 {
+                m.remove(&key);
+            }
+            return Err(why);
+        }
+        *mine += 1;
+        Ok(Place {
+            by_ip: self.by_ip.clone(),
+            key,
+        })
+    }
+
+    /// Serves a receiver on a thread of its own, or refuses it.
+    fn serve(&self, sock: TcpStream, peer: SocketAddr, link: Option<LinkSession>) {
+        let place = match self.place(peer) {
+            Ok(p) => p,
+            Err(why) => {
+                crate::log::log(&format!("receiver {peer}: refused, {why}"));
+                // The receiver told why (it said only "the source closes the
+                // connection at once (refused?)"): in the link's
+                // close, or an IDN receiver's x_idn_refused (§E.8.5).
+                match &link {
+                    Some(ls) => ls.conn.close(crate::link::code::REFUSED, &why),
+                    None => super::tell_refused_later(sock, why),
+                }
+                return;
+            }
+        };
+        let _ = sock.set_nonblocking(false);
+        let start = self.output.session(sock, peer, link);
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let _place = place;
+            if let Err(e) = serve(start) {
+                if e.kind() == io::ErrorKind::PermissionDenied {
+                    log_refusal(&format!("receiver {peer}: {e}"));
+                } else {
+                    crate::log::log(&format!("receiver {peer}: {e}"));
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            // Out of threads: refuse this one (its slot closes with its queue, its place
+            // goes with the thread that wasn't) and keep accepting.
+            crate::log::log(&format!("receiver {peer}: refused ({e})"));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
 /// A TCP listener on the next free port of IDN's media range, with the same UDP port
 /// bound as well when the link wants it (§E.11.1; kept for it); else one the system picks.
 fn media_listener(with_udp: bool) -> io::Result<(TcpListener, Option<std::net::UdpSocket>)> {
@@ -295,4 +375,60 @@ fn media_listener(with_udp: bool) -> io::Result<(TcpListener, Option<std::net::U
         }
     }
     Ok((TcpListener::bind((any, 0))?, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sessions_place_is_given_back_when_it_goes() {
+        let (listener, _) = media_listener(false).unwrap();
+        let (_tx, links) = std::sync::mpsc::channel();
+        let door = Door {
+            listener,
+            links,
+            by_ip: Default::default(),
+            output: Shared {
+                cfg: SenderConfig {
+                    name: "HOST (DOOR)".into(),
+                    quality: 90,
+                    capabilities: Vec::new(),
+                    multicast: false,
+                    hx: false,
+                    target_mbps: None,
+                    color: Default::default(),
+                    secure: None,
+                    link: None,
+                    frame_streams: false,
+                    adapt_floor: None,
+                    loss_pct: crate::sender::LOSS_PCT,
+                    regions: false,
+                    mc: Default::default(),
+                    codec: None,
+                    route: None,
+                    identify: false,
+                },
+                clients: Default::default(),
+                stop: Default::default(),
+                metadata: Default::default(),
+                announcement: None,
+                mc_demand: Default::default(),
+                cache: Default::default(),
+                totals: Default::default(),
+                tally_hub: Default::default(),
+                identify_in: Default::default(),
+                color: Default::default(),
+            },
+        };
+        let peer = SocketAddr::from(([192, 0, 2, 7], 5000));
+        let mut held: Vec<Place> = (0..MAX_SESSIONS_PER_ADDRESS)
+            .map(|_| door.place(peer).expect("room"))
+            .collect();
+        assert!(door.place(peer).is_err(), "no more from this address");
+        held.pop();
+        held.push(door.place(peer).expect("room again"));
+        held.clear();
+        assert!(door.by_ip.lock_ok().is_empty());
+    }
 }

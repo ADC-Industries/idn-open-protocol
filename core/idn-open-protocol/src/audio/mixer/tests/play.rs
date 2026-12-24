@@ -266,6 +266,7 @@ fn lanes_sum_on_their_own_channels() {
         out_delay_ns: Arc::new(AtomicI64::new(0)),
         through: false,
         site_paced: Arc::new(AtomicBool::new(false)),
+        card: Arc::default(),
     });
     let a = Lane::new(&device, &cfg, "test".into());
     let b = Lane::new(&device, &cfg, "test".into());

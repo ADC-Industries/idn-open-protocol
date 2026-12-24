@@ -22,12 +22,14 @@ impl Worker {
     }
 
     /// The policy checks of a link session (§E.11.4): sticky secure and the key memory in
-    /// mode `open`, sticky records and revocation tracking in modes `s1`/`s2`.
+    /// mode `open`, sticky records and revocation tracking in modes `s1`/`s2`. Gives the
+    /// source's key in mode `open`, to check by the name the source announces
+    /// (`ndi_identify`), not by the address it was reached at.
     pub(super) fn link_policy(
-        &mut self,
+        &self,
         l: &crate::link::LinkClient,
         sock: &TcpStream,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<String>> {
         let source = self.cfg.source.clone();
         match l.mode.creds() {
             None => {
@@ -43,10 +45,8 @@ impl Worker {
                         "this source used encryption before; refusing an unauthenticated link (reset in settings if it changed)",
                     ));
                 }
-                // Checked by the name the source announces (`ndi_identify`), not by
-                // the address it was reached at.
-                self.link_peer_key = Some(l.peer_fingerprint.clone());
                 self.stat(|s| s.key_changed = false);
+                Ok(Some(l.peer_fingerprint.clone()))
             }
             Some(c) => {
                 if let Some(sc) = &self.cfg.secure {
@@ -56,9 +56,9 @@ impl Worker {
                     e.track_session(&l.peer_cert, sock, true)?; // a revocation ends it (§E.10.6)
                 }
                 self.stat(|s| s.key_changed = false);
+                Ok(None)
             }
         }
-        Ok(())
     }
 
     /// A sink for one link's media, and the flag that ends it. The input's shared sink
@@ -67,7 +67,7 @@ impl Worker {
     /// switched to another source) got the new session's number, and the picture was
     /// shown after the new source's first: 1 switch in 30, 10 in 30 on a busy machine
     ///. Here the number is taken first and the flag looked at after: the
-    /// flag is set before the number moves on ([`Self::end_link`]), so what a reader
+    /// flag is set before the number moves on ([`Self::replace_session`]), so what a reader
     /// hands over late either has the old number (dropped where it is taken) or finds the
     /// flag set (dropped here).
     pub(super) fn link_sink(&self) -> (Sink, Arc<AtomicBool>) {
@@ -87,14 +87,6 @@ impl Worker {
         (sink, ended)
     }
 
-    /// The session's link let go: its media from here on belongs to no session. Before
-    /// the session number moves on (see [`Self::link_sink`]).
-    pub(super) fn end_link(&mut self) {
-        if let Some(l) = self.link.take() {
-            l.ended.store(true, Ordering::Release);
-        }
-    }
-
     /// In a TCP session with a sender that offers the link, tries the link in the
     /// background (§E.11.3), at most every [`UPGRADE_INTERVAL`] and not towards a sender
     /// whose UDP looks blocked.
@@ -104,7 +96,7 @@ impl Worker {
         // QUIC head start. The background try every UPGRADE_INTERVAL is how a source
         // wrongly taken as blocked (a reconnect racing a cable plugged back in) comes
         // back to the link.
-        if self.link.is_some()
+        if self.session.link.is_some()
             || self.routing.is_some()
             || self
                 .last_upgrade
@@ -143,7 +135,7 @@ impl Worker {
         // source's own (or already closed for the next target), and moving it to the link
         // left the routing connection closed a second later, so later routes were never
         // heard. A routed target's session may move.
-        let still = self.link.is_none()
+        let still = self.session.link.is_none()
             && self.conns.contains_key(&self.active)
             && self.routing != Some(self.active)
             && self.last_addr == Some(addr);
@@ -154,7 +146,7 @@ impl Worker {
                     Ok(c) => c,
                     Err(_) => return,
                 };
-                match self.start_session(addr, control, Some(l)) {
+                match self.start_session_as(addr, control, Some(l), true) {
                     Ok(()) => {
                         self.log(format!("moved the session with {addr} to the IDN link"));
                         self.retiring = Some((old, Instant::now() + Duration::from_secs(1)));
@@ -368,33 +360,39 @@ impl Worker {
         sock: TcpStream,
         link: Option<crate::link::LinkClient>,
     ) -> io::Result<()> {
-        let r = self.start_session_inner(addr, sock, link);
-        if r.is_err() {
-            // A start that failed part way leaves no session behind: its link and flags
-            // made the next loss read a stale link's reason, and a plain session look
-            // like a link's for a second or two.
-            self.end_link();
-            self.secure_session = false;
-            self.squic_offered = false;
-        }
-        r
+        self.start_session_as(addr, sock, link, false)
     }
 
-    pub(super) fn start_session_inner(
+    /// As [`start_session`](Self::start_session); `same_source`: the session under way only
+    /// moves to the link, and what is kept of its source goes on.
+    fn start_session_as(
         &mut self,
         addr: SocketAddr,
         sock: TcpStream,
         link: Option<crate::link::LinkClient>,
+        same_source: bool,
     ) -> io::Result<()> {
-        self.session_started = Instant::now();
-        self.session_media = false;
-        // (Another sender, perhaps, on another clock: its pictures from now.)
-        self.delivered = None;
-        // Multicast messages held for a lost one were the last session's (released, they
-        // were shown as this one's first pictures), as is a picture
-        // waiting to decode on the side.
-        self.mc_seq = Default::default();
-        self.ahead.next = None;
+        let started = Instant::now();
+        let r = self.start_session_inner(addr, sock, link, same_source, started);
+        if r.is_err() {
+            // A start that failed part way leaves no session behind, neither its own nor the
+            // one before: its link and flags made the next loss read a stale link's reason,
+            // and a plain session look like a link's for a second or two.
+            let mut left = self.session.ended(self.cfg.picture_rate);
+            (left.started, left.media) = (started, false);
+            self.replace_session(left, false);
+        }
+        r
+    }
+
+    fn start_session_inner(
+        &mut self,
+        addr: SocketAddr,
+        sock: TcpStream,
+        link: Option<crate::link::LinkClient>,
+        same_source: bool,
+        started: Instant,
+    ) -> io::Result<()> {
         sock.set_nodelay(true)?;
         // Notice a source that vanishes without closing (power loss, cable pull, PoE
         // switch reboot) within about 6 s: nothing else is sent on this connection for
@@ -406,42 +404,13 @@ impl Worker {
         // fills.
         crate::transport::user_timeout(&sock, CONTROL_USER_TIMEOUT);
         sock.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
-        self.quic_peer = None;
-        self.multicast = None;
         *self.sender_ip.lock_ok() = Some((addr.ip(), self.media_epoch.load(Ordering::Relaxed)));
-        // secure/1 and secure/2 (§E.8.3, §E.10.7): the plain-text start decides whether
-        // the session is encrypted, and how.
-        let version = match &self.cfg.secure {
-            Some(sc) => sc.version(false),
-            None if crate::ext::test_plain_ndi() => crate::control::ndi_version(),
-            None => crate::ext::ndi_version_with(false, None),
-        };
-        let version = if self.link_cfg.is_some() {
-            crate::link::announce(&version)
-        } else {
-            version
-        };
-        // The test switch's plain NDI receiver announces nothing of IDN's.
-        let version = if self.sync.is_some() && !crate::ext::test_plain_ndi() {
-            crate::link::announce_token(&version, crate::sync::TOKEN)
-        } else {
-            version
-        };
-        let version = if self.link_cfg.is_some() && self.cfg.frame_streams {
-            crate::link::announce_token(&version, crate::link::FRAMES_TOKEN)
-        } else {
-            version
-        };
-        // Only where the application handles the requests (§E.29).
-        let version = if self.cfg.identify {
-            crate::link::announce_token(&version, crate::ext::IDENTIFY)
-        } else {
-            version
-        };
+        let version = self.version_said();
+        let mut link_peer_key = None;
         let (mut sock, secure, creds, pre, peer_fp) = match (&link, &self.cfg.secure) {
             // Inside TLS already: no plain-text start (§E.11.5).
             (Some(l), _) => {
-                self.link_policy(l, &sock)?;
+                link_peer_key = self.link_policy(l, &sock)?;
                 let mut sock = sock;
                 send_text(&mut sock, kind::CONTROL, &version)?;
                 let fp = Some(l.peer_fingerprint.clone()).filter(|f| !f.is_empty());
@@ -462,16 +431,22 @@ impl Worker {
         if let Some(m) = link_mode {
             self.log(format!("session over the IDN link (mode {m})"));
         }
-        // (The link before it, of a source a router switched away from: ended first; and
-        // that source's rings and their watcher, which went on handing over its pictures
-        // after the new source's first, on one machine.)
-        self.end_link();
-        self.machine = None;
-        self.link = link;
-        self.link_late_seen = 0;
-        if let Some(s) = &mut self.sync {
-            s.new_session();
-        }
+        // The session before it goes here, whole: its link, of a source a router switched
+        // away from, that source's rings and their watcher (which went on handing over its
+        // pictures after the new source's first, on one machine), its groups, and what it
+        // still held.
+        let next = Session {
+            started,
+            link,
+            link_peer_key,
+            secure,
+            // What this session's request asks for.
+            channels_requested: self.cfg.audio_channels.clone(),
+            size_requested: self.cfg.max_size,
+            every_requested: self.cfg.picture_every,
+            ..Session::new(self.cfg.picture_rate)
+        };
+        self.replace_session(next, same_source);
         if let Some(c) = creds.as_ref().filter(|_| link_mode.is_none()) {
             self.log(format!("session is encrypted ({})", c.mode()));
             // Secure QUIC with the same credentials (§E.8.4).
@@ -500,7 +475,7 @@ impl Worker {
             s.peer_fp = peer_fp.clone();
         });
         let st = self.queue.stats_now();
-        self.report_base = [
+        self.session.report_base = [
             (st.video + st.late + self.more_fields) as u64,
             (st.hx_discarded + st.video_lost) as u64,
             (st.video_dropped + st.late) as u64,
@@ -513,31 +488,25 @@ impl Worker {
         // when they see it.
         if let Some(i) = &self.stream_ids[0] {
             let (v, a) = i.renew();
-            if let Some(((vp, _), (ap, _))) = self.streams.udp {
-                self.streams.udp = Some(((vp, v), (ap, a)));
+            if let Some(((vp, _), (ap, _))) = self.ports.udp {
+                self.ports.udp = Some(((vp, v), (ap, a)));
             }
         }
         if let Some(i) = &self.stream_ids[1] {
             let (v, a) = i.renew();
-            if let Some((port, _, _)) = self.streams.quic {
-                self.streams.quic = Some((port, v, a));
+            if let Some((port, _, _)) = self.ports.quic {
+                self.ports.quic = Some((port, v, a));
             }
         }
         if let Some(g) = &self.udp_session {
             // Release: the identifiers renewed above are seen with it (the UDP loops).
             g.fetch_add(1, Ordering::Release);
         }
-        // Media queued until now was the last session's, a field waiting for its second too.
+        // Media queued until now was the last session's.
         self.media_epoch.fetch_add(1, Ordering::AcqRel);
-        self.first_field = None;
-        // A new session: extensions are renegotiated when the sender's ndi_version arrives.
-        self.resume_from = self.peer_instance.take().or(self.resume_from.take());
-        self.ext = Default::default();
-        // Nor `identify/1` until then: a session moved to the link (no state change) kept
-        // the last one's say (§E.29).
+        // No `identify/1` until the sender's ndi_version arrives: a session moved to the link
+        // (no state change) kept the last one's say (§E.29).
         self.queue.identify.lock_ok().supported = false;
-        self.bye = None;
-        self.color = None;
         self.last_addr = Some(addr);
         // Encrypted sessions advertise no baseline transports; secure QUIC is offered with
         // a fresh media token (§E.8.4). The offer travels only inside TLS.
@@ -546,50 +515,107 @@ impl Worker {
         } else {
             None
         };
-        (
-            self.secure_session,
-            self.squic_offered,
-            self.fallback_reported,
-        ) = (secure, offer.is_some(), false);
+        self.session.squic_offered = offer.is_some();
         self.stat(|s| s.secure_fallback = false);
         // Multicast that could not be joined lately: unicast instead, for a while (no
         // session after session sent to groups this input can't take).
         let mc_paused = self
             .mc_failed
             .is_some_and(|t| t.elapsed() < MULTICAST_FAILED_PAUSE);
-        let streams = match (secure, offer) {
-            (true, Some(o)) => control::EnabledStreams {
-                video: self.cfg.receive_video,
-                audio: true,
-                text: true,
-                shq_new: !self.cfg.legacy,
-                x_idn: if self.cfg.wants_lossless() {
-                    vec![("x_idn_audio".into(), "f32".into())]
-                } else {
-                    Vec::new()
-                }
-                .into_iter()
-                .chain(o.attrs())
-                .collect(),
-                ..Default::default()
-            }
-            .to_xml(),
-            _ if link_mode.is_some() && mc_paused => self.link_streams_unicast_xml.clone(),
-            _ if link_mode.is_some() => self.link_streams_xml.clone(),
-            (true, None) => self.inline_streams_xml.clone(),
-            (false, _) if mc_paused => control::EnabledStreams {
-                multicast: false,
-                ..self.streams.clone()
-            }
-            .to_xml(),
-            (false, _) => self.streams.to_xml(),
+        let multicast = !mc_paused && self.cfg.transports.contains(&Transport::Multicast);
+        // (Lossless sound as asked when the input was opened; beside secure QUIC, as it is
+        // asked now.)
+        let (lossless, way) = match offer {
+            Some(o) => (
+                self.cfg.wants_lossless(),
+                streams::Way::SecureQuic(o.attrs()),
+            ),
+            None if link_mode.is_some() => (self.lossless, streams::Way::Link { multicast }),
+            None if secure => (self.lossless, streams::Way::Inline),
+            None => (
+                self.lossless,
+                streams::Way::Plain {
+                    ports: self.ports,
+                    multicast,
+                },
+            ),
         };
+        let streams = streams::wanted(&self.cfg, lossless, way).to_xml();
+        let extra = self.streams_extra(addr);
+        let streams = match streams.strip_suffix("/>") {
+            Some(head) if !extra.is_empty() => format!("{head}{extra}/>"),
+            _ => streams,
+        };
+        for xml in [
+            control::ndi_identify(&self.full_name),
+            control::ndi_video(self.quality),
+            streams,
+            control::ndi_tally(self.tally.0, self.tally.1),
+        ] {
+            self.log(format!("-> kind 1: {}", redact_token(&xml)));
+            send_text(&mut sock, kind::CONTROL, &xml)?;
+        }
+        let mut reader = io::BufReader::with_capacity(1 << 20, sock.try_clone()?);
+        self.next_conn += 1;
+        let id = self.next_conn;
+        let tx = self.tx.clone();
+        // Frames read during negotiation (the sender's ndi_version) are processed first.
+        for f in pre {
+            let _ = tx.send(Incoming::Tcp(id, Ok(Some(f))));
+        }
+        std::thread::spawn(move || {
+            loop {
+                let r = read_frame(&mut reader, &Limits::default());
+                let end = !matches!(r, Ok(Some(_)));
+                if tx.send(Incoming::Tcp(id, r)).is_err() || end {
+                    return;
+                }
+            }
+        });
+        self.conns.insert(id, sock);
+        self.active = id;
+        Ok(())
+    }
+
+    /// The `ndi_version` this input says first, with what it takes part in (§E.2).
+    fn version_said(&self) -> String {
+        // secure/1 and secure/2 (§E.8.3, §E.10.7): the plain-text start decides whether
+        // the session is encrypted, and how.
+        let version = match &self.cfg.secure {
+            Some(sc) => sc.version(false),
+            None if crate::ext::test_plain_ndi() => crate::control::ndi_version(),
+            None => crate::ext::ndi_version_with(false, None),
+        };
+        let version = if self.link_cfg.is_some() {
+            crate::link::announce(&version)
+        } else {
+            version
+        };
+        // The test switch's plain NDI receiver announces nothing of IDN's.
+        let version = if self.sync.is_some() && !crate::ext::test_plain_ndi() {
+            crate::link::announce_token(&version, crate::sync::TOKEN)
+        } else {
+            version
+        };
+        let version = if self.link_cfg.is_some() && self.cfg.frame_streams {
+            crate::link::announce_token(&version, crate::link::FRAMES_TOKEN)
+        } else {
+            version
+        };
+        // Only where the application handles the requests (§E.29).
+        if self.cfg.identify {
+            crate::link::announce_token(&version, crate::ext::IDENTIFY)
+        } else {
+            version
+        }
+    }
+
+    /// What this input asks for with its streams, beyond how they come: attributes NDI
+    /// senders ignore.
+    fn streams_extra(&self, addr: SocketAddr) -> String {
         // The size this input needs (`adapt/1`, §E.16.2) and changed regions (§E.15.1);
         // NDI senders ignore them.
-        self.channels_requested = self.cfg.audio_channels.clone();
-        self.size_requested = self.cfg.max_size;
-        self.every_requested = self.cfg.picture_every;
-        let extra = [
+        [
             self.cfg
                 .max_size
                 .map(|(w, h)| format!(r#" x_idn_size="{w}x{h}""#)),
@@ -641,40 +667,7 @@ impl Worker {
         ]
         .into_iter()
         .flatten()
-        .collect::<String>();
-        let streams = match streams.strip_suffix("/>") {
-            Some(head) if !extra.is_empty() => format!("{head}{extra}/>"),
-            _ => streams,
-        };
-        for xml in [
-            control::ndi_identify(&self.full_name),
-            control::ndi_video(self.quality),
-            streams,
-            control::ndi_tally(self.tally.0, self.tally.1),
-        ] {
-            self.log(format!("-> kind 1: {}", redact_token(&xml)));
-            send_text(&mut sock, kind::CONTROL, &xml)?;
-        }
-        let mut reader = io::BufReader::with_capacity(1 << 20, sock.try_clone()?);
-        self.next_conn += 1;
-        let id = self.next_conn;
-        let tx = self.tx.clone();
-        // Frames read during negotiation (the sender's ndi_version) are processed first.
-        for f in pre {
-            let _ = tx.send(Incoming::Tcp(id, Ok(Some(f))));
-        }
-        std::thread::spawn(move || {
-            loop {
-                let r = read_frame(&mut reader, &Limits::default());
-                let end = !matches!(r, Ok(Some(_)));
-                if tx.send(Incoming::Tcp(id, r)).is_err() || end {
-                    return;
-                }
-            }
-        });
-        self.conns.insert(id, sock);
-        self.active = id;
-        Ok(())
+        .collect()
     }
 
     /// While a routing source is gone (§1.8): every [`ROUTER_LOOK`], resolves the source's
@@ -787,8 +780,6 @@ impl Worker {
             self.stat(|s| s.reconnects += 1);
         }
         self.ever_connected = true;
-        self.hx_need_key = true;
-        self.hx_wait = Some(HX_WAIT_NEW);
         self.fast_until = None;
         self.emit(InputEvent::State(ConnectionState::Connected(a)));
     }
@@ -800,8 +791,10 @@ impl Worker {
         // This runs for every message (each audio block too): the decoder is looked at as
         // the run loop's wait does, at once while access units given to it within the last
         // second wait for their pictures, else every [`IDLE_DECODER_POLL`]
-        let busy = self.decoder.is_some()
+        let busy = self.session.source.decoder.is_some()
             && self
+                .session
+                .source
                 .codec_meta
                 .back()
                 .is_some_and(|m| m.3.elapsed() < Duration::from_secs(1));
@@ -811,11 +804,11 @@ impl Worker {
         }
         // Per-frame streams (§E.13.2): stragglers dropped because a newer frame came
         // first count as late.
-        if let Some(n) = self.link.as_ref().map(|l| l.late_frames())
-            && n > self.link_late_seen
+        if let Some(n) = self.session.link.as_ref().map(|l| l.late_frames())
+            && n > self.session.link_late_seen
         {
-            let d = (n - self.link_late_seen) as usize;
-            self.link_late_seen = n;
+            let d = (n - self.session.link_late_seen) as usize;
+            self.session.link_late_seen = n;
             self.stat(|s| s.late += d);
         }
         if self.retiring.is_some_and(|(_, at)| Instant::now() >= at) {
@@ -869,7 +862,7 @@ impl Worker {
         // "Require encryption" switched on (locally or by the site): an
         // unencrypted session ends; reconnecting then refuses the source.
         if !self.conns.is_empty()
-            && !self.secure_session
+            && !self.session.secure
             && now.duration_since(self.require_checked) >= Duration::from_secs(1)
         {
             self.require_checked = now;
@@ -883,7 +876,9 @@ impl Worker {
         if self.conns.is_empty() {
             return;
         }
-        if self.ext.has("stats") && now.duration_since(self.last_report) >= Duration::from_secs(1) {
+        if self.session.ext.has("stats")
+            && now.duration_since(self.last_report) >= Duration::from_secs(1)
+        {
             self.last_report = now;
             let st = self.queue.stats_now();
             let q_depth = self
@@ -893,7 +888,7 @@ impl Worker {
                 .iter()
                 .filter(|e| e.is_media())
                 .count() as u64;
-            let b = self.report_base;
+            let b = self.session.report_base;
             let r = crate::ext::ReceiverReport {
                 // Pictures received (shown or skipped as late), and those that came too
                 // late to show: skipped, or dropped from the application's queue (§E.5).
@@ -906,22 +901,22 @@ impl Worker {
                 a_rx: (st.audio as u64).saturating_sub(b[4]),
                 a_lost: (st.audio_lost as u64).saturating_sub(b[5]),
                 q_depth,
-                dec_ms: if self.dec_n > 0 {
-                    self.dec_time * 1000.0 / self.dec_n as f64
+                dec_ms: if self.session.source.dec_n > 0 {
+                    self.session.source.dec_time * 1000.0 / self.session.source.dec_n as f64
                 } else {
                     0.0
                 },
-                transport: if self.last_via == "control" {
+                transport: if self.session.source.last_via == "control" {
                     "inline".into()
                 } else {
-                    self.last_via.into()
+                    self.session.source.last_via.into()
                 },
                 kind: self.cfg.kind.map(|k| k.name().into()).unwrap_or_default(),
             };
-            (self.dec_time, self.dec_n) = (0.0, 0);
+            (self.session.source.dec_time, self.session.source.dec_n) = (0.0, 0);
             self.send_active(kind::CONTROL, &r.to_xml());
         }
-        if self.ext.has("stats") && now >= self.next_ping {
+        if self.session.ext.has("stats") && now >= self.next_ping {
             // Every second while synced: the clock offset needs samples (§E.14.3).
             let every = if self.sync.is_some() { 1 } else { 2 };
             self.next_ping = now + Duration::from_secs(every);
@@ -952,21 +947,15 @@ impl Worker {
         self.active = 0;
         self.routing = None;
         self.router_gone = None;
-        self.quic_peer = None;
-        self.multicast = None;
-        self.mc_announcement = None;
-        self.end_link();
-        // The source's rings and their watcher go with the session (
-        // a source left behind went on adding its pictures to the next one's).
-        self.machine = None;
+        // Its link, groups, rings and decoder go with it, and what it still held; the next
+        // session is a new one (a source left behind went on adding its pictures to the next
+        // one's).
+        let left = self.session.ended(self.cfg.picture_rate);
+        self.replace_session(left, false);
         *self.sender_ip.lock_ok() = None;
         // Its media from now on, and what is queued, belongs to no session: the
         // epoch moves on, and its stream ids too (the UDP loops and QUIC drop the old).
         self.media_epoch.fetch_add(1, Ordering::AcqRel);
-        // Its multicast messages held for a lost one too, and a field waiting for its second.
-        self.mc_seq = Default::default();
-        self.first_field = None;
-        self.forget_source();
         if let Some(i) = &self.stream_ids[0] {
             i.renew();
         }
@@ -975,24 +964,6 @@ impl Worker {
         }
         if let Some(g) = &self.udp_session {
             g.fetch_add(1, Ordering::Release);
-        }
-    }
-
-    /// Forgets what is the source's own, as its session ends or another source follows: the
-    /// open video decoder with the headers of the pictures still in it (a few pictures
-    /// behind, it handed the old source's over as the new one's), and how late its pictures
-    /// were (counted 10 s long in the delay the next one's sync group needed). Not for a
-    /// session that only moves to the link: the source stays.
-    pub(super) fn forget_source(&mut self) {
-        self.decoder = None;
-        self.decoding = Default::default();
-        self.codec_meta.clear();
-        self.dec_color = None;
-        // (A new decoder starts on a keyframe.)
-        self.hx_need_key = true;
-        self.hx_wait = Some(HX_WAIT_NEW);
-        if let Some(s) = &mut self.sync {
-            s.forget_lateness();
         }
     }
 

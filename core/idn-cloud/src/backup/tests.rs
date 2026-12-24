@@ -184,14 +184,20 @@ fn a_plan_says_when_a_run_is_held_back() {
 
 #[test]
 fn files_passed_over_are_named_in_the_warning() {
-    assert_eq!(skipped_warning(&[]), "");
-    let names: Vec<String> = (0..7).map(|n| format!("{n}\n.wav")).collect();
-    let w = skipped_warning(&names);
+    let mut p = own::Progress::default();
+    assert_eq!(passed_over(&p), "");
+    p.skipped = (0..7).map(|n| format!("{n}\n.wav")).collect();
+    let w = passed_over(&p);
     assert!(
         w.contains("0\u{fffd}.wav, 1") && w.contains(" and 2 more"),
         "{w}"
     );
     assert!(!w.contains('\n') && !w.contains("5\u{fffd}"), "{w}");
+    p.clashes = vec![("a.txt".into(), "A.txt".into())];
+    p.old_folders = vec!["Songs/".into()];
+    let w = passed_over(&p);
+    assert!(w.contains("2 more; rename") && w.contains("a.txt (from A.txt)"));
+    assert!(w.ends_with("didn't rename them: Songs/"), "{w}");
 }
 
 /// A round over a file whose name a copy can't keep finishes, and the job's status names
@@ -414,6 +420,8 @@ fn a_now_outside_the_hours_goes_on_until_its_location_is_back() {
             retry_at(&b) > last && next() == Some(retry_at(&b))
         });
         assert!(storage.health(&id).state.is_bad(), "{n}");
+        // (The try that found it away has ended.)
+        assert_eq!(b.status()["jobs"][0]["running"], false, "{n}");
         last = retry_at(&b);
         if n < 2 {
             b.wake();

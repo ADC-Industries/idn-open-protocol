@@ -16,7 +16,7 @@ pub(super) async fn machine_stream(
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let c = match require(&app, &h, Role::Operator) {
+    let c = match require(&app, &h, link_needs("GET", "streams")) {
         Ok(c) => c,
         Err(e) => return e,
     };

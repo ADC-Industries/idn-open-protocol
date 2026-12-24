@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// A machine's `answer` as it is shown: a job's next try said a while ago is not once its time
+/// has come (0, as while it is tried).
+fn shown(answer: &Value) -> Value {
+    let mut v = answer.clone();
+    let jobs = v.pointer_mut("/backup/jobs").and_then(Value::as_array_mut);
+    for j in jobs.into_iter().flatten() {
+        if let Some(at) = j["retry_at"].as_u64() {
+            j["retry_at"] = json!(idn_common::epoch::still_to_come(at).unwrap_or(0));
+        }
+    }
+    v
+}
+
 impl State {
     /// For the status: the settings, the copy here, each machine's.
     pub(crate) fn cloud_state(&self) -> Value {
@@ -38,7 +51,7 @@ impl State {
                 let online = *members.get(fp)?;
                 Some((
                     fp.clone(),
-                    json!({"at": m.at, "answer": m.answer, "online": online,
+                    json!({"at": m.at.max(m.told_at), "answer": shown(&m.answer), "online": online,
                         "folder": folder(fp)}),
                 ))
             })
@@ -67,5 +80,32 @@ impl State {
         s.rules.put(&mut v);
         s.parts.put(&mut v);
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_next_try_that_has_passed_is_not_shown() {
+        let later = idn_common::epoch::secs() + 60;
+        let answer = |retry_at: [u64; 3]| {
+            let [waits, runs, worked] = retry_at;
+            json!({"has": {"library": true}, "backup": {"location": "loc-a", "jobs": [
+                {"name": "library", "running": false, "failed_at": 7, "retry_at": waits},
+                {"name": "recordings", "running": true, "failed_at": 7, "retry_at": runs},
+                {"name": "settings", "running": false, "failed_at": 0, "retry_at": worked}]}})
+        };
+        assert_eq!(shown(&answer([later, 0, 0])), answer([later, 0, 0]));
+        assert_eq!(shown(&answer([9, 0, 0])), answer([0, 0, 0]));
+        // Answers with no copy stay as they are.
+        for a in [
+            Value::Null,
+            json!({"backup": null}),
+            json!({"error": "no answer", "code": "offline"}),
+        ] {
+            assert_eq!(shown(&a), a);
+        }
     }
 }

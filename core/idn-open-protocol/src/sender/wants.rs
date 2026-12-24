@@ -9,6 +9,24 @@ impl ClientSlot {
         self.shared.active.load(Ordering::Relaxed) && self.shared.writer.lock_ok().is_some()
     }
 
+    /// The frames skipped for it, once it is a receiver: a probe, or a connection still
+    /// negotiating, is behind on nothing.
+    fn skipped(&self) -> u64 {
+        if self.shared.active.load(Ordering::Relaxed) {
+            self.shared.skipped.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    }
+
+    /// It is taken off the sender's list: its skipped frames stay in the sender's total.
+    pub(super) fn gone(&self) {
+        self.shared
+            .totals
+            .skipped_for_gone
+            .fetch_add(self.skipped(), Ordering::Relaxed);
+    }
+
     /// A receiver taking pictures: its session runs, it asked for streams, video among them.
     fn takes_video(&self) -> bool {
         !self.tx.is_closed()
@@ -175,13 +193,15 @@ impl Sender {
     /// Monitoring snapshot: receivers, encryption, skips, tally and totals.
     pub fn status(&self) -> SenderStatus {
         let mut st = SenderStatus::default();
-        for c in self.clients.lock_ok().iter().filter(|c| c.counted()) {
+        let clients = self.clients.lock_ok();
+        st.skipped = self.totals.skipped_for_gone.load(Ordering::Relaxed)
+            + clients.iter().map(ClientSlot::skipped).sum::<u64>();
+        for c in clients.iter().filter(|c| c.counted()) {
             st.receivers += 1;
             let on_ring = c.shared.machine_ok.lock_ok().is_some();
             st.machine_readers += usize::from(on_ring);
             st.gpu_readers += usize::from(on_ring && c.shared.machine_gpu.load(Ordering::Relaxed));
             st.encrypted += usize::from(c.shared.encrypted.load(Ordering::Relaxed));
-            st.skipped += c.shared.skipped.load(Ordering::Relaxed);
             let (p, v) = *c.shared.tally.lock_ok();
             st.on_program |= p;
             st.on_preview |= v;
@@ -194,6 +214,7 @@ impl Sender {
             st.per_receiver_group_q
                 .push(Some(c.shared.group_quality.load(Ordering::Relaxed)).filter(|&q| q > 0));
         }
+        drop(clients);
         let t = &self.totals;
         st.sent = (
             t.video_frames.load(Ordering::Relaxed),

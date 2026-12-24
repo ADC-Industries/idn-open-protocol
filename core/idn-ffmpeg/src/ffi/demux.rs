@@ -94,6 +94,15 @@ pub struct Demuxer {
     read_timeout: Option<std::time::Duration>,
 }
 
+/// How long opening a file at a network address may take, and then reading what it holds
+/// (`IDN_MEDIA_OPEN_WAIT_S`): a server that takes the connection and never answers was
+/// waited for without end.
+pub fn address_wait() -> std::time::Duration {
+    let set = idn_common::switches::value("IDN_MEDIA_OPEN_WAIT_S")
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    std::time::Duration::from_secs(set.unwrap_or(10).clamp(1, 600))
+}
+
 /// What interrupts FFmpeg's waits on a network stream: `stop`, or a read that waited past
 /// its deadline.
 struct Interrupt {
@@ -143,10 +152,51 @@ impl Drop for Demuxer {
 }
 
 impl Demuxer {
+    /// A file, or one at a network address: that is given up when opening it, or then
+    /// reading what it holds, takes longer than [`address_wait`]. Its later reads wait as
+    /// long as it takes ([`Demuxer::set_read_timeout`]), until its
+    /// [stop flag](Demuxer::stop_flag) is set.
     pub fn open(path: &str) -> io::Result<Self> {
-        let mut d = Demuxer::open_with(path, ptr::null(), &[], None, None, None)?;
+        Demuxer::open_within(path, address_wait(), Default::default())
+    }
+
+    /// As [`Demuxer::open`], an address waited for no longer than `wait`, and until `stop`.
+    fn open_within(
+        path: &str,
+        wait: std::time::Duration,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> io::Result<Self> {
+        // (An address this side listens at waits for its caller as long as it takes.)
+        let listens = path
+            .split_once('?')
+            .is_some_and(|(_, q)| q.split('&').any(|o| o.starts_with("listen")));
+        let limit = (path.contains("://") && !listens).then_some(wait);
+        let stop = limit.map(|_| stop);
+        let mut d =
+            Demuxer::open_with(path, ptr::null(), &[], stop, limit, limit).map_err(|e| {
+                if e.get_ref().is_some_and(|e| e.is::<NoCaller>()) {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "opening {}: no answer in {} s",
+                            crate::mux::redact(path),
+                            wait.as_secs()
+                        ),
+                    )
+                } else {
+                    e
+                }
+            })?;
         d.path = Some(path.to_owned());
         Ok(d)
+    }
+
+    /// What ends its waits on the network once set, for the thread that stops the one
+    /// reading (a file on this machine has no such waits: a flag nothing looks at).
+    pub fn stop_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.interrupt
+            .as_ref()
+            .map_or_else(Default::default, |i| i.stop.clone())
     }
 
     /// Back to the start, as when opened: a file is opened again. A seek to 0 misses
@@ -156,7 +206,9 @@ impl Demuxer {
     pub fn rewind(&mut self) -> io::Result<()> {
         match self.path.clone() {
             Some(p) => {
-                *self = Demuxer::open(&p)?;
+                let read_timeout = self.read_timeout;
+                *self = Demuxer::open_within(&p, address_wait(), self.stop_flag())?;
+                self.read_timeout = read_timeout;
                 Ok(())
             }
             None => self.seek(0),
@@ -387,8 +439,8 @@ impl Demuxer {
     }
 
     /// A network stream's reads give up when nothing came for `t` (`None`: they wait as
-    /// long as it takes). Only for one opened with [`Demuxer::open_url_until`]; opening
-    /// (a listener waiting for its caller) is not limited by it.
+    /// long as it takes). Only for a network address (a file's reads don't wait so);
+    /// opening (a listener waiting for its caller) is not limited by it.
     pub fn set_read_timeout(&mut self, t: Option<std::time::Duration>) {
         self.read_timeout = t;
     }
@@ -539,6 +591,38 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(got, Ok(Some(io::ErrorKind::TimedOut)));
         drop(s);
+    }
+
+    /// A server that takes the connection and never answers: the open is given up after its
+    /// wait, or at once when stopped (it was waited for without end).
+    #[test]
+    fn a_silent_server_is_given_up() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        // (Connections wait in its queue, taken by the system: none is ever answered.)
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://cam:secret@{}/a.mp4?key=hidden",
+            server.local_addr().unwrap()
+        );
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t = Instant::now();
+        let Err(e) = Demuxer::open_within(&url, Duration::from_secs(1), stop.clone()) else {
+            panic!("nothing answers there")
+        };
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        let msg = e.to_string();
+        assert!(msg.contains("no answer in 1 s"), "{msg}");
+        assert!(!msg.contains("secret") && !msg.contains("hidden"), "{msg}");
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        let t = Instant::now();
+        let stopping = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            stopping.store(true, Ordering::Relaxed);
+        });
+        assert!(Demuxer::open_within(&url, Duration::from_secs(60), stop).is_err());
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     }
 
     /// A listener nobody calls gives its round up (`None`: listen again; it waited for

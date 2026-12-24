@@ -143,14 +143,17 @@ impl Hub {
     /// it. (Ending some only by the `bye` let such a session act until its client read
     /// it, 20 s or more for one that didn't, its `bye` queued again at every check.)
     pub(super) fn end_session_locked(&self, st: &mut State, id: Sid, why: &str) {
+        // (Before the `bye`: nothing is sent after it.)
+        Self::end_replay_locked(st, id);
         if let Some(s) = st.sessions.get(&id) {
             let _ = s.tx.send(Out::Close(why.into()));
         }
         self.drop_session_locked(st, id);
     }
 
-    /// A session ended: its talk, channels and calls, then the session itself.
+    /// A session ended: its replay, talk, channels and calls, then the session itself.
     pub(super) fn drop_session_locked(&self, st: &mut State, id: Sid) {
+        Self::end_replay_locked(st, id);
         self.stop_talk_locked(st, id, reason::talk::LEFT);
         let chans: Vec<u32> = st
             .sessions

@@ -99,7 +99,8 @@ impl Door {
 #[derive(Debug, Clone, Default)]
 pub struct Listen {
     /// The addresses machines are given in tokens: `idn://host:29206`,
-    /// `wss://host/idn/link`.
+    /// `wss://host/idn/link` (or `ws://`, on a local network). Each checked at the start
+    /// ([`idn_link::transport::check_url`]).
     pub public_urls: Vec<String>,
     /// TCP for MQTT clients (`None`: MQTT over the WebSocket at `/mqtt` only).
     pub mqtt: Option<SocketAddr>,
@@ -564,6 +565,11 @@ impl Config {
             }
             Ok(())
         }
+        for u in &self.listen.public_urls {
+            idn_link::transport::check_url(u).map_err(|e| {
+                idn_common::err::invalid_input(format!("listen.public_urls: {u:?}: {e}"))
+            })?;
+        }
         let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let (l, i, f) = (&self.link, &self.inbox, &self.files);
         idn_nat::punch::public_list(&self.off_site.quic_public)
@@ -946,6 +952,23 @@ mod tests {
     #[test]
     fn the_defaults_pass_the_check() {
         Config::default().check().unwrap();
+    }
+
+    /// An address no machine could use is refused, named.
+    #[test]
+    fn a_public_address_machines_cant_use_is_refused() {
+        let with = |u: &str| Config {
+            listen: Listen {
+                public_urls: vec!["wss://site.example.com/idn/link".into(), u.into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        with("idn://site.example.com:29206").check().unwrap();
+        for bad in ["nonsense", "https://site.example.com/idn/link", ""] {
+            let e = refused(with(bad), "listen.public_urls");
+            assert!(e.contains(&format!("{bad:?}")), "{e}");
+        }
     }
 
     /// One value out of range in each group is refused, named by its field.

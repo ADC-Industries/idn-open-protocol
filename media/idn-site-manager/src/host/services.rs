@@ -120,6 +120,13 @@ pub(super) fn hook_link_and_api(l: &LinkRunning, p: &Arc<crate::SiteManagerPanel
             s.sessions.end_user(name);
         }
     }));
+    // How a machine's cloud copies do, as each try begins and ends (§SM.8.2).
+    let weak = Arc::downgrade(&p.state);
+    l.sm.on_copies_told(Arc::new(move |fp: &str, v: &serde_json::Value| {
+        if let Some(s) = weak.upgrade() {
+            s.cloud_told(fp, v);
+        }
+    }));
     // One revoke (§SM.4.5): the LAN API's and the console's take the link's rule
     // (listed for good, a machine that left the site included).
     let (w, rt) = (l.sm.downgrade(), l.rt.handle().clone());

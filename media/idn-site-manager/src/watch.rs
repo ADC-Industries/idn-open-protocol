@@ -6,6 +6,7 @@
 //! Prometheus-style collector on the site's network (`GET /metrics`, with a token).
 
 use crate::journal::CLOCK_UNLOCKED;
+use crate::link::server::compat::RANGE;
 use idn_authority::{Authority, NodeReport};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::discovery::{Device, DeviceKind, Monitor};
@@ -300,7 +301,9 @@ impl Watch {
 
     /// The machines whose version started or stopped working with this Site Manager
     /// (`compat_changed`): each version looked at once, as the machine's report says it, or
-    /// its link's hello while it is connected there.
+    /// its link's hello while it is connected there. At the first round after this Site
+    /// Manager was updated to work with other versions, every machine's last known one is
+    /// looked at again. (Only a machine's own update was told.)
     fn version_events(
         &self,
         a: &Authority,
@@ -308,8 +311,10 @@ impl Watch {
         topic_of: &dyn Fn(&str) -> Option<String>,
     ) {
         let sides = self.linked.now();
+        let before = self.events.range_before(&RANGE);
         for d in a.devices().into_iter().filter(|d| !d.revoked) {
             let fp = d.fingerprint.as_str();
+            let known = before.and_then(|_| self.events.version_of(fp));
             let report = reports
                 .iter()
                 .find(|r| r.fingerprint == fp)
@@ -322,11 +327,14 @@ impl Watch {
                     side.filter(|s| s.online && !s.version.is_empty())
                         .map(|s| s.version.as_str())
                 })
+                .or(known.as_deref())
             else {
                 continue;
             };
-            let Some(was) = self.events.machine_version(fp, version) else {
-                continue;
+            let was = match self.events.machine_version(fp, version) {
+                Some(was) => was,
+                None if before.is_some() => version.to_owned(),
+                None => continue,
             };
             let name = crate::machines::name_now(
                 report.and_then(|r| r.attr("name")),
@@ -347,11 +355,12 @@ impl Watch {
                 was: &was,
                 version,
             }
-            .event();
+            .event(&before.unwrap_or(RANGE));
             if let Some(ev) = changed {
                 self.events.put(ev);
             }
         }
+        self.events.range_seen(&RANGE);
     }
 
     /// The roll-up's problems starting and ending (idn-site-manager.md §SM.7.4) as typed events, but the
@@ -468,7 +477,7 @@ impl Watch {
                     "fps": d.fps(),
                     "received": counter(&d, "x-idn-frames-received"),
                     "lost": counter(&d, "x-idn-frames-lost"),
-                    "dropped": d.frames_dropped(),
+                    "dropped": counter(&d, "x-idn-frames-dropped"),
                     "loss_pct": st.samples.get(&d.id).and_then(loss_share).map(|s| (s * 1000.0).round() / 10.0),
                     "rtt_ms": d.rtt_ms(),
                     "transport": d.get("x-idn-transport"),
@@ -478,6 +487,7 @@ impl Watch {
                     "name": d.name,
                     "fps": d.fps(),
                     "receivers": counter(&d, "connected-receivers"),
+                    "skipped": counter(&d, "x-idn-frames-skipped"),
                 })),
             }
         }
@@ -502,67 +512,7 @@ impl Watch {
             put_machine(&mut m, r);
         }
         for d in self.devices() {
-            match d.kind {
-                DeviceKind::Receiver => {
-                    let l = [
-                        ("receiver", d.name.as_str()),
-                        ("source", d.receiving_from().unwrap_or("")),
-                    ];
-                    m.put(
-                        "idn_stream_connected",
-                        "Whether the input is connected to its source",
-                        &l,
-                        d.connected() as u8 as f64,
-                    );
-                    if let Some(v) = d.fps() {
-                        m.put("idn_stream_fps", "Pictures a second received", &l, v);
-                    }
-                    if let Some(v) = counter(&d, "x-idn-frames-received") {
-                        m.put(
-                            "idn_stream_frames_received_total",
-                            "Pictures received",
-                            &l,
-                            v as f64,
-                        );
-                    }
-                    if let Some(v) = counter(&d, "x-idn-frames-lost") {
-                        m.put(
-                            "idn_stream_frames_lost_total",
-                            "Pictures lost in the network",
-                            &l,
-                            v as f64,
-                        );
-                    }
-                    if let Some(v) = d.frames_dropped() {
-                        m.put(
-                            "idn_stream_frames_dropped_total",
-                            "Pictures dropped by a slow receiving program",
-                            &l,
-                            v as f64,
-                        );
-                    }
-                    if let Some(v) = d.rtt_ms() {
-                        m.put("idn_stream_rtt_ms", "Round-trip time to the source", &l, v);
-                    }
-                    if let Some(s) = st.samples.get(&d.id).and_then(loss_share) {
-                        m.put(
-                            "idn_stream_loss_ratio_1m",
-                            "Share of pictures lost over the last minute",
-                            &l,
-                            s,
-                        );
-                    }
-                }
-                DeviceKind::Source => {
-                    let l = [("source", d.name.as_str())];
-                    if let Some(v) = d.fps() {
-                        m.put("idn_source_fps", "Pictures a second sent", &l, v);
-                    }
-                    if let Some(v) = counter(&d, "connected-receivers") {
-                        m.put("idn_source_receivers", "Receivers connected", &l, v as f64);
-                    }
-                }
-            }
+            put_stream(&mut m, &d, st.samples.get(&d.id).and_then(loss_share));
         }
         m.text()
     }
@@ -693,6 +643,80 @@ pub fn link_conditions(
         }
     }
     out
+}
+
+/// A stream's end as metrics: a receiver's counters (`loss`: its share of pictures lost
+/// over the last minute) or a source's.
+fn put_stream(m: &mut Metrics, d: &Device, loss: Option<f64>) {
+    match d.kind {
+        DeviceKind::Receiver => {
+            let l = [
+                ("receiver", d.name.as_str()),
+                ("source", d.receiving_from().unwrap_or("")),
+            ];
+            m.put(
+                "idn_stream_connected",
+                "Whether the input is connected to its source",
+                &l,
+                d.connected() as u8 as f64,
+            );
+            if let Some(v) = d.fps() {
+                m.put("idn_stream_fps", "Pictures a second received", &l, v);
+            }
+            if let Some(v) = counter(d, "x-idn-frames-received") {
+                m.put(
+                    "idn_stream_frames_received_total",
+                    "Pictures received",
+                    &l,
+                    v as f64,
+                );
+            }
+            if let Some(v) = counter(d, "x-idn-frames-lost") {
+                m.put(
+                    "idn_stream_frames_lost_total",
+                    "Pictures lost on the way after repair (UDP, multicast), and NDI|HX pictures held back for it",
+                    &l,
+                    v as f64,
+                );
+            }
+            if let Some(v) = counter(d, "x-idn-frames-dropped") {
+                m.put(
+                    "idn_stream_frames_dropped_total",
+                    "Pictures dropped by a slow receiving program",
+                    &l,
+                    v as f64,
+                );
+            }
+            if let Some(v) = d.rtt_ms() {
+                m.put("idn_stream_rtt_ms", "Round-trip time to the source", &l, v);
+            }
+            if let Some(s) = loss {
+                m.put(
+                    "idn_stream_loss_ratio_1m",
+                    "Share of pictures lost over the last minute",
+                    &l,
+                    s,
+                );
+            }
+        }
+        DeviceKind::Source => {
+            let l = [("source", d.name.as_str())];
+            if let Some(v) = d.fps() {
+                m.put("idn_source_fps", "Pictures a second sent", &l, v);
+            }
+            if let Some(v) = counter(d, "connected-receivers") {
+                m.put("idn_source_receivers", "Receivers connected", &l, v as f64);
+            }
+            if let Some(v) = counter(d, "x-idn-frames-skipped") {
+                m.put(
+                    "idn_source_frames_skipped_total",
+                    "Pictures the source did not send, or gave up sending, to receivers that were behind",
+                    &l,
+                    v as f64,
+                );
+            }
+        }
+    }
 }
 
 /// One machine's clock and links as metrics.
@@ -946,5 +970,53 @@ mod tests {
             m.text(),
             "# HELP idn_x Help\n# TYPE idn_x gauge\nidn_x{machine=\"A \\\"B\\\"\"} 1.5\nidn_x{machine=\"C\"} 2\n"
         );
+    }
+
+    /// What was lost on the way, what a slow program dropped and what the source skipped are
+    /// each a count of their own (the dropped one had the lost ones in it, and the skipped
+    /// ones were nowhere).
+    #[test]
+    fn lost_dropped_and_skipped_pictures_are_told_apart() {
+        let device = |kind, name: &str, p: &[(&str, &str)]| {
+            let mut d = Device::new(kind, name);
+            d.properties = p
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            d
+        };
+        let mut m = Metrics::default();
+        put_stream(
+            &mut m,
+            &device(
+                DeviceKind::Receiver,
+                "LOBBY (In)",
+                &[
+                    ("source-name", "BOOTH (Cam)"),
+                    ("x-idn-frames-received", "952"),
+                    ("x-idn-frames-lost", "4"),
+                    ("x-idn-frames-dropped", "2"),
+                ],
+            ),
+            Some(0.25),
+        );
+        put_stream(
+            &mut m,
+            &device(
+                DeviceKind::Source,
+                "BOOTH (Cam)",
+                &[("x-idn-frames-skipped", "1298")],
+            ),
+            None,
+        );
+        let t = m.text();
+        for line in [
+            "idn_stream_frames_received_total{receiver=\"LOBBY (In)\",source=\"BOOTH (Cam)\"} 952\n",
+            "idn_stream_frames_lost_total{receiver=\"LOBBY (In)\",source=\"BOOTH (Cam)\"} 4\n",
+            "idn_stream_frames_dropped_total{receiver=\"LOBBY (In)\",source=\"BOOTH (Cam)\"} 2\n",
+            "idn_source_frames_skipped_total{source=\"BOOTH (Cam)\"} 1298\n",
+        ] {
+            assert!(t.contains(line), "{line}{t}");
+        }
     }
 }

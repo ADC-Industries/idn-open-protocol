@@ -266,6 +266,9 @@ struct ScreenSession {
 /// Where a machine's request waits for the application's (status, payload).
 type Answer = tokio::sync::oneshot::Sender<(u8, Vec<u8>)>;
 
+/// What is called with a machine's fingerprint and what it told of its copies.
+pub(crate) type CopiesTold = Arc<dyn Fn(&str, &serde_json::Value) + Send + Sync>;
+
 /// A machine's request waiting for its answer.
 struct Waiting {
     /// The machine that asked, and its topic (an MQTT answer comes on its `res/`).
@@ -493,6 +496,12 @@ impl SiteManager {
     /// that user's sessions).
     pub(crate) fn on_user_changed(&self, f: Arc<dyn Fn(&str) + Send + Sync>) {
         *self.0.user_changed.lock_ok() = Some(f);
+    }
+
+    /// `f` told what a machine (its fingerprint) says of its cloud copies unasked
+    /// ([`idn_cloud::LINK_CLOUD_TOLD`]).
+    pub(crate) fn on_copies_told(&self, f: CopiesTold) {
+        *self.0.copies_told.lock_ok() = Some(f);
     }
 
     pub(crate) fn tls(&self) -> Arc<rustls::ServerConfig> {

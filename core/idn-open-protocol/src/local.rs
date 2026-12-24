@@ -242,99 +242,109 @@ fn whole_field_id(interlaced: bool) -> u32 {
     }
 }
 
+/// The picture of an output's frame as the input's, of `size` with `planes`: as the frame
+/// has it, or cut down.
+fn video_in(
+    m: &MediaFrame,
+    bits: u8,
+    (width, height): (usize, usize),
+    planes: Vec<Plane>,
+    received: Instant,
+) -> crate::input::VideoIn {
+    let mut color = crate::ext::ColorInfo {
+        bits,
+        ..Default::default()
+    };
+    let named = color.apply_frame_metadata(m.metadata.as_deref());
+    let rgb = crate::input::conversion_config(
+        &crate::color::ColorConfig::default(),
+        &color,
+        false,
+        named.then_some(color.matrix.as_str()),
+    );
+    crate::input::VideoIn {
+        color,
+        header: VideoHeader {
+            fourcc: m.fourcc.bytes(),
+            width: width as u32,
+            height: height as u32,
+            frame_rate_n: m.frame_rate.0,
+            frame_rate_d: m.frame_rate.1,
+            aspect_ratio: m.width as f32 / m.height.max(1) as f32,
+            // (Cut down, its lines are averaged over both fields.)
+            field_id: whole_field_id(m.interlaced && height == m.height),
+            stream: 1,
+            timecode: m.timecode,
+            timestamp: m.timestamp,
+            metadata: m.metadata.clone(),
+        },
+        picture: Picture {
+            fourcc: m.fourcc,
+            width,
+            height,
+            format: Format::New,
+            quality: 99,
+            short_dc: false,
+            high_precision: false,
+            planes,
+            precise: None,
+            coefficients: None,
+        },
+        rgba: None,
+        rgb,
+        via: "local",
+        received,
+        decode_cpu: Duration::ZERO,
+        decoder: "",
+        #[cfg(feature = "gpu")]
+        gpu: None,
+        present_at: None,
+        present_site_us: None,
+    }
+}
+
 /// An output's frame as the input's events: its picture (unless `picture` is false),
 /// then its sound (the channels `want` asks for).
 /// `bits`: the bits a sample the output says, as a receiver on the network is told them.
 fn events(m: &MediaFrame, want: &Want, picture: bool, bits: u8) -> Vec<InputEvent> {
     let mut ev = Vec::with_capacity(2);
     let received = Instant::now();
-    #[allow(unused_mut)]
-    let mut picture_taken = false;
     // On the GPU (§E.27): handed over as it is, at its size (no samples here to shrink).
     #[cfg(feature = "gpu")]
-    if picture && let Some(g) = &m.gpu {
-        let mut color = crate::ext::ColorInfo {
-            bits,
-            ..Default::default()
+    let on_gpu = m.gpu.as_ref();
+    #[cfg(not(feature = "gpu"))]
+    let on_gpu: Option<()> = None;
+    if picture && on_gpu.is_some() {
+        let planes = m
+            .planes
+            .iter()
+            .map(|p| Plane {
+                width: p.width,
+                height: p.height,
+                data: Vec::new(),
+            })
+            .collect();
+        let v = video_in(m, bits, (m.width, m.height), planes, received);
+        #[cfg(feature = "gpu")]
+        let v = crate::input::VideoIn {
+            gpu: on_gpu.cloned(),
+            ..v
         };
-        let named = color.apply_frame_metadata(m.metadata.as_deref());
-        let rgb = crate::input::conversion_config(
-            &crate::color::ColorConfig::default(),
-            &color,
-            false,
-            named.then_some(color.matrix.as_str()),
-        );
-        ev.push(InputEvent::Video(crate::input::VideoIn {
-            color,
-            header: VideoHeader {
-                fourcc: m.fourcc.bytes(),
-                width: m.width as u32,
-                height: m.height as u32,
-                frame_rate_n: m.frame_rate.0,
-                frame_rate_d: m.frame_rate.1,
-                aspect_ratio: m.width as f32 / m.height.max(1) as f32,
-                field_id: whole_field_id(m.interlaced),
-                stream: 1,
-                timecode: m.timecode,
-                timestamp: m.timestamp,
-                metadata: m.metadata.clone(),
-            },
-            picture: Picture {
-                fourcc: m.fourcc,
-                width: m.width,
-                height: m.height,
-                format: Format::New,
-                quality: 99,
-                short_dc: false,
-                high_precision: false,
-                planes: m
-                    .planes
-                    .iter()
-                    .map(|p| Plane {
-                        width: p.width,
-                        height: p.height,
-                        data: Vec::new(),
-                    })
-                    .collect(),
-                precise: None,
-                coefficients: None,
-            },
-            rgba: None,
-            rgb,
-            via: "local",
-            received,
-            decode_cpu: Duration::ZERO,
-            decoder: "",
-            gpu: Some(g.clone()),
-            present_at: None,
-            present_site_us: None,
-        }));
-        picture_taken = true;
-    }
-    if picture && m.width > 0 && !m.planes.is_empty() && !picture_taken {
-        let mut color = crate::ext::ColorInfo {
-            bits,
-            ..Default::default()
-        };
-        let named = color.apply_frame_metadata(m.metadata.as_deref());
-        let rgb = crate::input::conversion_config(
-            &crate::color::ColorConfig::default(),
-            &color,
-            false,
-            named.then_some(color.matrix.as_str()),
-        );
+        ev.push(InputEvent::Video(v));
+    } else if picture && m.width > 0 && !m.planes.is_empty() {
         let k = factor(m.width, m.height, want.max_size);
-        let (planes, width, height, precise) = match (k > 1)
+        let cut = (k > 1)
             .then(|| shrink(&m.planes, m.width, m.height, k))
-            .flatten()
-        {
-            Some((p, w, h)) => (p, w, h, None),
+            .flatten();
+        let mut v = match cut {
+            Some((planes, w, h)) => video_in(m, bits, (w, h), planes, received),
             // The output keeps its own (a network receiver may still want them): copied
             // into memory pictures handed back (the switcher's frames give theirs back
             // when dropped), not fresh pages each picture (the one
             // copy left; the receiver owns its planes).
-            None => (
-                m.planes
+            None => {
+                let planes = m
+                    .planes
                     .iter()
                     .map(|p| {
                         let mut data = Plane::buffer(p.data.len());
@@ -345,54 +355,18 @@ fn events(m: &MediaFrame, want: &Want, picture: bool, bits: u8) -> Vec<InputEven
                             data,
                         }
                     })
-                    .collect(),
-                m.width,
-                m.height,
-                m.precise
+                    .collect();
+                let mut v = video_in(m, bits, (m.width, m.height), planes, received);
+                v.picture.precise = m
+                    .precise
                     .as_ref()
                     .filter(|_| want.precise)
-                    .map(|p| p.as_ref().clone()),
-            ),
+                    .map(|p| p.as_ref().clone());
+                v
+            }
         };
-        ev.push(InputEvent::Video(crate::input::VideoIn {
-            color,
-            header: VideoHeader {
-                fourcc: m.fourcc.bytes(),
-                width: width as u32,
-                height: height as u32,
-                frame_rate_n: m.frame_rate.0,
-                frame_rate_d: m.frame_rate.1,
-                aspect_ratio: m.width as f32 / m.height.max(1) as f32,
-                // (Cut down, its lines are averaged over both fields.)
-                field_id: whole_field_id(m.interlaced && height == m.height),
-                stream: 1,
-                timecode: m.timecode,
-                timestamp: m.timestamp,
-                metadata: m.metadata.clone(),
-            },
-            picture: Picture {
-                fourcc: m.fourcc,
-                width,
-                height,
-                format: Format::New,
-                quality: 99,
-                short_dc: false,
-                high_precision: m.precise.is_some(),
-                planes,
-                precise,
-                coefficients: None,
-            },
-            rgba: None,
-            rgb,
-            via: "local",
-            received,
-            decode_cpu: Duration::ZERO,
-            decoder: "",
-            #[cfg(feature = "gpu")]
-            gpu: None,
-            present_at: None,
-            present_site_us: None,
-        }));
+        v.picture.high_precision = m.precise.is_some();
+        ev.push(InputEvent::Video(v));
     }
     // The channels asked for, said in the block's metadata as an output says them to a
     // receiver over the network (`channels/1`, §E.21.2): none the source has, no block.

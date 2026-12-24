@@ -680,6 +680,49 @@ fn web_tls() -> io::Result<rustls::ClientConfig> {
     Ok(c)
 }
 
+/// The longest address of a Site Manager a machine takes, bytes.
+pub const MAX_URL_LEN: usize = 512;
+
+/// Whether machines can reach a Site Manager at `url`: `idn://HOST:PORT` (QUIC),
+/// `wss://HOST[:PORT]/PATH` or `ws://…` (the WebSocket), an IPv6 address in brackets; else
+/// what is wrong with it.
+pub fn check_url(url: &str) -> Result<(), &'static str> {
+    const FORMS: &str = "not idn://HOST:PORT, wss://HOST/idn/link or ws://HOST/idn/link";
+    if url.len() > MAX_URL_LEN {
+        return Err("longer than 512 bytes");
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("a space in it");
+    }
+    let (quic, rest) = match url.strip_prefix("idn://") {
+        Some(rest) => (true, rest),
+        None => (
+            false,
+            ["wss://", "ws://"]
+                .iter()
+                .find_map(|p| url.strip_prefix(p))
+                .ok_or(FORMS)?,
+        ),
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port) = idn_common::net::split_host(host_port);
+    if host.is_empty() {
+        return Err("no host in it");
+    }
+    // (A port that can't be read stays with the host; an IPv6 address without brackets is
+    // all host, its port with it.)
+    if host.contains(':') && !(host_port.starts_with('[') && idn_common::net::is_ipv6(host)) {
+        return Err("its host or port can't be read (an IPv6 address goes in brackets)");
+    }
+    if port == Some(0) {
+        return Err("port 0");
+    }
+    if quic && (port.is_none() || host_port != rest) {
+        return Err("idn://HOST:PORT, with the port and nothing after it");
+    }
+    Ok(())
+}
+
 /// The host and port of a `ws(s)://` address's rest (after the scheme): `[v6]:port`,
 /// `[v6]`, a bare IPv6 address all host, `host:port`, `host`; no port, 443 or 80.
 fn ws_host_port(rest: &str, secure: bool) -> (String, u16) {
@@ -840,7 +883,7 @@ impl Mux {
 #[cfg(test)]
 mod tests {
     use super::{
-        Counted, Counts, QUIC_IDLE_DEFAULT, by_route, first_to_answer, quic_idle_from,
+        Counted, Counts, QUIC_IDLE_DEFAULT, by_route, check_url, first_to_answer, quic_idle_from,
         quic_keep_alive, ws_host_port,
     };
     use std::io;
@@ -915,6 +958,35 @@ mod tests {
             quic_keep_alive(Duration::from_secs(3)),
             Duration::from_secs(1)
         );
+    }
+
+    #[test]
+    fn addresses_machines_can_use() {
+        for good in [
+            "idn://hub.example.com:29206",
+            "idn://[fd00::5]:29206",
+            "wss://hub.example.com/idn/link",
+            "ws://10.0.0.5:29210/idn/link",
+            "wss://[fd00::5]/idn/link",
+        ] {
+            assert_eq!(check_url(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "",
+            "nonsense",
+            "https://hub.example.com/idn/link",
+            "idn://hub.example.com",
+            "idn://hub.example.com:29206/idn/link",
+            "idn://:29206",
+            "idn://fd00::5:29206",
+            "wss://",
+            "wss:///idn/link",
+            "wss://hub.example.com:port/idn/link",
+            "wss://hub.example.com:0/idn/link",
+            "wss://hub example.com/idn/link",
+        ] {
+            assert!(check_url(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

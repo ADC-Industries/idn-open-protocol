@@ -212,7 +212,8 @@ desks' feeds, the site's tokens and library and the machine's media folder come 
 as if it had been there at the start, and new connections have the site's encryption: new
 inputs and files, and inputs not connected yet. What runs is left alone, and the program's and
 mixes' own encryption and the machine's sound rate come with the next start. Saved inputs
-that couldn't be made without it are tried again, and shown again where they were. A Node gone for over 30 s (longer than a restart) puts
+that couldn't be made without it are tried again at once, and shown again where they were
+(any that can't be made, a file not there yet, is tried again every 30 s too). A Node gone for over 30 s (longer than a restart) puts
 the frame clock on its own clock until the Node is back.
 
 **Monitor** (what you hear, as streamed — the mixer's headphones are live, a different

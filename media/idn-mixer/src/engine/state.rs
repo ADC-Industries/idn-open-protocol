@@ -265,6 +265,7 @@ fn lanes_json(sh: &Shared) -> Vec<Value> {
                "adaptive": st.adaptive, "target_ms": st.target_ms, "jitter_ms": st.jitter_ms,
                "source_block_ms": st.source_block_ms, "lock": st.lock_state().json()});
         // (Set apart: this json! is long already.)
+        v["card_late_ms"] = json!(st.card_late_ms);
         v["cost"] = st.cost.json();
         v
     };
@@ -356,7 +357,11 @@ fn settings_json(s: &Settings) -> Value {
 /// The virtual soundcheck's status, with each channel kept live by its input.
 fn soundcheck_json(sh: &Shared, s: &Settings) -> Option<Value> {
     // (The soundcheck let go before the rest is made: the clock takes it every block.)
-    let mut v = sh.soundcheck.lock_ok().as_ref().map(crate::record::Soundcheck::status)?;
+    let mut v = sh
+        .soundcheck
+        .lock_ok()
+        .as_ref()
+        .map(crate::record::Soundcheck::status)?;
     let live = sh.live.lock_ok().clone();
     v["live"] = json!(
         s.channels

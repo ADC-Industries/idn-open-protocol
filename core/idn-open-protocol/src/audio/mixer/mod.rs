@@ -26,8 +26,13 @@ pub struct LaneConfig {
     /// measured jitter needs (the latest arrival of the last 30 s against the earliest, a
     /// fifth more; the largest among the mixer's adapting lanes, so that sources mixed
     /// together stay in line): grown at once when the path gets worse, brought back 1 ms at a time
-    /// (at most every 5 s, after 30 calm seconds) when it is better. Off: `latency_ms`
-    /// as it is (underruns still widen it). A latency set for the receiver
+    /// (every 5 s, up to four times as often while it is over 10 ms above the need; after 30
+    /// calm seconds) when it is better, never below what the consumer's own late callbacks
+    /// need on top ([`LaneStats::card_late_ms`]). An underrun grows it by up to 2 ms, or by
+    /// what was measured short of the need up to 8 ms, and it isn't brought back under that
+    /// for 10 minutes. Dry again after 30 calm seconds, before that time has passed twice
+    /// over: 4 ms and 20 minutes, then 8 ms and 40 minutes. Off:
+    /// `latency_ms` as it is (underruns still widen it). A latency set for the receiver
     /// ([`Lane::follow_site`]) is never adapted.
     pub adaptive: bool,
     /// Adapting, never under this many ms (OBS's 21 ms ticks need 30).
@@ -50,6 +55,14 @@ pub struct LaneConfig {
     /// of the group for nothing. 1: grown at the first. An underrun always grows it
     /// at once.
     pub rise_after: u32,
+    /// How fast a small step down of the latency (an adapting lane's 1 ms, a margin given
+    /// back) moves in, ppm: the correction it takes, and so the change in pitch while it
+    /// does. Default 200: 1 ms in the 5 s between two steps; less, and the latency held
+    /// comes down slower than `target_ms` says. More than 2 ms behind, up to four times as
+    /// fast (at most 80 % of `max_correction_ppm`), so that a latency far above its need is
+    /// back in minutes. 0: at once, the correction then up to `max_correction_ppm`. Rises,
+    /// the first settling and a latency set lower are always taken at once.
+    pub slew_ppm: f64,
 }
 
 impl Default for LaneConfig {
@@ -62,6 +75,7 @@ impl Default for LaneConfig {
             keep_start_level: false,
             extra_ms: 0,
             rise_after: 2,
+            slew_ppm: 200.0,
         }
     }
 }
@@ -101,6 +115,10 @@ pub struct LaneStats {
     /// The path's measured jitter: the latest arrival of the last 30 s against the
     /// earliest of the two seconds before it, ms (adapting lanes).
     pub jitter_ms: f64,
+    /// How late the consumer's callbacks ran: the latest of the last 30 s against the
+    /// earliest of the second or two before it, ms (adapting lanes). Added to what the
+    /// arrivals need when the target comes down; it raises no target by itself.
+    pub card_late_ms: f64,
     /// Playing by time (a site time on this machine's grandmaster, idn-clock.md §C.4).
     pub by_time: bool,
     /// By time: how late the sound played against its time + the target, ms (the mean
@@ -312,6 +330,8 @@ pub struct Mixer {
     /// The largest in this 10 s window, and when the window started (ms).
     block_window: AtomicU32,
     window_at: AtomicU64,
+    /// How late its callbacks run.
+    card: Arc<CardLate>,
     frames_out: AtomicU64,
     errors: Arc<AtomicU64>,
     dev_ch: usize,
@@ -438,6 +458,7 @@ struct Shared {
     fill_n: AtomicU64,
     /// The device's (shared by the lanes).
     block: Arc<AtomicU32>,
+    card: Arc<CardLate>,
     underruns: AtomicU64,
     /// Of those, once the source came back: the times it had paused (stopped,
     /// restarted), not the path's fault, and the others, the stats' underruns (counted
@@ -526,10 +547,11 @@ struct Inner {
     late_sum: f64,
     late_n: u32,
     /// By time: the drift learned from the lateness's slope, the correction applied, and
-    /// the last second's mean lateness and when, ms.
+    /// the last second's mean lateness and when, ms (less what the target's gradual move
+    /// made of it, [`Ramp::slid`]), with the correction in force in that second.
     drift_ppm: f64,
     applied_ppm: f64,
-    prev_late: Option<(Instant, f64)>,
+    prev_late: Option<(Instant, f64, f64)>,
     /// A fresh start (the first sound, or after the source paused): its level is
     /// measured once the start has settled and set right once, at a quiet moment.
     starting: bool,
@@ -571,9 +593,12 @@ struct Inner {
     auto_ms: f64,
     auto_at: Option<Instant>,
     underrun_at: Option<Instant>,
-    /// The target the last underrun happened at: not given back below it (less half a
-    /// millisecond) for [`ADAPT_MEMORY`].
-    underran_ms: f64,
+    /// The target the last underrun raised it to: not brought back below it for
+    /// [`ADAPT_MEMORY`], doubled for each time in `underran_n`.
+    raised_ms: f64,
+    /// How many times running it ran dry again soon after the last (0 to
+    /// [`ADAPT_REPEATS`]): each doubles the raise and the time it is held for.
+    underran_n: u32,
     /// When the source last started or came back after a pause: its first seconds come
     /// in a rush (a backlog), not as the path's jitter.
     resumed_at: Option<Instant>,
@@ -589,6 +614,8 @@ struct Inner {
     published: (Option<Instant>, f64),
     /// The target the mixer's adapting lanes hold together (at least `auto_ms`).
     group_ms: f64,
+    /// The target as played, a small step down moved in gradually.
+    ramp: Ramp,
     /// The cost's smoothed figures ([`LaneCost::push_us_per_s`]).
     cost_window: CostWindow,
 }
@@ -614,8 +641,12 @@ const ADAPT_STEP: Duration = Duration::from_millis(300);
 const ADAPT_CALM: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const ADAPT_CALM: Duration = Duration::from_secs(2);
-/// Adapting: how long the target that last underran is remembered (a path calm but for
-/// a spike a minute otherwise came back down to it and underran again each minute).
+/// Adapting, further than this above the need, ms: it comes down up to [`RAMP_FAST`] times
+/// as often, as fast as the ramp then follows. (One stall raised a target by 130 ms, and
+/// at 1 ms every 5 s it took 12 minutes to come back.)
+const ADAPT_FAR_MS: f64 = 10.0;
+/// Adapting: how long the target an underrun raised is held (a path calm but for a spike a
+/// minute otherwise came back down and underran again each minute).
 #[cfg(not(test))]
 const ADAPT_MEMORY: Duration = Duration::from_secs(600);
 #[cfg(test)]
@@ -623,6 +654,12 @@ const ADAPT_MEMORY: Duration = Duration::from_secs(4);
 /// Adapting: underruns in a row grow the target at most this often (inside the hold that
 /// follows each, too: underruns under 2 s apart otherwise never grew it).
 const ADAPT_UNDERRUN_STEP: Duration = Duration::from_millis(500);
+/// Adapting: the most times an underrun's raise and its hold are doubled (2: 8 ms and 40
+/// minutes).
+const ADAPT_REPEATS: u32 = 2;
+/// Adapting: the largest shortfall an underrun makes good at once, ms. A larger one is a
+/// stall: a little more latency wouldn't have covered it, and it grows by its step alone.
+const ADAPT_SHORT_MAX_MS: f64 = 8.0;
 
 /// How much of its source a new lane hears before it first plays (what is older than its
 /// start needs goes unheard): a route's first blocks come unevenly (a few, then a gap of
@@ -648,6 +685,7 @@ impl Mixer {
             block: Arc::new(AtomicU32::new(0)),
             block_window: AtomicU32::new(0),
             window_at: AtomicU64::new(0),
+            card: Arc::default(),
             frames_out: AtomicU64::new(0),
             errors: Arc::new(AtomicU64::new(0)),
             dev_ch: channels.max(1) as usize,
@@ -772,6 +810,7 @@ impl Lane {
             fill_sum: AtomicU64::new(0),
             fill_n: AtomicU64::new(0),
             block: device.block.clone(),
+            card: device.card.clone(),
             underruns: AtomicU64::new(0),
             pauses: AtomicU64::new(0),
             jitter_underruns: AtomicU64::new(0),
@@ -844,12 +883,14 @@ impl Lane {
                 auto_ms: cfg.latency_ms as f64,
                 auto_at: None,
                 underrun_at: None,
-                underran_ms: 0.0,
+                raised_ms: 0.0,
+                underran_n: 0,
                 resumed_at: None,
                 measured: false,
                 settled_from: None,
                 published: (None, 0.0),
                 group_ms: cfg.latency_ms as f64,
+                ramp: Ramp::default(),
                 cost_window: CostWindow::default(),
             }),
             stats: Mutex::new(LaneStats {
@@ -1280,12 +1321,16 @@ impl Mixer {
 
     fn fill_mix(&self, mut out: Mix<'_>, due: Option<i64>) {
         let frames = out.frames(self.dev_ch);
-        self.cb_mono.store(
-            due.filter(|&d| d > 0)
-                .or_else(block_due_said)
-                .unwrap_or_else(crate::ptp::mono_ns),
-            Ordering::Relaxed,
-        );
+        let taken_at = due
+            .filter(|&d| d > 0)
+            .or_else(block_due_said)
+            .unwrap_or_else(crate::ptp::mono_ns);
+        self.cb_mono.store(taken_at, Ordering::Relaxed);
+        // (By the moment it was due where the consumer says it: a late start of its thread
+        // is not the sound's lateness there.)
+        if frames > 0 {
+            self.card.note(taken_at, frames, self.dev_rate);
+        }
         self.frames_out.fetch_add(frames as u64, Ordering::Relaxed);
         let now_ms = (crate::ptp::mono_ns() / 1_000_000).max(0) as u64;
         let at = self.window_at.load(Ordering::Relaxed);
@@ -1538,11 +1583,15 @@ fn add_frames(
     }
 }
 
+mod card_late;
 mod cost;
+mod ramp;
 mod sync_group;
 mod watch;
+use card_late::CardLate;
 pub use cost::LaneCost;
 use cost::{CostMeter, CostWindow};
+use ramp::{RAMP_FAST, Ramp};
 pub(crate) use sync_group::*;
 use watch::*;
 

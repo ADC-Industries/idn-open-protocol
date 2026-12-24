@@ -21,7 +21,7 @@ pub(crate) const NEWEST_SERIES: (u64, u64) = (0, 4);
 pub(crate) const ENGINE: &str = env!("CARGO_PKG_VERSION");
 
 /// The rule's range, from the two above (`idn_common::compat`).
-const RANGE: compat::Range = compat::Range {
+pub(crate) const RANGE: compat::Range = compat::Range {
     min: MIN_MACHINE,
     newest_series: NEWEST_SERIES,
 };
@@ -64,7 +64,13 @@ fn reason(st: Status, machine: &str) -> Option<String> {
 /// hello gave. A first version that is `ok` is no change worth telling: a machine just
 /// joined, of a version this Site Manager works with.
 pub(crate) fn status_change(was: &str, now: &str) -> Option<(Status, Status)> {
-    let (from, to) = (status(was), status(now));
+    status_change_since(&RANGE, was, now)
+}
+
+/// [`status_change`], the version it had before judged by `before`, the range it was told
+/// by: this Site Manager's own, or the one it had before it was updated.
+fn status_change_since(before: &compat::Range, was: &str, now: &str) -> Option<(Status, Status)> {
+    let (from, to) = (before.status(was), status(now));
     if from == to || (was.is_empty() && to == Status::Ok) {
         return None;
     }
@@ -127,6 +133,45 @@ impl SiteManager {
             self.journal(who.compat_changed(from, to));
         }
     }
+
+    /// At a sidecar's start, before any machine links: its machines whose status is another
+    /// because this Site Manager was updated (it works with other versions than when it last
+    /// ran) are told, each by one `compat_changed`. (Only a machine's own update was told:
+    /// the application kept a warning that was over, or never had one.) In a full Site
+    /// Manager site monitoring does it.
+    pub(super) fn compat_at_start(&self) {
+        let journal = &self.0.journal;
+        if let Some(before) = journal.range_before(&RANGE) {
+            let machines = match self.machines() {
+                Ok(m) => m,
+                Err(e) => {
+                    // (Told at the next start: the range stays as it was.)
+                    self.log(&format!(
+                        "site manager: the machines' compatibility not looked at: {e}"
+                    ));
+                    return;
+                }
+            };
+            for m in machines.iter().filter(|m| !m.revoked && !m.left) {
+                let who = Versioned {
+                    fingerprint: &m.fingerprint,
+                    topic: Some(&m.topic),
+                    name: &m.name,
+                    tags: &m.tags,
+                    was: &m.version,
+                    version: &m.version,
+                };
+                if let Some(ev) = who.event(&before) {
+                    self.log(&format!(
+                        "site manager: {}",
+                        ev["text"].as_str().unwrap_or("")
+                    ));
+                    self.journal(ev);
+                }
+            }
+        }
+        journal.range_seen(&RANGE);
+    }
 }
 
 /// A machine whose version was looked at: what its `compat_changed` event says of it.
@@ -142,9 +187,10 @@ pub(crate) struct Versioned<'a> {
 }
 
 impl Versioned<'_> {
-    /// Its `compat_changed` event when its status changed.
-    pub(crate) fn event(&self) -> Option<serde_json::Value> {
-        let (from, to) = status_change(self.was, self.version)?;
+    /// Its `compat_changed` event when its status changed, the one before by the range
+    /// `before`.
+    pub(crate) fn event(&self, before: &compat::Range) -> Option<serde_json::Value> {
+        let (from, to) = status_change_since(before, self.was, self.version)?;
         Some(self.compat_changed(from, to))
     }
 
@@ -295,6 +341,87 @@ mod tests {
         assert_eq!(changes[1]["level"], "warning");
         assert_eq!(changes[1]["engine"], ENGINE);
         assert!(changes[1]["min"].is_string() && changes[1]["max"].is_string());
+        sm.shutdown().await;
+    }
+
+    /// The Site Manager updated while its machines stay as they are: each whose status is
+    /// another by the new range is told once; one gone from the site isn't, nor anything at
+    /// a first start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_site_managers_own_update_is_told() {
+        let d = idn_common::testing::TempDir::new("idn-sm-compat-own-update");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            endpoint: Some(SidecarOptions::default()),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let machine = |id: &str, version: &str, revoked: bool| Machine {
+            fingerprint: id.repeat(32),
+            name: id.into(),
+            topic: id.into(),
+            tags: Default::default(),
+            enrolled_ms: 1,
+            last_seen_ms: 1,
+            version: version.into(),
+            carrier: String::new(),
+            revoked,
+            left: false,
+            online: None,
+        };
+        let all = [
+            machine("a1", ENGINE, false),
+            machine("a2", "0.3.5", false),
+            machine("a3", "0.5.0", false),
+            machine("a4", ENGINE, true),
+            machine("a5", "", false),
+        ];
+        sm.0.store
+            .write(|w| {
+                for m in &all {
+                    let b = serde_json::to_vec(m).map_err(idn_common::err::other)?;
+                    w.insert(MACHINES, m.fingerprint.as_str(), b.as_slice())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let from = sm.journal_last().unwrap();
+        let told = || -> Vec<serde_json::Value> {
+            sm.journal_after(from, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e["event"] == "compat_changed")
+                .collect()
+        };
+        // Its start remembered its range: the same one now.
+        sm.compat_at_start();
+        assert!(told().is_empty());
+        // As one of the series before would have left it.
+        sm.0.journal.range_seen(&compat::Range {
+            min: (0, 3, 0),
+            newest_series: (0, 3),
+        });
+        sm.compat_at_start();
+        sm.compat_at_start();
+        let changes = told();
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        let of = |name: &str| changes.iter().find(|e| e["name"] == name).unwrap();
+        assert_eq!(
+            (&of("a1")["from"], &of("a1")["to"]),
+            (&"too_new".into(), &"ok".into())
+        );
+        assert_eq!(of("a1")["previous_version"], ENGINE);
+        assert_eq!(of("a1")["version"], ENGINE);
+        assert_eq!(
+            (&of("a2")["from"], &of("a2")["to"]),
+            (&"ok".into(), &"too_old".into())
+        );
+        assert_eq!(of("a2")["level"], "warning");
         sm.shutdown().await;
     }
 

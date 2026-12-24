@@ -11,6 +11,7 @@
 //! machine and service.
 
 use super::*;
+use idn_common::code::{Code, Refusal};
 use idn_link::stream::{self, Counter, LinkStream};
 use idn_link::transport::{Recv, Send};
 
@@ -274,7 +275,7 @@ impl SiteManager {
                 io::Error::new(io::ErrorKind::NotConnected, "the machine isn't connected")
             })?;
         let slot = self.stream_slot(fp).ok_or_else(|| {
-            idn_common::code::Code::TooMany.io_as(
+            Code::TooMany.io_as(
                 io::ErrorKind::PermissionDenied,
                 format_args!("{service}: refused: {}", stream::TOO_MANY),
             )
@@ -353,12 +354,24 @@ impl SiteManager {
             serde_json::from_slice(&it.payload).unwrap_or_else(|_| serde_json::json!({}));
         let Some(m) = self.machine(fp) else {
             return self
-                .stream_refused(fp, &service, s, wire::ST_REFUSED, "unknown machine")
+                .stream_refused(
+                    fp,
+                    &service,
+                    s,
+                    wire::ST_REFUSED,
+                    Code::NotFound.why("unknown machine"),
+                )
                 .await;
         };
         let Some(slot) = self.stream_slot(fp) else {
             return self
-                .stream_refused(fp, &service, s, wire::ST_REFUSED, stream::TOO_MANY)
+                .stream_refused(
+                    fp,
+                    &service,
+                    s,
+                    wire::ST_REFUSED,
+                    Code::TooMany.why(stream::TOO_MANY),
+                )
                 .await;
         };
         let handler = self.0.streams.handlers.lock_ok().get(&service).cloned();
@@ -373,7 +386,7 @@ impl SiteManager {
         if let Some(svc) = &svc
             && !tags_allow(&svc.tags, &m.tags)
         {
-            let why = "not allowed for this machine (its tags)";
+            let why = Code::NotAllowed.why("not allowed for this machine (its tags)");
             return self
                 .stream_refused(fp, &service, s, wire::ST_REFUSED, why)
                 .await;
@@ -394,15 +407,15 @@ impl SiteManager {
                 {
                     Ok(Ok(t)) => t,
                     Ok(Err(e)) => {
-                        let why = format!("{addr}: {e}");
+                        let why = Code::OutsideFailed.why(format_args!("{addr}: {e}"));
                         return self
-                            .stream_refused(fp, &service, s, wire::ST_ERROR, &why)
+                            .stream_refused(fp, &service, s, wire::ST_ERROR, why)
                             .await;
                     }
                     Err(_) => {
-                        let why = format!("{addr}: no answer");
+                        let why = Code::Timeout.why(format_args!("{addr}: no answer"));
                         return self
-                            .stream_refused(fp, &service, s, wire::ST_ERROR, &why)
+                            .stream_refused(fp, &service, s, wire::ST_ERROR, why)
                             .await;
                     }
                 };
@@ -423,7 +436,7 @@ impl SiteManager {
                     Ok(to) => to,
                     Err(why) => {
                         return self
-                            .stream_refused(fp, &service, s, wire::ST_ERROR, &why)
+                            .stream_refused(fp, &service, s, wire::ST_ERROR, why)
                             .await;
                     }
                 };
@@ -436,9 +449,9 @@ impl SiteManager {
                 {
                     Ok(o) => o,
                     Err(e) => {
-                        let why = format!("{machine}: {e}");
+                        let why = Refusal::from(e).said(|e| format!("{machine}: {e}"));
                         return self
-                            .stream_refused(fp, &service, s, wire::ST_ERROR, &why)
+                            .stream_refused(fp, &service, s, wire::ST_ERROR, why)
                             .await;
                     }
                 };
@@ -452,9 +465,9 @@ impl SiteManager {
             Some(Target::Handler) | None => {
                 let Some((theirs, h)) = handler else {
                     let (st, why) = if svc_known(&self.0.cfg.link.services, &service) {
-                        (wire::ST_ERROR, "not served now")
+                        (wire::ST_ERROR, Code::NotRunning.why("not served now"))
                     } else {
-                        (wire::ST_UNKNOWN, "no such service")
+                        (wire::ST_UNKNOWN, Code::NotFound.why("no such service"))
                     };
                     return self.stream_refused(fp, &service, s, st, why).await;
                 };
@@ -475,8 +488,8 @@ impl SiteManager {
     }
 
     /// Refuses a machine's stream with `status` and why, noted.
-    async fn stream_refused(&self, fp: &str, service: &str, s: Send, status: u8, why: &str) {
-        self.stream_noted(fp, service, "link", "from the machine", Some(why));
+    async fn stream_refused(&self, fp: &str, service: &str, s: Send, status: u8, why: Refusal) {
+        self.stream_noted(fp, service, "link", "from the machine", Some(&why.text));
         stream::refuse(s, status, why).await;
     }
 
@@ -484,25 +497,27 @@ impl SiteManager {
     /// it is linked, else why not. A name resolves only when exactly one machine record that
     /// isn't revoked (online or not) has it: names are the machines' own, so two with the
     /// same one are refused rather than guessed between.
-    fn machine_named(&self, name: &str) -> Result<String, String> {
+    fn machine_named(&self, name: &str) -> Result<String, Refusal> {
         if self.0.online.lock_ok().contains_key(name) {
             return Ok(name.to_owned());
         }
-        let all = self.machines().map_err(|e| format!("{name}: {e}"))?;
+        let all = self
+            .machines()
+            .map_err(|e| Refusal::from(e).said(|e| format!("{name}: {e}")))?;
         if all.iter().any(|m| m.fingerprint == name) {
-            return Err(format!("{name}: not linked now"));
+            return Err(Code::MachineOffline.why(format_args!("{name}: not linked now")));
         }
         let mut same = all.into_iter().filter(|m| !m.revoked && m.name == name);
         match (same.next(), same.next()) {
-            (None, _) => Err(format!("{name}: no such machine")),
-            (Some(_), Some(_)) => Err(format!(
+            (None, _) => Err(Code::NotFound.why(format_args!("{name}: no such machine"))),
+            (Some(_), Some(_)) => Err(Code::Conflict.why(format_args!(
                 "{name}: more than one machine has this name: use its fingerprint"
-            )),
+            ))),
             (Some(m), None) => {
                 if self.0.online.lock_ok().contains_key(&m.fingerprint) {
                     Ok(m.fingerprint)
                 } else {
-                    Err(format!("{name}: not linked now"))
+                    Err(Code::MachineOffline.why(format_args!("{name}: not linked now")))
                 }
             }
         }

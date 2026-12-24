@@ -23,6 +23,8 @@ pub enum State {
     /// Neither tested nor used yet, or not since a failing one got another sign-in or address.
     #[default]
     NeverUsed,
+    /// No location has the id a feature names (yet): nothing to test or to use. Not a failure.
+    NoLocation,
     /// It can't be reached, or what was asked of it failed.
     Failing,
     /// The share its folder is on isn't mounted now.
@@ -34,11 +36,13 @@ pub enum State {
 }
 
 impl State {
-    /// As in JSON: `ok`, `never_used`, `failing`, `not_mounted`, `not_there`, `refused`.
+    /// As in JSON: `ok`, `never_used`, `no_location`, `failing`, `not_mounted`, `not_there`,
+    /// `refused`.
     pub fn as_str(self) -> &'static str {
         match self {
             State::Ok => "ok",
             State::NeverUsed => "never_used",
+            State::NoLocation => "no_location",
             State::Failing => "failing",
             State::NotMounted => "not_mounted",
             State::NotThere => "not_there",
@@ -51,6 +55,7 @@ impl State {
         [
             State::Ok,
             State::NeverUsed,
+            State::NoLocation,
             State::Failing,
             State::NotMounted,
             State::NotThere,
@@ -60,14 +65,14 @@ impl State {
         .find(|s| s.as_str() == t)
     }
 
-    /// Neither working nor untried.
+    /// Tried, and not working.
     pub fn is_bad(self) -> bool {
-        self > State::NeverUsed
+        self > State::NoLocation
     }
 }
 
 /// The worst of `states`, for one sign over all locations: refused, not there, not mounted,
-/// failing, never used, ok; `ok` when there are none.
+/// failing, no location, never used, ok; `ok` when there are none.
 pub fn worst(states: impl IntoIterator<Item = State>) -> State {
     states.into_iter().max().unwrap_or(State::Ok)
 }
@@ -76,7 +81,8 @@ pub fn worst(states: impl IntoIterator<Item = State>) -> State {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Health {
     pub state: State,
-    /// Since when it is in that state (Unix seconds; 0: [`State::NeverUsed`]).
+    /// Since when it is in that state (Unix seconds; 0: [`State::NeverUsed`] and
+    /// [`State::NoLocation`]).
     pub since: u64,
     /// The last time a test or a use worked.
     pub last_ok: Option<u64>,
@@ -112,10 +118,12 @@ impl Health {
 
     /// `{"state", "since", "last_ok", "next_retry", "error", "code", "space": {"used"?,
     /// "free"?, "total"?} | null, "used_by": [name, …]}` (what isn't known: `null`, or left
-    /// out of `space`; never 0).
+    /// out of `space`; never 0). A `next_retry` that has passed is `null`: what a machine said
+    /// a while ago is shown by it too.
     pub fn to_json(&self) -> Value {
+        let next_retry = self.next_retry.and_then(idn_common::epoch::still_to_come);
         json!({"state": self.state.as_str(), "since": some_time(self.since),
-            "last_ok": self.last_ok, "next_retry": self.next_retry, "error": self.error,
+            "last_ok": self.last_ok, "next_retry": next_retry, "error": self.error,
             "code": self.code, "space": self.space.map(space_json), "used_by": self.used_by})
     }
 
@@ -426,7 +434,10 @@ mod tests {
         assert_eq!(worst([Failing, NotMounted, Ok]), NotMounted);
         assert_eq!(worst([NotThere, NotMounted]), NotThere);
         assert_eq!(worst([NotThere, Refused, Failing]), Refused);
-        for s in [Ok, NeverUsed, Failing, NotMounted, NotThere, Refused] {
+        assert!(!NoLocation.is_bad() && Failing.is_bad());
+        for s in [
+            Ok, NeverUsed, NoLocation, Failing, NotMounted, NotThere, Refused,
+        ] {
             assert_eq!(State::parse(s.as_str()), Some(s));
         }
     }
@@ -511,6 +522,22 @@ mod tests {
         r.changed(&["a".into()]);
         assert_eq!(r.ok("a"), Some(began));
         assert_eq!(r.ok("a"), None);
+    }
+
+    #[test]
+    fn a_next_try_that_has_passed_is_not_shown() {
+        let now = idn_common::epoch::secs();
+        let shown = |next_retry| {
+            let h = Health {
+                state: State::Failing,
+                next_retry,
+                ..Health::default()
+            };
+            h.to_json()["next_retry"].clone()
+        };
+        assert_eq!(shown(Some(now + 60)), json!(now + 60));
+        assert!(shown(Some(now - 5)).is_null());
+        assert!(shown(None).is_null());
     }
 
     #[test]

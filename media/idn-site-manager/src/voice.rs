@@ -549,6 +549,7 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
     // door open.)
     let parts_door = parts.door.take();
     let (transcripts, state_dir) = (parts.transcripts.clone(), parts.dir.clone());
+    let sends = parts.recordings.location().is_some();
     // The name handsets send to Voice's QUIC: the site's (idn-link.md §L.4.1), told on a
     // door of its own too; on a shared door the one Voice's connections are picked by.
     let link_name = match (
@@ -608,6 +609,7 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
         &parts.authority.ca_fingerprint(),
         &parts.dir,
     );
+    cfg.places = Some(recording_places(&parts.dir));
     // Voice's tables beside the Site Manager's.
     let redb = cfg.dir.join("voice.redb");
     let kv = match &parts.backend {
@@ -632,6 +634,11 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
     }
     #[cfg(not(feature = "transcripts"))]
     let _ = (&transcripts, &state_dir);
+    // From now on the store's copy of the folder has the recordings the entries say are here.
+    if let Some(s) = crate::files::store_of(&state_dir) {
+        let keep = copied(v.hub.store.sounds_here(), sends);
+        s.files_keep_if(crate::link::server::VOICE_REC_FOLDER, keep);
+    }
     // The files set aside sent as they lie now, at once: the store's copy of the folder had
     // them where they were, and a start wrote them back there from it as long as no later
     // sync had gone through.
@@ -699,6 +706,26 @@ fn transcriber(
     idn_captions::Transcriber::start(cfg).map(idn_captions::voice::for_voice)
 }
 
+/// Which files under `voice/rec` the store's copy of the state folder has
+/// ([`idn_store::Store::files_keep_if`]), wherever recordings go now: the sound of every
+/// recording whose entry says it is on this machine (made before the setting changed, or
+/// waiting to be sent), and the files set aside. While recordings are kept here, those
+/// being made too; not while they are sent to a location (`sends`). With the entries not
+/// read, everything. (The whole folder went by the setting: changed to a location, the copy
+/// lost the recordings made before, and a start on an empty folder had none of them.)
+fn copied(
+    here: idn_voice::store::SoundsHere,
+    sends: bool,
+) -> impl Fn(&str, bool) -> bool + Send + Sync + 'static {
+    move |file, there| {
+        let id = |end: &str| file.strip_suffix(end)?.parse::<u64>().ok();
+        match id(".vfr") {
+            Some(id) => here.has(id).unwrap_or(true) || (there && !sends),
+            None => there && !(sends && id(".talk").is_some()),
+        }
+    }
+}
+
 /// Voice's recordings setting from the Site Manager's, whose folder is `dir`: the location
 /// they go to ([`rec_store`]), said to be used by them, or the database.
 fn recordings(set: &RecordingsStore, ca_fp: &str, dir: &std::path::Path) -> idn_voice::Recordings {
@@ -709,6 +736,8 @@ fn recordings(set: &RecordingsStore, ca_fp: &str, dir: &std::path::Path) -> idn_
         RecordingsStore::Location(l) => l,
     };
     let work = dir.join(crate::link::server::VOICE_REC_WORK);
+    // (What a run before left on its way.)
+    let _ = std::fs::remove_dir_all(&work);
     idn_voice::Recordings::Bucket(idn_voice::ClipsConfig {
         store: Arc::new(rec_store::InLocation::new(
             storage,
@@ -716,10 +745,30 @@ fn recordings(set: &RecordingsStore, ca_fp: &str, dir: &std::path::Path) -> idn_
             &l.folder,
             work,
         )),
+        place: Some(idn_voice::ClipPlace {
+            location: l.location.clone(),
+            folder: l.folder.clone(),
+        }),
         settings: idn_voice::ClipSettings {
             name: set.name(),
             ..clip_settings(l, ca_fp)
         },
+    })
+}
+
+/// How the places earlier recordings were put in are opened, for a Site Manager whose folder
+/// is `dir`, wherever recordings go now.
+fn recording_places(dir: &std::path::Path) -> idn_voice::ClipPlaces {
+    let storage = idn_storage::Storage::at(dir);
+    let work = dir.join(crate::link::server::VOICE_REC_WORK);
+    idn_voice::ClipPlaces::new(move |p| {
+        let (storage, work) = (storage.clone(), work.clone());
+        Arc::new(rec_store::InLocation::new(
+            storage,
+            &p.location,
+            &p.folder,
+            work,
+        ))
     })
 }
 

@@ -412,7 +412,8 @@ impl LinkClient {
             Ok(Ok((wire::ST_OK, _))) => "told".to_owned(),
             Ok(Ok((st, p))) => format!(
                 "it answered {st} ({})",
-                String::from_utf8_lossy(&p)
+                Refusal::read(&p, Code::MachineRefused)
+                    .text
                     .chars()
                     .take(200)
                     .collect::<String>()

@@ -8,8 +8,9 @@ use serde::Deserialize;
 use std::io;
 use std::time::Duration;
 
-/// Voice's recordings, under the state folder (`voice/rec`): the folder the store's copy
-/// of the state folder leaves out unless they are kept there.
+/// Voice's recordings, under the state folder (`voice/rec`). Which of its files the store's
+/// copy of the state folder has follows their entries, not the setting: those whose sound
+/// is there, wherever new ones go.
 pub const VOICE_REC_FOLDER: &str = "voice/rec";
 
 /// Recordings on their way to a location ([`RecordingsStore::Location`]), under the state
@@ -23,18 +24,18 @@ pub const MODELS_FOLDER: &str = "models";
 #[derive(Debug, Clone, Default)]
 pub struct VoiceRecordings {
     /// The store they go to; changed later, the clips made before stay where they were
-    /// put and are still read from there.
+    /// put and are still read and removed there (each notes its location and folder).
     pub store: RecordingsStore,
     /// How transcripts of them are made on request.
     pub transcripts: VoiceTranscripts,
 }
 
 impl VoiceRecordings {
-    /// The folders under the state folder `dir` the store's copy of it leaves out: the
-    /// store's own ([`RecordingsStore::folders_left_out`]) and the models' folder
-    /// ([`VoiceTranscripts::folder_left_out`]).
+    /// The folders under the state folder `dir` the store's copy of it leaves out: what is
+    /// on its way to a location ([`VOICE_REC_WORK`]: made again when missing) and the
+    /// models' folder ([`VoiceTranscripts::folder_left_out`]).
     pub fn folders_left_out(&self, dir: &std::path::Path) -> Vec<String> {
-        let mut out = self.store.folders_left_out();
+        let mut out = vec![VOICE_REC_WORK.to_owned()];
         out.extend(self.transcripts.folder_left_out(dir));
         out
     }
@@ -130,7 +131,8 @@ pub struct RecordingsLocation {
     pub timeout: Duration,
     /// Tries of one recording's removal (3, 1 to 100): a store with versioning or an object
     /// lock may refuse it; after the last try the file is left there for good (counted in
-    /// the health's `delete_failed`, logged). The entry goes at once either way.
+    /// the health's `delete_failed`, logged). A location out of reach, or one that refuses
+    /// the sign-in, counts as no try: the removal is owed until it is done. The entry goes at once either way.
     pub delete_tries: u32,
 }
 
@@ -167,23 +169,6 @@ impl RecordingsStore {
             RecordingsStore::Database => None,
             RecordingsStore::Location(l) => Some(&l.location),
         }
-    }
-
-    /// Whether the store's copy of the state folder leaves the recordings' folder
-    /// ([`VOICE_REC_FOLDER`]) out.
-    pub fn leaves_folder_out(&self) -> bool {
-        !matches!(self, RecordingsStore::Database)
-    }
-
-    /// The folders under the state folder the store's copy of it leaves out: always
-    /// what is on its way to a location ([`VOICE_REC_WORK`]: made again when missing), and
-    /// the recordings' folder unless they are kept there.
-    pub fn folders_left_out(&self) -> Vec<String> {
-        let mut out = vec![VOICE_REC_WORK.to_owned()];
-        if self.leaves_folder_out() {
-            out.push(VOICE_REC_FOLDER.to_owned());
-        }
-        out
     }
 }
 
@@ -542,7 +527,6 @@ mod tests {
             (v.store.name(), v.store.location()),
             ("location", Some("loc-nas"))
         );
-        assert!(v.store.leaves_folder_out());
         assert_eq!(
             v.store,
             RecordingsStore::Location(RecordingsLocation {
@@ -565,7 +549,6 @@ mod tests {
         assert_eq!(l.delete_tries, 5);
         set(json!({"store": "database"})).apply(&mut v).unwrap();
         assert_eq!((v.store.name(), v.store.location()), ("database", None));
-        assert!(!v.store.leaves_folder_out());
 
         for refused in [
             json!({"location": "loc-nas"}),
@@ -588,7 +571,10 @@ mod tests {
     fn the_models_folder_is_left_out_of_the_stores_copy() {
         let dir = std::path::Path::new("/state");
         let mut v = VoiceRecordings::default();
-        assert!(v.folders_left_out(dir).contains(&"models".to_owned()));
+        assert_eq!(v.folders_left_out(dir), [VOICE_REC_WORK, "models"]);
+        // The recordings' folder isn't left out by the setting.
+        v.store = RecordingsStore::Location(nas());
+        assert_eq!(v.folders_left_out(dir), [VOICE_REC_WORK, "models"]);
         // One set inside the state folder is left out by its own name; one outside it
         // was never in the copy.
         v.transcripts.models_dir = Some(dir.join("speech").join("m"));
@@ -596,9 +582,9 @@ mod tests {
         assert!(out.contains(&"speech/m".to_owned()), "{out:?}");
         assert!(!out.contains(&"models".to_owned()), "{out:?}");
         v.transcripts.models_dir = Some("/elsewhere/models".into());
-        assert_eq!(v.folders_left_out(dir), v.store.folders_left_out());
+        assert_eq!(v.folders_left_out(dir), [VOICE_REC_WORK]);
         v.transcripts.models_dir = Some(dir.to_owned());
-        assert_eq!(v.folders_left_out(dir), v.store.folders_left_out());
+        assert_eq!(v.folders_left_out(dir), [VOICE_REC_WORK]);
     }
 
     #[test]

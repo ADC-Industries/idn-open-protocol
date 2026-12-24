@@ -4,8 +4,8 @@ use super::*;
 
 impl Worker {
     pub(super) fn on_audio(&mut self, f: Frame, via: &'static str, received: Instant) {
-        if self.last_video.is_none() {
-            self.last_via = via; // sound only
+        if self.session.source.last_video.is_none() {
+            self.session.source.last_via = via; // sound only
         }
         self.stat(|s| s.audio_bytes += f.payload.len() as u64);
         let ah = match AudioHeader::parse(&f.ext) {
@@ -22,7 +22,7 @@ impl Worker {
                 ah.sample_rate
             )));
         }
-        self.last_audio = Some(ah.clone());
+        self.session.source.last_audio = Some(ah.clone());
         if ah.fourcc == hx::FOURCC_AAC {
             match hx::CompressedPacket::parse(&f.payload) {
                 // With an AAC decoder (§E.19.2): float audio like any other.
@@ -51,7 +51,7 @@ impl Worker {
                             self.present(ev, false, ts, None, 0, received);
                         }
                         Err(e) => {
-                            self.aac = None;
+                            self.session.source.aac = None;
                             self.stat(|s| s.audio_errors += 1);
                             self.emit(InputEvent::Error(format!("audio: AAC: {e}")));
                         }
@@ -107,11 +107,17 @@ impl Worker {
 
     /// Decodes an AAC frame with the input's decoder, opened for this AudioSpecificConfig.
     pub(super) fn decode_aac(&mut self, config: &[u8], frame: &[u8]) -> io::Result<Vec<Vec<f32>>> {
-        if self.aac.as_ref().is_none_or(|(c, _)| c != config) {
+        if self
+            .session
+            .source
+            .aac
+            .as_ref()
+            .is_none_or(|(c, _)| c != config)
+        {
             let factory = self.cfg.codec.as_ref().expect("checked").decoder.clone();
-            self.aac = Some((config.to_vec(), factory.open_aac(config)?));
+            self.session.source.aac = Some((config.to_vec(), factory.open_aac(config)?));
         }
-        let (_, d) = self.aac.as_mut().expect("opened above");
+        let (_, d) = self.session.source.aac.as_mut().expect("opened above");
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.decode(frame)))
             .unwrap_or_else(|_| Err(io::Error::other("decoder failed (internal error)")))
     }

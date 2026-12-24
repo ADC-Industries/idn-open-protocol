@@ -200,14 +200,20 @@ impl SiteManager {
             self.0.journal.gone(fp);
         }
         // Their links closed (a link put in after this sees the list: `still_admitted`).
-        let links: Vec<Link> = {
+        let links: Vec<(&String, Link)> = {
             let mut on = self.0.online.lock_ok();
             fps.iter()
-                .filter_map(|fp| on.remove(fp.as_str()).map(|(l, _, _)| l))
+                .filter_map(|fp| on.remove(fp.as_str()).map(|(l, _, _)| (fp, l)))
                 .collect()
         };
-        for l in &links {
+        for (fp, l) in &links {
             l.close("revoked");
+            // (Said for a machine on the link as for one on the LAN: one on the link alone
+            // was removed with no line of the connection that ended, nor its address.)
+            self.log(&format!(
+                "site manager: {fp} revoked: its link ({}, from {}) ended",
+                l.transport, l.remote
+            ));
         }
         // Audited and told one by one for the machines this Site Manager knows; the
         // fingerprints it has never seen (listed so they can't be recovered later) in one

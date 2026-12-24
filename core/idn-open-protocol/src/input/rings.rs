@@ -8,7 +8,7 @@ impl Worker {
     /// sound, handed over as one that came over the connection is. One gone from its slot
     /// (this input fell behind) is counted and dropped.
     pub(super) fn machine_item(&mut self, epoch: u64, sound: bool, seq: u64) {
-        let Some(m) = self.machine.as_mut().filter(|m| m.epoch == epoch) else {
+        let Some(m) = self.session.machine.as_mut().filter(|m| m.epoch == epoch) else {
             return;
         };
         let (seen, from) = if sound {
@@ -39,7 +39,7 @@ impl Worker {
             m.host = Some(imported.ok().flatten());
             self.log(msg);
         }
-        let Some(m) = self.machine.as_ref().filter(|m| m.epoch == epoch) else {
+        let Some(m) = self.session.machine.as_ref().filter(|m| m.epoch == epoch) else {
             return;
         };
         // (Above 8 bits only when they are decoded so too.)
@@ -98,6 +98,7 @@ impl Worker {
         let received = Instant::now();
         let total = snd.channels.len();
         let wanted = self
+            .session
             .channels_requested
             .clone()
             .or_else(|| self.cfg.audio_channels.clone());
@@ -138,10 +139,10 @@ impl Worker {
             timestamp: snd.timestamp,
             metadata: crate::ext::join_metadata(list_meta, snd.metadata.as_deref()),
         };
-        if self.last_video.is_none() {
-            self.last_via = "machine"; // sound only
+        if self.session.source.last_video.is_none() {
+            self.session.source.last_via = "machine"; // sound only
         }
-        self.last_audio = Some(ah.clone());
+        self.session.source.last_audio = Some(ah.clone());
         self.stat(|s| {
             s.audio += 1;
             *s.via.entry("audio via machine".into()).or_default() += 1;
@@ -171,7 +172,8 @@ impl Worker {
         // (Not one with its 16-bit planes here: the GPU's is the 8-bit one.)
         #[cfg(feature = "gpu")]
         if let Some((slot, gseq)) = sh.gpu.filter(|_| sh.precise.is_none())
-            && let Some((slots, control)) = self.machine.as_ref().and_then(|m| m.gpu.as_ref())
+            && let Some((slots, control)) =
+                self.session.machine.as_ref().and_then(|m| m.gpu.as_ref())
         {
             let sizes: Vec<(u32, u32)> = sh
                 .planes
@@ -203,7 +205,7 @@ impl Worker {
             return;
         }
         let vh = sh.header();
-        self.last_via = "machine";
+        self.session.source.last_via = "machine";
         self.stat(|s| {
             s.video += 1;
             *s.via.entry("video via machine".into()).or_default() += 1;
@@ -225,12 +227,12 @@ impl Worker {
         }
         self.collect_ahead(true); // as for a picture in memory
         let vh = sh.header();
-        self.last_via = "machine";
+        self.session.source.last_via = "machine";
         self.stat(|s| {
             s.video += 1;
             *s.via.entry(via.into()).or_default() += 1;
         });
-        self.next_gpu = Some(g);
+        self.session.source.next_gpu = Some(g);
         let mut picture = sh.picture();
         picture.planes.iter_mut().for_each(|p| p.data.clear());
         // No RGBA from the GPU's picture: its samples aren't here.

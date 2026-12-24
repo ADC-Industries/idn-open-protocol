@@ -295,6 +295,11 @@ pub const STATE: &[Row] = &[
         MACHINE_ONLY,
         "this machine's certificate waiting for its Node",
     ),
+    row(
+        Path(crate::node::folders::HOST_FOLDERS),
+        MACHINE_ONLY,
+        "the folders of this machine's programs, from its Node",
+    ),
     // Large, or history.
     row(Path("audit.jsonl"), BULKY, "the audit"),
     row(Path("reports"), BULKY.and(NOT_SNAPSHOT), "crash reports"),
@@ -475,6 +480,7 @@ mod tests {
             "storage-work.tmp",
             "voice/rec-store",
             "this-machine.txt",
+            crate::node::folders::HOST_FOLDERS,
         ] {
             assert!(skip.contains(&own), "{own} in a backup");
             assert!(not_in_snapshot(own), "{own} in a snapshot");

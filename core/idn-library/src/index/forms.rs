@@ -78,6 +78,12 @@ impl Entry {
         if self.unsettled {
             v["unsettled"] = json!(true);
         }
+        if self.sha_here {
+            v["sha_here"] = json!(true);
+        }
+        if let Some(x) = &self.ends {
+            v["ends"] = json!(x);
+        }
         v
     }
 
@@ -137,6 +143,8 @@ impl Entry {
                 at: p.get("at").and_then(Value::as_u64).unwrap_or(0),
             }),
             unsettled: v["unsettled"] == true,
+            sha_here: v["sha_here"] == true,
+            ends: v["ends"].as_str().filter(|s| is_sha(s)).map(str::to_owned),
             path,
         })
     }

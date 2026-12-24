@@ -254,6 +254,34 @@ impl Storage {
         self.locations.remove(id, &used)
     }
 
+    /// The location `id` removed from the list though features of this program use it: who
+    /// does ([`Storage::used_by`]). They go on naming it: what they keep for it waits here, and
+    /// goes there once a location with that id is entered again. Nothing in the place itself is
+    /// touched. Refused ([`Code::Busy`]) while this program sends or fetches something there: a
+    /// feature's transfer isn't this one's to end.
+    pub fn remove_in_use(&self, id: &str) -> io::Result<Vec<String>> {
+        let name = self.locations.listed(id).map(|l| l.name);
+        let speed = self.speeds.lock_ok().get(id).cloned();
+        if let Some(name) = name.as_ref().filter(|_| speed.is_some_and(|s| s.is_busy())) {
+            return Err(Code::Busy.io_as(
+                io::ErrorKind::InvalidInput,
+                format_args!(
+                    "{name}: a transfer to or from it is under way; remove it once that has ended"
+                ),
+            ));
+        }
+        let used = self.used_by(id);
+        self.locations.remove(id, &[])?;
+        if !used.is_empty() {
+            idn_open_protocol::log::log(&format!(
+                "storage locations: {} removed, though in use by: {}",
+                name.unwrap_or_default(),
+                used.join(", ")
+            ));
+        }
+        Ok(used)
+    }
+
     // -----------------------------------------------------------------------------------
     // Whether they work.
 
@@ -284,11 +312,20 @@ impl Storage {
 
     fn health_of(&self, id: &str, listed: Option<&Listed>) -> Health {
         let mut h = self.health.of(id);
-        if let Some(Err(why)) = listed.map(|l| &l.location) {
-            h.since = 0;
-            h.state = State::Refused;
-            h.code = "sign_in_unreadable".into();
-            h.error = why.clone();
+        match listed.map(|l| &l.location) {
+            Some(Ok(_)) => {}
+            Some(Err(why)) => {
+                h.since = 0;
+                h.state = State::Refused;
+                h.code = "sign_in_unreadable".into();
+                h.error = why.clone();
+            }
+            // (Asked anew each time: over as soon as one with that id is added.)
+            None => {
+                h.forget_failure();
+                h.since = 0;
+                h.state = State::NoLocation;
+            }
         }
         h.used_by = self.used_by(id);
         h

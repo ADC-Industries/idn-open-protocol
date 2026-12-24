@@ -4,6 +4,7 @@
 //! authenticated link and again whenever they change; hole punching from the QUIC socket.
 
 use super::*;
+use idn_common::code::Code;
 
 mod inbox;
 mod port;
@@ -14,7 +15,43 @@ pub(super) use port::{Port, PortSettings};
 #[cfg(test)]
 use punch::*;
 use quic::quic_addresses_of;
+
 pub(super) use quic::{quic_public_checked, stun_checked};
+
+/// How long a machine whose WebSocket link ended may take to be there again on another link
+/// (its move to QUIC) before it is told `offline`.
+const MOVE_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often that wait looks for the new link.
+const MOVE_LOOK: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// How often a removed machine that keeps asking for a link is said in the log.
+const REMOVED_SAID_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A link refused with `why` from `remote`, where that is a removed machine asking again
+/// (its certificate is revoked): the line to say, `Some(None)` when it was said within
+/// [`REMOVED_SAID_EVERY`]; `None` for any other refusal. (A removed machine left on tries
+/// every few seconds, and each try was logged as an unexpected error.)
+fn removed_asks(remote: &str, why: &str) -> Option<Option<String>> {
+    use std::{collections::BTreeMap, sync::Mutex, time::Instant};
+    static SAID: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+    let of = why.split("certificate of ").nth(1)?;
+    let name = of.strip_suffix(" is revoked")?;
+    let address = remote.rsplit_once(':').map_or(remote, |(a, _)| a);
+    let mut said = SAID.lock_ok();
+    let now = Instant::now();
+    said.retain(|_, at| now.duration_since(*at) < REMOVED_SAID_EVERY);
+    let key = format!("{address} {name}");
+    if said.contains_key(&key) {
+        return Some(None);
+    }
+    said.insert(key, now);
+    Some(Some(format!(
+        "site manager: {name}, removed from this site, still asks for a link from {address}: \
+         refused (said again in {} min at the earliest)",
+        REMOVED_SAID_EVERY.as_secs() / 60
+    )))
+}
 
 impl SiteManager {
     /// A link, either transport: joining, or an enrolled machine.
@@ -75,7 +112,11 @@ impl SiteManager {
         };
         match idn_link::transport::accept_ws(ws, self.tls(), remote.clone()).await {
             Ok(l) => self.link_counted(l).await,
-            Err(e) => self.log(&format!("site manager: WebSocket link from {remote}: {e}")),
+            Err(e) => match removed_asks(&remote, &e.to_string()) {
+                Some(Some(line)) => self.log(&line),
+                Some(None) => {}
+                None => self.log(&format!("site manager: WebSocket link from {remote}: {e}")),
+            },
         }
     }
 
@@ -175,17 +216,21 @@ impl SiteManager {
         .await
         .unwrap_or_else(|e| {
             self.log(&format!("site manager: a link's admission: {e}"));
-            Err(Some("the Site Manager is stopping; try again"))
+            Err(Some(
+                Code::NotRunning.why("the Site Manager is stopping; try again"),
+            ))
         });
         let m = match admitted {
             Ok(m) => m,
             Err(Some(why)) => {
-                let _ = wire::write_answer(s, wire::ST_REFUSED, why.as_bytes()).await;
+                let _ = wire::write_refusal(s, wire::ST_REFUSED, why).await;
                 link.close("not admitted");
                 return None;
             }
             Err(None) => {
-                let _ = wire::write_answer(s, wire::ST_REFUSED, b"unknown machine").await;
+                let _ =
+                    wire::write_refusal(s, wire::ST_REFUSED, Code::NotFound.why("unknown machine"))
+                        .await;
                 link.close("unknown");
                 return None;
             }
@@ -381,7 +426,7 @@ impl SiteManager {
         // (A link that timed out or went silent is closed here too, so its tasks end.)
         link.close("ended");
         self.log(&format!(
-            "site manager: {}'s link ended ({}, {}): {why}; offline",
+            "site manager: {}'s link ended ({}, {}): {why}",
             name, link.transport, link.remote
         ));
         let fp2 = fp.clone();
@@ -389,6 +434,23 @@ impl SiteManager {
             sm.update_machine(&fp2, |m| m.last_seen_ms = wire::now_ms())
         })
         .await;
+        // A machine that moves from its WebSocket to QUIC closes the one and opens the
+        // other some milliseconds later: no outage, so its next link is waited for, unless
+        // the Site Manager stops (the stop's `Offline` is written before it returns).
+        if link.transport == "websocket" {
+            let until = tokio::time::Instant::now() + MOVE_WITHIN;
+            while tokio::time::Instant::now() < until
+                && !self.stopping()
+                && !self.0.online.lock_ok().contains_key(&fp)
+            {
+                tokio::time::sleep(MOVE_LOOK).await;
+            }
+        }
+        // (A newer link is its connection now: an `Offline` told after that link's `Online`,
+        // which was no news, left the machine offline in the journal for good.)
+        if self.0.online.lock_ok().contains_key(&fp) {
+            return;
+        }
         self.emit(Event::Offline(fp));
     }
 
@@ -403,6 +465,16 @@ impl SiteManager {
                 tokio::task::spawn_blocking(move || me.update_piece(&fp, &it))
                     .await
                     .unwrap_or((wire::ST_ERROR, Vec::new()))
+            }
+            // How a machine's cloud copies do (§SM.8.2): this program's, not the application's.
+            wire::OP_REQUEST if it.kind == idn_cloud::LINK_CLOUD_TOLD => {
+                let told = self.0.copies_told.lock_ok().clone();
+                let v = serde_json::from_slice::<serde_json::Value>(&it.payload);
+                if let (Some(told), Ok(v)) = (told, v) {
+                    let fp = fp.to_owned();
+                    let _ = tokio::task::spawn_blocking(move || told(&fp, &v)).await;
+                }
+                (wire::ST_OK, Vec::new())
             }
             wire::OP_REQUEST => self.machine_request(fp, it).await,
             wire::OP_LINK => self.link_request(fp, &it).await,
@@ -428,7 +500,8 @@ async fn read_hello(link: &Link) -> Option<(transport::Send, serde_json::Value)>
     };
     let h: serde_json::Value = serde_json::from_slice(&it.payload).unwrap_or_default();
     if it.op != wire::OP_HELLO {
-        let _ = wire::write_answer(&mut s, wire::ST_REFUSED, b"no hello").await;
+        let _ =
+            wire::write_refusal(&mut s, wire::ST_REFUSED, Code::BadRequest.why("no hello")).await;
         link.close("no hello");
         return None;
     }
@@ -509,7 +582,12 @@ fn link_stream(
             // (The Node's own batches stay far below the cap.)
             Ok(Err(BatchEnd::TooLarge)) => {
                 drop(items);
-                let _ = wire::write_answer(&mut s, wire::ST_ERROR, b"batch too large").await;
+                let _ = wire::write_refusal(
+                    &mut s,
+                    wire::ST_ERROR,
+                    Code::TooLarge.why("batch too large"),
+                )
+                .await;
                 return;
             }
             _ => return,
@@ -636,5 +714,28 @@ mod tests {
         // No address for the link: refused.
         let e = from_link_source(None, ip("198.51.100.7")).unwrap_err();
         assert!(e.contains("isn't known"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod removed_tests {
+    use super::removed_asks;
+
+    #[test]
+    fn a_removed_machine_asking_again_is_said_once_in_a_while() {
+        let why = "unexpected error: certificate of Annex PC is revoked";
+        let first = removed_asks("203.0.113.9:50001", why).unwrap().unwrap();
+        assert!(
+            first.contains("Annex PC") && first.contains("203.0.113.9"),
+            "{first}"
+        );
+        assert!(
+            !first.contains("unexpected") && !first.contains("50001"),
+            "{first}"
+        );
+        // Its next tries, from other ports: nothing more for now.
+        assert_eq!(removed_asks("203.0.113.9:50002", why), Some(None));
+        // Any other refusal is said as it is.
+        assert_eq!(removed_asks("203.0.113.9:50003", "TLS took too long"), None);
     }
 }

@@ -55,6 +55,7 @@ use crate::own;
 use crate::rules::Rules;
 use crate::sources::unlisted;
 use crate::{Location, Remote, Storage};
+use idn_common::epoch::still_to_come;
 use idn_common::sync::LockOk as _;
 use idn_rclone::place::{Place, days_from_civil, told, trouble, wait_unless_stopped};
 use idn_storage::Opened;
@@ -361,7 +362,8 @@ pub struct JobState {
     pub name: String,
     /// Where its copy is in the remote, from the remote's top ([`Plan::job_path`]).
     pub folder: String,
-    /// Its copy runs now. (Said as not running while [`JobState::held`]: it is ending.)
+    /// It is tried now, from the look at its location on. (Said as not running while
+    /// [`JobState::held`]: it is ending.)
     pub running: bool,
     /// A restore stopped its copy under way: it goes on once the restore has ended.
     pub held: bool,
@@ -381,8 +383,10 @@ pub struct JobState {
     /// When it is tried again after failing (Unix seconds; 0 not waiting).
     pub retry_at: u64,
     /// What the last run that finished, or ended at the end of its hours, leaves to be
-    /// done about ("" nothing): files passed over because a copy can't keep their names
-    /// (named), a file cut off by the hours, too large for them at the speed it took.
+    /// done about ("" nothing): files passed over because a copy can't keep their names, or
+    /// holds another whose name differs only in its letters' case (named), a folder still
+    /// under its old name there for such a change, a file cut off by the hours, too large for
+    /// them at the speed it took.
     pub warning: String,
     /// The last run was stopped by the end of its hours: the next round takes it after
     /// the others.
@@ -544,7 +548,7 @@ impl Backup {
     /// "running", "held", "last_ok", "last_error", "location_failed", "failed_at", "bytes",
     /// "files", "retry_at", "warning"}]}` (`held`: a restore stopped its copy under way, which
     /// goes on after it; `running` is false then. `location_failed`: the last failure is the
-    /// location's, which its health tells of).
+    /// location's, which its health tells of; `retry_at`: 0 once that time has come).
     pub fn status(&self) -> Value {
         let held = self.gate.held();
         let st = self.state.0.lock_ok();
@@ -556,7 +560,7 @@ impl Backup {
                 "last_ok": j.last_ok, "last_error": j.last_error,
                 "location_failed": j.location_failed,
                 "failed_at": j.failed_at, "bytes": j.bytes, "files": j.files,
-                "retry_at": j.retry_at, "warning": j.warning}))
+                "retry_at": still_to_come(j.retry_at).unwrap_or(0), "warning": j.warning}))
                 .collect::<Vec<_>>(),
         })
     }
@@ -786,6 +790,10 @@ fn run(
         let tonight = night(plan.from_hour, plan.to_hour, &now);
         {
             let mut st = state.0.lock_ok();
+            // (Nothing runs between two tries, however the last one ended.)
+            for js in &mut st.jobs {
+                js.running = false;
+            }
             if st.signal != signal_seen {
                 signal_seen = st.signal;
                 for js in &mut st.jobs {
@@ -828,6 +836,7 @@ fn run(
                         }
                         _ => {
                             due = due.or(Some(i));
+                            js.retry_at = 0;
                         }
                     }
                 }
@@ -861,6 +870,14 @@ fn run(
             }
             continue;
         };
+        // (The try begins here: a location that is away takes a while to say so.)
+        {
+            let mut st = state.0.lock_ok();
+            let js = &mut st.jobs[i];
+            js.running = true;
+            js.bytes = 0;
+            js.files = 0;
+        }
         // The location opened, and looked at once a round before any job: a refused sign-in
         // said as it is, not as whatever each copy would make of it.
         let looked = remote_ok.as_deref() == Some(key.as_str());
@@ -889,6 +906,7 @@ fn run(
                 &idn_open_protocol::localtime::now(),
             );
             let mut st = state.0.lock_ok();
+            st.jobs[i].running = false;
             let due_now =
                 |j: &JobState| !j.is_done(&key) && j.retry.is_none_or(|t| t <= Instant::now());
             for js in st.jobs.iter_mut().filter(|j| due_now(j)) {
@@ -1062,8 +1080,9 @@ fn soonest(jobs: &[JobState]) -> Option<u64> {
 }
 
 /// The next try told to the health of the location `at` where it changed from the one `said`:
-/// only while the location fails, and never over what another feature said.
-fn say_retry(storage: &Storage, at: &str, said: &mut Option<u64>, next: Option<u64>) {
+/// only while the location fails, and never over what another feature said. (For every feature
+/// that tries a location again by itself.)
+pub fn say_retry(storage: &Storage, at: &str, said: &mut Option<u64>, next: Option<u64>) {
     if *said == next {
         return;
     }
@@ -1172,21 +1191,14 @@ fn copy(
     readable(&job.source)?;
     let remote = &plan.location.remote;
     remote.mounted().map_err(Fail::Failed)?;
-    {
-        let mut st = state.0.lock_ok();
-        let js = &mut st.jobs[i];
-        js.running = true;
-        js.bytes = 0;
-        js.files = 0;
-        js.retry_at = 0;
-    }
     let base = plan.job_path(folder);
     let filter = own::Filter::new(&job.exclude);
     let mut sent = own::Sent::load(&sent_file(work, remote, &base));
     // Why it was ended at a look, and the file on its way then.
     let mut why: Option<Fail> = None;
     let mut slow_look = Instant::now();
-    let mut skipped = String::new();
+    // What it passes over, to be told, and how much that was at the last look.
+    let (mut skipped, mut passed) = (String::new(), 0);
     let done = own::sync(
         place,
         limit,
@@ -1197,8 +1209,10 @@ fn copy(
         plan.hold_back_percent,
         &mut sent,
         &mut |p| {
-            if skipped.is_empty() {
-                skipped = skipped_warning(&p.skipped);
+            let now = p.skipped.len() + p.clashes.len() + p.old_folders.len();
+            if now != passed {
+                passed = now;
+                skipped = passed_over(p);
             }
             {
                 let mut st = state.0.lock_ok();
@@ -1268,27 +1282,51 @@ fn copy(
     }
 }
 
-/// The warning naming the files `skipped` by a copy because of their names (a folder's
-/// name ends in `/`); "" none.
-fn skipped_warning(skipped: &[String]) -> String {
-    if skipped.is_empty() {
-        return String::new();
+/// The warning a copy that did `p` ends with, naming what it passed over because of its name
+/// and the folders it couldn't name anew (a folder's name ends in `/`); "" none.
+fn passed_over(p: &own::Progress) -> String {
+    let mut out = Vec::new();
+    if !p.skipped.is_empty() {
+        out.push(format!(
+            "not copied, because a copy can't keep the name (not UTF-8, or with a \\ in it): \
+             {}; rename to have it copied",
+            some_named(&p.skipped)
+        ));
     }
+    if !p.clashes.is_empty() {
+        let each = p
+            .clashes
+            .iter()
+            .map(|(n, other)| format!("{n} (from {other})"));
+        out.push(format!(
+            "not copied, because the name differs only in its letters' case from another, and \
+             the location takes the two for one: {}; rename to have it copied",
+            some_named(&each.collect::<Vec<_>>())
+        ));
+    }
+    if !p.old_folders.is_empty() {
+        out.push(format!(
+            "folders whose name changed only in its letters' case, still under the old one in \
+             the copy, as the location didn't rename them: {}",
+            some_named(&p.old_folders)
+        ));
+    }
+    out.join("; ")
+}
+
+/// The first [`NAMED_MOST`] of `names`, and how many more there are.
+fn some_named(names: &[String]) -> String {
     // (A name may hold anything: a line break in it would break the log's line.)
-    let named: Vec<String> = skipped
+    let named: Vec<String> = names
         .iter()
         .take(NAMED_MOST)
         .map(|n| n.replace(char::is_control, "\u{fffd}"))
         .collect();
-    let more = match skipped.len() - named.len() {
+    let more = match names.len() - named.len() {
         0 => String::new(),
         n => format!(" and {n} more"),
     };
-    format!(
-        "not copied, because a copy can't keep the name (not UTF-8, or with a \\ in it): \
-         {}{more}; rename to have it copied",
-        named.join(", ")
-    )
+    format!("{}{more}", named.join(", "))
 }
 
 /// The order jobs are taken in, by whether each was stopped by the end of its hours last

@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::site_state::UPDATE_OFFERS;
+use idn_common::code::{Code, Refusal};
 use idn_open_protocol::release::{self, Release};
 
 /// The longest piece a machine is sent over its link.
@@ -159,7 +160,7 @@ impl SiteManager {
         let offset = ask["offset"].as_u64().unwrap_or(0);
         let len = ask["len"].as_u64().unwrap_or(PIECE as u64) as usize;
         if let Err(why) = self.may_fetch(fp, product, version) {
-            return (wire::ST_ERROR, why.into_bytes());
+            return wire::refused(wire::ST_ERROR, why);
         }
         match self
             .0
@@ -168,23 +169,23 @@ impl SiteManager {
             .piece(product, version, platform, offset, len.min(PIECE))
         {
             Ok(b) => (wire::ST_OK, b),
-            Err(e) => (wire::ST_ERROR, e.to_string().into_bytes()),
+            Err(e) => wire::refused(wire::ST_ERROR, e),
         }
     }
 
     /// Whether machine `fp` may fetch `product`'s `version`: offered to it (and not
     /// expired, cancelled or replaced) and its carrier that product.
-    fn may_fetch(&self, fp: &str, product: &str, version: &str) -> Result<(), String> {
+    fn may_fetch(&self, fp: &str, product: &str, version: &str) -> Result<(), Refusal> {
         let carrier = self.machine(fp).map(|m| m.carrier).unwrap_or_default();
         if carrier.is_empty() || carrier != product {
-            return Err(format!(
+            return Err(Code::NotAllowed.why(format!(
                 "not offered: this machine is carried by {}",
                 if carrier.is_empty() {
                     "none"
                 } else {
                     carrier.as_str()
                 }
-            ));
+            )));
         }
         // (The Site Manager's copy of the store's offers: no store read or parse for each
         // piece.)
@@ -194,7 +195,7 @@ impl SiteManager {
         if offered {
             Ok(())
         } else {
-            Err(format!("{product} {version} isn't offered to this machine"))
+            Err(Code::NotAllowed.why(format!("{product} {version} isn't offered to this machine")))
         }
     }
 

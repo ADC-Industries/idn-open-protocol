@@ -137,6 +137,11 @@ impl Speed {
         }
     }
 
+    /// Whether anything is sent or fetched through one of its members now.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.state.lock_ok().members.iter().any(|m| m.busy > 0)
+    }
+
     /// The whole limit, as rclone writes it.
     pub fn limit(&self) -> String {
         self.state.lock_ok().limit.clone()

@@ -444,7 +444,12 @@ impl SiteManager {
         // machine would stop waiting for an answer).
         let Ok(Ok(_permit)) = tokio::time::timeout(lf::QUEUE_WAIT, sem.acquire_owned()).await
         else {
-            let _ = wire::write_answer(&mut send, wire::ST_ERROR, b"busy: too many fetches").await;
+            let _ = wire::write_refusal(
+                &mut send,
+                wire::ST_ERROR,
+                idn_common::code::Code::Busy.why("busy: too many fetches"),
+            )
+            .await;
             return;
         };
         let lookup = |id: &str| -> io::Result<Option<(std::fs::File, FileInfo)>> {

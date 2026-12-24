@@ -19,6 +19,7 @@
 
 use crate::transport::{Link, Recv, Send};
 use crate::wire::{self, Item};
+use idn_common::code::{Code, Refusal};
 use idn_common::fsutil::sync_dir;
 use idn_common::sync::LockOk as _;
 use serde::{Deserialize, Serialize};
@@ -951,7 +952,7 @@ pub async fn serve(
 ) -> io::Result<bool> {
     send.set_priority(PRIORITY);
     let Some((id, offset, version)) = parse_fetch(&it.payload) else {
-        wire::write_answer(&mut send, wire::ST_ERROR, b"bad fetch").await?;
+        wire::write_refusal(&mut send, wire::ST_ERROR, Code::BadRequest.why("bad fetch")).await?;
         return Ok(false);
     };
     // The lookup blocks (Folder::open may mend a file cut short, reading it through once):
@@ -976,8 +977,8 @@ pub async fn serve(
             return Ok(false);
         }
         Err(e) => {
-            let why = format!("the file can't be read now: {e}");
-            wire::write_answer(&mut send, wire::ST_ERROR, why.as_bytes()).await?;
+            let why = Refusal::from(e).said(|e| format!("the file can't be read now: {e}"));
+            wire::write_refusal(&mut send, wire::ST_ERROR, why).await?;
             return Ok(false);
         }
     };
@@ -1158,13 +1159,12 @@ async fn fetch_once(
         wire::ST_REFUSED => {
             return Err(final_answer(
                 io::ErrorKind::PermissionDenied,
-                format!("refused: {}", String::from_utf8_lossy(&body)),
+                format!("refused: {}", Refusal::read(&body, Code::NotAllowed)),
             ));
         }
         _ => {
-            return Err(io::Error::other(
-                String::from_utf8_lossy(&body).into_owned(),
-            ));
+            let no = Refusal::read(&body, Code::MachineRefused);
+            return Err(no.code.io_as(io::ErrorKind::Other, no.text));
         }
     }
     let file = parse_file(&body).ok_or_else(|| bad("bad file description"))?;

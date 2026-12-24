@@ -188,7 +188,7 @@ pub(super) async fn inbox_reject(
     Path(seq): Path<u64>,
     Json(b): Json<RejectBody>,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Operator) {
+    if let Err(e) = c.need(&app, link_needs("POST", "inbox_reject")) {
         return e;
     }
     let by = c.name;
@@ -217,7 +217,7 @@ pub(super) async fn snapshot(
     c: Caller,
     Json(b): Json<SnapshotBody>,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Admin) {
+    if let Err(e) = c.need(&app, link_needs("POST", "snapshot")) {
         return e;
     }
     let by = c.name;
@@ -256,7 +256,7 @@ pub(super) async fn revocations_apply(
     c: Caller,
     Json(b): Json<RevocationsBody>,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Admin) {
+    if let Err(e) = c.need(&app, link_needs("POST", "revocations_apply")) {
         return e;
     }
     if b.fingerprints.len() > 100_000 {
@@ -279,7 +279,7 @@ pub(super) async fn revocations_apply(
 
 /// `GET /api/revocations`: every fingerprint revoked here.
 pub(super) async fn revocations(State(app): State<App>, h: HeaderMap) -> Response {
-    if let Err(e) = require(&app, &h, Role::Viewer) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "revocations")) {
         return e;
     }
     match blocking(&app.sm, |sm| sm.revocations()).await {
@@ -290,7 +290,7 @@ pub(super) async fn revocations(State(app): State<App>, h: HeaderMap) -> Respons
 
 /// `GET /api/health`: for the application's own health check.
 pub(super) async fn health(State(app): State<App>, h: HeaderMap) -> Response {
-    if let Err(e) = require(&app, &h, Role::Viewer) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "health")) {
         return e;
     }
     match blocking(&app.sm, |sm| Ok(sm.health())).await {
@@ -328,7 +328,7 @@ pub(super) async fn events(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     Query(q): Query<EventsQuery>,
 ) -> Response {
-    let role = match require(&app, &h, Role::Viewer) {
+    let role = match require(&app, &h, link_needs("GET", "events")) {
         Ok(c) => c.role,
         Err(e) => return e,
     };

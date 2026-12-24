@@ -433,6 +433,7 @@ pub fn library_facts(path: &Path, ffmpeg: &crate::Ffmpeg) -> Option<serde_json::
 pub fn thumbnail(path: impl AsRef<Path>, at: Duration, max_width: usize) -> io::Result<VideoFrame> {
     let path = path.as_ref().to_string_lossy().into_owned();
     let mut d = Demuxer::open(&path)?;
+    d.set_read_timeout(Some(ffi::address_wait()));
     let s = d
         .streams
         .iter()

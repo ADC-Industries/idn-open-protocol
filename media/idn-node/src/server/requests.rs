@@ -1,32 +1,11 @@
-//! The Node's control requests (from its panel, programs, the Site Manager): the table of
-//! them, each with who may make it, and the requests that have no other home here.
+//! The Node's control requests (from its panel, programs, the Site Manager): each looked up
+//! in the table of operations ([`OPERATIONS`]), its access checked and its handler run; and
+//! the requests that have no other home here.
 
+use super::operations::{OPERATIONS, ProgramAccess as Access, ProgramDoor};
 use super::*;
-use Access::{AdminWhileApproving, Approved, ApprovedLinking, ApprovedPanel, Open};
-
-/// Who may make a request (§N.8.1). Each entry of [`REQUESTS`] names its own, so a new
-/// request is decided where it is added (a list of the ones needing approval kept apart
-/// let a new one through without asking).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Access {
-    /// Any connected program, approved or not: what it says of itself (its
-    /// registrations, alerts) and what any program here may read.
-    Open,
-    /// Uses the machine's identity or changes it: waits for the operator's approval.
-    Approved,
-    /// As `Approved`; and while programs need approval, from the Node's own command-line
-    /// tools only for an administrator: linking and joining (a waiting program read a
-    /// link's code with `idn-node link`, then had `idn-node link accept CODE` answer it).
-    ApprovedLinking,
-    /// As `Approved`; and while programs need approval, from the Node's own tools only for
-    /// an administrator: an API session.
-    ApprovedPanel,
-    /// As `Approved`; and while programs need approval, from any program only for root or
-    /// an elevated administrator (the panel does it otherwise): leaving, switching and
-    /// forgetting sites, as setting the site's address. (A check of its own in each
-    /// handler let a blocked program run by an administrator leave.)
-    AdminWhileApproving,
-}
+use Access::{AdminWhileApproving, ApprovedLinking, ApprovedPanel, Open};
+use std::sync::LazyLock;
 
 /// One request as its handler sees it: the program's connection, the request, and its
 /// replies (each naming the request's `id`).
@@ -60,115 +39,10 @@ pub(super) fn error(id: &str, code: Code, text: &str) -> Element {
         .with_attr("text", text)
 }
 
-/// A request's handler: its reply.
-type Handler = fn(&NodeCore, &Req<'_>) -> Element;
-
-/// One request (§N.4.2): its name, who may make it, its handler.
-struct Request {
-    name: &'static str,
-    access: Access,
-    run: Handler,
-}
-
-/// Every request the Node answers (any other: `not_found`).
-#[rustfmt::skip]
-const REQUESTS: &[Request] = &[
-    // The media folder, the files to and from other machines, and the site's machines a
-    // file can go to (§N.25).
-    Request { name: "media", access: Open, run: NodeCore::req_media },
-    Request { name: "media_send", access: Approved, run: NodeCore::req_media_send },
-    // The media folder's index changed by a program here (IDN Data: titles, moves,
-    // deletes into the trash, uploads; §N.26).
-    Request { name: "library", access: Approved, run: NodeCore::req_library },
-    // A program's own folders for the machine's cloud backup (idn-site-manager.md
-    // §SM.8.2). (Copied with the Node's rights, to where the site's backup goes.)
-    Request { name: "folders", access: Approved, run: NodeCore::req_folders },
-    // What a backup's destination holds, and a restore from it onto this machine, with no
-    // site needed (idn-site-manager.md §SM.8.2). (Into folders the Node may write.)
-    Request { name: "restore", access: Approved, run: NodeCore::req_restore },
-    // The offline desk on a recording, here or on a machine of the site (§N.49).
-    Request { name: "offline_desk", access: Approved, run: NodeCore::req_offline_desk },
-    // The machine, its identity and its site.
-    Request { name: "identity", access: Open, run: NodeCore::req_identity },
-    Request { name: "clock", access: Open, run: NodeCore::req_clock },
-    Request { name: "sign", access: Approved, run: NodeCore::req_sign },
-    Request { name: "options", access: Open, run: NodeCore::req_options },
-    // The site's remote.unattended for this machine, either way it reaches it (§N.48.3):
-    // the screen sharer's check before control without asking.
-    Request { name: "remote_unattended", access: Open, run: NodeCore::req_remote_unattended },
-    // A direct link to a source on another machine of the site (idn-link.md §L.4.6): the
-    // site link's remote end, for full quality when a hole can be punched.
-    Request { name: "direct_path", access: Approved, run: NodeCore::req_direct_path },
-    Request { name: "update_check", access: Open, run: NodeCore::req_update_check },
-    Request { name: "site_transmitters", access: Open, run: NodeCore::req_site_transmitters },
-    Request { name: "directory", access: Approved, run: NodeCore::req_directory },
-    Request { name: "endpoint", access: Approved, run: NodeCore::req_endpoint },
-    Request { name: "status", access: Open, run: NodeCore::req_status },
-    // (Every program's and the Node's events, the site's problems.)
-    Request { name: "notices", access: Approved, run: NodeCore::req_notices },
-    Request { name: "retry", access: Open, run: NodeCore::req_retry },
-    Request { name: "sas", access: Approved, run: NodeCore::req_sas },
-    // A program's registrations (§N.4.3).
-    Request { name: "register", access: Open, run: NodeCore::req_register },
-    Request { name: "unregister", access: Open, run: NodeCore::req_unregister },
-    // Relayed pairings (§N.42.3; pairing.rs). (A site key asked for, a pairing code read,
-    // another's key taken, a key's use made up.)
-    Request { name: "key_request", access: Approved, run: NodeCore::req_key_request },
-    Request { name: "pairing_code", access: Approved, run: NodeCore::req_pairing_code },
-    Request { name: "key_answer", access: Approved, run: NodeCore::req_key_answer },
-    Request { name: "key_withdraw", access: Approved, run: NodeCore::req_key_withdraw },
-    Request { name: "key_used", access: Approved, run: NodeCore::req_key_used },
-    // The panels (pairing.rs). (A pending program could clear the simple-mode PIN, or
-    // try PINs.)
-    Request { name: "panel_lock", access: Open, run: NodeCore::req_panel_lock },
-    Request { name: "panel_unlock", access: Approved, run: NodeCore::req_panel_unlock },
-    Request { name: "panel_pin", access: Approved, run: NodeCore::req_panel_pin },
-    Request { name: "panel_token", access: ApprovedPanel, run: NodeCore::req_panel_token },
-    Request { name: "data_panel", access: Approved, run: NodeCore::req_data_panel },
-    // Logs and reports (log_files.rs, crash_reports.rs). (A pending program could have
-    // the Node read any file and pass it on; reports written and passed on to the site,
-    // the real ones pushed out.)
-    Request { name: "alert", access: Open, run: NodeCore::req_alert },
-    Request { name: "log", access: Approved, run: NodeCore::req_log },
-    Request { name: "log_file", access: Approved, run: NodeCore::req_log_file },
-    Request { name: "crash", access: Approved, run: NodeCore::req_crash },
-    // Routes and levels (routes_of.rs). (Another program's receivers slowed by up to half
-    // a second; every program's levels, and their metering kept on by asking.)
-    Request { name: "route_state", access: Open, run: NodeCore::req_route_state },
-    Request { name: "levels", access: Open, run: NodeCore::req_levels },
-    Request { name: "get_levels", access: Approved, run: NodeCore::req_get_levels },
-    Request { name: "route", access: Approved, run: NodeCore::req_route },
-    Request { name: "routes", access: Approved, run: NodeCore::req_routes },
-    Request { name: "receiver_floor", access: Approved, run: NodeCore::req_receiver_floor },
-    Request { name: "receiver_latency", access: Approved, run: NodeCore::req_receiver_latency },
-    // Linked computers (§N.32; links.rs). (The links' codes, incoming ones too; a
-    // one-time link kept from lapsing.)
-    Request { name: "pairs", access: ApprovedLinking, run: NodeCore::req_pairs },
-    Request { name: "pair_request", access: ApprovedLinking, run: NodeCore::req_pair_request },
-    Request { name: "pair_confirm", access: ApprovedLinking, run: NodeCore::req_pair_confirm },
-    Request { name: "pair_answer", access: ApprovedLinking, run: NodeCore::req_pair_answer },
-    Request { name: "pair_use", access: ApprovedLinking, run: NodeCore::req_pair_use },
-    Request { name: "pair_remove", access: ApprovedLinking, run: NodeCore::req_pair_remove },
-    Request { name: "pair_find", access: Open, run: NodeCore::req_pair_find },
-    // Joining and leaving (node_core.rs).
-    // (As joining: "the codes match" is the join's last step.)
-    Request { name: "site_confirm", access: ApprovedLinking, run: NodeCore::req_site_confirm },
-    Request { name: "site_join", access: ApprovedLinking, run: NodeCore::req_site_join },
-    Request { name: "site_leave", access: AdminWhileApproving, run: NodeCore::req_site_leave },
-    // Remembered sites (§N.43; sites.rs). (The sites this machine is in, their
-    // addresses; switching among them.)
-    Request { name: "sites", access: Approved, run: NodeCore::req_sites },
-    Request { name: "site_switch", access: AdminWhileApproving, run: NodeCore::req_site_switch_or_forget },
-    Request { name: "site_forget", access: AdminWhileApproving, run: NodeCore::req_site_switch_or_forget },
-    Request { name: "site_hold", access: Approved, run: NodeCore::req_site_hold },
-    // What the desktop session tells the Node (session_lists.rs).
-    Request { name: "audio_apps", access: Approved, run: NodeCore::req_audio_apps },
-    Request { name: "displays", access: Approved, run: NodeCore::req_displays },
-    Request { name: "encoders", access: Approved, run: NodeCore::req_encoders },
-    Request { name: "services_state", access: Approved, run: NodeCore::req_services_state },
-    // The settings (setting.rs).
-    Request { name: "set", access: Approved, run: NodeCore::req_set },
-];
+/// Every request the Node answers (any other: `not_found`): the programs' doors of the
+/// table of operations.
+static REQUESTS: LazyLock<Vec<&'static ProgramDoor>> =
+    LazyLock::new(|| OPERATIONS.iter().flat_map(|o| o.program).collect());
 
 impl NodeCore {
     /// One request (§N.4.2) to its reply.
@@ -249,7 +123,7 @@ impl NodeCore {
         Ok(())
     }
 
-    fn req_media(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_media(&self, rq: &Req<'_>) -> Element {
         let mut e = self.media.element().with_attr("id", &rq.id);
         if let Some(c) = &self.member.read_ok().channel {
             for d in c.devices() {
@@ -266,7 +140,7 @@ impl NodeCore {
     /// The media folder's index, for a program on this machine (IDN Data, §N.26):
     /// `<library json="{op, …}"/>` → `<ok json="…"/>` (`LibraryServer::local`: rescan,
     /// set, move, delete, import, the preview copies' settings).
-    fn req_library(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_library(&self, rq: &Req<'_>) -> Element {
         let v: serde_json::Value = match serde_json::from_str(rq.m.attr("json").unwrap_or("")) {
             Ok(v) => v,
             Err(e) => return rq.error(Code::BadRequest, &format!("json: {e}")),
@@ -285,17 +159,20 @@ impl NodeCore {
 
     /// The folders a program has for the machine's cloud backup
     /// ([`idn_open_protocol::node::folders`]).
-    fn req_folders(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_folders(&self, rq: &Req<'_>) -> Element {
         let told = idn_open_protocol::node::folders::from_element(rq.m);
         match self.cloud().told(told) {
-            Ok(()) => rq.ok(),
+            Ok(()) => {
+                self.hand_over_folders();
+                rq.ok()
+            }
             Err(e) => rq.refused(e),
         }
     }
 
     /// What a backup's destination holds and a restore from it (`<restore json="{op, …}"/>`
     /// → `<ok json="…"/>`, [`crate::cloud::CloudCopy::here_asked`]).
-    fn req_restore(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_restore(&self, rq: &Req<'_>) -> Element {
         // (What it holds is not said again in an error: a sign-in is in it.)
         let Ok(v) = serde_json::from_str::<serde_json::Value>(rq.m.attr("json").unwrap_or(""))
         else {
@@ -309,7 +186,7 @@ impl NodeCore {
 
     /// Sends a file of the media folder to a machine of the site (by fingerprint
     /// or name), whose Node keeps it in its own media folder.
-    fn req_media_send(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_media_send(&self, rq: &Req<'_>) -> Element {
         let m = rq.m;
         let dir = self.media.dir();
         let path = match (m.attr("path"), m.attr("file")) {
@@ -406,15 +283,15 @@ impl NodeCore {
         rq.error(code, &format!("{}: {state}", peer.name))
     }
 
-    fn req_identity(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_identity(&self, rq: &Req<'_>) -> Element {
         self.identity().with_attr("id", &rq.id)
     }
 
-    fn req_clock(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_clock(&self, rq: &Req<'_>) -> Element {
         self.clock_element().with_attr("id", &rq.id)
     }
 
-    fn req_sign(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_sign(&self, rq: &Req<'_>) -> Element {
         let m = rq.m;
         let Some(data) = m.attr("data").and_then(unb64) else {
             return rq.error(Code::BadRequest, "no data");
@@ -432,7 +309,7 @@ impl NodeCore {
         }
     }
 
-    fn req_options(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_options(&self, rq: &Req<'_>) -> Element {
         // (The site's own: a program takes what it is given as the site's it is in, and
         // would then pass over that site's documents of a lower version.)
         let o = self
@@ -446,7 +323,7 @@ impl NodeCore {
     /// here without asking (idn-site-manager.md §SM.10.2): pushed over the link
     /// (`remote_unattended`), or the site's options on the LAN (this machine's own over
     /// the site's); off when neither says on.
-    fn req_remote_unattended(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_remote_unattended(&self, rq: &Req<'_>) -> Element {
         let linked = self
             .remote_support
             .lock_ok()
@@ -467,7 +344,7 @@ impl NodeCore {
     /// `<direct_path to="IP:port"/>`: a port on this machine carrying the source at `to`
     /// on another machine of the site directly, answered `<direct_path id to addr
     /// worked="true|false" error/>` (asked again: the same port, and how its paths went).
-    fn req_direct_path(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_direct_path(&self, rq: &Req<'_>) -> Element {
         let Some(to) =
             rq.m.attr("to")
                 .and_then(|t| t.parse::<std::net::SocketAddr>().ok())
@@ -491,17 +368,9 @@ impl NodeCore {
         }
     }
 
-    /// Ask the site for its newest release for this machine now (§N.42).
-    fn req_update_check(&self, rq: &Req<'_>) -> Element {
-        match self.check_updates() {
-            Ok(()) => rq.ok(),
-            Err(e) => rq.refused(e),
-        }
-    }
-
     /// The site's audio transmitters and their channel counts (§E.12.12), as the
     /// site last said (asked again when older than 5 s): a desk's routing view.
-    fn req_site_transmitters(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_site_transmitters(&self, rq: &Req<'_>) -> Element {
         match self.enrollment() {
             Some(e) => e.site_transmitters().into_iter().fold(
                 Element::new("site_transmitters").with_attr("id", &rq.id),
@@ -523,7 +392,7 @@ impl NodeCore {
         }
     }
 
-    fn req_directory(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_directory(&self, rq: &Req<'_>) -> Element {
         match self.enrollment() {
             Some(e) => {
                 e.watch_directory();
@@ -534,7 +403,7 @@ impl NodeCore {
     }
 
     /// One file-channel endpoint a machine: the Node's own while it runs (§N.25).
-    fn req_endpoint(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_endpoint(&self, rq: &Req<'_>) -> Element {
         let m = rq.m;
         if self.member.read_ok().channel.is_some() {
             self.log("a program's file channel: refused (the Node's is this machine's)");
@@ -557,7 +426,7 @@ impl NodeCore {
         }
     }
 
-    fn req_status(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_status(&self, rq: &Req<'_>) -> Element {
         let mut parts = self.status_parts();
         // The links' codes (a request waiting here, this machine's own) only to a caller
         // the `pairs` request is for: a program waiting for approval read them here (bug
@@ -585,7 +454,7 @@ impl NodeCore {
     /// The Node's typed events after place `after` (§N.41), for a client: each its
     /// place and its JSON (`event`, `level`, `text`, `at` and its fields); `now` the
     /// place to ask from next; `lost` some after `after` no longer kept.
-    fn req_notices(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_notices(&self, rq: &Req<'_>) -> Element {
         let m = rq.m;
         let after = m.attr("after").and_then(|v| v.parse().ok()).unwrap_or(0);
         let (l, now, lost) = self.problem_events.since_numbered(after);
@@ -604,15 +473,10 @@ impl NodeCore {
         )
     }
 
-    fn req_retry(&self, rq: &Req<'_>) -> Element {
-        self.retry();
-        rq.ok()
-    }
-
     /// Ctrl+Alt+Del for a screen under remote control (R.25): Windows lets only a
     /// service raise it, and the screen's capture runs in the user's session, so it
     /// asks here (an approved program only: its access in the request table).
-    fn req_sas(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_sas(&self, rq: &Req<'_>) -> Element {
         if !self.service {
             return rq.error(
                 Code::Unsupported,
@@ -625,7 +489,7 @@ impl NodeCore {
         }
     }
 
-    fn req_register(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_register(&self, rq: &Req<'_>) -> Element {
         let (cid, m) = (rq.cid, rq.m);
         let kind = m.attr("kind").unwrap_or("output").to_owned();
         let name = m.attr("name").unwrap_or("").to_owned();
@@ -772,7 +636,7 @@ impl NodeCore {
         reply
     }
 
-    fn req_unregister(&self, rq: &Req<'_>) -> Element {
+    pub(super) fn req_unregister(&self, rq: &Req<'_>) -> Element {
         let (cid, m) = (rq.cid, rq.m);
         if let (Some(h), Some(c)) = (m.attr("handle"), self.clients.lock_ok().get_mut(&cid)) {
             c.regs.remove(h);

@@ -884,14 +884,21 @@ pub fn keep_daily_settings_copies(dir: PathBuf) {
 /// An engine's settings copied once a day (idn-node.md §N.42, the per-machine settings
 /// backup): its folder's top-level `.json` and `.txt` files (each under 4 MB) into
 /// `settings-backups/YYYY-MM-DD/` (UTC), readable by its own account only; the newest
-/// `keep` days kept. Nothing when today's copy is there: the folder made, or `None`.
+/// `keep` days kept. Nothing when today's copy is there, or while `dir` isn't (a program
+/// that has saved nothing yet; it was logged as an error every minute): the folder made,
+/// or `None`.
 pub fn daily_settings_copy(dir: &Path, keep: usize) -> io::Result<Option<PathBuf>> {
     let root = dir.join(SETTINGS_BACKUPS);
     let today = root.join(utc_date(crate::epoch::now().as_secs()));
     if today.exists() {
         return Ok(None);
     }
-    let files: Vec<PathBuf> = std::fs::read_dir(dir)?
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let files: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| {

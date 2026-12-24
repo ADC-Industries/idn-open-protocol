@@ -1134,6 +1134,8 @@ pub(crate) struct Pg {
     /// Folders under the state folder whose files are never kept (files.rs): `/`-separated
     /// paths, no slash at either end.
     pub(super) files_skip: Mutex<Vec<String>>,
+    /// Which files under one folder are kept, once told (files.rs).
+    pub(super) files_rule: Mutex<Option<crate::files::Rule>>,
     /// Held for the threads that send the files now and then: gone with the store, which
     /// wakes them to end at once and not at their next pass.
     pub(super) files_stop: Mutex<Vec<mpsc::Sender<()>>>,
@@ -1178,6 +1180,7 @@ impl Pg {
             files_cap: crate::files::MAX_FILE.into(),
             files_hold_back: crate::files::HOLD_BACK_PERCENT.into(),
             files_skip: Mutex::new(Vec::new()),
+            files_rule: Mutex::new(None),
             files_stop: Mutex::new(Vec::new()),
             files_over: false.into(),
             files_keys,
@@ -1253,6 +1256,7 @@ impl Pg {
             files_cap: crate::files::MAX_FILE.into(),
             files_hold_back: crate::files::HOLD_BACK_PERCENT.into(),
             files_skip: Mutex::new(Vec::new()),
+            files_rule: Mutex::new(None),
             files_stop: Mutex::new(Vec::new()),
             files_over: false.into(),
             files_keys,

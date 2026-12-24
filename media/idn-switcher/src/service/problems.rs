@@ -19,7 +19,8 @@
 //!   setting couldn't be given back (a LUT file that can't be read); kept as saved and
 //!   tried again.
 //! - Saved inputs: `input_not_restored` (a problem only): one that couldn't be made (at the
-//!   start, or from a setup); kept in the saved inputs and tried again once a Node is there.
+//!   start, or from a setup); kept in the saved inputs and tried again every 30 s, and
+//!   once a Node is there.
 //! - The engine: `overloaded` (`part` `compositor`: frames late; `encoder`: pictures
 //!   skipped), the same with `over`.
 //! - Streams and recordings (streams.rs): `stream_auth_expired`, `stream_failed`,

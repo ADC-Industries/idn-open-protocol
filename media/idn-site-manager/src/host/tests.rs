@@ -2416,12 +2416,7 @@ fn a_command_tells_an_unknown_machine_from_one_offline() {
             "node" => serde_json::json!({"fingerprint": fp, "name": "X"}),
             _ => serde_json::json!({"fingerprint": fp, "service": "display", "on": true}),
         };
-        let r = state.command(
-            cmd,
-            body.to_string().as_bytes(),
-            "admin",
-            Some(crate::users::Role::Admin),
-        );
+        let r = state.command(cmd, &body, "admin", Some(crate::users::Role::Admin));
         let said: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         (r.status, said["code"].as_str().unwrap_or("").to_owned())
     };
@@ -3209,6 +3204,92 @@ fn cloud_until(site: &Handle, what: &str, done: &dyn Fn() -> bool) {
     }
 }
 
+/// The folders of the programs of the machine the Site Manager runs on, handed over by its
+/// Node: copied, listed and restored here, from another machine's copy too. One around the
+/// site's keys never is.
+#[test]
+fn the_folders_of_this_machines_programs_are_copied_here() {
+    use idn_open_protocol::node::folders::{OwnFolder, hand_over};
+    let dir = idn_common::testing::TempDir::new("idn-sm-cloud-own-programs");
+    let (copies, show) = (dir.join("copies"), dir.join("show"));
+    let put = |p: std::path::PathBuf, body: &str| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    let day = "2030-01-01/show.json";
+    let own = OwnFolder::settings("show", &show);
+    put(own.path.join(day), "here");
+    let old = "Church/settings-show/Old PC (aaaaaa)/current/2029-12-31/show.json";
+    put(copies.join(old), "lost");
+    let site = cloud_site(&dir);
+    let state = site.api.as_ref().expect("its API serves").state.clone();
+    let around = OwnFolder::recordings("odd", dir.path());
+    assert!(hand_over(&dir.join("site"), &[own.clone(), around]).unwrap());
+    state
+        .storage_command(
+            "storage.location_add",
+            &serde_json::json!({"id": "loc-copies", "name": "Copies",
+                "remote": {"kind": "folder", "path": copies}}),
+        )
+        .unwrap();
+    // (The hours far from now: nothing is copied by itself.)
+    let hour = u64::from(idn_open_protocol::localtime::now().hour);
+    state
+        .cloud_backup(&serde_json::json!({"on": true, "folder": "Church",
+            "location": "loc-copies", "settings": true, "from_hour": (hour + 12) % 24,
+            "to_hour": (hour + 13) % 24}))
+        .unwrap();
+    state.cloud_backup_now().unwrap();
+    let machine = state.cloud_state()["machine"].as_str().unwrap().to_owned();
+    let folder = format!("Church/settings-show/{machine}");
+    let job = |name: &str| {
+        let jobs = state.cloud_state()["here"]["jobs"].clone();
+        let of = |j: &&serde_json::Value| j["name"] == name;
+        jobs.as_array()
+            .and_then(|l| l.iter().find(of).cloned())
+            .unwrap_or_default()
+    };
+    cloud_until(&site, "its copy finished", &|| {
+        job("settings-show")["last_ok"].as_u64() > Some(0)
+    });
+    assert_eq!(job("settings-show")["folder"], folder.as_str());
+    let copy = copies.join(&folder).join("current").join(day);
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "here");
+    let note = job("recordings-odd")["note"].clone();
+    assert!(note.as_str().is_some_and(|n| n.contains("own folder")));
+    cloud_until(&site, "it is watched", &|| {
+        let c = state.cloud_state()["copies"].clone();
+        c.as_array()
+            .is_some_and(|l| l.iter().any(|c| c["folder"] == folder.as_str()))
+    });
+    // The lost machine's copy, into the folder the program has here: with no machine named,
+    // or this one by its folder.
+    let restore = |more: serde_json::Value| {
+        let mut v = serde_json::json!({"do": "start", "job": "settings-show",
+            "mode": "merge", "from": "Old PC (aaaaaa)", "keep_free": 0});
+        for (k, x) in more.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        state.cloud_backup_restore(&v)
+    };
+    restore(serde_json::json!({})).unwrap();
+    let last = || state.cloud_state()["restore"]["site"].clone();
+    cloud_until(&site, "the restore's end", &|| {
+        last()["running"].is_null() && last()["last"].is_object()
+    });
+    assert_eq!(last()["last"]["error"], "", "{}", last());
+    let came = own.path.join("2029-12-31/show.json");
+    assert_eq!(std::fs::read_to_string(came).unwrap(), "lost");
+    assert!(own.path.join(day).exists());
+    restore(serde_json::json!({"machine": machine})).unwrap();
+    // One no program here has told of, and one that isn't copied.
+    for job in ["settings-other", "recordings-odd"] {
+        let e = restore(serde_json::json!({"machine": machine, "job": job})).unwrap_err();
+        assert_eq!(e.code, idn_common::code::Code::NotFound, "{e}");
+    }
+    site.stop();
+}
+
 /// A site put back without the key its locations' sign-ins are sealed with (a site backup
 /// leaves it out): no machine is told to drop its plan, the copies' records stay, and the
 /// location is said not to work, once, until its sign-in is given again.
@@ -3427,6 +3508,126 @@ fn a_backup_that_cannot_be_made_is_said_at_the_start() {
     let l = said(&site, backup);
     assert_eq!(l.len(), 2, "{l:?}");
     assert_eq!(l[1]["over"], true);
+    site.stop();
+}
+
+/// The backups' and the restores' status read by the host on a new site: as the API's
+/// status has them, nothing run yet. Without the API both are refused.
+#[test]
+fn a_new_sites_backups_and_restores_are_read_by_the_host() {
+    let dir = idn_common::testing::TempDir::new("idn-sm-backups-status");
+    let site = cloud_site(&dir);
+    let s = site.backups_status().expect("with the API");
+    let b = &s["backups"];
+    assert_eq!(b["on"], false);
+    assert_eq!(b["passphrase_set"], false);
+    assert!(b["last_at"].is_null() && b["sent_at"].is_null(), "{b}");
+    assert_eq!(b["files"], serde_json::json!([]));
+    assert_eq!(s["cloud"]["on"], false);
+    let r = site.restore_status().expect("with the API");
+    let none = serde_json::json!({"site": {"running": null, "last": null}, "machines": {}});
+    assert_eq!(r, none);
+    let state = &site.api.as_ref().expect("its API serves").state;
+    let http = state.status_for(crate::users::ADMIN, Some(crate::users::Role::Admin));
+    assert_eq!(http["backups"], *b);
+    assert_eq!(http["cloud"]["restore"], r);
+    let keys = |v: &serde_json::Value| -> Vec<String> {
+        v.as_object().expect("an object").keys().cloned().collect()
+    };
+    assert_eq!(keys(&http["cloud"]), keys(&s["cloud"]));
+    site.stop();
+
+    let dir = idn_common::testing::TempDir::new("idn-sm-backups-status-no-api");
+    let site = start(
+        Config {
+            dir: dir.to_path_buf(),
+            passphrase: None,
+            discovery_port: idn_common::testing::test_port(),
+            api_port: None,
+            announce: false,
+            open_new_site: None,
+            password: None,
+            restored: false,
+            host: None,
+            voice: false,
+            link: None,
+        },
+        |_| {},
+    )
+    .expect("it starts");
+    for r in [site.backups_status(), site.restore_status()] {
+        assert_eq!(r.unwrap_err().code, crate::Code::NotRunning);
+    }
+    site.stop();
+}
+
+/// `BackupSchedule` with nothing set only reads: it answers the schedule, and writes no
+/// file, no audit line and no log line, and sends nothing before its time.
+#[test]
+fn a_backup_schedule_with_nothing_set_changes_nothing() {
+    let dir = idn_common::testing::TempDir::new("idn-sm-schedule-read");
+    let site = cloud_site(&dir);
+    let state = &site.api.as_ref().expect("its API serves").state;
+    let file = dir.join("site").join(crate::backups::SCHEDULE_FILE);
+    let ask = || {
+        let nothing = crate::typed::SiteCommand::BackupSchedule {
+            on: None,
+            every_hours: None,
+            keep: None,
+            location: None,
+            folder: None,
+            passphrase: None,
+        };
+        site.run("admin", &nothing).expect("the schedule")
+    };
+    let noted = || {
+        let audit = state.users.audit_log(100);
+        let audited = audit.iter().filter(|e| e["action"] == "backup_schedule");
+        let log = state.log.lock_ok();
+        let logged = log.iter().filter(|l| l.contains("backups: "));
+        (audited.count(), logged.count())
+    };
+    // A new site: the defaults, and no file made of them.
+    let before = noted();
+    let a = ask();
+    assert_eq!(a["ok"], true);
+    assert_eq!(a["backups"], state.backups_state());
+    assert_eq!(a["backups"]["every_hours"], 24);
+    assert!(!file.exists(), "nothing is written");
+    assert_eq!(noted(), before);
+    // One set, with a backup owed to the location, tried a moment ago.
+    let out = dir.join("out");
+    std::fs::create_dir(&out).unwrap();
+    state
+        .storage_command(
+            "storage.location_add",
+            &serde_json::json!({"id": "loc-1", "name": "Copies",
+                "remote": {"kind": "folder", "path": out}}),
+        )
+        .unwrap();
+    state
+        .backup_schedule(&serde_json::json!({"every_hours": 12, "location": "loc-1",
+            "passphrase": "a-backup-passphrase"}))
+        .unwrap();
+    idn_common::testing::wait_for("the first round", Duration::from_secs(30), || {
+        state.backups_state()["unsent"] == false
+    });
+    let mut s: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    s["unsent"] = true.into();
+    s["send_tries"] = 5.into();
+    s["send_tried_at"] = idn_common::epoch::secs().into();
+    idn_common::fsutil::write_private(&file, s.to_string().as_bytes()).unwrap();
+    let kept = std::fs::read(&file).unwrap();
+    let before = noted();
+    let a = ask();
+    assert_eq!(a["backups"], state.backups_state());
+    assert_eq!(a["backups"]["every_hours"], 12);
+    assert_eq!(a["backups"]["passphrase_set"], true);
+    assert!(!a.to_string().contains("a-backup-passphrase"));
+    // (The sending thread looks every 2 s for a send asked for: a try would be written down.)
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(std::fs::read(&file).unwrap(), kept, "the schedule's file");
+    assert_eq!(noted(), before);
     site.stop();
 }
 

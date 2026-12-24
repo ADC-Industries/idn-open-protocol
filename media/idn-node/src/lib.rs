@@ -41,6 +41,9 @@ mod setup;
 pub mod storage;
 #[doc(hidden)]
 pub mod virtual_screen;
+/// Why a call of [`host::Handle`] was refused: its `code` ([`idn_common::code::Code`]) for
+/// a program to act on, and the text a person reads.
+pub use idn_common::code::Refusal as NodeError;
 /// The services' supervisor, shared with `idn session` ([`idn_common::supervisor`]).
 pub use idn_common::supervisor;
 pub mod update;

@@ -320,6 +320,7 @@ impl Index {
             p.roots = self.roots.clone();
             p.top_sets = self.top_sets.clone();
             p.gone = self.gone.clone();
+            p.unneeded = self.unneeded.clone();
         }
         p
     }

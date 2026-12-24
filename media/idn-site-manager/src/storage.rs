@@ -216,38 +216,13 @@ pub(crate) fn place_error(e: &io::Error, before: &str) -> SiteError {
     idn_storage::code_of(e).why(format!("{before}{e}"))
 }
 
-/// The settings of the location `l`'s place, sign-in too, once `v` (a change's fields) is made
-/// to it. Of one whose sign-in can't be opened here, only what is shown of it and what `v`
-/// gives is there.
-pub(crate) fn remote_after(l: &Listed, v: &Value) -> Result<Value, SiteError> {
-    if let Ok(old) = &l.location {
-        return Ok(old.changed(v)?.remote.to_json());
-    }
-    let new = &v["remote"];
-    if !new["kind"].is_null() && new["kind"] != l.kind.as_str() {
-        return Ok(new.clone());
-    }
-    let mut r = l.public["remote"].clone();
-    if let Some(r) = r.as_object_mut() {
-        // (Cut short, or only said to be there: no settings.)
-        for k in ["access_key", "service_account", "signed_in", "client_email"] {
-            r.remove(k);
-        }
-    }
-    let given = new.as_object().into_iter().flatten();
-    for (k, x) in given.filter(|(_, x)| !x.is_null()) {
-        r[k.as_str()] = x.clone();
-    }
-    Ok(r)
-}
-
 /// Whether the change `v` of the location `l` makes it another place, with other files in it:
 /// not a new sign-in, nor another way to the same place.
 pub(crate) fn moves(l: &Listed, v: &Value) -> Result<bool, SiteError> {
     if v["remote"].is_null() {
         return Ok(false);
     }
-    let new = remote_after(l, v)?;
+    let new = l.remote_after(v)?;
     let old = match &l.location {
         Ok(old) => old.remote.to_json(),
         Err(_) => l.public["remote"].clone(),
@@ -518,6 +493,19 @@ impl SiteStorage {
         let hash = idn_open_protocol::hash::sha256_hex(item.to_string().as_bytes());
         item["live"] = json!(live.map(|o| o.to_item()));
         (item, hash)
+    }
+
+    /// The machine `machine` says, unasked, how the location `id` does there: kept in place of
+    /// what its last answer said of it. (Of a location that answer didn't name, nothing: the
+    /// machine doesn't have it yet, or has one of its own by that id.)
+    pub(super) fn told(&self, machine: &str, id: &str, health: &Value) {
+        let mut r = self.running.lock_ok();
+        let known = r.machines.get_mut(machine);
+        if let Some(h) = known.and_then(|m| m.healths.get_mut(id))
+            && health.is_object()
+        {
+            *h = Health::from_json(health);
+        }
     }
 
     /// Whether there is, or was, anything to tell the machines.
@@ -842,20 +830,17 @@ impl State {
     // -----------------------------------------------------------------------------------
     // The commands.
 
-    /// The `storage.…` command `cmd` with the body `v`: its answer, or why not.
+    /// The `storage.…` command `cmd` with the body `v`, as every door runs it.
+    #[cfg(test)]
     pub(super) fn storage_command(&self, cmd: &str, v: &Value) -> Result<Value, SiteError> {
-        match cmd {
-            "storage.locations" => Ok(self.storage_state()),
-            "storage.location_add" => self.storage_add(v),
-            "storage.location_change" => self.storage_change(v),
-            "storage.location_remove" => self.storage_remove(v),
-            "storage.location_test" => self.storage_test(v),
-            "storage.recovery_export" => self.storage_recovery(v),
-            "storage.live" => self.storage_live(v),
-            "storage.drive_start" => self.storage_drive_start(v),
-            "storage.drive_finish" => self.storage_drive_finish(v),
-            other => Err(Code::NotFound.why(format!("{other}: not a storage command"))),
-        }
+        let c = crate::ops::command_named(cmd).expect("a command");
+        let run = c.run.expect("run by its body");
+        let ask = crate::ops::Ask {
+            body: v,
+            user: users::ADMIN,
+            role: Some(users::Role::Admin),
+        };
+        run(self, &ask).map_err(SiteError::from)
     }
 
     /// An error unless `machine` is this one or a machine of the site.
@@ -873,7 +858,7 @@ impl State {
     /// `storage.location_add {name, remote, scope?, machine?, limit?, id?}` → `{ok, id,
     /// location}`. `id`: only for a location entered again whose id the site's settings still
     /// name (a site restored without a recovery file); refused when one here has it.
-    fn storage_add(&self, v: &Value) -> Result<Value, SiteError> {
+    pub(super) fn storage_add(&self, v: &Value) -> Result<Value, SiteError> {
         let l = Location::from_call(v, SITE_MANAGER)?;
         if let Scope::Machine(m) = &l.scope {
             self.storage_known(m)?;
@@ -890,9 +875,9 @@ impl State {
     }
 
     /// `storage.location_change {id, name?, remote?, scope?, machine?, limit?, force?,
-    /// moved?}` → `{ok, location}`: the fields given; a sign-in left out stays. Refused as
-    /// [`State::storage_may_change`] says.
-    fn storage_change(&self, v: &Value) -> Result<Value, SiteError> {
+    /// moved?}` → `{ok, location}`: the fields given ([`Location::changed`]).
+    /// Refused as [`State::storage_may_change`] says.
+    pub(super) fn storage_change(&self, v: &Value) -> Result<Value, SiteError> {
         if let Some(m) = v["machine"].as_str() {
             self.storage_known(m)?;
         }
@@ -958,7 +943,7 @@ impl State {
     /// `storage.location_remove {id, force?}`: refused while a feature here or on a machine
     /// uses it, or a machine it is for has never said what it uses. `force`: whatever the
     /// machines use.
-    fn storage_remove(&self, v: &Value) -> Result<Value, SiteError> {
+    pub(super) fn storage_remove(&self, v: &Value) -> Result<Value, SiteError> {
         let id = text(v, "id");
         let listed = self.storage.here.locations().listed(id);
         let mut there = match &listed {
@@ -989,7 +974,7 @@ impl State {
 
     /// `storage.drive_start {client_id?, client_secret?}` → `{ok, url}`: Google's consent
     /// page for a Drive's sign-in, to open in the person's browser.
-    fn storage_drive_start(&self, v: &Value) -> Result<Value, SiteError> {
+    pub(super) fn storage_drive_start(&self, v: &Value) -> Result<Value, SiteError> {
         // (One at a time: rclone waits on one port for it.)
         let before = self.storage.running.lock_ok().sign_in.take();
         drop(before);
@@ -1010,7 +995,7 @@ impl State {
     /// when none is given; `shared_drive`: the ID of a shared drive it is in; none: the
     /// person's own Drive), or the location `id`, a Drive, is signed in to again, keeping
     /// what isn't given.
-    fn storage_drive_finish(&self, v: &Value) -> Result<Value, SiteError> {
+    pub(super) fn storage_drive_finish(&self, v: &Value) -> Result<Value, SiteError> {
         let id = text(v, "id");
         // (Looked at first: a sign-in finished is used up.)
         if id.is_empty() && text(v, "name").is_empty() {
@@ -1078,7 +1063,7 @@ impl State {
     /// location there, a site's here). One of the site's is tested only on a machine that uses
     /// it: no other is sent its sign-in. `ok`: it worked. Waits for the end, a minute or so at
     /// most.
-    fn storage_test(&self, v: &Value) -> Result<Value, SiteError> {
+    pub(super) fn storage_test(&self, v: &Value) -> Result<Value, SiteError> {
         let id = text(v, "id");
         let l = self
             .storage
@@ -1132,7 +1117,7 @@ impl State {
 
     /// `storage.recovery_export {passphrase}` → `{ok, name, data}`: every location with its
     /// sign-in, encrypted with the passphrase, as a file to keep (`data`: base64).
-    fn storage_recovery(&self, v: &Value) -> Result<Value, SiteError> {
+    pub(super) fn storage_recovery(&self, v: &Value) -> Result<Value, SiteError> {
         // (As typed: a passphrase may begin or end with a space.)
         let pass = v["passphrase"].as_str().unwrap_or("");
         let b = idn_storage::recovery::export(self.storage.here.locations(), pass)
@@ -1149,7 +1134,7 @@ impl State {
     /// `storage.live {mode, limit?, lift_after_s?, machine?}` → `{ok, live}`: transfers
     /// paused, slowed or going on, on `machine` or the whole site. A machine follows within
     /// seconds.
-    fn storage_live(&self, v: &Value) -> Result<Value, SiteError> {
+    pub(super) fn storage_live(&self, v: &Value) -> Result<Value, SiteError> {
         let rule = LiveRule::from_json(v)?;
         let machine = Some(text(v, "machine")).filter(|m| !m.is_empty());
         if let Some(m) = machine {

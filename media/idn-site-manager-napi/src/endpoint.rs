@@ -46,7 +46,8 @@ pub struct EndpointOptions {
     /// The state folder (the volume): site CA, keys, tokens, machines, inbox, journal.
     /// One per endpoint; two endpoints never share one.
     pub data_dir: String,
-    /// The addresses tokens give machines: `wss://tenant.example.com/idn/link`.
+    /// The addresses tokens give machines: `wss://tenant.example.com/idn/link` (or `ws://`),
+    /// `idn://HOST:PORT` for QUIC. Any other is refused.
     pub public_urls: Vec<String>,
     /// Where the machines' WebSocket link is served, for the application to forward
     /// `/idn/link` to: `127.0.0.1:0` unless set (a free port; `info().linkAddress`).
@@ -418,6 +419,16 @@ impl NativeEndpoint {
             _ => None,
         };
         let quic_public = quic_public_option(o.quic_public)?;
+        let public_urls: Vec<String> = o
+            .public_urls
+            .iter()
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty())
+            .collect();
+        for u in &public_urls {
+            idn_link::transport::check_url(u)
+                .map_err(|e| js_err(format!("publicUrls: {u:?}: {e}")))?;
+        }
         let voice = o.voice.unwrap_or(false);
         // A key a set doesn't know, or a value of the wrong kind, is refused here, naming
         // the option; a value out of range, at `start()`.
@@ -441,12 +452,7 @@ impl NativeEndpoint {
             data_dir: PathBuf::from(&o.data_dir),
             door: quic.map_or(Door::None, Door::Own),
             listen: Listen {
-                public_urls: o
-                    .public_urls
-                    .iter()
-                    .map(|u| u.trim().to_owned())
-                    .filter(|u| !u.is_empty())
-                    .collect(),
+                public_urls,
                 ..Listen::default()
             },
             off_site: OffSite {
@@ -791,9 +797,12 @@ impl NativeEndpoint {
     /// commit in progress finished, every link closed, Voice's recordings finished, with
     /// `store` the state folder's last changes sent to it, the link server stopped (open
     /// connections cut after 4 s), then the endpoint's runtime and the databases closed.
-    /// Well within 10 s. Resolves to `{closed}`: whether every database the endpoint opened
-    /// in its data dir (its store, its broker's, Voice's) was closed to the end by then;
-    /// with `closed: true` an endpoint can be opened on the same data dir at once. `late`
+    /// Within 10 s. The endpoint is closed and of no more use whatever it resolves to.
+    /// `{closed}` is about its databases (its store, its broker's, Voice's; files or
+    /// Postgres): `true` once all of them are let go of, so an endpoint can be opened on the
+    /// same data dir (or schema) at once; `false` when something still held one at the end of
+    /// the time: it is let go of a little later, or as the process ends. A database that
+    /// refuses connections or doesn't answer is let go of all the same. `late`
     /// too when something ran past its 4 s and was cut: `engine` (its own stop: links
     /// may not have been told, work in progress not finished, the folder's last changes not
     /// sent to the `store`), `server` (the loopback server's connections); and `files` when
@@ -804,6 +813,7 @@ impl NativeEndpoint {
     #[napi]
     pub async fn close(&self) -> napi::Result<serde_json::Value> {
         let inner = self.inner.clone();
+        let began = std::time::Instant::now();
         let first = inner
             .phase
             .try_update(Ordering::AcqRel, Ordering::Acquire, |p| {
@@ -832,9 +842,14 @@ impl NativeEndpoint {
                 rt.shutdown_timeout(Duration::from_secs(1));
             }
             // (The probe sees the Site Manager gone and each of its databases closed to
-            // the end, wherever the last of it was let go.)
+            // the end, wherever the last of it was let go. Voice tries what waits for its
+            // store for 2 s more: with a database that refused every connection, half a
+            // second here ended just before that did.)
             let closed = probe.is_none_or(|p| {
-                let until = std::time::Instant::now() + Duration::from_millis(500);
+                let now = std::time::Instant::now();
+                let until = (now + LET_GO_MOST)
+                    .min(began + CLOSE_BY)
+                    .max(now + LET_GO_LEAST);
                 while !p.is_closed() && std::time::Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -866,6 +881,13 @@ impl NativeEndpoint {
 
 /// The most a close waits for the engine's own stop, and then for its link server's.
 const STOP_MOST: Duration = Duration::from_secs(4);
+
+/// How long a close waits for the databases to be let go of once the runtime has ended:
+/// this long at most, not past [`CLOSE_BY`] from its beginning, but at least
+/// [`LET_GO_LEAST`].
+const LET_GO_MOST: Duration = Duration::from_secs(3);
+const LET_GO_LEAST: Duration = Duration::from_millis(500);
+const CLOSE_BY: Duration = Duration::from_secs(9);
 
 /// What `late` says when the state folder's last changes didn't all reach the store.
 const FILES: &str = "files";

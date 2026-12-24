@@ -17,7 +17,7 @@ pub use rclone::{Calls, RclonePlace, days_from_civil, wait_unless_stopped};
 pub use s3::S3Place;
 
 use crate::Remote;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -118,6 +118,24 @@ pub trait Place: Send + Sync {
         moved: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<()> {
         replace_by_moves(self, path, keep, from, with, moved)
+    }
+
+    /// The folder `from` moved to `to` inside the place, with all that is under it: in one
+    /// step where the place has such a move and nothing is at `to`, else file by file
+    /// ([`folder_by_files`]). A call that is stopped (`stop`, asked before it begins and
+    /// between files) or fails leaves each file whole in one of the two.
+    fn rename_folder(
+        &self,
+        from: &str,
+        to: &str,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> io::Result<()> {
+        folder_by_files(self, from, to, stop)
+    }
+
+    /// Whether a folder can be moved there without its files being sent again.
+    fn renames_folders(&self) -> bool {
+        false
     }
 
     /// The folders under `dir` that hold no file removed, where moves and removals leave
@@ -296,7 +314,7 @@ pub enum Trouble {
     NotMounted,
     /// The place didn't answer, or is failing itself (busy, no connection).
     NotReached,
-    /// The sign-in or the access was refused.
+    /// The sign-in or the access was refused ([`sign_in_refused`]: which).
     Refused,
     /// The place, or what was asked for in it, isn't there.
     NotThere,
@@ -345,7 +363,10 @@ pub fn trouble(e: &io::Error) -> Trouble {
     if let Some(r) = idn_s3::refusal(e) {
         return match r.status {
             404 => Trouble::NotThere,
-            500.. => Trouble::NotReached,
+            // (Too slow, or too many requests: it asks to be tried again. S3 says the first
+            // with a 400 and its code.)
+            408 | 429 | 500.. => Trouble::NotReached,
+            _ if r.code.as_deref() == Some("RequestTimeout") => Trouble::NotReached,
             _ => Trouble::Refused,
         };
     }
@@ -367,6 +388,30 @@ pub fn trouble(e: &io::Error) -> Trouble {
         // connection this machine doesn't allow, or a file here.)
         _ => Trouble::Other,
     }
+}
+
+/// Whether `e` is the place refusing the sign-in itself (a key replaced or withdrawn, a clock
+/// that is wrong, a Google sign-in that expired), not what was asked for: the same call works once that is put right,
+/// so what is owed there isn't to be given up. [`trouble`] says [`Trouble::Refused`] of it
+/// all the same. A store whose code for a key it doesn't know is the one it gives for a
+/// removal it won't allow is asked a second time by the place ([`idn_s3::Refusal::key_refused`]).
+/// An S3 store gives no code with its answer about one file ([`Place::size`]):
+/// there only a 401 tells.
+pub fn sign_in_refused(e: &io::Error) -> bool {
+    const CODES: [&str; 5] = [
+        "ExpiredToken",
+        "InvalidAccessKeyId",
+        "InvalidToken",
+        "RequestTimeTooSkewed",
+        "SignatureDoesNotMatch",
+    ];
+    if let Some(t) = e.get_ref().and_then(|i| i.downcast_ref::<Told>()) {
+        // (A remote's refusal is told in rclone's words.)
+        return t.trouble == Trouble::Refused && crate::rc::sign_in_refused(&t.text);
+    }
+    idn_s3::refusal(e).is_some_and(|r| {
+        r.status == 401 || r.key_refused || r.code.as_deref().is_some_and(|c| CODES.contains(&c))
+    })
 }
 
 /// The error `e` saying `text` instead, still of its kind and [`Trouble`]. A store's own
@@ -525,6 +570,88 @@ pub fn rename_case(
     })
 }
 
+/// [`Place::rename_folder`] one file after the other. A file `to` has already is not
+/// replaced: the one of that name stays under `from`. Folders left empty are removed.
+pub fn folder_by_files<P: Place + ?Sized>(
+    place: &P,
+    from: &str,
+    to: &str,
+    stop: &mut dyn FnMut() -> bool,
+) -> io::Result<()> {
+    let ignores_case = place.ignores_case();
+    let plain = |path: &str| {
+        if ignores_case {
+            path.to_lowercase()
+        } else {
+            path.to_owned()
+        }
+    };
+    let mut files = Vec::new();
+    place.files(from, &mut |e| {
+        files.push(e.path);
+        Ok(())
+    })?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    let mut taken = BTreeSet::new();
+    place.files(to, &mut |e| {
+        taken.insert(plain(&e.path));
+        Ok(())
+    })?;
+    for path in files.iter().filter(|p| !taken.contains(&plain(p))) {
+        if stop() {
+            return Err(stopped());
+        }
+        let (old, new) = (crate::path::join(from, path), crate::path::join(to, path));
+        place.rename_unless(&old, &new, stop)?;
+    }
+    // (One that can't be removed is no harm.)
+    let _ = place.tidy(crate::path::split(from).0, stop);
+    Ok(())
+}
+
+/// The folder at `from` given the name `to`, in the same folder, which differs from its own
+/// only in its letters' case ([`rename_case`], for a folder): whether it has that name now.
+/// Each file is whole under one of three names throughout. When the second move fails the
+/// folder is moved back and keeps its old name; an error may leave it, or some of its files,
+/// under the third, which says whose it is ([`folder_on_its_way`]). `stop` is asked during
+/// the first move only.
+pub fn rename_folder_case(
+    place: &dyn Place,
+    from: &str,
+    to: &str,
+    stop: &mut dyn FnMut() -> bool,
+) -> io::Result<bool> {
+    let (dir, name) = crate::path::split(to);
+    // (The third name would be cut short, and not say whose it is.)
+    if name.len() > TEMP_NAME_MOST {
+        return Ok(false);
+    }
+    let between = temp_path(to, REPLACING);
+    let done = place
+        .rename_folder(from, &between, stop)
+        .and_then(|()| place.rename_folder(&between, to, &mut || false));
+    if let Err(e) = done {
+        if trouble(&e) == Trouble::Stopped {
+            return Err(e);
+        }
+        idn_open_protocol::log::log(&format!("copies: {from}: not named {name}: {e}"));
+        place.rename_folder(&between, from, &mut || false)?;
+    }
+    // (Seen, not taken for granted: an answer may have been lost, or a folder left empty
+    // under the old name have taken the files back.)
+    Ok(place.folders(dir)?.iter().any(|n| n == name))
+}
+
+/// The topmost folder of `path` that is on its way to another name
+/// ([`rename_folder_case`]); [`replaced_by`] says which.
+pub fn folder_on_its_way(path: &str) -> Option<&str> {
+    path.match_indices('/')
+        .map(|(n, _)| &path[..n])
+        .find(|dir| replaced_by(dir).is_some())
+}
+
 /// Whether `path` is one [`temp_for`] gives with `ending`: a file by any other name is
 /// someone's own.
 fn is_temp(path: &str, ending: &str) -> bool {
@@ -642,6 +769,7 @@ mod tests {
             io::Error::other(idn_s3::Refusal {
                 status,
                 code: Some("Code".into()),
+                key_refused: false,
             })
         };
         assert_eq!(trouble(&store(403)), Trouble::Refused);
@@ -653,6 +781,55 @@ mod tests {
         assert_eq!(of(io::ErrorKind::NotFound), Trouble::NotThere);
         assert_eq!(of(io::ErrorKind::Interrupted), Trouble::Stopped);
         assert_eq!(of(io::ErrorKind::StorageFull), Trouble::Other);
+    }
+
+    #[test]
+    fn a_store_that_is_busy_or_refuses_the_sign_in_is_told_from_a_refusal() {
+        let of = |status: u16, code: Option<&str>| {
+            let e = io::Error::other(idn_s3::Refusal {
+                status,
+                code: code.map(str::to_owned),
+                key_refused: false,
+            });
+            (trouble(&e), sign_in_refused(&e))
+        };
+        for (status, code) in [
+            (408, None),
+            (429, None),
+            (429, Some("TooManyRequests")),
+            (400, Some("RequestTimeout")),
+            (503, Some("SlowDown")),
+        ] {
+            assert_eq!(of(status, code), (Trouble::NotReached, false), "{status}");
+        }
+        for (status, code) in [
+            (401, None),
+            (403, Some("InvalidAccessKeyId")),
+            (403, Some("SignatureDoesNotMatch")),
+            (403, Some("RequestTimeTooSkewed")),
+            (403, Some("ExpiredToken")),
+            (400, Some("ExpiredToken")),
+        ] {
+            assert_eq!(of(status, code), (Trouble::Refused, true), "{code:?}");
+        }
+        for (status, code) in [
+            (403, None),
+            (403, Some("AccessDenied")),
+            (400, Some("InvalidRequest")),
+            (405, Some("MethodNotAllowed")),
+        ] {
+            assert_eq!(of(status, code), (Trouble::Refused, false), "{code:?}");
+        }
+        // A remote's, in rclone's words, said in others too.
+        let of = |why: &str| {
+            let e = reworded(told(Trouble::Refused, why), format!("gdrive: {why}"));
+            (trouble(&e), sign_in_refused(&e))
+        };
+        let expired = "rclone operations/deletefile: oauth2: \"invalid_grant\"";
+        assert_eq!(of(expired), (Trouble::Refused, true));
+        let denied = "rclone operations/deletefile: googleapi: Error 403: insufficientPermissions";
+        assert_eq!(of(denied), (Trouble::Refused, false));
+        assert!(!sign_in_refused(&told(Trouble::NotReached, "HTTP 401")));
     }
 
     #[test]
@@ -720,6 +897,18 @@ mod tests {
         for own in ["a.partial", "songs/a.wav.partial", "a.wav.new.partial"] {
             assert!(!on_its_way(own), "{own}");
         }
+    }
+
+    #[test]
+    fn a_folder_on_its_way_to_another_name_is_told_by_the_paths_in_it() {
+        let dir = temp_path("media/songs", REPLACING);
+        for file in ["a.wav", "live/a.wav"] {
+            let path = format!("{dir}/{file}");
+            assert_eq!(folder_on_its_way(&path), Some(dir.as_str()));
+            assert!(!on_its_way(&path), "a file like any other");
+        }
+        assert_eq!(folder_on_its_way(&dir), None);
+        assert_eq!(folder_on_its_way("media/songs.new.partial/a.wav"), None);
     }
 
     /// A place with only what every one must have: the rest works on those.

@@ -155,6 +155,30 @@ test('inbox, files and linkLimits are checked: unknown keys at once, ranges at t
   await set.close();
 });
 
+/** An option it doesn't have, or an address no machine could use, is refused by name. */
+test('unknown options and unusable publicUrls are refused', async (t) => {
+  const dir = tempDir(t);
+  const options = (extra) => ({
+    dataDir: path.join(dir, 'site'),
+    publicUrls: ['ws://127.0.0.1:1/idn/link'],
+    ...extra,
+  });
+  const refused = (start) => (e) =>
+    e instanceof idn.IdnError && e.code === 'bad_request' && e.status === 0 && e.message.startsWith(start);
+  assert.throws(() => new idn.Endpoint(options({ nope: 1 })), refused('nope: '));
+  await assert.rejects(idn.Endpoint.open(options({ publicUrl: 'x' })), refused('publicUrl: '));
+  const store = { url: 'postgres://u@db/x', shema: 'a' };
+  assert.throws(() => new idn.Endpoint(options({ store })), refused('store.shema: '));
+  await assert.rejects(idn.markRestored(store), refused('store.shema: '));
+  await assert.rejects(idn.openDoor('127.0.0.1:0', { stunn: [] }), refused('openDoor: stunn: '));
+  for (const bad of ['nonsense', 'https://a.example.com/idn/link', 'idn://a.example.com', 'wss:///idn/link']) {
+    assert.throws(() => new idn.Endpoint(options({ publicUrls: [bad] })), refused(`publicUrls: "${bad}": `), bad);
+  }
+  for (const good of ['wss://a.example.com/idn/link', 'idn://a.example.com:29206', 'idn://[::1]:29206']) {
+    await new idn.Endpoint(options({ publicUrls: [good] })).close();
+  }
+});
+
 /** The link is the application's own loopback port, never a listener others reach (§J.6). */
 test('a link address that is not loopback is refused', async (t) => {
   const dir = tempDir(t);

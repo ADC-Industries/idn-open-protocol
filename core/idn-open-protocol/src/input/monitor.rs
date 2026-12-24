@@ -41,7 +41,7 @@ impl Worker {
             // NDI reports QUIC as "rudp".
             (
                 "video-receive-mode",
-                match self.last_via {
+                match self.session.source.last_via {
                     "quic" => "rudp",
                     v => v,
                 }
@@ -84,15 +84,15 @@ impl Worker {
             ),
             (
                 "x-idn-transport",
-                if self.last_via == "control" {
+                if self.session.source.last_via == "control" {
                     "inline".into()
                 } else {
-                    self.last_via.into()
+                    self.session.source.last_via.into()
                 },
             ),
             ("x-idn-extensions", st.extensions.join(" ")),
         ];
-        if let Some(vh) = &self.last_video {
+        if let Some(vh) = &self.session.source.last_video {
             let fourcc = String::from_utf8_lossy(&vh.fourcc).to_lowercase();
             p.extend([
                 ("video-present", "true".into()),
@@ -140,7 +140,7 @@ impl Worker {
         } else {
             p.push(("video-present", "false".into()));
         }
-        if let Some(ah) = &self.last_audio {
+        if let Some(ah) = &self.session.source.last_audio {
             p.extend([
                 ("audio-present", "true".into()),
                 (
@@ -151,7 +151,7 @@ impl Worker {
                 ("audio-sample-rate", ah.sample_rate.to_string()),
                 (
                     "audio-receive-mode",
-                    match self.last_via {
+                    match self.session.source.last_via {
                         "quic" => "rudp",
                         v => v,
                     }

@@ -225,17 +225,19 @@ impl SiteManager {
     /// fingerprint on the revoked list (a sidecar's never; the usual Site Manager's until
     /// the site CA lets the machine join again). The `Err` is what the machine is answered; it tries again
     /// (1 s growing to 30 s).
-    pub(crate) fn admit_machine(&self, fp: &str) -> Result<(), &'static str> {
+    pub(crate) fn admit_machine(&self, fp: &str) -> Result<(), idn_common::code::Refusal> {
+        use idn_common::code::{Code, code_of};
         if self.stopping() {
-            return Err("the Site Manager is stopping; try again");
+            return Err(Code::NotRunning.why("the Site Manager is stopping; try again"));
         }
         if self.revocations_first() && !self.revocations_applied() {
-            return Err("the Site Manager is starting (waiting for its revocations); try again");
+            return Err(Code::NotRunning
+                .why("the Site Manager is starting (waiting for its revocations); try again"));
         }
         match self.listed_revoked(fp) {
             Ok(false) => Ok(()),
-            Ok(true) => Err("revoked"),
-            Err(_) => Err(REVOKED_UNREAD),
+            Ok(true) => Err(Code::CodeRevoked.why("revoked")),
+            Err(e) => Err(code_of(&e).why(REVOKED_UNREAD)),
         }
     }
 
@@ -525,6 +527,7 @@ impl SiteManager {
                     last_error: s.last_error,
                     uploaded: s.uploaded,
                     delete_failed: s.delete_failed,
+                    delete_waiting: s.delete_waiting,
                 }
             }),
             voice: self.voice_found().and_then(|f| f.health()),
@@ -814,13 +817,12 @@ mod tests {
         let (held, is_held) = std::sync::mpsc::channel::<()>();
         let (go, gone) = std::sync::mpsc::channel::<()>();
         let holding = std::thread::spawn(move || {
-            store
-                .write(|_| {
-                    held.send(()).unwrap();
-                    let _ = gone.recv();
-                    Ok(())
-                })
-                .unwrap();
+            // (Given up as the store closes: its answer comes too late.)
+            let _ = store.write(|_| {
+                held.send(()).unwrap();
+                let _ = gone.recv();
+                Ok(())
+            });
             let _ = store.drop_schema();
         });
         is_held.recv().unwrap();
@@ -1352,9 +1354,12 @@ pub(crate) struct VoiceRecordingsHealth {
     pub last_error: Option<String>,
     /// Recordings sent to the location since the start.
     pub uploaded: u64,
-    /// Files a removal couldn't take out of the location (refused, as by an object lock,
-    /// or failing at every try), left there, since the start.
+    /// Files a removal couldn't take out of the location (refused at every try, as by an
+    /// object lock), left there, since the start.
     pub delete_failed: u64,
+    /// Files of removed recordings still to be taken out of the location they were put in:
+    /// tried again until it can be reached.
+    pub delete_waiting: u64,
 }
 
 /// Voice itself in the health ([`Health::voice`]; the napi binding's `VoiceHealth`, held to
@@ -1367,7 +1372,9 @@ pub(crate) struct VoiceHealth {
     /// recording by itself until they can.
     pub settings_unread: bool,
     pub set_aside: VoiceSetAside,
-    /// Recordings whose file the disk didn't take whole, since the start.
+    /// Recordings whose sound ends before their talk did, since the start: the disk didn't take
+    /// the file whole, or the program was killed during the talk and the recording was listed
+    /// at this start (`cut_short` in Voice's list).
     pub recordings_cut_short: u64,
     /// What is wrong now, of the above; empty: nothing.
     pub problems: Vec<VoiceProblem>,

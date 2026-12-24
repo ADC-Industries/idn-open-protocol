@@ -140,83 +140,7 @@ impl State {
             (_, p) if p.starts_with("/api/") && !logged_in => {
                 Response::json_err("401 Unauthorized", "not logged in")
             }
-            // The status's JSON schema (refactor 4).
-            ("GET", "/api/v1/status_schema") => {
-                Response::json(crate::status::status_schema().to_string())
-            }
-            // Who is logged in in it, so the page offers what they may do (idn-site-manager.md §SM.3). (Also
-            // the shared front's `GET /api/v1/state`, with `?after=VERSION`.)
-            ("GET", "/api/v1/status") => Response::json(self.status_for(user, role).to_string())
-                .with("Cache-Control", "no-store"),
-            // Every machine, however it is connected (idn-site-manager.md §SM.7): the
-            // status's `machines`, the same list as `GET /api/machines`.
-            ("GET", "/api/v1/machines") => {
-                Response::json(self.machines_json().to_string()).with("Cache-Control", "no-store")
-            }
-            // The matrix's meters (idn-routing.md §A.15): the levels of every machine
-            // with transmitters, asked of each at once (0.4 s at most), `{"tx": {name:
-            // [dB, …]}}` (a transmitter's name holds its machine's).
-            ("GET", "/api/v1/levels") => Response::json(site_levels(&self.authority, &self.dir))
-                .with("Cache-Control", "no-store"),
-            // The routing matrix with the network's devices (crate::matrix), for any UI.
-            ("GET", "/api/v1/matrix") => Response::json(
-                crate::matrix::build(&self.authority.node_reports(), &self.ds_sources())
-                    .to_string(),
-            )
-            .with("Cache-Control", "no-store"),
-            // Each transmitter's receivers (idn-routing.md §A.16): who receives it, what,
-            // and how; the matrix's `received_by`, by itself.
-            ("GET", "/api/v1/audio_receivers") => Response::json(
-                crate::matrix::receivers_of_outputs(&crate::matrix::build(
-                    &self.authority.node_reports(),
-                    &self.ds_sources(),
-                ))
-                .to_string(),
-            )
-            .with("Cache-Control", "no-store"),
-            // Typed events (§N.41): the newest first (`?n=`, 100 by default, 500 at most), or
-            // those after a number (`?after=&limit=`).
-            ("GET", "/api/v1/events/recent") => self.get_recent_events(&r, role),
-            // A machine's settings form (idn-site-manager.md §SM.5.1): the groups and keys, and a machine's values.
-            ("GET", "/api/v1/settings_schema") => {
-                Response::json(crate::settings::schema().to_string())
-            }
-            ("GET", "/api/v1/machine_settings") => self.get_machine_settings(&r),
-            // The network's Dante-compatible devices as each machine's idn-aoip read them
-            // (roadmap R.32 stage 1a, idn-aoip-controller.md K.1): read only.
-            ("GET", "/api/v1/network-devices") => {
-                Response::json(netaudio::devices_json(&self.authority.node_reports()).to_string())
-                    .with("Cache-Control", "no-store")
-            }
-            // One device's settings as it says them now, its choices and the ops offered
-            // for it (R.32 stage 2, idn-aoip-controller.md K.14): asked of a machine's Node.
-            ("GET", "/api/v1/network-devices/settings") => self.get_network_device_settings(&r),
-            // What waits for a person's answer (crate::waiting): machines asking to join,
-            // programs asking for a key.
-            ("GET", "/api/v1/waiting") if role < Some(users::Role::Admin) => {
-                Response::json_err("403 Forbidden", "administrators only")
-            }
-            ("GET", "/api/v1/waiting") => {
-                let link = self.link_side.lock_ok().clone();
-                match crate::waiting::list(&self.authority, link.as_deref()) {
-                    Ok(v) => Response::json(serde_json::Value::Array(v).to_string())
-                        .with("Cache-Control", "no-store"),
-                    Err(e) => Response::json_coded("500 Internal Server Error", &e),
-                }
-            }
-            // The audit (idn-site-manager.md §SM.3.3): everyone logged in reads it
-            // (`?after=&n=`, as `GET /api/audit`: crate::site_api::audit).
-            ("GET", "/api/v1/audit") => self.get_audit(&r),
-            ("GET", "/api/v1/users") if role < Some(users::Role::Admin) => {
-                Response::json_err("403 Forbidden", "administrators only")
-            }
-            ("GET", "/api/v1/users") => match crate::site_api::users(&self.users) {
-                Ok(v) => Response::json(serde_json::to_string(&v).unwrap_or_default()),
-                Err(e) => e.lan(),
-            },
-            // Crash reports and logs (idn-node.md §N.16).
-            ("GET", "/api/v1/reports") => Response::json(self.reports().to_string()),
-            ("GET", "/api/v1/report") | ("GET", "/api/v1/logfile") => self.get_report_file(&r),
+            ("GET", p) if crate::ops::read_named(p).is_some() => self.read(p, &r, user, role),
             ("POST", _) if r.change_refused(idn_web::guard::SITE.header).is_some() => {
                 Response::json_err(
                     "403 Forbidden",
@@ -231,16 +155,7 @@ impl State {
             // The machine this Site Manager runs on doesn't count: it is given a
             // certificate from the restored keys at the start.
             ("POST", "/api/v1/restore") => self.post_restore(&r),
-            // What a destination holds, as last listed (`POST` lists it; §SM.8.2), asked
-            // again while the list is made: a read, so not in the audit each time.
-            ("GET", "/api/v1/restore/sources") if role < Some(users::Role::Admin) => {
-                Response::json_err("403 Forbidden", "administrators only")
-            }
-            ("GET", "/api/v1/restore/sources") => {
-                Response::json(self.restore_sources_state().to_string())
-            }
-            // Settings to machines, and templates (idn-site-manager.md §SM.5.1).
-            // Releases and updates (idn-site-manager.md §SM.9).
+            // A release, in pieces (idn-site-manager.md §SM.9).
             ("POST", "/api/v1/release/piece") => {
                 let offset = r.param("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
                 match self.updates.upload_piece(offset, &r.body) {
@@ -248,25 +163,31 @@ impl State {
                     Err(e) => Response::json_coded("400 Bad Request", &e.into()),
                 }
             }
-            // Administrators', as the users are: who holds which program's key, for what.
-            ("GET", "/api/v1/api_keys") if role < Some(users::Role::Admin) => {
-                Response::json_err("403 Forbidden", "administrators only")
-            }
-            // (The link's own key first, when there is one: every key, in one list.)
-            ("GET", "/api/v1/api_keys") => {
-                let list: Vec<serde_json::Value> = self
-                    .link_key_entry()
-                    .into_iter()
-                    .chain(self.api_keys())
-                    .collect();
-                Response::json(serde_json::Value::Array(list).to_string())
-            }
             ("POST", "/api/v1/logout") => {
                 self.sessions.end(r.cookie(idn_web::guard::SITE.session()));
                 ok()
             }
             _ => Response::json_err("404 Not Found", "not found"),
         }
+    }
+
+    /// A read of the operation table (`crate::ops`) at `path`, for a signed-in user of
+    /// `role`.
+    fn read(&self, path: &str, r: &Request, user: &str, role: Option<users::Role>) -> Response {
+        let Some(read) = crate::ops::read_named(path) else {
+            return Response::json_err("404 Not Found", "not found");
+        };
+        if role < Some(read.needs) {
+            return Response::json_err("403 Forbidden", "administrators only");
+        }
+        (read.run)(
+            self,
+            &crate::ops::Reader {
+                request: r,
+                user,
+                role,
+            },
+        )
     }
 
     /// `GET /release/PRODUCT/VERSION/PLATFORM` (`rest`): a piece of an update's package.
@@ -372,7 +293,7 @@ impl State {
 
     /// `GET /api/v1/events/recent`: the `n` newest typed events, newest first; with
     /// `after`, those after that number instead, oldest first, `limit` at most.
-    fn get_recent_events(&self, r: &Request, role: Option<users::Role>) -> Response {
+    pub(super) fn get_recent_events(&self, r: &Request, role: Option<users::Role>) -> Response {
         let most = |k: &str| {
             r.param(k)
                 .and_then(|v| v.parse().ok())
@@ -399,7 +320,7 @@ impl State {
     }
 
     /// `GET /api/v1/machine_settings`: a machine's values.
-    fn get_machine_settings(&self, r: &Request) -> Response {
+    pub(super) fn get_machine_settings(&self, r: &Request) -> Response {
         // Its report on the trust connection, else asked over the link.
         let fp = r.param("fingerprint").unwrap_or_default();
         match self
@@ -418,7 +339,7 @@ impl State {
     }
 
     /// `GET /api/v1/network-devices/settings`: one network device's settings.
-    fn get_network_device_settings(&self, r: &Request) -> Response {
+    pub(super) fn get_network_device_settings(&self, r: &Request) -> Response {
         let p = |k: &str| r.param(k).unwrap_or_default().to_owned();
         match netaudio::settings_read(&self.authority, &p("device"), &p("machine")) {
             Ok(v) => Response::json(v.to_string()).with("Cache-Control", "no-store"),
@@ -427,7 +348,7 @@ impl State {
     }
 
     /// `GET /api/v1/audit`: the audit's lines.
-    fn get_audit(&self, r: &Request) -> Response {
+    pub(super) fn get_audit(&self, r: &Request) -> Response {
         let after = r.param("after").and_then(|v| v.parse().ok()).unwrap_or(0);
         let n = r.param("n").and_then(|v| v.parse().ok());
         let lines = crate::site_api::audit(&self.users, after, n);
@@ -437,7 +358,7 @@ impl State {
 
     /// `GET /api/v1/report` and `GET /api/v1/logfile`: a crash report or a log file, as
     /// text (`?download`: as a file).
-    fn get_report_file(&self, r: &Request) -> Response {
+    pub(super) fn get_report_file(&self, r: &Request) -> Response {
         let p = |k: &str| r.param(k).unwrap_or_default().to_owned();
         let (text, name) = if r.path == "/api/v1/report" {
             (

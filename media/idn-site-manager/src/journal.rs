@@ -23,6 +23,7 @@
 //! `level`, `text`, `at` (seconds) as a typed event. An event's own number (a join
 //! request's, a join code's) is its `ref`: `id` is always the journal's.
 
+use idn_common::compat;
 use idn_common::sync::LockOk as _;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -36,8 +37,9 @@ pub(crate) const STREAM_EVENTS: idn_store::Table<u64, [u8]> =
 /// The journal's own values: `stream_id` (a new one in every snapshot and restore, so a
 /// restored Site Manager is told apart from the one before); `outage/<event>/<fingerprint>`
 /// (when an outage not over yet was told, [`Journal::outage`]), `version/<fingerprint>`
-/// ([`Journal::machine_version`]) and `here/<fingerprint>` (when a machine connected now was
-/// told `online`, [`Journal::connected`]).
+/// ([`Journal::machine_version`]), `here/<fingerprint>` (when a machine connected now was
+/// told `online`, [`Journal::connected`]) and `compat_range` (the machine versions the Site
+/// Manager worked with when it last ran, [`Journal::range_before`]).
 pub(crate) const STREAM_META: idn_store::Table<str, str> = idn_store::Table::new("stream_meta");
 /// The site store's counters (the one declaration: the link's inbox, queue and dead
 /// letters count here too); the journal's newest number is [`EVENTS_COUNT`].
@@ -104,6 +106,30 @@ impl Connected {
     }
 }
 
+/// Where [`STREAM_META`] keeps the machine versions the Site Manager works with: the oldest
+/// version and the newest series, `0.4.0 0.4`.
+const COMPAT_RANGE: &str = "compat_range";
+
+/// The range as [`COMPAT_RANGE`] keeps it.
+fn range_text(r: &compat::Range) -> String {
+    format!(
+        "{} {}.{}",
+        r.min_text(),
+        r.newest_series.0,
+        r.newest_series.1
+    )
+}
+
+/// The range [`range_text`] wrote; `None`: not one.
+fn range_of(text: &str) -> Option<compat::Range> {
+    let (min, newest) = text.split_once(' ')?;
+    let (major, minor, _) = compat::parse(newest)?;
+    Some(compat::Range {
+        min: compat::parse(min)?,
+        newest_series: (major, minor),
+    })
+}
+
 /// Where [`STREAM_META`] keeps that the machine `fp` was told `online`.
 fn here_key(fp: &str) -> String {
     format!("here/{fp}")
@@ -117,6 +143,9 @@ struct Known {
     outages: BTreeMap<String, u64>,
     /// Each machine's version as last seen, by fingerprint.
     versions: BTreeMap<String, String>,
+    /// The machine versions the Site Manager works with, as last kept
+    /// ([`Journal::range_seen`]).
+    range: Option<compat::Range>,
 }
 
 /// The journal. Cheap to clone; every clone is the same journal.
@@ -215,6 +244,8 @@ impl Journal {
                         ..Connected::default()
                     };
                     here.insert(fp.to_owned(), before);
+                } else if k == COMPAT_RANGE {
+                    known.range = range_of(&v);
                 }
                 Ok(true)
             })?;
@@ -524,6 +555,33 @@ impl Journal {
         );
         let was = known.versions.insert(fp.to_owned(), version.to_owned());
         Some(was.unwrap_or_default())
+    }
+
+    /// The version the machine `fp` was last seen with ([`Self::machine_version`]).
+    pub(crate) fn version_of(&self, fp: &str) -> Option<String> {
+        self.0.known.lock_ok().versions.get(fp).cloned()
+    }
+
+    /// The machine versions the Site Manager worked with when it last ran, when they aren't
+    /// `now`'s: it was updated, and a machine's compatibility may be another though the
+    /// machine is as it was. `None`: the same, or none kept yet (a first start).
+    pub(crate) fn range_before(&self, now: &compat::Range) -> Option<compat::Range> {
+        self.0.known.lock_ok().range.filter(|r| r != now)
+    }
+
+    /// The machine versions the Site Manager works with now, remembered for its next
+    /// starts: called once what changed since [`Self::range_before`] is told.
+    pub(crate) fn range_seen(&self, now: &compat::Range) {
+        let mut known = self.0.known.lock_ok();
+        if known.range.as_ref() == Some(now) {
+            return;
+        }
+        self.logged(
+            self.0
+                .store
+                .write(|w| w.insert(STREAM_META, COMPAT_RANGE, range_text(now).as_str())),
+        );
+        known.range = Some(*now);
     }
 
     /// A machine's alert as its Node passed it on: its typed event with the `fingerprint`,
@@ -1201,5 +1259,31 @@ mod tests {
         assert_eq!(j.machine_version("ab", "0.5.0").as_deref(), Some("0.4.1"));
         j.gone("ab");
         assert_eq!(open().machine_version("ab", "0.5.0").as_deref(), Some(""));
+    }
+
+    /// The machine versions the Site Manager works with are remembered across a restart:
+    /// told apart only when they are others, and not at a first start.
+    #[test]
+    fn the_range_of_the_last_run_is_remembered() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-journal-range");
+        let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+        let open =
+            || Journal::open_with(&store, KEPT_DEFAULT, PAGE_DEFAULT, BACK_WITHIN, None).unwrap();
+        let range = |minor: u64| compat::Range {
+            min: (0, minor, 2),
+            newest_series: (0, minor),
+        };
+        let j = open();
+        assert_eq!(j.range_before(&range(3)), None);
+        j.range_seen(&range(3));
+        assert_eq!(j.range_before(&range(3)), None);
+        let j = open();
+        assert_eq!(j.range_before(&range(3)), None);
+        assert_eq!(j.range_before(&range(4)), Some(range(3)));
+        j.range_seen(&range(4));
+        assert_eq!(open().range_before(&range(4)), None);
+        for bad in ["", "0.4.0", "0.4.0 x", "x 0.4"] {
+            assert_eq!(range_of(bad), None, "{bad}");
+        }
     }
 }

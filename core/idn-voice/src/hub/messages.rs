@@ -17,8 +17,8 @@ type Listener = tokio::sync::mpsc::UnboundedSender<Out>;
 pub(crate) enum Sound {
     /// Its file on disk.
     Disk(crate::record::Frames),
-    /// Its object in the site's bucket, at this key.
-    Bucket(String),
+    /// Its object, where it was put.
+    Bucket(crate::store::ClipAt),
 }
 
 /// The connections of the sessions `want` picks out, in the order the hub holds them.
@@ -301,18 +301,18 @@ impl Hub {
     }
 
     /// Where recording `t`'s sound is read from: its file while it is on disk, else its
-    /// object in the site's bucket; `NotFound` when it is in neither. With the file gone
+    /// object where that was put, whatever the setting says now; `NotFound` when it is in neither. With the file gone
     /// and no object in `t`, its entry is read again: it may have been sent to the bucket
     /// since `t` was read. On a thread that may wait.
     pub(crate) fn sound_of(&self, t: &Transmission) -> std::io::Result<Sound> {
         match crate::record::Frames::open(&self.dir, t.id) {
             Ok(f) => Ok(Sound::Disk(f)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let key = match &t.object {
-                    Some(k) => Some(k.clone()),
-                    None => self.store.transmission(t.id)?.and_then(|t| t.object),
+                let at = match t.clip() {
+                    Some(at) => Some(at),
+                    None => self.store.transmission(t.id)?.and_then(|t| t.clip()),
                 };
-                key.map(Sound::Bucket).ok_or(e)
+                at.map(Sound::Bucket).ok_or(e)
             }
             Err(e) => Err(e),
         }
@@ -321,7 +321,8 @@ impl Hub {
     /// Sends a recording to `id` as replay frames, paced in real time, on a thread. Read
     /// here, so called where waiting is allowed (never on a runtime's worker): a recording
     /// sent to the site's bucket is read from there. It stops, with its `replay_end`, once
-    /// the session is another person or may no longer hear the recording.
+    /// the session is another person or may no longer hear the recording, or ends; one
+    /// whose connection is lost is told at its resume.
     pub fn replay(self: &Arc<Self>, id: Sid, tid: u64) -> Result<(), String> {
         let t = self
             .store
@@ -330,77 +331,107 @@ impl Hub {
             .ok_or("no such recording")?;
         // (Who asked, taken with the check: the session may be another person's by the time
         // the sound is read.)
-        let (key, name) = {
+        let (n, key, name) = {
             let mut st = self.st.lock_ok();
             let asked = st
                 .sessions
                 .get(&id)
                 .filter(|s| Self::may_hear_now(&st, s, &t))
                 .map(|s| (s.who.key().to_owned(), s.who.name.clone()));
-            let Some(asked) = asked else {
+            let Some((key, name)) = asked else {
                 return Err("not yours to hear".into());
             };
-            if !st.replaying.insert(id) {
+            if st.replaying.contains_key(&id) {
                 return Err("a recording is playing already".into());
             }
-            asked
+            let n = st.next_replay;
+            st.next_replay += 1;
+            st.replaying.insert(id, Replay { n, tid });
+            (n, key, name)
         };
         // On disk, else (sent there) from the site's bucket.
         let frames = match self.sound_of(&t) {
             Ok(Sound::Disk(f)) => f
                 .collect::<std::io::Result<Vec<_>>>()
                 .map_err(|e| e.to_string()),
-            Ok(Sound::Bucket(key)) => self.bucket_frames(&key),
+            Ok(Sound::Bucket(at)) => self.bucket_frames(t.id, &at).map_err(|e| e.to_string()),
             Err(e) => Err(e.to_string()),
         };
         let frames = match frames {
             Ok(f) => f,
             Err(e) => {
-                self.st.lock_ok().replaying.remove(&id);
+                // (The error says it is over, unless its `replay_end` did meanwhile.)
+                let mut st = self.st.lock_ok();
+                if Self::replays(&st, id, n) {
+                    st.replaying.remove(&id);
+                }
                 return Err(e);
             }
         };
-        // (Gone meanwhile: its mark taken off too; a session given its number again was
-        // refused every replay.)
-        let Some(tx) = self.st.lock_ok().sessions.get(&id).map(|s| s.tx.clone()) else {
-            self.st.lock_ok().replaying.remove(&id);
+        // (Ended meanwhile: the session gone, or on another connection.)
+        if !Self::replays(&self.st.lock_ok(), id, n) {
             return Err("gone".into());
-        };
+        }
         self.host
             .audit(&name, "voice.replay", json!({"id": tid, "from": t.from}));
         let channel = t.channel.unwrap_or(0);
         let me = self.clone();
         tokio::spawn(async move {
-            struct Done(Arc<Hub>, Sid);
-            impl Drop for Done {
-                fn drop(&mut self) {
-                    self.0.st.lock_ok().replaying.remove(&self.1);
-                }
-            }
-            let playing = Done(me, id);
             let start = tokio::time::Instant::now();
             for (k, (ms, data)) in frames.iter().enumerate() {
                 tokio::time::sleep_until(start + Duration::from_millis(*ms as u64)).await;
                 // Asked again for each frame, and the frame queued under the same lock:
                 // none comes after the `hello` of another person, nor after what the
                 // session may hear changed (a permission, a channel left).
-                let st = playing.0.st.lock_ok();
-                let on = st.sessions.get(&id).filter(|s| s.tx.same_channel(&tx));
-                let Some(s) = on else {
-                    // (The session gone, or on another connection.)
+                let st = me.st.lock_ok();
+                if !Self::replays(&st, id, n) {
+                    // (Ended, and told: the session gone, or on another connection.)
+                    return;
+                }
+                let Some(s) = st.sessions.get(&id) else {
                     return;
                 };
                 if s.who.key() != key || !Self::may_hear_now(&st, s, &t) {
                     break;
                 }
                 let f = frame(2, 0, channel, k as u32, data);
-                if tx.send(Out::Frame(f)).is_err() {
+                if s.tx.send(Out::Frame(f)).is_err() {
+                    // (Its connection is lost: told at its resume, or gone with it.)
                     return;
                 }
             }
-            let _ = tx.send(Out::Json(json!({"t": "replay_end", "id": tid})));
+            let mut st = me.st.lock_ok();
+            let lost = st.sessions.get(&id).is_none_or(|s| s.tx.is_closed());
+            if Self::replays(&st, id, n) && !lost {
+                Self::end_replay_locked(&mut st, id);
+            }
         });
         Ok(())
+    }
+
+    /// Whether session `id`'s replay is still the one numbered `n`.
+    fn replays(st: &State, id: Sid, n: u64) -> bool {
+        st.replaying.get(&id).is_some_and(|r| r.n == n)
+    }
+
+    /// Session `id`'s replay, if it has one, is over: it is told (`replay_end`), where it is
+    /// connected now, and no frame comes after. The one place a replay's end is told.
+    /// (A replay whose session ended, or moved to another connection, stopped without it.)
+    pub(super) fn end_replay_locked(st: &mut State, id: Sid) {
+        if let Some(r) = st.replaying.remove(&id)
+            && let Some(s) = st.sessions.get(&id)
+        {
+            send(s, json!({"t": "replay_end", "id": r.tid}));
+        }
+    }
+
+    /// [`Self::end_replay_locked`] for a session whose connection, numbered `conn`, is
+    /// about to be closed.
+    pub(crate) fn end_replay(&self, id: Sid, conn: u64) {
+        let mut st = self.st.lock_ok();
+        if st.sessions.get(&id).is_some_and(|s| s.conn == conn) {
+            Self::end_replay_locked(&mut st, id);
+        }
     }
 }
 

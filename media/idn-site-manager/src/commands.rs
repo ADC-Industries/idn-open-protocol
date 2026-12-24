@@ -1,13 +1,554 @@
 //! The Site Manager's commands (`POST /api/v1/<command>`), by name: run for a user with
 //! a role, through the shared API front (`crate::front`: the change header, sequence
 //! numbers, the role and the audit checked there), the push channel and a host's typed
-//! calls alike. What needs the request itself (logging in and out, a backup's file, a
+//! calls alike; and the rows of the operation table (`crate::ops`), by group. What needs the request itself (logging in and out, a backup's file, a
 //! restore, a release's pieces) is in requests.rs.
 
 use super::*;
+use crate::ops::{Ask, LinkDoor, Op, by_request, command, no_command};
+use crate::site_api::{ApiError, Why};
+use crate::users::Role;
 use idn_common::code::Code;
+use idn_open_protocol::node::command::Command as MachineCommand;
+use serde_json::{Value, json};
 
 mod changes;
+
+/// The storage locations (`crate::storage`): the list, one added, changed, removed or
+/// tested, the recovery file, transfers paused or slowed while live, a Google Drive sign-in
+/// (its consent page, then the address pasted back). On the link component's API they are
+/// the locations of a Site Manager an application embeds or runs beside it, this machine's
+/// alone (`link/http/storage.rs`).
+pub(crate) const STORAGE: &[Op] = &[
+    command("storage.locations", Role::Viewer, |s, _| {
+        Ok(s.storage_state())
+    })
+    .on_link(&[LinkDoor("GET", "/api/storage", Role::Viewer)]),
+    command("storage.location_add", Role::Admin, |s, a| {
+        s.storage_add(a.body).map_err(not_done)
+    })
+    .on_link(&[LinkDoor("POST", "/api/storage", Role::Admin)]),
+    command("storage.location_change", Role::Admin, |s, a| {
+        s.storage_change(a.body).map_err(not_done)
+    })
+    .on_link(&[LinkDoor("PUT", "/api/storage/{id}", Role::Admin)]),
+    command("storage.location_remove", Role::Admin, |s, a| {
+        s.storage_remove(a.body).map_err(not_done)
+    })
+    .on_link(&[LinkDoor("DELETE", "/api/storage/{id}", Role::Admin)]),
+    command("storage.location_test", Role::Admin, |s, a| {
+        s.storage_test(a.body).map_err(not_done)
+    })
+    .on_link(&[LinkDoor("POST", "/api/storage/{id}/test", Role::Admin)]),
+    command("storage.recovery_export", Role::Admin, |s, a| {
+        s.storage_recovery(a.body).map_err(not_done)
+    }),
+    command("storage.live", Role::Operator, |s, a| {
+        s.storage_live(a.body).map_err(not_done)
+    }),
+    command("storage.drive_start", Role::Admin, |s, a| {
+        s.storage_drive_start(a.body).map_err(not_done)
+    }),
+    command("storage.drive_finish", Role::Admin, |s, a| {
+        s.storage_drive_finish(a.body).map_err(not_done)
+    }),
+];
+
+/// Backups and restores: the site's own as a file, the schedule and one now (§N.42), the
+/// copies in the cloud (§SM.8.2: the settings, a copy now, a check of the copies read back,
+/// a restore of one), and a restore onto a new machine in the order it is made: what a
+/// destination holds, a look at one copy, the lost Site Manager's site staged here, the
+/// items of a library that come first, a lost machine's folder given to the one in its place.
+pub(crate) const BACKUPS: &[Op] = &[
+    by_request("backup", Role::Admin),
+    by_request("restore", Role::Admin),
+    command("backup_schedule", Role::Admin, |s, a| {
+        s.backup_schedule(a.body).map_err(not_done)?;
+        Ok(done())
+    }),
+    command("backup_now", Role::Admin, |s, _| {
+        let name = s.backup_now().map_err(not_done)?;
+        Ok(json!({"ok": true, "file": name}))
+    }),
+    command("cloud_backup", Role::Admin, |s, a| {
+        s.cloud_backup(a.body).map_err(not_done)?;
+        Ok(done())
+    }),
+    command("cloud_backup_now", Role::Admin, |s, _| {
+        s.cloud_backup_now().map_err(not_done)?;
+        Ok(done())
+    }),
+    command("cloud_backup_verify", Role::Admin, |s, a| {
+        s.cloud_backup_verify(a.body).map_err(not_done)
+    }),
+    command("cloud_backup_restore", Role::Admin, |s, a| {
+        s.cloud_backup_restore(a.body).map_err(not_done)
+    }),
+    // (Read: what a destination holds as last listed, asked again while the list is made;
+    // so not in the audit each time.)
+    command("restore/sources", Role::Admin, |s, a| {
+        s.restore_sources(a.body).map_err(not_done)
+    })
+    .read_at("restore/sources", Role::Admin, |s, _| {
+        Response::json(s.restore_sources_state().to_string())
+    }),
+    command("restore/preview", Role::Admin, |s, a| {
+        s.restore_preview(a.body).map_err(not_done)
+    }),
+    command("restore/take_place", Role::Admin, |s, a| {
+        s.restore_take_place(a.body).map_err(not_done)
+    }),
+    command("restore/first", Role::Admin, |s, a| {
+        s.restore_first(a.body).map_err(not_done)
+    }),
+    command("restore/adopt_machine", Role::Admin, |s, a| {
+        s.restore_adopt_machine(a.body).map_err(not_done)
+    }),
+    no_command("snapshot").on_link(&[LinkDoor("POST", "/api/snapshot", Role::Admin)]),
+];
+
+/// A command's answer that has nothing more to say.
+fn done() -> Value {
+    json!({"ok": true})
+}
+
+/// Who may do what: the site's users (§SM.3.1: their sessions end when they are changed) and
+/// its password, tokens for the engines (§SM.3.5, as the user's role allows), the named,
+/// long-lived API keys, the logins of the site's MQTT broker and the broker itself (§SM.6),
+/// the metrics token (N5: shown once, kept as its hash).
+pub(crate) const PEOPLE: &[Op] = &[
+    by_request("logout", Role::Viewer),
+    no_command("users")
+        .read_at("users", Role::Admin, |s, _| {
+            match crate::site_api::users(&s.users) {
+                Ok(v) => Response::json(serde_json::to_string(&v).unwrap_or_default()),
+                Err(e) => e.lan(),
+            }
+        })
+        .on_link(&[LinkDoor("GET", "/api/users", Role::Admin)]),
+    command("user", Role::Admin, |s, a| s.cmd_user(a.body, a.user)).on_link(&[
+        LinkDoor("POST", "/api/users", Role::Admin),
+        LinkDoor("DELETE", "/api/users/{name}", Role::Admin),
+    ]),
+    command("password", Role::Admin, |s, a| {
+        s.cmd_password(&a.text("password"))
+    }),
+    // (Which token is checked by role as it is made. On the link component's API: only for a
+    // site user's own access token.)
+    command("token", Role::Viewer, |s, a| {
+        s.token_request(a.body, a.user, a.role.unwrap_or(Role::Viewer))
+    })
+    .on_link(&[LinkDoor("POST", "/api/token", Role::Viewer)]),
+    // (Administrators', as the users are: who holds which program's key, for what. The
+    // link's own key first, when there is one: every key, in one list.)
+    no_command("api_keys").read_at("api_keys", Role::Admin, |s, _| {
+        let list: Vec<Value> = s.link_key_entry().into_iter().chain(s.api_keys()).collect();
+        Response::json(Value::Array(list).to_string())
+    }),
+    command("api_key", Role::Admin, |s, a| {
+        s.api_key_new(a.body, a.user).map_err(not_done)
+    }),
+    command("api_key_revoke", Role::Admin, |s, a| {
+        s.api_key_revoke(a.body).map_err(not_done)?;
+        Ok(done())
+    }),
+    command("api_key_rename", Role::Admin, |s, a| {
+        s.api_key_rename(a.body).map_err(not_done)?;
+        Ok(done())
+    }),
+    command("mqtt", Role::Admin, |s, a| s.cmd_mqtt(a.body)),
+    // (The one way to change the broker's logins, with the link or without; listed in the
+    // status's `mqtt.users`, to administrators.)
+    command("mqtt_user", Role::Admin, |s, a| s.cmd_mqtt_user(a.body)),
+    command("metrics_token", Role::Admin, |s, a| {
+        s.cmd_metrics_token(a.body)
+    }),
+];
+
+/// The machines of the site: how they join it (the window, what waits, a join code for one
+/// machine, shown this once, enrolment tokens for the link), the list, who is taken out
+/// (the one revoke rule, §SM.4.5) or may ask again, a pairing relay, their tags.
+pub(crate) const MACHINES: &[Op] = &[
+    command("pairing", Role::Admin, |s, a| {
+        s.cmd_pairing(&a.text("seconds"))
+    }),
+    command("close", Role::Admin, |s, _| {
+        s.authority.close_pairing();
+        Ok(done())
+    }),
+    command("approve", Role::Admin, |s, a| {
+        s.change_approve(a.body).map_err(not_done)?;
+        Ok(done())
+    }),
+    command("deny", Role::Admin, |s, a| {
+        s.change_deny(a.body).map_err(not_done)?;
+        Ok(done())
+    }),
+    command("join_code", Role::Admin, |s, a| {
+        s.cmd_join_code(a.body, a.user)
+    }),
+    no_command("tokens").on_link(&[
+        LinkDoor("POST", "/api/tokens", Role::Admin),
+        LinkDoor("GET", "/api/tokens", Role::Admin),
+        LinkDoor("DELETE", "/api/tokens/{id}", Role::Admin),
+    ]),
+    // (Which `approve` and `deny` do too, given a token's id.)
+    no_command("token_admit").on_link(&[LinkDoor("POST", "/api/tokens/{id}/admit", Role::Admin)]),
+    no_command("token_refuse").on_link(&[LinkDoor("POST", "/api/tokens/{id}/refuse", Role::Admin)]),
+    no_command("waiting")
+        .read_at("waiting", Role::Admin, |s, _| {
+            let link = s.link_side.lock_ok().clone();
+            match crate::waiting::list(&s.authority, link.as_deref()) {
+                Ok(v) => {
+                    Response::json(Value::Array(v).to_string()).with("Cache-Control", "no-store")
+                }
+                Err(e) => Response::json_coded("500 Internal Server Error", &e),
+            }
+        })
+        .on_link(&[LinkDoor("GET", "/api/waiting", Role::Admin)]),
+    // (Every machine, however it is connected, §SM.7: the status's `machines`.)
+    no_command("machines")
+        .read_at("machines", Role::Viewer, |s, _| {
+            Response::json(s.machines_json().to_string()).with("Cache-Control", "no-store")
+        })
+        .on_link(&[LinkDoor("GET", "/api/machines", Role::Viewer)]),
+    command("revoke", Role::Admin, |s, a| {
+        crate::site_api::revoke(s, &a.text("fingerprint"), a.user)?;
+        Ok(done())
+    })
+    .on_link(&[LinkDoor("POST", "/api/machines/{fp}/revoke", Role::Admin)]),
+    command("clear", Role::Admin, |s, a| {
+        s.authority
+            .clear_denied(&a.text("fingerprint"))
+            .map_err(|e| not_done(e.into()))?;
+        s.lists_changed();
+        Ok(done())
+    }),
+    no_command("revocations").on_link(&[LinkDoor("GET", "/api/revocations", Role::Viewer)]),
+    no_command("revocations_apply").on_link(&[LinkDoor(
+        "POST",
+        "/api/revocations/apply",
+        Role::Admin,
+    )]),
+    command("relay", Role::Admin, |s, a| {
+        let on = crate::flag_in(a.body, "on").unwrap_or(false);
+        s.authority
+            .set_relay(&a.text("fingerprint"), on)
+            // (Nothing else it could miss than the machine.)
+            .map_err(|e| no_machine_or(true, e.into()))?;
+        Ok(done())
+    }),
+    no_command("tags").on_link(&[LinkDoor("PUT", "/api/machines/{fp}/tags", Role::Admin)]),
+];
+
+/// One machine: a service of it restarted, itself shown on its screens, its logs now
+/// (idn-node.md §N.16), its link tested and what the site needs of one (idn-link.md
+/// §L.4.9), its settings, an application's command to it, its values, and what it reported.
+pub(crate) const ONE_MACHINE: &[Op] = &[
+    command("restart", Role::Admin, |s, a| {
+        let c = MachineCommand::restart(&a.text("service"))
+            .ok_or_else(|| ApiError::BadRequest("service: the service to restart".into()))?;
+        s.cmd_machine(&a.text("fingerprint"), &c)
+    })
+    .on_link(&[LinkDoor("POST", "/api/machines/{fp}/restart", Role::Admin)]),
+    command("identify", Role::Operator, |s, a| {
+        let c = MachineCommand::identify(a.text("seconds").trim().parse::<u64>().ok());
+        s.cmd_machine(&a.text("fingerprint"), &c)
+    })
+    .on_link(&[LinkDoor(
+        "POST",
+        "/api/machines/{fp}/identify",
+        Role::Operator,
+    )]),
+    command("logs", Role::Operator, |s, a| {
+        s.cmd_machine(&a.text("fingerprint"), &MachineCommand::Logs)
+    })
+    .on_link(&[LinkDoor("POST", "/api/machines/{fp}/logs", Role::Operator)]),
+    command("link_test", Role::Operator, |s, a| {
+        let fp = a.body["fingerprint"].as_str().unwrap_or("");
+        s.link_for_command()?.link_test(fp, a.body)
+    })
+    .on_link(&[LinkDoor(
+        "POST",
+        "/api/machines/{fp}/link-test",
+        Role::Operator,
+    )]),
+    command("link_need", Role::Admin, |s, a| {
+        s.link_for_command()?.link_need(a.body)
+    }),
+    // (Its report on the trust connection, else asked over the link.)
+    no_command("machine_settings").read_at("machine_settings", Role::Viewer, |s, r| {
+        s.get_machine_settings(r.request)
+    }),
+    command("node", Role::Admin, |s, a| {
+        s.change_node(a.body).map_err(|e| s.not_done_on(a, e))?;
+        Ok(done())
+    }),
+    command("apply", Role::Admin, |s, a| {
+        s.apply(a.body).map_err(not_done)
+    })
+    .needs_by(|body| match crate::users::routers_only(body) {
+        // Switching routers (§N.29): `routers.route` alone, to machines.
+        true => Role::Operator,
+        false => Role::Admin,
+    }),
+    command("copy_settings", Role::Admin, |s, a| {
+        s.copy_settings(a.body).map_err(not_done)
+    }),
+    command("apply_template", Role::Admin, |s, a| {
+        s.apply_template(a.body).map_err(not_done)
+    }),
+    command("template", Role::Admin, |s, a| s.cmd_template(a.body)),
+    no_command("command").on_link(&[LinkDoor(
+        "POST",
+        "/api/machines/{fp}/command",
+        Role::Operator,
+    )]),
+    no_command("values").on_link(&[LinkDoor("GET", "/api/machines/{fp}/values", Role::Operator)]),
+    no_command("chat").on_link(&[LinkDoor("POST", "/api/machines/{fp}/chat", Role::Operator)]),
+    no_command("streams").on_link(&[LinkDoor(
+        "GET",
+        "/api/machines/{fp}/streams/{service}",
+        Role::Operator,
+    )]),
+    no_command("reports").read_at("reports", Role::Viewer, |s, _| {
+        Response::json(s.reports().to_string())
+    }),
+    no_command("report").read_at("report", Role::Viewer, |s, r| s.get_report_file(r.request)),
+    no_command("logfile").read_at("logfile", Role::Viewer, |s, r| s.get_report_file(r.request)),
+];
+
+/// Releases and updates (§SM.9), all through the site's one update manager
+/// (`crate::updates`): a release kept, whole (the link component's API) or in pieces, the
+/// keys they are signed with, one sent to machines, a staged one stopped, a machine back to
+/// its release before or kept at its own.
+pub(crate) const UPDATES: &[Op] = &[
+    command("update", Role::Admin, |s, a| s.cmd_update(a.body, a.user)).on_link(&[LinkDoor(
+        "POST",
+        "/api/updates",
+        Role::Admin,
+    )]),
+    command("update/stop", Role::Admin, |s, _| match s.updates.stop() {
+        true => Ok(done()),
+        false => Err(ApiError::Conflict("no staged update is under way".into())),
+    })
+    .on_link(&[LinkDoor("POST", "/api/updates/stop", Role::Admin)]),
+    no_command("updates").on_link(&[LinkDoor("GET", "/api/updates", Role::Viewer)]),
+    command("rollback", Role::Admin, |s, a| {
+        s.cmd_rollback(&a.text("fingerprint"), a.user)
+    })
+    .on_link(&[LinkDoor("POST", "/api/machines/{fp}/rollback", Role::Admin)]),
+    no_command("pin").on_link(&[LinkDoor("POST", "/api/machines/{fp}/pin", Role::Admin)]),
+    no_command("releases").on_link(&[
+        LinkDoor("GET", "/api/releases", Role::Viewer),
+        // (A file of tens of MB, streamed to disk once the role is checked.)
+        LinkDoor("PUT", "/api/releases", Role::Admin),
+    ]),
+    by_request("release/piece", Role::Admin),
+    command("release/done", Role::Admin, |s, a| {
+        s.cmd_release_done(a.user)
+    }),
+    command("release/delete", Role::Admin, |s, a| {
+        let (product, version) = (a.text("product"), a.text("version"));
+        crate::site_api::release_delete(&s.updates, &product, &version, a.user)?;
+        Ok(done())
+    })
+    .on_link(&[LinkDoor(
+        "DELETE",
+        "/api/releases/{product}/{version}",
+        Role::Admin,
+    )]),
+    // (The carrying applications' own.)
+    no_command("release_keys").on_link(&[
+        LinkDoor("GET", "/api/releases/keys", Role::Admin),
+        LinkDoor("PUT", "/api/releases/keys", Role::Admin),
+    ]),
+];
+
+/// Audio routes: the matrix with the network's devices, what a click on a cell of it means,
+/// a machine's routes and a receiver's latency (idn-routing.md), the routing presets (N3),
+/// the network's Dante-compatible devices as each machine's idn-aoip read them (roadmap
+/// R.32, idn-aoip-controller.md) and changes to them.
+pub(crate) const ROUTING: &[Op] = &[
+    no_command("matrix").read_at("matrix", Role::Viewer, |s, _| {
+        fresh(crate::matrix::build(&s.authority.node_reports(), &s.ds_sources()).to_string())
+    }),
+    // (The matrix's meters, §A.15: the levels of every machine with transmitters, asked of
+    // each at once, 0.4 s at most, `{"tx": {name: [dB, …]}}`; a transmitter's name holds its
+    // machine's.)
+    no_command("levels").read_at("levels", Role::Viewer, |s, _| {
+        fresh(crate::requests::site_levels(&s.authority, &s.dir))
+    }),
+    // (Each transmitter's receivers, §A.16: the matrix's `received_by`, by itself.)
+    no_command("audio_receivers").read_at("audio_receivers", Role::Viewer, |s, _| {
+        let m = crate::matrix::build(&s.authority.node_reports(), &s.ds_sources());
+        fresh(crate::matrix::receivers_of_outputs(&m).to_string())
+    }),
+    command("route", Role::Operator, |s, a| {
+        s.change_route(a.body).map_err(|e| s.not_done_on(a, e))?;
+        Ok(done())
+    }),
+    command("route_cell", Role::Operator, |s, a| s.route_cell(a)),
+    command("receiver_latency", Role::Operator, |s, a| {
+        s.change_receiver_latency(a.body)
+            .map_err(|e| s.not_done_on(a, e))?;
+        Ok(done())
+    }),
+    command("routing_preset", Role::Admin, |s, a| {
+        s.cmd_routing_preset(a.body)
+    })
+    .needs_by(|body| match body["action"] == "delete" {
+        true => Role::Admin,
+        false => Role::Operator,
+    }),
+    no_command("network-devices").read_at("network-devices", Role::Viewer, |s, _| {
+        fresh(netaudio::devices_json(&s.authority.node_reports()).to_string())
+    }),
+    // (One device's settings as it says them now, its choices and the ops offered for it,
+    // K.14: asked of a machine's Node.)
+    no_command("network-devices/settings").read_at(
+        "network-devices/settings",
+        Role::Viewer,
+        |s, r| s.get_network_device_settings(r.request),
+    ),
+    command("network-devices/do", Role::Operator, |s, a| {
+        s.cmd_network_do(a.body)
+    }),
+    command("network-devices/pool", Role::Operator, |s, a| {
+        s.cmd_network_pool(a.body)
+    }),
+];
+
+/// The site itself: its status, options and settings, how it is reached, the module
+/// settings pushed to machines (idn-node.md §N.44), the audit, the events, its health.
+pub(crate) const SITE: &[Op] = &[
+    // (Who is signed in is in it, so a page offers what they may do. Also the shared
+    // front's `GET /api/v1/state`, with `?after=VERSION`.)
+    no_command("status").read_at("status", Role::Viewer, |s, r| {
+        fresh(s.status_for(r.user, r.role).to_string())
+    }),
+    no_command("status_schema").read_at("status_schema", Role::Viewer, |_, _| {
+        Response::json(crate::status::status_schema().to_string())
+    }),
+    // (A machine's settings form, §SM.5.1: the groups and keys.)
+    no_command("settings_schema").read_at("settings_schema", Role::Viewer, |_, _| {
+        Response::json(crate::settings::schema().to_string())
+    }),
+    command("option", Role::Admin, |s, a| {
+        s.cmd_option(a, Some(&a.text("value")))
+    }),
+    command("unset", Role::Admin, |s, a| s.cmd_option(a, None)),
+    no_command("site").on_link(&[
+        LinkDoor("GET", "/api/site", Role::Viewer),
+        LinkDoor("PUT", "/api/site", Role::Admin),
+    ]),
+    no_command("remote_access").on_link(&[
+        LinkDoor("GET", "/api/remote-access", Role::Admin),
+        LinkDoor("PUT", "/api/remote-access", Role::Admin),
+    ]),
+    no_command("reach").on_link(&[LinkDoor("GET", "/api/reach", Role::Viewer)]),
+    // (A phone's token for Voice opens it too.)
+    no_command("voice").on_link(&[LinkDoor("GET", "/api/voice", Role::Viewer)]),
+    no_command("modules").on_link(&[
+        LinkDoor("GET", "/api/modules", Role::Admin),
+        LinkDoor("PUT", "/api/modules/{scope}/{name}", Role::Admin),
+        LinkDoor("DELETE", "/api/modules/{scope}/{name}", Role::Admin),
+    ]),
+    // (`?after=&n=` on both, §SM.3.3.)
+    no_command("audit")
+        .read_at("audit", Role::Viewer, |s, r| s.get_audit(r.request))
+        .on_link(&[LinkDoor("GET", "/api/audit", Role::Viewer)]),
+    // (Typed events, §N.41. A payload only to an operator, on both.)
+    no_command("events")
+        .read_at("events/recent", Role::Viewer, |s, r| {
+            s.get_recent_events(r.request, r.role)
+        })
+        .on_link(&[LinkDoor("GET", "/api/events", Role::Viewer)]),
+    no_command("health").on_link(&[LinkDoor("GET", "/api/health", Role::Viewer)]),
+];
+
+/// Messages, files and remote support, the link component's alone: the
+/// inbox and requests, dead letters, commands held for a machine, what waits to go down to
+/// one, large files (idn-link.md §L.9.2), screen sessions (§SM.10).
+pub(crate) const MESSAGES: &[Op] = &[
+    no_command("inbox").on_link(&[LinkDoor("GET", "/api/inbox", Role::Operator)]),
+    no_command("inbox_done").on_link(&[LinkDoor("POST", "/api/inbox/{seq}/done", Role::Admin)]),
+    no_command("inbox_reject").on_link(&[LinkDoor(
+        "POST",
+        "/api/inbox/{seq}/reject",
+        Role::Operator,
+    )]),
+    no_command("request_answer").on_link(&[LinkDoor(
+        "POST",
+        "/api/requests/{id}/answer",
+        Role::Operator,
+    )]),
+    no_command("dead_letters").on_link(&[
+        LinkDoor("GET", "/api/dead-letters", Role::Viewer),
+        LinkDoor("POST", "/api/dead-letters", Role::Operator),
+    ]),
+    no_command("dead_letter").on_link(&[LinkDoor("GET", "/api/dead-letters/{n}", Role::Viewer)]),
+    no_command("dead_letter_retry").on_link(&[LinkDoor(
+        "POST",
+        "/api/dead-letters/{n}/retry",
+        Role::Operator,
+    )]),
+    no_command("dead_letter_resolve").on_link(&[LinkDoor(
+        "POST",
+        "/api/dead-letters/{n}/resolve",
+        Role::Operator,
+    )]),
+    no_command("commands").on_link(&[
+        LinkDoor("GET", "/api/commands", Role::Viewer),
+        LinkDoor("DELETE", "/api/commands/{id}", Role::Admin),
+    ]),
+    no_command("to_machine").on_link(&[
+        LinkDoor("GET", "/api/machines/{fp}/to", Role::Operator),
+        LinkDoor("POST", "/api/machines/{fp}/to", Role::Operator),
+        LinkDoor("DELETE", "/api/machines/{fp}/to/{id}", Role::Admin),
+    ]),
+    no_command("files").on_link(&[LinkDoor("GET", "/api/files", Role::Operator)]),
+    no_command("file").on_link(&[
+        LinkDoor("GET", "/api/files/{id}", Role::Operator),
+        LinkDoor("PUT", "/api/files/{id}", Role::Operator),
+        LinkDoor("DELETE", "/api/files/{id}", Role::Operator),
+    ]),
+    no_command("file_offer").on_link(&[LinkDoor(
+        "POST",
+        "/api/machines/{fp}/files",
+        Role::Operator,
+    )]),
+    no_command("screens").on_link(&[LinkDoor("GET", "/api/screens", Role::Viewer)]),
+    // (To watch; to control, an operator.)
+    no_command("screen").on_link(&[LinkDoor("POST", "/api/machines/{fp}/screen", Role::Viewer)]),
+    no_command("monitors").on_link(&[LinkDoor("GET", "/api/machines/{fp}/monitors", Role::Viewer)]),
+    // (One's own; another's, an operator.)
+    no_command("screen_stop").on_link(&[LinkDoor(
+        "POST",
+        "/api/screen/{session}/stop",
+        Role::Viewer,
+    )]),
+];
+
+/// A read's answer that is not kept by a browser.
+fn fresh(json: String) -> Response {
+    Response::json(json).with("Cache-Control", "no-store")
+}
+
+/// A command refused: 400 with its own code, whatever the refusal is (the statuses by door
+/// are in docs/MEDIA-API.md).
+fn not_done(e: SiteError) -> ApiError {
+    ApiError::BadRequest(e.into())
+}
+
+/// A command about one machine refused: 404 when what it didn't find (`not_found`) is the
+/// machine itself (`unknown`), as `revoke` answers; 400 otherwise.
+fn no_machine_or(unknown: bool, e: SiteError) -> ApiError {
+    match e.code == Code::NotFound && unknown {
+        true => ApiError::NotFound(e.into()),
+        false => not_done(e),
+    }
+}
 
 impl State {
     /// Command `cmd` with its JSON `body` for `user` (with `role`): the answer, as
@@ -15,177 +556,50 @@ impl State {
     pub(super) fn command(
         &self,
         cmd: &str,
-        body: &[u8],
+        body: &serde_json::Value,
         user: &str,
         role: Option<users::Role>,
     ) -> Response {
-        match cmd {
-            "release/done" => self.cmd_release_done(user),
-            "release/delete" => match crate::site_api::release_delete(
-                &self.updates,
-                &field(body, "product").unwrap_or_default(),
-                &field(body, "version").unwrap_or_default(),
-                user,
-            ) {
-                Ok(()) => ok(),
-                Err(e) => e.lan(),
-            },
-            "update" => self.cmd_update(body, user),
-            "update/stop" => {
-                if self.updates.stop() {
-                    ok()
-                } else {
-                    Response::json_err("409 Conflict", "no staged update is under way")
-                }
-            }
-            "rollback" => self.cmd_rollback(body, user),
-            // The one revoke rule (§SM.4.5, crate::site_api::revoke), by this user.
-            "revoke" => {
-                let fp = field(body, "fingerprint").unwrap_or_default();
-                match crate::site_api::revoke(self, &fp, user) {
-                    Ok(()) => ok(),
-                    Err(e) => e.lan(),
-                }
-            }
-            "apply" => match self.apply(body) {
-                Ok(v) => Response::json(v.to_string()),
-                Err(e) => refused(&e),
-            },
-            "apply_template" => match self.apply_template(body) {
-                Ok(v) => Response::json(v.to_string()),
-                Err(e) => refused(&e),
-            },
-            "copy_settings" => match self.copy_settings(body) {
-                Ok(v) => Response::json(v.to_string()),
-                Err(e) => refused(&e),
-            },
-            // One cell of the matrix (crate::matrix): the change it means, made.
-            "route_cell" => match self.route_cell(body) {
-                Ok(v) => Response::json(v.to_string()),
-                Err(e) => refused(&e),
-            },
-            // A change to a network device answered with what was done: for a setting
-            // (R.32 stage 2), the value the device reads back (K.14).
-            "network-devices/do" => self.cmd_network_do(body),
-            // The site's MQTT broker (idn-site-manager.md §SM.6): on or off, its address; logins.
-            "mqtt" => self.cmd_mqtt(body),
-            // The broker's logins (§SM.6.1): the one way to change them, with the link or
-            // without (`--no-link`); listed in the status's `mqtt.users` (admins).
-            "mqtt_user" => self.cmd_mqtt_user(body),
-            // The metrics token (N5): a new one (shown once, kept as its hash) or none.
-            "metrics_token" => self.cmd_metrics_token(body),
-            // Routing presets (N3, idn-routing.md §A.11).
-            "routing_preset" => self.cmd_routing_preset(body),
-            "template" => self.cmd_template(body),
-            // A join code for one machine (extensions §E.10.10): shown this once, then
-            // listed in the status by its expiry and tries only. `{"cancel": id}` takes a
-            // waiting one back.
-            "join_code" => self.cmd_join_code(body, user),
-            // Named, long-lived API keys (admins).
-            "api_key" => self.cmd_api_key(body, user),
-            "api_key_revoke" => self.cmd_api_key_revoke(body),
-            "api_key_rename" => self.cmd_api_key_rename(body),
-            // Scheduled backups (§N.42): the schedule, and one now.
-            "backup_schedule" => self.cmd_backup_schedule(body),
-            // Backup to the cloud (§SM.8.2): the settings, a copy now, a check of the
-            // copies (read back, not restored), a restore of one.
-            "cloud_backup"
-            | "cloud_backup_now"
-            | "cloud_backup_verify"
-            | "cloud_backup_restore" => self.cmd_cloud_backup(cmd, body),
-            // The storage locations (crate::storage): the list, one added, changed, removed
-            // or tested, the recovery file, transfers paused or slowed while live, a Google
-            // Drive sign-in (its consent page, then the address pasted back).
-            "storage.locations"
-            | "storage.location_add"
-            | "storage.location_change"
-            | "storage.location_remove"
-            | "storage.location_test"
-            | "storage.recovery_export"
-            | "storage.live"
-            | "storage.drive_start"
-            | "storage.drive_finish" => {
-                let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-                match self.storage_command(cmd, &v) {
-                    Ok(v) => Response::json(v.to_string()),
-                    Err(e) => refused(&e),
-                }
-            }
-            // A restore onto a new machine (§SM.8.2), in the order it is made: what a
-            // destination holds, a look at one copy, the lost Site Manager's site staged
-            // here, the items of a library that come first, a lost machine's folder given
-            // to the one in its place.
-            "restore/sources" => self.cmd_restore(self.restore_sources(&json_of(body))),
-            "restore/preview" => self.cmd_restore(self.restore_preview(&json_of(body))),
-            "restore/take_place" => self.cmd_restore(self.restore_take_place(&json_of(body))),
-            "restore/first" => self.cmd_restore(self.restore_first(&json_of(body))),
-            "restore/adopt_machine" => self.cmd_restore(self.restore_adopt_machine(&json_of(body))),
-            // A link test of a machine, answered at once, and what the site needs of a
-            // machine's link (idn-link.md §L.4.9): the link component's.
-            "link_test" | "link_need" => self.cmd_link(cmd, body),
-            "backup_now" => match self.backup_now() {
-                Ok(name) => {
-                    Response::json(serde_json::json!({"ok": true, "file": name}).to_string())
-                }
-                Err(e) => refused(&e),
-            },
-            // A token for an engine (idn-site-manager.md §SM.3.5), for this user, as their role allows.
-            "token" => self.token_request(body, user, role.unwrap_or(users::Role::Viewer)),
-            // Users (idn-site-manager.md §SM.3): added, changed or removed; their sessions
-            // end (crate::site_api, as `/api/users` does it).
-            "user" => self.cmd_user(body, user),
-            _ => match self.change(cmd, body) {
-                Ok(()) => ok(),
-                Err(e) if e.code == Code::NotFound && self.no_such_machine(cmd, body) => {
-                    Response::json_coded("404 Not Found", &e)
-                }
-                Err(e) => refused(&e),
-            },
+        match self.run_command(cmd, &Ask { body, user, role }) {
+            Ok(v) => Response::json(v.to_string()),
+            Err(e) => e.lan(),
         }
     }
 
-    /// Whether what command `cmd`, refused as `not_found`, didn't find is the machine its
-    /// `body` names (a 404, as `revoke` answers), not something on that machine.
-    fn no_such_machine(&self, cmd: &str, body: &[u8]) -> bool {
-        match cmd {
-            // (Nothing else it could miss.)
-            "relay" => true,
-            "restart" | "identify" | "logs" | "node" | "route" | "receiver_latency" => {
-                let fp = field(body, "fingerprint").unwrap_or_default();
-                !self.ways().known(&fp)
-            }
-            _ => false,
-        }
+    /// The command `cmd` of the table (`crate::ops`) as `ask` says: what it answers, or why
+    /// not.
+    fn run_command(&self, cmd: &str, ask: &Ask<'_>) -> Result<Value, ApiError> {
+        let run = crate::ops::command_named(cmd).and_then(|c| c.run);
+        let run =
+            run.ok_or_else(|| ApiError::BadRequest(Why::new(Code::NotFound, "unknown request")))?;
+        run(self, ask)
     }
 
     /// `release/done`: the release just uploaded kept.
-    fn cmd_release_done(&self, user: &str) -> Response {
-        match self.updates.upload_done(user) {
-            Ok(m) => {
-                let s = |k: &str| m[k].as_str().unwrap_or("").to_owned();
-                self.log(&format!(
-                    "panel: release {} {} kept",
-                    s("product"),
-                    s("version")
-                ));
-                Response::json(
-                    serde_json::json!({"ok": true, "product": m["product"], "version": m["version"]})
-                        .to_string(),
-                )
-            }
-            Err(e) => refused(&e.into()),
-        }
+    fn cmd_release_done(&self, user: &str) -> Result<Value, ApiError> {
+        let m = self
+            .updates
+            .upload_done(user)
+            .map_err(|e| not_done(e.into()))?;
+        let s = |k: &str| m[k].as_str().unwrap_or("").to_owned();
+        self.log(&format!(
+            "panel: release {} {} kept",
+            s("product"),
+            s("version")
+        ));
+        Ok(json!({"ok": true, "product": m["product"], "version": m["version"]}))
     }
 
     /// `update`: an update sent to the machines named (`to`: a list of fingerprints, `all`,
     /// `machine:<fingerprint>` or `tag:<key>=<value>`), now or when asked, one machine first
     /// unless `staged` is false. Another field is refused.
-    fn cmd_update(&self, body: &[u8], user: &str) -> Response {
-        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-        let to = only_fields(&v, &["product", "version", "to", "when", "staged"])
-            .and_then(|()| crate::updates::To::from_json(&v["to"]));
-        let sent = to.and_then(|to| {
-            self.updates.send(
+    fn cmd_update(&self, v: &Value, user: &str) -> Result<Value, ApiError> {
+        let to = only_fields(v, &["product", "version", "to", "when", "staged"])
+            .and_then(|()| crate::updates::To::from_json(&v["to"]))
+            .map_err(not_done)?;
+        let (_, job) = self
+            .updates
+            .send(
                 v["product"].as_str().unwrap_or(""),
                 v["version"].as_str().unwrap_or(""),
                 &to,
@@ -193,55 +607,46 @@ impl State {
                 v["staged"].as_bool().unwrap_or(true),
                 user,
             )
-        });
-        match sent {
-            Ok((_, j)) => {
-                self.log(&format!(
-                    "panel: update {} sent ({})",
-                    v["version"].as_str().unwrap_or(""),
-                    j["state"].as_str().unwrap_or("")
-                ));
-                Response::json(j.to_string())
-            }
-            Err(e) => refused(&e),
-        }
+            .map_err(not_done)?;
+        self.log(&format!(
+            "panel: update {} sent ({})",
+            v["version"].as_str().unwrap_or(""),
+            job["state"].as_str().unwrap_or("")
+        ));
+        Ok(job)
     }
 
     /// `rollback`: a machine asked to go back to its release before.
-    fn cmd_rollback(&self, body: &[u8], user: &str) -> Response {
-        let fp = field(body, "fingerprint").unwrap_or_default();
-        match crate::site_api::rollback(&self.updates, &fp, user) {
-            Ok(()) => {
-                self.log(&format!(
-                    "panel: rollback asked of {}",
-                    fp.get(..16).unwrap_or(&fp)
-                ));
-                ok()
-            }
-            Err(e) => e.lan(),
-        }
+    fn cmd_rollback(&self, fp: &str, user: &str) -> Result<Value, ApiError> {
+        crate::site_api::rollback(&self.updates, fp, user)?;
+        self.log(&format!(
+            "panel: rollback asked of {}",
+            fp.get(..16).unwrap_or(fp)
+        ));
+        Ok(done())
     }
 
-    /// `network-devices/do`: a change to a network device, answered with what was done.
-    fn cmd_network_do(&self, body: &[u8]) -> Response {
-        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-        match netaudio::do_request(&self.authority, &v) {
-            Ok(did) => {
-                self.log(&format!("panel: network audio: {did}"));
-                Response::json(serde_json::json!({"ok": true, "did": did}).to_string())
-            }
-            Err(e) => refused(&e),
-        }
+    /// `network-devices/do`: a change to a network device (roadmap R.32: a subscription set
+    /// or cleared, a device or channel renamed, a setting), made by the Node of a machine
+    /// that reads that device (or the one asked), answered with what was done: for a
+    /// setting, the value the device reads back (K.14).
+    fn cmd_network_do(&self, v: &Value) -> Result<Value, ApiError> {
+        let did = netaudio::do_request(&self.authority, v).map_err(not_done)?;
+        self.log(&format!("panel: network audio: {did}"));
+        Ok(json!({"ok": true, "did": did}))
+    }
+
+    /// `network-devices/pool`: a route between a network device and IDN.
+    fn cmd_network_pool(&self, v: &Value) -> Result<Value, ApiError> {
+        let did = netaudio_pool::request(&self.authority, v).map_err(not_done)?;
+        self.log(&format!("panel: network audio: {did}"));
+        Ok(done())
     }
 
     /// `mqtt`: the site's MQTT broker on or off, and its address.
-    fn cmd_mqtt(&self, body: &[u8]) -> Response {
-        let Some(m) = &self.mqtt else {
-            return no_broker();
-        };
-        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-        // Either left out: as it is now (only `listen` sent turned the broker off:
-        // a bug run).
+    fn cmd_mqtt(&self, v: &Value) -> Result<Value, ApiError> {
+        let m = self.mqtt.as_ref().ok_or_else(no_broker)?;
+        // Either left out: as it is now (only `listen` sent turned the broker off).
         let now = m.settings();
         let on = v["on"]
             .as_bool()
@@ -251,262 +656,215 @@ impl State {
             .or_else(|| now["listen"].as_str())
             .unwrap_or("")
             .to_owned();
-        match m.set(on, &listen) {
-            Ok(()) => {
-                self.log(&format!(
-                    "panel: site MQTT {}",
-                    if on { "on" } else { "off" }
-                ));
-                ok()
-            }
-            Err(e) => refused(&e.into()),
-        }
+        m.set(on, &listen).map_err(|e| not_done(e.into()))?;
+        self.log(&format!(
+            "panel: site MQTT {}",
+            if on { "on" } else { "off" }
+        ));
+        Ok(done())
     }
 
     /// `mqtt_user`: one of the broker's logins set or removed.
-    fn cmd_mqtt_user(&self, body: &[u8]) -> Response {
-        let Some(m) = &self.mqtt else {
-            return no_broker();
-        };
-        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    fn cmd_mqtt_user(&self, v: &Value) -> Result<Value, ApiError> {
+        let m = self.mqtt.as_ref().ok_or_else(no_broker)?;
         // As the broker matches logins: without spaces around it, never empty.
         let name = v["username"].as_str().unwrap_or("").trim();
         if name.is_empty() {
-            return Response::json_err("400 Bad Request", "username: a name");
+            return Err(ApiError::BadRequest("username: a name".into()));
         }
         if v["remove"].as_bool() == Some(true) {
             return match m.remove_user(name) {
-                Ok(true) => ok(),
-                Ok(false) => Response::json_err("404 Not Found", "no such MQTT user"),
-                Err(e) => Response::json_coded("500 Internal Server Error", &e.into()),
+                Ok(true) => Ok(done()),
+                Ok(false) => Err(ApiError::NotFound("no such MQTT user".into())),
+                Err(e) => Err(own_fault(e)),
             };
         }
         let Some(password) = v["password"].as_str() else {
-            return Response::json_err("400 Bad Request", "password, or remove: true");
+            return Err(ApiError::BadRequest("password, or remove: true".into()));
         };
         match m.set_user(name, password) {
-            Ok(()) => ok(),
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => refused(&e.into()),
-            Err(e) => Response::json_coded("500 Internal Server Error", &e.into()),
+            Ok(()) => Ok(done()),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => Err(not_done(e.into())),
+            Err(e) => Err(own_fault(e)),
         }
     }
 
     /// `metrics_token`: a new metrics token, or none.
-    fn cmd_metrics_token(&self, body: &[u8]) -> Response {
-        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    fn cmd_metrics_token(&self, v: &Value) -> Result<Value, ApiError> {
         let path = self.dir.join(METRICS_TOKEN);
         match v["action"].as_str().unwrap_or("") {
             "new" => {
                 let token = idn_open_protocol::random::token_hex(24);
                 let hash = idn_open_protocol::hash::sha256_hex(token.as_bytes());
-                match idn_common::fsutil::write_private(&path, hash.as_bytes()) {
-                    Ok(()) => {
-                        crate::files::changed(&self.dir);
-                        self.log("panel: a new metrics token");
-                        Response::json(serde_json::json!({"ok": true, "token": token}).to_string())
-                    }
-                    Err(e) => Response::json_coded("500 Internal Server Error", &e.into()),
-                }
+                idn_common::fsutil::write_private(&path, hash.as_bytes()).map_err(own_fault)?;
+                crate::files::changed(&self.dir);
+                self.log("panel: a new metrics token");
+                Ok(json!({"ok": true, "token": token}))
             }
             // (Said off only once it is: with its file still there the token goes on
             // opening the metrics.)
             "off" => match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
                     self.log(&format!("panel: metrics not turned off: {e}"));
-                    Response::json_err(
-                        "500 Internal Server Error",
-                        &format!("the metrics token can't be removed: {e}"),
-                    )
+                    Err(ApiError::Internal(
+                        format!("the metrics token can't be removed: {e}").into(),
+                    ))
                 }
                 _ => {
                     crate::files::changed(&self.dir);
                     self.log("panel: metrics off");
-                    ok()
+                    Ok(done())
                 }
             },
-            _ => Response::json_err("400 Bad Request", "action: new or off"),
+            _ => Err(ApiError::BadRequest("action: new or off".into())),
         }
     }
 
     /// `routing_preset`: a routing preset saved, recalled or deleted.
-    fn cmd_routing_preset(&self, body: &[u8]) -> Response {
-        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-        let name = v["name"].as_str().unwrap_or("").trim().to_owned();
+    fn cmd_routing_preset(&self, v: &Value) -> Result<Value, ApiError> {
+        let name = v["name"].as_str().unwrap_or("").trim();
         match v["action"].as_str().unwrap_or("") {
-            "save" => match self.save_preset(&name) {
-                Ok(n) => {
-                    Response::json(serde_json::json!({"ok": true, "receivers": n}).to_string())
-                }
-                Err(e) => refused(&e),
-            },
-            "recall" => match self.recall_preset(&name) {
-                Ok(v) => Response::json(v.to_string()),
-                Err(e) => refused(&e),
-            },
-            "delete" => match self.delete_preset(&name) {
-                Ok(()) => ok(),
-                Err(e) => refused(&e),
-            },
-            _ => Response::json_err("400 Bad Request", "action: save, recall or delete"),
+            "save" => {
+                let n = self.save_preset(name).map_err(not_done)?;
+                Ok(json!({"ok": true, "receivers": n}))
+            }
+            "recall" => self.recall_preset(name).map_err(not_done),
+            "delete" => {
+                self.delete_preset(name).map_err(not_done)?;
+                Ok(done())
+            }
+            _ => Err(ApiError::BadRequest(
+                "action: save, recall or delete".into(),
+            )),
         }
+    }
+
+    /// `option` or `unset` (no `value`): a site option set or unset, by its scope.
+    fn cmd_option(&self, a: &Ask<'_>, value: Option<&str>) -> Result<Value, ApiError> {
+        let scope = match a.text("scope").as_str() {
+            "" | "site" => OptionScope::Site,
+            "device" => OptionScope::Device(a.text("target")),
+            "output" => OptionScope::Output(a.text("target")),
+            "input" => OptionScope::Input(a.text("target")),
+            other => return Err(ApiError::BadRequest(format!("no scope {other:?}").into())),
+        };
+        let key = a.text("key");
+        let done_so = match value {
+            Some(v) => self.authority.set_option(&scope, &key, v).map(|_| ()),
+            None => self.authority.unset_option(&scope, &key).map(|_| ()),
+        };
+        done_so.map_err(|e| not_done(e.into()))?;
+        Ok(done())
     }
 
     /// `template`: a settings template saved or deleted.
-    fn cmd_template(&self, body: &[u8]) -> Response {
-        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    fn cmd_template(&self, v: &Value) -> Result<Value, ApiError> {
         let settings = (!v["delete"].as_bool().unwrap_or(false)).then(|| v["settings"].clone());
-        match self.save_template(v["name"].as_str().unwrap_or(""), settings) {
-            Ok(()) => ok(),
-            Err(e) => refused(&e),
-        }
+        self.save_template(v["name"].as_str().unwrap_or(""), settings)
+            .map_err(not_done)?;
+        Ok(done())
+    }
+
+    /// `pairing`: the site open to new machines for a while.
+    fn cmd_pairing(&self, seconds: &str) -> Result<Value, ApiError> {
+        let secs = seconds.parse::<u64>().unwrap_or(600).clamp(10, 3600);
+        self.authority.open_pairing(Duration::from_secs(secs));
+        self.log(&format!("panel: pairing window open for {secs} s"));
+        Ok(done())
     }
 
     /// `join_code`: a join code issued, or a waiting one taken back.
-    fn cmd_join_code(&self, body: &[u8], user: &str) -> Response {
-        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    fn cmd_join_code(&self, v: &Value, user: &str) -> Result<Value, ApiError> {
         if let Some(id) = v["cancel"].as_u64() {
-            return match self.authority.cancel_join_code(id) {
-                Ok(()) => ok(),
-                Err(e) => refused(&e.into()),
-            };
+            self.authority
+                .cancel_join_code(id)
+                .map_err(|e| not_done(e.into()))?;
+            return Ok(done());
         }
-        match self.authority.issue_join_code(user) {
-            Ok(c) => {
-                self.log(&format!(
-                    "panel: join code {} issued by {user}, good for 10 minutes",
-                    c.id
-                ));
-                Response::json(
-                    serde_json::json!({"ok": true, "id": c.id, "code": c.code,
-                        "shown": idn_open_protocol::trust::show_code(&c.code),
-                        "expires": c.expires})
-                    .to_string(),
-                )
-            }
-            Err(e) => Response::json_coded("500 Internal Server Error", &e.into()),
-        }
+        let c = self.authority.issue_join_code(user).map_err(own_fault)?;
+        self.log(&format!(
+            "panel: join code {} issued by {user}, good for 10 minutes",
+            c.id
+        ));
+        Ok(json!({"ok": true, "id": c.id, "code": c.code,
+            "shown": idn_open_protocol::trust::show_code(&c.code),
+            "expires": c.expires}))
     }
 
-    /// `api_key`: a new named API key.
-    fn cmd_api_key(&self, body: &[u8], user: &str) -> Response {
-        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-        match self.api_key_new(&v, user) {
-            Ok(a) => Response::json(a.to_string()),
-            Err(e) => refused(&e),
-        }
+    /// What `ask` was refused with (`e`): 404 when the machine it names isn't known here.
+    fn not_done_on(&self, ask: &Ask<'_>, e: SiteError) -> ApiError {
+        no_machine_or(!self.ways().known(&ask.text("fingerprint")), e)
     }
 
-    /// `api_key_revoke`: an API key revoked.
-    fn cmd_api_key_revoke(&self, body: &[u8]) -> Response {
-        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-        match self.api_key_revoke(&v) {
-            Ok(()) => ok(),
-            Err(e) => refused(&e),
+    /// `c` run on machine `fp`, on the LAN or over the link: the site's one handler
+    /// (`crate::machine_ops`). A failure is 400 here, but 404 for a machine not known.
+    fn cmd_machine(&self, fp: &str, c: &MachineCommand) -> Result<Value, ApiError> {
+        let ways = self.ways();
+        let v = crate::machine_ops::run(&ways, fp, c)
+            .map_err(|e| no_machine_or(!ways.known(fp), e.into()))?;
+        if let Some(snap) = v["snapshot"].as_str() {
+            self.log(&format!("panel: logs collected from {fp} ({snap})"));
         }
+        Ok(done())
     }
 
-    /// `api_key_rename`: an API key renamed.
-    fn cmd_api_key_rename(&self, body: &[u8]) -> Response {
-        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-        match self.api_key_rename(&v) {
-            Ok(()) => ok(),
-            Err(e) => refused(&e),
-        }
-    }
-
-    /// `backup_schedule`: the schedule of backups set.
-    fn cmd_backup_schedule(&self, body: &[u8]) -> Response {
-        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-        match self.backup_schedule(&v) {
-            Ok(()) => ok(),
-            Err(e) => refused(&e),
-        }
-    }
-
-    /// The cloud backup's commands (`cloud_backup`, `cloud_backup_now`, `cloud_backup_verify`,
-    /// `cloud_backup_restore`), by `cmd`.
-    fn cmd_cloud_backup(&self, cmd: &str, body: &[u8]) -> Response {
-        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-        let r = match cmd {
-            "cloud_backup" => self
-                .cloud_backup(&v)
-                .map(|()| serde_json::json!({"ok": true})),
-            "cloud_backup_now" => self
-                .cloud_backup_now()
-                .map(|()| serde_json::json!({"ok": true})),
-            "cloud_backup_verify" => self.cloud_backup_verify(&v),
-            _ => self.cloud_backup_restore(&v),
-        };
-        match r {
-            Ok(v) => Response::json(v.to_string()),
-            Err(e) => refused(&e),
-        }
-    }
-
-    /// What a call of a restore onto a new machine answered.
-    fn cmd_restore(&self, r: Result<serde_json::Value, SiteError>) -> Response {
-        match r {
-            Ok(v) => Response::json(v.to_string()),
-            Err(e) => refused(&e),
-        }
-    }
-
-    /// `link_test` or `link_need` (by `cmd`): asked of the link component.
-    fn cmd_link(&self, cmd: &str, body: &[u8]) -> Response {
-        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-        let Some(l) = self.link_side.lock_ok().clone() else {
-            return crate::machine_ops::no_link().lan();
-        };
-        let r = if cmd == "link_test" {
-            l.link_test(v["fingerprint"].as_str().unwrap_or(""), &v)
-        } else {
-            l.link_need(&v)
-        };
-        match r {
-            Ok(v) => Response::json(v.to_string()),
-            Err(e) => e.lan(),
-        }
+    /// The link component's side of the machines, for a command only it can do.
+    fn link_for_command(&self) -> Result<Arc<dyn crate::machine_ops::LinkSide>, ApiError> {
+        let link = self.link_side.lock_ok().clone();
+        link.ok_or_else(crate::machine_ops::no_link)
     }
 
     /// `user`: a user set or removed by `user`.
-    fn cmd_user(&self, body: &[u8], user: &str) -> Response {
-        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    fn cmd_user(&self, v: &Value, user: &str) -> Result<Value, ApiError> {
         let name = v["name"].as_str().unwrap_or("").trim().to_owned();
-        let res = match v["action"].as_str().unwrap_or("") {
-            "set" => crate::site_api::role_of(v["role"].as_str()).and_then(|role| {
-                crate::site_api::user_set(self, &name, v["password"].as_str(), role).map(|_| ())
-            }),
-            "remove" => crate::site_api::user_remove(self, &name),
-            _ => Err(crate::site_api::ApiError::BadRequest(
-                "action: set or remove".into(),
-            )),
-        };
-        match res {
-            Ok(()) => {
-                self.log(&format!("panel: user {name} changed by {user}"));
-                ok()
+        match v["action"].as_str().unwrap_or("") {
+            "set" => {
+                let role = crate::site_api::role_of(v["role"].as_str())?;
+                crate::site_api::user_set(self, &name, v["password"].as_str(), role)?;
             }
-            Err(e) => e.lan(),
+            "remove" => crate::site_api::user_remove(self, &name)?,
+            _ => return Err(ApiError::BadRequest("action: set or remove".into())),
         }
+        self.log(&format!("panel: user {name} changed by {user}"));
+        Ok(done())
+    }
+
+    /// `password`: the site password set (one way: [`users::set_site_password`], the
+    /// administrator's tokens withdrawn too); every session ends.
+    fn cmd_password(&self, password: &str) -> Result<Value, ApiError> {
+        users::set_site_password(
+            &self.authority,
+            &self.dir,
+            self.settings.store(),
+            password,
+            self.log_name.as_deref(),
+        )
+        .map_err(|e| not_done(e.into()))?;
+        self.sessions.end_all();
+        self.log("panel: site password changed; everyone logs in again");
+        Ok(done())
     }
 
     /// `POST /api/v1/route_cell`: what a click on the cell means ([`crate::matrix::cell_action`]),
-    /// made through the change it maps to: `{"ok": true, "did": path, "body"}`, or `{"ok":
+    /// made through the command it maps to: `{"ok": true, "did": path, "body"}`, or `{"ok":
     /// true, "did": "nothing", "why"}` when it is so already.
-    pub(super) fn route_cell(&self, b: &[u8]) -> Result<serde_json::Value, SiteError> {
-        let v: serde_json::Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
+    fn route_cell(&self, a: &Ask<'_>) -> Result<Value, ApiError> {
         let m = crate::matrix::build(&self.authority.node_reports(), &self.ds_sources());
-        match crate::matrix::cell_action(&m, &v)? {
+        match crate::matrix::cell_action(&m, a.body).map_err(not_done)? {
             crate::matrix::CellAction::Nothing(why) => {
-                Ok(serde_json::json!({"ok": true, "did": "nothing", "why": why}))
+                Ok(json!({"ok": true, "did": "nothing", "why": why}))
             }
             crate::matrix::CellAction::Post(path, body) => {
-                self.change(path, body.to_string().as_bytes())?;
-                Ok(serde_json::json!({
-                    "ok": true,
-                    "did": path.trim_start_matches("/api/v1/"),
-                    "body": body,
-                }))
+                let cmd = crate::requests::action_of(path);
+                self.run_command(
+                    cmd,
+                    &Ask {
+                        body: &body,
+                        user: a.user,
+                        role: a.role,
+                    },
+                )?;
+                Ok(json!({"ok": true, "did": cmd, "body": body}))
             }
         }
     }
@@ -526,110 +884,6 @@ impl State {
     fn lists_changed(&self) {
         crate::files::changed(&self.dir);
     }
-
-    /// A change from the panel, by its command's name (`route`; a path, `/api/v1/route`, as
-    /// the matrix's cells give it, is taken too).
-    pub(super) fn change(&self, cmd: &str, b: &[u8]) -> Result<(), SiteError> {
-        let cmd = crate::requests::action_of(cmd);
-        let a = &self.authority;
-        let s = |k: &str| field(b, k).unwrap_or_default();
-        let r: io::Result<()> = match cmd {
-            "pairing" => {
-                let secs = s("seconds").parse::<u64>().unwrap_or(600).clamp(10, 3600);
-                a.open_pairing(Duration::from_secs(secs));
-                self.log(&format!("panel: pairing window open for {secs} s"));
-                Ok(())
-            }
-            "close" => {
-                a.close_pairing();
-                Ok(())
-            }
-            "approve" => return self.change_approve(b),
-            "deny" => return self.change_deny(b),
-            // A pairing relay, or not.
-            "relay" => a.set_relay(&s("fingerprint"), field_bool(b, "on").unwrap_or(false)),
-            // A service on a machine restarted, the machine identified on its screens, or its
-            // logs asked for now (idn-node.md §N.16): the site's one handler each
-            // (`crate::machine_ops`), on the LAN or over the link.
-            "restart" | "identify" | "logs" => {
-                use idn_open_protocol::node::command::Command;
-                let fp = s("fingerprint");
-                let c = match cmd {
-                    "restart" => {
-                        Command::restart(&s("service")).ok_or("service: the service to restart")?
-                    }
-                    "identify" => Command::identify(
-                        field(b, "seconds").and_then(|v| v.trim().parse::<u64>().ok()),
-                    ),
-                    _ => Command::Logs,
-                };
-                crate::machine_ops::run(&self.ways(), &fp, &c)
-                    .map(|v| {
-                        if let Some(snap) = v["snapshot"].as_str() {
-                            self.log(&format!("panel: logs collected from {fp} ({snap})"));
-                        }
-                    })
-                    .map_err(crate::site_api::ApiError::into_io)
-            }
-            "clear" => a.clear_denied(&s("fingerprint")),
-            "node" => return self.change_node(b),
-            // A receiver's latency on one machine (idn-routing.md §A.12).
-            "receiver_latency" => return self.change_receiver_latency(b),
-            // Audio routes on one machine (idn-routing.md §A.4, §A.6).
-            // A change to the network's devices (roadmap R.32 stage 1b): a subscription set
-            // or cleared, a device or channel renamed; made by the Node of a machine that
-            // reads that device (or the one asked), audited as every change here.
-            // The pool (R.32 stage 1c): a route between a network device and IDN.
-            "network-devices/pool" => {
-                let v: serde_json::Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
-                let did = netaudio_pool::request(a, &v)?;
-                self.log(&format!("panel: network audio: {did}"));
-                Ok(())
-            }
-            "network-devices/do" => {
-                let v: serde_json::Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
-                let did = netaudio::do_request(a, &v)?;
-                self.log(&format!("panel: network audio: {did}"));
-                Ok(())
-            }
-            "route" => return self.change_route(b),
-            "option" | "unset" => {
-                let scope = match s("scope").as_str() {
-                    "" | "site" => OptionScope::Site,
-                    "device" => OptionScope::Device(s("target")),
-                    "output" => OptionScope::Output(s("target")),
-                    "input" => OptionScope::Input(s("target")),
-                    other => return Err(format!("no scope {other:?}").into()),
-                };
-                if cmd == "option" {
-                    a.set_option(&scope, &s("key"), &s("value")).map(|_| ())
-                } else {
-                    a.unset_option(&scope, &s("key")).map(|_| ())
-                }
-            }
-            "password" => {
-                // (One way: users::set_site_password, the administrator's tokens
-                // withdrawn too.)
-                let r = users::set_site_password(
-                    &self.authority,
-                    &self.dir,
-                    self.settings.store(),
-                    &s("password"),
-                    self.log_name.as_deref(),
-                );
-                if r.is_ok() {
-                    self.sessions.end_all();
-                    self.log("panel: site password changed; everyone logs in again");
-                }
-                r
-            }
-            _ => Err(Code::NotFound.io_as(io::ErrorKind::Other, "unknown request")),
-        };
-        if r.is_ok() && cmd == "clear" {
-            self.lists_changed();
-        }
-        r.map_err(SiteError::from)
-    }
 }
 
 /// Refuses the request `v` when it has a field not among `known`, by its name: one left
@@ -645,19 +899,17 @@ pub(crate) fn only_fields(v: &serde_json::Value, known: &[&str]) -> Result<(), S
     }
 }
 
-/// A change not made: 400 with why and its code (whatever the code: the statuses by door
-/// are in docs/MEDIA-API.md).
-fn refused(e: &SiteError) -> Response {
-    Response::json_coded("400 Bad Request", e)
+/// The Site Manager's own failure: 500 with the error's code.
+fn own_fault(e: io::Error) -> ApiError {
+    ApiError::Internal(SiteError::from(e).into())
 }
 
 /// The site's MQTT broker doesn't run.
-fn no_broker() -> Response {
-    Response::json_refused(
-        "503 Service Unavailable",
+fn no_broker() -> ApiError {
+    ApiError::Unavailable(Why::new(
         Code::Internal,
         "the MQTT broker couldn't open its store",
-    )
+    ))
 }
 
 /// The keys of the `node` command (`SiteCommand::Node`) besides `video_<key>`.
@@ -678,11 +930,6 @@ const NODE_KEYS: &[&str] = &[
     "lan_password",
     "lan_off",
 ];
-
-/// A command's body as JSON (`null` when it isn't).
-fn json_of(body: &[u8]) -> serde_json::Value {
-    serde_json::from_slice(body).unwrap_or_default()
-}
 
 /// Whether `k` is a key of the `node` command.
 fn node_key(k: &str) -> bool {

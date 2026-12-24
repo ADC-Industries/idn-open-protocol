@@ -314,6 +314,9 @@ struct Sessions {
     next_conn: u64,
     /// Enrolled devices on a trust connection: (fingerprint, connection id, writer).
     online: Vec<(String, u64, Arc<Mutex<TcpStream>>)>,
+    /// Each connection's address, by its number, until it ends or the site ends it
+    /// ([`Authority::end_sessions`]).
+    peers: BTreeMap<u64, Option<IpAddr>>,
     /// Dedicated streams Nodes opened (a remote-support screen, idn-site-manager.md
     /// §SM.10.7): (fingerprint, connection id, the socket), closed when it is revoked.
     streams: Vec<(String, u64, TcpStream)>,

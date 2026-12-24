@@ -90,7 +90,9 @@ mod messages;
 mod monitor;
 mod multicast;
 mod rings;
+mod session;
 mod sound;
+mod streams;
 mod video;
 
 mod config;
@@ -103,6 +105,7 @@ pub use handle::weave_fields;
 pub(crate) use plumbing::conversion_config;
 use plumbing::*;
 pub use plumbing::{resolve, resolve_within};
+use session::Session;
 
 /// Why a new or reconnected HX input waits (§7.1.4, §7.2).
 const HX_WAIT_NEW: &str = "new connection: the sender gives no video until its next keyframe";
@@ -381,8 +384,6 @@ struct Ahead {
     /// Dispatched pictures, oldest first, and those of them already done.
     in_flight: VecDeque<(u64, AheadPicture)>,
     done: std::collections::BTreeMap<u64, AheadDone>,
-    /// The newest picture that arrived while both threads were busy.
-    next: Option<(Frame, VideoHeader, &'static str, Instant)>,
     seq: u64,
 }
 
@@ -438,9 +439,8 @@ struct Worker {
     /// The session media now belongs to: moved on when a session ends and when one
     /// starts (media queued before is dropped; multi-TCP pairs of the last one close).
     media_epoch: Arc<std::sync::atomic::AtomicU64>,
-    /// The multicast groups of the current session, replaced by each announcement (each
-    /// one used to add another endpoint, so frames arrived several times).
-    multicast: Option<Endpoint>,
+    /// What belongs to the session, and to its source ([`Worker::replace_session`]).
+    session: Session,
     /// The tally last set by the application, sent again on every new session.
     tally: (bool, bool),
     /// Set when a routed connection failed: the next `handle` reports the source lost.
@@ -463,123 +463,60 @@ struct Worker {
     routed_at: Option<Instant>,
     followed_again: bool,
     threads: Vec<JoinHandle<()>>,
-    /// `ndi_enabled_streams` with this input's transports; the UDP and QUIC identifiers
-    /// are renewed for each session.
-    streams: control::EnabledStreams,
+    /// This input's endpoints for media in the clear; the UDP and QUIC identifiers are
+    /// renewed for each session.
+    ports: streams::MediaPorts,
+    /// Whether lossless sound was wanted when the input was opened
+    /// ([`InputConfig::wants_lossless`]): what its sessions ask for, except those with
+    /// secure QUIC, which ask as the settings are then.
+    lossless: bool,
     stream_ids: [Option<crate::quic::server::StreamIds>; 2],
-    /// `ndi_enabled_streams` without transports: media on the (encrypted) control
-    /// connection (§E.8.4).
-    inline_streams_xml: String,
     /// The secure QUIC media endpoint (secure/1, §E.8.4), when a site key is configured.
     squic: Option<crate::squic::SquicServer>,
-    /// The current session is encrypted, and whether it offered secure QUIC.
-    secure_session: bool,
     /// When `secure.require` was last looked at for an unencrypted session.
     require_checked: Instant,
     /// When an idle decoder was last polled for pictures ([`Worker::tick`]).
     decoder_polled: Instant,
-    squic_offered: bool,
-    fallback_reported: bool,
     full_name: String,
     quality: &'static str,
     conns: BTreeMap<u32, TcpStream>,
     next_conn: u32,
     active: u32,
-    /// The current session's QUIC media connection (the sender's address), if any.
-    quic_peer: Option<SocketAddr>,
     routing: Option<u32>,
     ever_connected: bool,
     /// Why the last attempt to connect failed, as logged (each reason once, not every
     /// retry).
     last_failure: Option<String>,
-    hx_need_key: bool,
+    /// The last compressed picture's counter (§7.1.4). Kept from session to session: a
+    /// resume says it (§E.4), and a session's first picture is a keyframe whatever it is.
     hx_last_counter: Option<u64>,
-    /// Why the input is waiting for a keyframe; logged with the first request it sends.
-    hx_wait: Option<&'static str>,
-    // IDN extensions (§E.2–E.5).
-    ext: crate::ext::Active,
-    peer_instance: Option<String>,
     /// Instance of the sender before the last reconnect, for `x_idn_resume`.
     resume_from: Option<String>,
     last_addr: Option<SocketAddr>,
-    bye: Option<crate::ext::Departure>,
     fast_until: Option<Instant>,
     next_fast: Instant,
     /// When the source was last lost (cleared on reconnecting): for 30 s after, it is
     /// looked for every second rather than every 2 s.
     lost_at: Option<Instant>,
     last_report: Instant,
-    /// Counters at the start of the current connection: x_idn_stats is per connection (§E.5).
-    report_base: [u64; 7],
     next_ping: Instant,
     ping_id: u64,
     started: Instant,
-    dec_time: f64,
-    dec_n: u64,
-    /// The CPU time of the picture being handed over ([`VideoIn::decode_cpu`]).
-    decode_cpu: Duration,
-    /// What decoded the picture being handed over ([`VideoIn::decoder`]).
-    next_decoder: &'static str,
-    /// The picture being handed over, on the GPU ([`VideoIn::gpu`]).
-    #[cfg(feature = "gpu")]
-    next_gpu: Option<crate::gpu::GpuPicture>,
     /// Pictures from shared memory on their way to the GPU (for an input given one).
     #[cfg(feature = "gpu")]
     uploads: Option<crate::gpu::Uploads>,
-    /// How decoding the source's compressed video went, over the decoders opened for it.
-    decoding: video::Decoding,
-    /// Headers of access units given to the decoder, until their pictures come out.
-    codec_meta: VecDeque<(i64, VideoHeader, &'static str, Instant)>,
     /// SpeedHQ pictures decoding on the side ([`InputConfig::parallel_decode`]).
     ahead: Ahead,
-    /// Range and matrix the decoder reported for the compressed picture about to be
-    /// shown (taken by `show`), and the last pair logged.
-    dec_color: Option<(Option<bool>, Option<&'static str>)>,
-    dec_color_logged: Option<(Option<bool>, Option<&'static str>)>,
-    /// The source's rings of shared memory, when it is on this machine (§E.26).
-    machine: Option<MachineIn>,
     /// Rings taken so far (each set's watcher tagged with its number).
     machine_epoch: u64,
-    last_via: &'static str,
-    color: Option<crate::ext::ColorInfo>,
-    /// The source has shown more than 8 bits or an HDR transfer: with
-    /// [`InputConfig::precise`] its pictures are decoded precisely (samples), others still
-    /// as coefficients where asked (R.24 stage 2: an HDR switcher keeps ordinary cameras on
-    /// the GPU).
-    hdr_seen: bool,
-    /// The source is in `precise_hdr`'s transfer.
-    hdr_match: bool,
     /// A background resolution is in progress.
     resolving: bool,
-    /// The last first field was skipped as late: skip its second field too.
-    skip_second_field: bool,
-    /// An interlaced frame's first field, until its second comes (whole frames, not
-    /// [`InputConfig::raw_fields`]).
-    first_field: Option<FirstField>,
     /// Field messages received that [`InputStats::video`] doesn't count (two make one
     /// frame): the report to the source counts messages (§E.5).
     more_fields: usize,
-    /// With [`InputConfig::picture_rate`]: the SpeedHQ pictures decoded.
-    thin: Option<crate::thin::Thin>,
-    /// The source announced `regions/1` (§E.15).
-    regions_peer: bool,
-    /// The picture region updates apply to: the last one handed over (§E.15.4).
-    reference: Option<Picture>,
-    /// When a whole picture was last asked for.
-    refresh_asked: Option<Instant>,
-    /// The session's multicast announcement, to rejoin for another quality.
-    mc_announcement: Option<String>,
-    /// Encrypted multicast keys from this session's link (§E.17.2).
-    mc_keys: Option<Arc<crate::mcast::Keyring>>,
-    /// Encrypted multicast messages put back in order, per stream (§E.17.6).
-    mc_seq: [crate::mcast::Sequencer<Frame>; crate::mcast::STREAMS],
-    /// The open AAC decoder and its AudioSpecificConfig (§E.19.2).
-    aac: Option<(Vec<u8>, Box<dyn crate::codec::AudioDecoder>)>,
     /// The buffers of the sound handed on, used again: a block's go back when the program
     /// drops it ([`AudioIn`]'s drop), so none is made per block.
     sound_pool: crate::samples::SamplePool,
-    /// The open video decoder, if compressed video is being decoded (§E.18.4).
-    decoder: Option<(Codec, Box<dyn crate::codec::VideoDecoder>)>,
     /// The IDN link (§E.11), when [`Transport::Link`] is on.
     link_cfg: Option<crate::link::LinkConfig>,
     /// Whether the source's discovery hint offers the link (`None`: unknown).
@@ -589,53 +526,27 @@ struct Worker {
     /// Senders whose link timed out once while TCP worked: a second time within the
     /// memory period, and UDP is taken as blocked (`link_failed`).
     link_suspect: BTreeMap<SocketAddr, Instant>,
-    /// The current session's link, if it runs over one.
-    link: Option<crate::link::LinkClient>,
-    /// Mode open: the source's link key, checked once it announces its name.
-    link_peer_key: Option<String>,
     /// When a running TCP session last tried to move to a link (§E.11.3).
     last_upgrade: Option<Instant>,
     /// After moving to a link: the TCP session to close, and when at the latest.
     retiring: Option<(u32, Instant)>,
     /// Frame-accurate presentation (§E.14), when on.
     sync: Option<crate::sync::Receiver>,
-    /// Per-frame streams: the link's late count already added to the statistics.
-    link_late_seen: u64,
     /// A link attempt still running after TCP won the race.
     link_probe: Option<(SocketAddr, mpsc::Receiver<Attempt>)>,
-    /// `ndi_enabled_streams` for a link session (§E.11.5), and without multicast.
-    link_streams_xml: String,
-    link_streams_unicast_xml: String,
     /// When joining a session's multicast groups last failed: sessions until
     /// [`MULTICAST_FAILED_PAUSE`] after don't ask for multicast.
     mc_failed: Option<Instant>,
-    /// The audio channels this session's stream request asked for (§E.21.1): a change
-    /// made before the sender's extensions were known is sent once they are.
-    channels_requested: Option<Vec<u16>>,
-    /// The same for the picture size (§E.16.2): a switcher asking for full size the moment
-    /// it adds an input, as the session starts.
-    size_requested: Option<(u32, u32)>,
-    /// The same for the picture rate (one in N, §E.16.2).
-    every_requested: Option<u32>,
     /// When the source's identify request was last logged: at most once a second (§E.29).
     identify_logged: Option<Instant>,
     /// Live status on the Discovery Server's monitoring channel (§E.5.1).
     monitor: Option<crate::discovery::ds::Advertiser>,
     monitor_at: Instant,
     monitor_video: usize,
-    last_video: Option<VideoHeader>,
-    last_audio: Option<AudioHeader>,
     /// Site enrolment seen; a new enrolment re-opens a session not yet using it.
     site_seen_enrolled: bool,
-    /// When the current session started, and how many sessions in a row ended within a
-    /// second (a refusal): those back off instead of retrying at once.
-    session_started: Instant,
-    /// Whether the current session delivered any video or audio.
-    session_media: bool,
-    /// The last picture handed over: its timestamp and the way it came. A picture from
-    /// another way that is older goes (switching to this machine's ring, a picture still on
-    /// its way over the connection came after a newer one from the ring).
-    delivered: Option<(i64, &'static str)>,
+    /// How many sessions in a row ended soon without media (a refusal): those back off
+    /// instead of retrying at once.
     quick_drops: u32,
     /// The waits while the source keeps refusing (closing before any media, three
     /// times running): 2 s, doubling, up to 30 s.

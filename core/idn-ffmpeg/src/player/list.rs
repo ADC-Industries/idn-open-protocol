@@ -368,9 +368,10 @@ pub(super) fn start(
             shifted: Duration::ZERO,
             late_pictures: 0,
             caught_up: 0,
+            video_errors: 0,
             paced_by: "own",
         }),
-        stop: AtomicBool::new(false),
+        stop: demux.stop_flag(),
         #[cfg(feature = "gpu")]
         gpu: Mutex::new(None),
     });

@@ -188,9 +188,19 @@ pub struct Service {
     /// when that input appears, kept in `sources.json` meanwhile.
     pending_shots: Mutex<Vec<Value>>,
     /// Saved inputs that couldn't be made at the start (a video on a drive not there yet):
-    /// kept in the saved list, not dropped by the next save, and tried again once a Node is
-    /// there. Each a problem meanwhile.
+    /// kept in the saved list, not dropped by the next save, and tried again every
+    /// [`RETRY_EVERY`] and once a Node is there. Each a problem meanwhile.
     unrestored: Mutex<Vec<Unmade>>,
+    /// Held while a setup is loaded, and while one of `unrestored` is made (not while its
+    /// files are fetched: a setup never waits for that): no input of one setup is made in
+    /// another, and none twice.
+    restoring: Mutex<()>,
+    /// Asks for `unrestored` to be tried now; gone with the service, or once it is closed
+    /// (`None`), which ends their thread.
+    retry_now: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// Held while the scenes or the global layers are looked at and written: an older look
+    /// never goes over a newer one.
+    saving: Mutex<()>,
     /// Saved scene items whose input isn't here, by the scene's uid: kept the same way.
     unplaced_items: Mutex<std::collections::BTreeMap<String, Vec<saved::Unplaced>>>,
     /// Saved global layers whose input isn't here, by id, as saved (§S.5).
@@ -316,6 +326,9 @@ struct UndoLog {
     ids: std::collections::BTreeMap<u64, u64>,
 }
 
+/// How often the saved inputs that couldn't be made are tried again.
+const RETRY_EVERY: Duration = Duration::from_secs(30);
+
 /// Steps kept each way.
 const UNDO_STEPS: usize = 100;
 
@@ -434,6 +447,16 @@ struct Media {
     /// The file inputs that loop (kept with the setup, §S.28).
     #[cfg(feature = "ffmpeg")]
     looping: Mutex<std::collections::BTreeSet<u32>>,
+    /// Where files are found. Shared with the thread that tries saved inputs again, which
+    /// waits for files with this alone, not with the whole service.
+    files: Arc<MediaFiles>,
+}
+
+/// Where the media's files are found: the allowed folders and the site's library. Nothing
+/// that plays or sends is in it.
+struct MediaFiles {
+    #[cfg(feature = "ffmpeg")]
+    ff: Arc<idn_ffmpeg::Ffmpeg>,
     /// The machine's Node: its media folder (relative names) and the site's library.
     node: NodeCell,
     /// The Node was reached after the start: files found in the switcher's own folder until

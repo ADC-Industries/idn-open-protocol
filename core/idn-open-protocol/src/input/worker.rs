@@ -112,62 +112,8 @@ impl Worker {
         } else {
             None
         };
-        // Omitting the shq_* attributes asks for the legacy SpeedHQ format (§1.5).
-        let streams = control::EnabledStreams {
-            video: cfg.receive_video,
-            audio: true,
-            text: true,
-            shq_new: !cfg.legacy,
-            multicast: want(Transport::Multicast),
-            udp,
-            tcp,
-            quic,
-            x_idn: if cfg.wants_lossless() {
-                vec![("x_idn_audio".into(), "f32".into())]
-            } else {
-                Vec::new()
-            },
-        };
-        let inline_streams_xml = control::EnabledStreams {
-            video: cfg.receive_video,
-            audio: true,
-            text: true,
-            shq_new: !cfg.legacy,
-            x_idn: if cfg.wants_lossless() {
-                vec![("x_idn_audio".into(), "f32".into())]
-            } else {
-                Vec::new()
-            },
-            ..Default::default()
-        }
-        .to_xml();
-        // On a link: no transports, except multicast if this input takes it (§E.11.5);
-        // one stream per frame if asked for (§E.13.1). (Without multicast for a while after
-        // a join failed.)
-        let link_streams = |multicast: bool| {
-            control::EnabledStreams {
-                video: cfg.receive_video,
-                audio: true,
-                text: true,
-                shq_new: !cfg.legacy,
-                multicast,
-                x_idn: [
-                    cfg.wants_lossless()
-                        .then(|| ("x_idn_audio".to_owned(), "f32".to_owned())),
-                    cfg.frame_streams
-                        .then(|| ("x_idn_frames".to_owned(), "1".to_owned())),
-                    // Encrypted multicast is taken where offered (§E.17.2).
-                    multicast.then(|| ("x_idn_mc".to_owned(), "1".to_owned())),
-                ]
-                .into_iter()
-                .flatten()
-                .collect(),
-                ..Default::default()
-            }
-            .to_xml()
-        };
-        let link_streams_xml = link_streams(want(Transport::Multicast));
-        let link_streams_unicast_xml = link_streams(false);
+        let ports = streams::MediaPorts { udp, tcp, quic };
+        let lossless = cfg.wants_lossless();
         // The test switch's plain NDI receiver has no link (§E.18.8).
         let plain_ndi = cfg.secure.is_none() && crate::ext::test_plain_ndi();
         let link_cfg =
@@ -200,7 +146,7 @@ impl Worker {
         };
         let quality = if cfg.low_bandwidth { "low" } else { "high" };
         Ok(Worker {
-            thin: cfg.picture_rate.and_then(crate::thin::Thin::new),
+            session: Session::new(cfg.picture_rate),
             cfg,
             queue,
             stop,
@@ -211,7 +157,6 @@ impl Worker {
             udp_session,
             sender_ip,
             media_epoch,
-            multicast: None,
             tally: (false, false),
             pending_lost: None,
             peer_name: None,
@@ -220,24 +165,16 @@ impl Worker {
             routed_at: None,
             followed_again: false,
             threads,
-            streams,
+            ports,
+            lossless,
             stream_ids: [udp_ids, quic_ids],
-            inline_streams_xml,
             squic,
-            secure_session: false,
             require_checked: Instant::now(),
             decoder_polled: Instant::now(),
-            squic_offered: false,
-            fallback_reported: false,
             monitor,
             monitor_at: Instant::now(),
             monitor_video: 0,
-            last_video: None,
-            last_audio: None,
             site_seen_enrolled,
-            session_started: Instant::now(),
-            session_media: false,
-            delivered: None,
             quick_drops: 0,
             refused_backoff: idn_common::backoff::Backoff::new(
                 Duration::from_secs(2),
@@ -248,75 +185,35 @@ impl Worker {
             conns: BTreeMap::new(),
             next_conn: 0,
             active: 0,
-            quic_peer: None,
             routing: None,
             ever_connected: false,
             last_failure: None,
-            hx_need_key: true,
             hx_last_counter: None,
-            hx_wait: Some(HX_WAIT_NEW),
-            ext: Default::default(),
-            peer_instance: None,
             resume_from: None,
             last_addr: None,
-            bye: None,
             fast_until: None,
             lost_at: None,
             next_fast: Instant::now(),
             last_report: Instant::now(),
-            report_base: [0; 7],
             next_ping: Instant::now(),
             ping_id: 0,
             started: Instant::now(),
-            dec_time: 0.0,
-            dec_n: 0,
-            decode_cpu: Duration::ZERO,
-            next_decoder: "",
-            #[cfg(feature = "gpu")]
-            next_gpu: None,
             #[cfg(feature = "gpu")]
             uploads: None,
-            decoding: Default::default(),
-            codec_meta: VecDeque::new(),
             ahead: Ahead::new(),
-            dec_color: None,
-            dec_color_logged: None,
-            machine: None,
             machine_epoch: 0,
-            last_via: "inline",
-            color: None,
-            hdr_seen: false,
-            hdr_match: false,
             resolving: false,
-            skip_second_field: false,
-            first_field: None,
             more_fields: 0,
-            regions_peer: false,
-            reference: None,
-            refresh_asked: None,
-            mc_announcement: None,
-            mc_keys: None,
-            mc_seq: Default::default(),
-            aac: None,
             sound_pool: crate::samples::SamplePool::new(SOUND_POOL_KEEP),
-            decoder: None,
             link_cfg,
             link_hint: None,
             link_failed: BTreeMap::new(),
             link_suspect: BTreeMap::new(),
-            link: None,
             link_probe: None,
-            link_late_seen: 0,
             sync: cfg_sync,
-            link_peer_key: None,
             last_upgrade: None,
             retiring: None,
-            link_streams_xml,
-            link_streams_unicast_xml,
             mc_failed: None,
-            channels_requested: None,
-            size_requested: None,
-            every_requested: None,
             identify_logged: None,
         })
     }
@@ -369,7 +266,7 @@ impl Worker {
     /// Asks the sender for a keyframe (§7.1.4), once per discarded or undecodable frame as
     /// an NDI 6.3 receiver does, logging why the wait began with the first request.
     pub(super) fn ask_keyframe(&mut self) {
-        if let Some(why) = self.hx_wait.take() {
+        if let Some(why) = self.session.source.hx_wait.take() {
             self.log(format!(
                 "<- video: waiting for a keyframe ({why}); asking the sender"
             ));
@@ -411,8 +308,8 @@ impl Worker {
                     Command::LowBandwidth(low) => {
                         self.quality = if low { "low" } else { "high" };
                         // On multicast the receiver picks the group itself.
-                        if self.multicast.is_some()
-                            && let Some(a) = self.mc_announcement.clone()
+                        if self.session.multicast.is_some()
+                            && let Some(a) = self.session.mc_announcement.clone()
                         {
                             self.join_multicast(&a);
                         }
@@ -432,7 +329,6 @@ impl Worker {
                             self.log(
                                 "the application's GPU is gone: pictures in memory from now on",
                             );
-                            self.decoder = None;
                             self.end_session();
                             // The next session at once, with pictures in memory.
                             self.emit(InputEvent::State(ConnectionState::Lost(
@@ -446,7 +342,7 @@ impl Worker {
                     Command::AudioChannels(list) => {
                         self.cfg.audio_channels = list;
                         // An extension message: IDN sources only (§E.21.1).
-                        if self.ext.names().is_empty() {
+                        if self.session.ext.names().is_empty() {
                             continue;
                         }
                         let list = self
@@ -455,12 +351,12 @@ impl Worker {
                             .as_deref()
                             .map(crate::ext::channel_list)
                             .unwrap_or_default();
-                        self.channels_requested = self.cfg.audio_channels.clone();
+                        self.session.channels_requested = self.cfg.audio_channels.clone();
                         (kind::CONTROL, format!(r#"<x_idn_channels list="{list}"/>"#))
                     }
                     // An extension message: sources that took `identify/1` only (§E.29).
                     Command::Identify(i) => {
-                        if !self.ext.has("identify") {
+                        if !self.session.ext.has("identify") {
                             continue;
                         }
                         (kind::CONTROL, i.to_xml())
@@ -468,10 +364,10 @@ impl Worker {
                     Command::MaxSize(size) => {
                         self.cfg.max_size = size;
                         // An extension message: IDN sources only (§E.3).
-                        if self.ext.names().is_empty() {
+                        if self.session.ext.names().is_empty() {
                             continue;
                         }
-                        self.size_requested = size;
+                        self.session.size_requested = size;
                         let (w, h) = size.unwrap_or((0, 0));
                         let xml = format!(r#"<x_idn_size width="{w}" height="{h}"/>"#);
                         (kind::CONTROL, xml)
@@ -479,10 +375,10 @@ impl Worker {
                     Command::PictureEvery(every) => {
                         self.cfg.picture_every = every;
                         // An extension message: IDN sources only (§E.3).
-                        if self.ext.names().is_empty() {
+                        if self.session.ext.names().is_empty() {
                             continue;
                         }
-                        self.every_requested = every;
+                        self.session.every_requested = every;
                         (kind::CONTROL, every_xml(every))
                     }
                 };
@@ -508,7 +404,7 @@ impl Worker {
                 .as_ref()
                 .and_then(|s| s.next_due())
                 .into_iter()
-                .chain(self.mc_seq.iter().filter_map(|q| q.next_deadline()))
+                .chain(self.session.mc_seq.iter().filter_map(|q| q.next_deadline()))
                 .min()
                 .map_or(Duration::from_millis(50), |at| {
                     at.saturating_duration_since(Instant::now())
@@ -519,8 +415,10 @@ impl Worker {
                 // pictures. An idle decoder (or one holding a stream's last pictures until
                 // more input comes) is not looked at every 5 ms.
                 .min(
-                    if self.decoder.is_some()
+                    if self.session.source.decoder.is_some()
                         && self
+                            .session
+                            .source
                             .codec_meta
                             .back()
                             .is_some_and(|m| m.3.elapsed() < Duration::from_secs(1))
@@ -605,7 +503,7 @@ impl Worker {
         // Closed before any media, several times running: the source is refusing
         // us (it holds a refused connection about 2 s first, §E.8.5). Back off
         // (2 s, doubling to 30 s) instead of retrying at once.
-        if !self.session_media && self.session_started.elapsed() < REFUSAL_WINDOW {
+        if !self.session.media && self.session.started.elapsed() < REFUSAL_WINDOW {
             self.quick_drops += 1;
         } else {
             self.quick_drops = 0;
@@ -619,13 +517,13 @@ impl Worker {
             ));
             self.fast_until = None;
             *retry_at = Some(Instant::now() + wait);
-        } else if self.ext.has("resume") && self.routed_at.is_none() {
+        } else if self.session.ext.has("resume") && self.routed_at.is_none() {
             // resume/1: retry the last address every 250 ms for 10 s, from
             // `retry_ms` after a planned restart; not after a shutdown (§E.4).
             // Not when the source is a routing source: the last address is its target's,
             // and a session made there directly would never hear a later route; the
             // normal reconnect starts again from the routing source (§1.8)
-            let start = match self.bye {
+            let start = match self.session.bye {
                 Some(crate::ext::Departure::Shutdown) => None,
                 Some(
                     crate::ext::Departure::Restart { retry_ms }
@@ -661,7 +559,7 @@ impl Worker {
                     // On a link the control stream ends when the connection does, for
                     // whatever reason: say which (a liveness timeout isn't to be
                     // reported as a close).
-                    let link_reason = self.link.as_ref().and_then(|l| l.close_reason());
+                    let link_reason = self.session.link.as_ref().and_then(|l| l.close_reason());
                     self.end_session();
                     return Some(match (r, link_reason) {
                         (_, Some(why)) => why,
@@ -723,7 +621,7 @@ impl Worker {
                     return None;
                 }
                 self.log(format!("<- quic: sender connected from {a}"));
-                self.quic_peer = Some(a);
+                self.session.quic_peer = Some(a);
                 return None;
             }
             Incoming::Quic(QEvent::StreamError(k, e)) => {
@@ -735,7 +633,7 @@ impl Worker {
                 // The current session's media went silent for the idle timeout: the
                 // source is gone even if its control connection hasn't noticed yet.
                 // (Older connections closing after a reconnect are not the session's.)
-                if self.quic_peer == Some(a) && r == "idle timeout" {
+                if self.session.quic_peer == Some(a) && r == "idle timeout" {
                     // End the control connections too, so the reconnect can start (it
                     // waits for no open connections); their readers' closing events then
                     // no longer belong to the active session.
@@ -773,12 +671,12 @@ impl Worker {
             kind::AUDIO => "audio",
             _ => "control/metadata",
         };
-        if self.secure_session && matches!(f.kind, kind::VIDEO | kind::AUDIO) {
+        if self.session.secure && matches!(f.kind, kind::VIDEO | kind::AUDIO) {
             // Encrypted sessions take media only from secure QUIC or the TLS control
             // connection; the plain endpoints stay open for plain sessions (§E.8.4). A
             // link session takes it from the link, or from multicast if this input chose
             // it (§E.11.5).
-            let expected = if self.link.is_some() {
+            let expected = if self.session.link.is_some() {
                 via == "link" || via == "multicast"
             } else {
                 via == "squic" || via == "control"
@@ -786,8 +684,8 @@ impl Worker {
             if !expected {
                 return None;
             }
-            if via == "control" && self.squic_offered && !self.fallback_reported {
-                self.fallback_reported = true;
+            if via == "control" && self.session.squic_offered && !self.session.fallback_reported {
+                self.session.fallback_reported = true;
                 self.stat(|s| s.secure_fallback = true);
                 self.emit(InputEvent::Error(
                     "encrypted media on the control connection: secure QUIC unavailable (UDP blocked?)".into(),

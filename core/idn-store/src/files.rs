@@ -29,6 +29,7 @@ use idn_common::sync::LockOk as _;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -322,6 +323,49 @@ fn left_out(skip: &[String], rel: &str) -> bool {
         rel.strip_prefix(s.as_str())
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     })
+}
+
+/// Which files under one folder are kept, asked file by file
+/// ([`Store::files_keep_if`](crate::Store::files_keep_if)).
+#[derive(Clone)]
+pub(crate) struct Rule {
+    /// `/`-separated under the state folder, no slash at either end.
+    pub(crate) folder: String,
+    pub(crate) keep: Arc<KeepIf>,
+}
+
+/// Whether the file at this path under the folder is kept, and whether the folder has it now.
+type KeepIf = dyn Fn(&str, bool) -> bool + Send + Sync;
+
+impl Rule {
+    /// Whether the file `rel` is kept; `there`: the state folder has it now.
+    fn keeps(&self, rel: &str, there: bool) -> bool {
+        rel.strip_prefix(self.folder.as_str())
+            .and_then(|r| r.strip_prefix('/'))
+            .is_none_or(|file| (self.keep)(file, there))
+    }
+}
+
+/// Takes the files `rule` doesn't keep out of both lists, the folder's (`local`) and the
+/// database's (`db`): the rows to take out, which are no loss of the folder's.
+fn ruled_out<D, L>(
+    rule: Option<&Rule>,
+    db: &mut HashMap<String, D>,
+    local: &mut HashMap<String, L>,
+) -> Vec<String> {
+    let Some(rule) = rule else {
+        return Vec::new();
+    };
+    local.retain(|rel, _| rule.keeps(rel, true));
+    let out: Vec<String> = db
+        .keys()
+        .filter(|rel| !local.contains_key(*rel) && !rule.keeps(rel, false))
+        .cloned()
+        .collect();
+    for rel in &out {
+        db.remove(rel);
+    }
+    out
 }
 
 /// A path from the database that may be written under the folder: relative, `/`
@@ -706,10 +750,12 @@ fn pass(p: &Pg, dir: &Path, asked: Asked) -> io::Result<u64> {
     let cap = cap(p);
     let key = p.files_keys().0;
     let skip = p.files_skip.lock_ok().clone();
-    let db = listed(p)?;
+    let rule = p.files_rule.lock_ok().clone();
+    let mut db = listed(p)?;
     // Rows under a folder kept out aren't in this list: taken out below.
     let looked = SystemTime::now();
-    let local = walk(dir, &skip)?;
+    let mut local = walk(dir, &skip)?;
+    let not_kept = ruled_out(rule.as_ref(), &mut db, &mut local);
     let percent = p.files_hold_back.load(std::sync::atomic::Ordering::Relaxed);
     held_back(dir, &db, &local, &skip, percent)?;
     let mut n = 0u64;
@@ -787,7 +833,7 @@ fn pass(p: &Pg, dir: &Path, asked: Asked) -> io::Result<u64> {
         }
         seen.insert(rel.clone(), seen_of(m, sha, looked));
     }
-    for rel in db.keys() {
+    for rel in db.keys().chain(&not_kept) {
         if !local.contains_key(rel) {
             asked.in_time(n)?;
             let rel2 = rel.clone();
@@ -924,6 +970,37 @@ mod tests {
         assert!(!rel_ok("voice/rec", &skip));
         assert!(rel_ok("voice/recent/a", &skip));
         assert!(rel_ok("voice/rec/1.vfr", &[]));
+    }
+
+    /// Files a rule doesn't keep are in neither list and count as no loss; those it keeps,
+    /// and every file outside its folder, are as they were.
+    #[test]
+    fn a_rule_says_which_files_of_its_folder_are_kept() {
+        let rule = Rule {
+            folder: "voice/rec".into(),
+            keep: Arc::new(|file: &str, there: bool| file == "1.vfr" || (there && file == "note")),
+        };
+        let all = |names: &[&str]| -> HashMap<String, ()> {
+            names.iter().map(|n| ((*n).to_owned(), ())).collect()
+        };
+        let sorted = |m: &HashMap<String, ()>| {
+            let mut l: Vec<String> = m.keys().cloned().collect();
+            l.sort();
+            l
+        };
+        let rows = ["voice/rec/1.vfr", "voice/rec/2.vfr", "voice/rec/3.vfr", "a"];
+        let (mut db, mut local) = (
+            all(&rows),
+            all(&["voice/rec/2.vfr", "voice/rec/note", "voice/recent", "b"]),
+        );
+        let mut out = ruled_out(Some(&rule), &mut db, &mut local);
+        out.sort();
+        assert_eq!(out, ["voice/rec/2.vfr", "voice/rec/3.vfr"]);
+        assert_eq!(sorted(&db), ["a", "voice/rec/1.vfr"]);
+        assert_eq!(sorted(&local), ["b", "voice/rec/note", "voice/recent"]);
+        let mut db = all(&rows);
+        assert!(ruled_out(None, &mut db, &mut local).is_empty());
+        assert_eq!(db.len(), 4);
     }
 
     /// A state folder that is gone is not an empty one: a sync then removed every file

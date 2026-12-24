@@ -462,23 +462,24 @@ impl State {
     /// `POST /api/v1/token` for `user` with `role` (a session: no token presented),
     /// through the one operation `POST /api/token` takes too
     /// ([`crate::site_api::engine_token`]).
-    pub(super) fn token_request(&self, body: &[u8], user: &str, role: users::Role) -> Response {
-        let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    pub(super) fn token_request(
+        &self,
+        ask: &Value,
+        user: &str,
+        role: users::Role,
+    ) -> Result<Value, crate::site_api::ApiError> {
         let who = crate::site_api::TokenCaller {
             sub: user,
             role,
             token_left: None,
         };
-        match crate::site_api::engine_token(
+        crate::site_api::engine_token(
             &self.authority,
             self.settings.store(),
             &who,
-            &v,
+            ask,
             self.log_name.as_deref(),
-        ) {
-            Ok(v) => Response::json(v.to_string()),
-            Err(e) => e.lan(),
-        }
+        )
     }
 
     /// Signs a token for `user` as asked (the role already checked): its answer.

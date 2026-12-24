@@ -6,7 +6,8 @@
 //! An item keeps its id when it is renamed or moved: a file that appears where one went
 //! away, with the same size and time (a move keeps both), is that item, when these (and
 //! where several share them, the files' names) say which; its SHA-256 is checked
-//! afterwards. Files that can't be told apart so come in as new items, and each is the
+//! afterwards, and one with none yet is held to its file's first and last bytes
+//! ([`Entry::ends`]). Files that can't be told apart so come in as new items, and each is the
 //! item it was once its SHA-256 is known. Also when a file comes back after a look found
 //! it gone (moved away by hand and back, a sync tool's or an editor's save by rename): an
 //! item removed that way is kept aside for [`GONE_KEPT_S`], and a file that appears
@@ -45,7 +46,7 @@ pub use expected::ExpectedBack;
 pub(crate) use expected::in_recording;
 pub use forms::Stamped;
 use forms::*;
-pub(crate) use scan::{Checked, Righted, sha256_paced};
+pub(crate) use scan::{Checked, END_BYTES, Righted, sha256_paced};
 pub use scan::{Look, look, sha256_of, sha256_of_until};
 pub use trash::PROTECTED;
 pub(crate) use trash::protected_refusal;
@@ -122,6 +123,15 @@ pub struct Entry {
     /// one: it was taken for moved by its file's size and time, and its SHA-256 is still
     /// to be checked.
     pub unsettled: bool,
+    /// Its SHA-256 was read from the file at its path, not taken over with the item when
+    /// that was told by size and time. Such an item whose file has other bytes at the same
+    /// place was edited there ([`Index::put_right`]); without this the file may be another
+    /// one. Never with `unsettled`.
+    pub sha_here: bool,
+    /// The SHA-256 of its file's first and last 64 KiB (a recording's: of its manifest's),
+    /// while it has no SHA-256: a file that looks like it by size and time but has others is
+    /// not it. Never says that two files are the same.
+    pub ends: Option<String>,
 }
 
 /// Where an archived item's bytes are ([`Entry::archived`]).
@@ -157,6 +167,47 @@ pub struct ArchivedFile {
     pub mtime: u64,
     /// Its SHA-256 (64 hex digits).
     pub sha256: String,
+}
+
+/// Where the archive puts its objects: a storage location's id and the folder in it.
+pub(crate) type ObjectPlace = (String, String);
+
+/// An object of the archive that no item needs any more, waiting to be deleted
+/// ([`crate::archive`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unneeded {
+    pub(crate) key: String,
+    /// Where it is: deleted there, wherever the archive is kept by then. `None`: noted while
+    /// the library had no archive set; it is where the next one set is.
+    pub(crate) place: Option<ObjectPlace>,
+}
+
+impl Unneeded {
+    /// Its name in [`Index::unneeded`]: its place and its key.
+    pub(crate) fn name(&self) -> String {
+        let (location, folder) = self.place.clone().unwrap_or_default();
+        format!("{location}\n{folder}\n{}", self.key)
+    }
+
+    fn to_json(&self) -> Value {
+        let mut v = json!({"key": self.key});
+        if let Some((location, folder)) = &self.place {
+            v["location"] = json!(location);
+            v["folder"] = json!(folder);
+        }
+        v
+    }
+
+    fn from_json(v: &Value) -> Option<Unneeded> {
+        let place = v["location"].as_str().map(|l| {
+            let folder = v["folder"].as_str().unwrap_or("");
+            (l.to_owned(), folder.to_owned())
+        });
+        Some(Unneeded {
+            key: v["key"].as_str().filter(|k| !k.is_empty())?.to_owned(),
+            place,
+        })
+    }
 }
 
 /// Who protected an item, and when ([`Entry::protected`]).
@@ -427,6 +478,8 @@ pub const MAX_HOLDER_NAME: usize = 64;
 pub struct Index {
     pub(crate) items: BTreeMap<String, Entry>,
     pub(crate) trash: BTreeMap<String, Trashed>,
+    /// The archive's objects still to be deleted, by [`Unneeded::name`].
+    pub(crate) unneeded: BTreeMap<String, Unneeded>,
     /// Versions overwrites replaced, by their own id ([`Replaced`]).
     pub(crate) replaced: BTreeMap<String, Replaced>,
     /// Holder → the ids it holds in use.

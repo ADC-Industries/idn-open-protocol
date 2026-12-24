@@ -18,7 +18,11 @@
 //!   gives the new one its name before anything else.
 //! - A file whose name changed only in its letters' case, in a destination that takes both
 //!   names for one ([`Place::ignores_case`]), isn't sent again: the copy is given the new
-//!   name there ([`rename_case`]). A folder there keeps the name it was made with.
+//!   name there ([`rename_case`]). So is a folder ([`rename_folder_case`]), last of all, once
+//!   nothing is sent into it any more; one that can't be given it there keeps the name it was
+//!   made with, and is told ([`Progress::old_folders`]).
+//! - Of two names here that differ only so, such a place holds one: the first in byte order
+//!   is copied, the other passed over and named ([`Progress::clashes`]).
 //! - A run cut short leaves a file half sent: in a folder one named `NAME.RANDOM.partial`
 //!   ([`on_its_way`]; a file of the source whose name only ends so is copied as any), in a
 //!   store an upload not ended, whose parts it keeps and charges for. The next run of the
@@ -34,6 +38,7 @@
 //!   a disk that isn't there, not for a cleaned-out folder: the run fails, and the copy
 //!   stays as it was ([`held_back`]).
 
+pub(crate) mod case;
 pub(crate) mod filter;
 
 use crate::backup::HOLD_BACK_MIN_FILES;
@@ -41,12 +46,13 @@ pub(crate) use filter::Filter;
 use idn_common::sync::LockOk as _;
 use idn_rclone::path::{join, under};
 use idn_rclone::place::{
-    Entry, Place, PutAs, Trouble, on_its_way, rename_case, replaced_by, told, trouble,
+    Entry, Place, PutAs, Trouble, folder_on_its_way, on_its_way, rename_case, rename_folder_case,
+    replaced_by, told, trouble,
 };
 use idn_rclone::walk::{Found, walk};
 pub(crate) use idn_storage::Limiter;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -67,6 +73,12 @@ pub(crate) struct Progress {
     /// Files (a folder, whole, ending in `/`) not copied because the copy can't keep
     /// their names, as they can be shown.
     pub skipped: Vec<String>,
+    /// Files and folders (ending in `/`) not copied because their name differs only in its
+    /// letters' case from another's, with that other: the place takes the two for one.
+    pub clashes: Vec<(String, String)>,
+    /// Folders whose name changed here only in its letters' case that keep the old one in the
+    /// copy, by that one.
+    pub old_folders: Vec<String>,
 }
 
 /// Why a copy ended before it was done.
@@ -261,7 +273,8 @@ fn at_once(
 /// A file that can't be sent doesn't end the copy: the others are sent, and the copy
 /// then fails with the first such error and how many there were. One that vanished
 /// before it was read is not an error. One whose name the copy can't keep is passed over
-/// ([`Progress::skipped`]). A `source` without too many of the files its copy has
+/// ([`Progress::skipped`]), and so is one the place would take for another
+/// ([`Progress::clashes`]). A `source` without too many of the files its copy has
 /// ([`held_back`], `hold_back` its share in percent) fails the copy: nothing is sent and
 /// nothing moved away.
 #[allow(clippy::too_many_arguments)]
@@ -287,14 +300,37 @@ pub(crate) fn sync(
     // What the destination has now.
     let mut there: HashMap<String, (u64, u64)> = HashMap::new();
     let mut leftovers: Vec<Entry> = Vec::new();
-    place.files(&current, &mut |e| {
-        if on_its_way(&e.path) {
-            leftovers.push(e);
-        } else {
-            there.insert(e.path, (e.size, e.modified));
+    let mut finished = false;
+    loop {
+        // (Folders a run cut short left between two names.)
+        let mut between: BTreeSet<String> = BTreeSet::new();
+        place.files(&current, &mut |e| {
+            if let Some(dir) = folder_on_its_way(&e.path).filter(|d| !between.contains(*d)) {
+                between.insert(dir.to_owned());
+            }
+            if on_its_way(&e.path) {
+                leftovers.push(e);
+            } else {
+                there.insert(e.path, (e.size, e.modified));
+            }
+            Ok(())
+        })?;
+        // (One of that name here is a folder like any other.)
+        between.retain(|d| !local.iter().any(|f| is_in(&f.path, d)));
+        if finished || between.is_empty() {
+            break;
         }
-        Ok(())
-    })?;
+        for dir in &between {
+            match finish_folder(place, &current, &removed, dir, &mut || look(&progress)) {
+                Err(e) if trouble(&e) == Trouble::Stopped => return Err(End::Cut),
+                done => done?,
+            }
+        }
+        // What is there now is listed again.
+        finished = true;
+        there.clear();
+        leftovers.clear();
+    }
     let exact = place.keeps_times();
     let ignores_case = place.ignores_case();
     // (A file half written by a run that was cut short; or a whole one, the destination gone
@@ -342,27 +378,47 @@ pub(crate) fn sync(
     } else {
         HashMap::new()
     };
+    // The folders there, and the files here the place would take for others here (one was
+    // sent over the other, run after run).
+    let (folders, clashes) = if ignores_case {
+        let paths = local.iter().map(|f| f.path.as_str());
+        (case::Folders::of(there.keys()), case::clashes(paths))
+    } else {
+        Default::default()
+    };
+    progress.clashes = case::told(&clashes);
+    let local = local
+        .iter()
+        .filter(|f| !clashes.contains_key(f.path.as_str()));
+    let local: Vec<&Entry> = local.collect();
     let here: HashSet<&str> = local.iter().map(|f| f.path.as_str()).collect();
-    // What is to be sent, and the name there of the one it replaces.
-    let mut todo: Vec<(&Entry, Option<String>)> = Vec::new();
+    // What is to be sent, its name there meanwhile, and whether one there has it, to be
+    // replaced.
+    let mut todo: Vec<(&Entry, String, bool)> = Vec::new();
     // What is there under a name in another case: that name, and the one it is to have.
     let mut cased: Vec<(String, String)> = Vec::new();
-    for f in &local {
+    // The folders there named in another case, each with the name it is to have.
+    let mut old_folders: BTreeMap<String, String> = BTreeMap::new();
+    for &f in &local {
         // (Never one that is a file here itself.)
         let twin = folded
             .get(&f.path.to_lowercase())
             .filter(|p| !here.contains(p.as_str()));
         let at = twin.unwrap_or(&f.path);
         let had = there.remove(at);
-        if had.is_some() && twin.is_some() {
+        // Its name there until the folders are named anew.
+        let mut name = at.clone();
+        if had.is_none() && ignores_case {
+            name = folders.placed(&f.path);
+        } else if had.is_some() && twin.is_some() {
             sent.files.remove(at);
             // (In the folder as it is named there: a move of a file doesn't rename that.)
-            let (dir, name) = (folder_of(at), &f.path[folder_of(&f.path).len()..]);
-            let new = format!("{dir}{name}");
-            if new != *at {
-                cased.push((at.clone(), new));
+            name = format!("{}{}", folder_of(at), &f.path[folder_of(&f.path).len()..]);
+            if name != *at {
+                cased.push((at.clone(), name.clone()));
             }
         }
+        case::renames(&name, &f.path, &mut old_folders);
         let same = had.is_some_and(|(size, modified)| {
             size == f.size
                 && if exact {
@@ -375,7 +431,8 @@ pub(crate) fn sync(
                 }
         });
         if !same {
-            todo.push((f, had.map(|_| at.clone())));
+            let to = if had.is_some() { at.clone() } else { name };
+            todo.push((f, to, had.is_some()));
         } else if !exact && !sent.files.contains_key(&f.path) {
             sent.put(&f.path, f.size, f.modified);
         }
@@ -384,7 +441,7 @@ pub(crate) fn sync(
     // What kind of trouble the first of them is: whether it is the place's.
     let mut first = Trouble::Other;
     let send = |n: usize, flights: &Flights| {
-        let (f, had) = &todo[n];
+        let (f, to, had) = &todo[n];
         let mut flight = Flight {
             path: f.path.clone(),
             size: f.size,
@@ -413,11 +470,11 @@ pub(crate) fn sync(
             // (What a restore from a store tells a file here from its copy by.)
             sum: true,
         };
-        if let Some(at) = had {
-            let (to, keep) = (join(&current, at), join(&removed, &f.path));
-            place.replace(&to, &keep, &from, with, &mut moved)
+        let to = join(&current, to);
+        if *had {
+            place.replace(&to, &join(&removed, &f.path), &from, with, &mut moved)
         } else {
-            place.put(&join(&current, &f.path), &from, with, &mut moved)
+            place.put(&to, &from, with, &mut moved)
         }
     };
     let cut = at_once(
@@ -532,6 +589,40 @@ pub(crate) fn sync(
             return Err(End::Cut);
         }
     }
+    // The folders whose names changed only in their letters' case, one after the other: only
+    // files that belong in them are left there, and none is on its way.
+    if errors.is_empty() && !old_folders.is_empty() {
+        let (kept, able) = (Mutex::new(Vec::new()), place.renames_folders());
+        let anew: Vec<(&String, &String)> = old_folders.iter().rev().collect();
+        let name_anew = |n: usize, flights: &Flights| {
+            let (old, new) = (join(&current, anew[n].0), join(&current, anew[n].1));
+            if !able || !rename_folder_case(place, &old, &new, &mut || flights.is_cut())? {
+                kept.lock_ok().push(format!("{}/", anew[n].0));
+            }
+            Ok(())
+        };
+        let cut = at_once(
+            1,
+            anew.len(),
+            &mut progress,
+            look,
+            &name_anew,
+            &mut |n, named, _| match named {
+                Ok(()) => true,
+                // (It may be between its two names: the next run gives it one.)
+                Err(e) => {
+                    first = trouble(&e);
+                    errors.push(format!("{}/: {e}", anew[n].1));
+                    false
+                }
+            },
+        );
+        progress.old_folders = std::mem::take(&mut *kept.lock_ok());
+        if cut {
+            sent.save();
+            return Err(End::Cut);
+        }
+    }
     sent.save();
     let _ = look(&progress);
     match errors.len() {
@@ -542,6 +633,29 @@ pub(crate) fn sync(
             format!("{} (and {} more files failed)", errors[0], n - 1),
         ))),
     }
+}
+
+/// The folder `dir` of `current`, left between two names by a run that was cut short
+/// ([`rename_folder_case`]), given the name it was on its way to. A file that is under that
+/// name already stays; its other goes to `removed`: nothing is thrown away.
+fn finish_folder(
+    place: &dyn Place,
+    current: &str,
+    removed: &str,
+    dir: &str,
+    stop: &mut dyn FnMut() -> bool,
+) -> io::Result<()> {
+    let Some(name) = replaced_by(dir) else {
+        return Ok(());
+    };
+    let from = join(current, dir);
+    place.rename_folder(&from, &join(current, name), stop)?;
+    place.rename_folder(&from, &join(removed, name), stop)
+}
+
+/// Whether the file `path` is in the folder `dir`, at any depth.
+fn is_in(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir).is_some_and(|p| p.starts_with('/'))
 }
 
 /// The folder of `path` with its `/`; "" at the top.

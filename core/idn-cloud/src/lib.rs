@@ -58,6 +58,12 @@ use idn_rclone::Remote;
 /// being restored come before the others ([`Runner::restore_first`]).
 pub const LINK_CLOUD: &str = "idn.cloud";
 
+/// The link item a machine tells its Site Manager with that a try of its copy began or ended,
+/// without being asked: `{"backup": Runner::status, "health": the copy's storage location's
+/// there (`idn_storage::Health`)}`, answered with nothing. Only news of what [`LINK_CLOUD`]'s
+/// last answer said: it asks for nothing and settles nothing.
+pub const LINK_CLOUD_TOLD: &str = "idn.cloud.told";
+
 /// What a library's copy leaves out (rclone's filter rules, from the library's folder):
 /// its trash, uploads arriving, versions, rclone's own files, the archive's work files, the
 /// play cache and this machine's key; anywhere, files still being written. From the one

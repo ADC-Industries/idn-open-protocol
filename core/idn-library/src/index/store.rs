@@ -95,6 +95,11 @@ impl Index {
                 }
             }
         }
+        for u in v["unneeded"].as_array().into_iter().flatten() {
+            if let Some(u) = Unneeded::from_json(u) {
+                ix.unneeded.insert(u.name(), u);
+            }
+        }
         for r in v["replaced"].as_array().into_iter().flatten() {
             if let Some(r) = Replaced::from_json(r) {
                 ix.replaced.insert(r.id.clone(), r);
@@ -201,6 +206,14 @@ impl Index {
                 .map(Replaced::to_json)
                 .collect::<Vec<_>>()
         );
+        if !self.unneeded.is_empty() {
+            v["unneeded"] = json!(
+                self.unneeded
+                    .values()
+                    .map(Unneeded::to_json)
+                    .collect::<Vec<_>>()
+            );
+        }
         v
     }
 
@@ -342,9 +355,13 @@ impl Index {
         self.not_held.len()
     }
 
-    /// Puts `e` among the items (in place of one with its id) and in the lookups.
-    pub(crate) fn put(&mut self, e: Entry) {
-        self.take(&e.id);
+    /// Puts `e` among the items (in place of one with its id) and in the lookups. In place
+    /// of itself at another path, its SHA-256 is no longer known to be of the file at its
+    /// path ([`Entry::sha_here`]); what moves the file with it takes it out first.
+    pub(crate) fn put(&mut self, mut e: Entry) {
+        if self.take(&e.id).is_some_and(|was| was.path != e.path) {
+            e.sha_here = false;
+        }
         if let Some(to) = &e.attached_to {
             self.attached
                 .entry(to.clone())

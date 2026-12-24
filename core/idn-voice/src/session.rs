@@ -415,6 +415,7 @@ pub(crate) async fn run(
             m = tokio::time::timeout(idle, rd.recv()) => m,
             _ = &mut writer => break,
             _ = &mut link_off => {
+                hub.end_replay(sid, generation);
                 let _ = tx.send(Out::Close(reason::bye::QUIC_OFF.into()));
                 let _ = (&mut writer).await;
                 break;

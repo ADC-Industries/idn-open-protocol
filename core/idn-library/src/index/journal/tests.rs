@@ -597,3 +597,37 @@ fn old_records_load() {
     assert!(again.items[a].to_json().get("too_big").is_none());
     assert_eq!(again.sets[sid].entries.len(), 2);
 }
+
+/// An archive's object still to be deleted: written before the item that no longer names it,
+/// read back from the journal and from the snapshot, and gone from both once it is deleted.
+#[test]
+fn an_unneeded_object_is_written_before_its_item() {
+    let d = dir("unneeded");
+    let id = "00000000000000a1";
+    let mut ix = Index::load(&d).unwrap();
+    ix.put(entry(id, "x.mp4"));
+    ix.save().unwrap();
+    ix.note_unneeded("Lib/x.mp4".into(), None);
+    ix.items.get_mut(id).unwrap().rev += 1;
+    ix.save().unwrap();
+    let r = records(&ix);
+    assert!(r[0]["unneeded"].is_object(), "{r:?}");
+    assert!(r[1]["item"].is_object(), "{r:?}");
+
+    let place = ("loc-a".to_owned(), "idn-library".to_owned());
+    assert!(ix.place_unneeded(&place) && !ix.place_unneeded(&place));
+    ix.save().unwrap();
+    let mut back = Index::load(&d).unwrap();
+    assert_eq!(back.unneeded, ix.unneeded);
+    let u = back.unneeded.values().next().unwrap();
+    assert_eq!(
+        (u.key.as_str(), u.place.as_ref()),
+        ("Lib/x.mp4", Some(&place))
+    );
+    back.save_whole().unwrap();
+    assert_eq!(Index::load(&d).unwrap().unneeded, ix.unneeded);
+
+    back.unneeded.clear();
+    back.save().unwrap();
+    assert!(Index::load(&d).unwrap().unneeded.is_empty());
+}

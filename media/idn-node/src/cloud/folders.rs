@@ -334,6 +334,20 @@ impl Told {
         Ok(true)
     }
 
+    /// Those [`Told::folders`] gives, as a program tells them, each under the name its copy
+    /// has.
+    pub(super) fn as_told(&self) -> Vec<OwnFolder> {
+        let now = idn_common::epoch::secs();
+        let list = self.list.lock_ok();
+        list.iter()
+            .filter(|o| !o.left(now))
+            .map(|o| OwnFolder {
+                name: o.name.clone(),
+                ..o.folder.clone()
+            })
+            .collect()
+    }
+
     /// Each as the runner takes it, but those passed over ([`UNTOLD_AFTER`]).
     pub(super) fn folders(&self) -> Vec<Folder> {
         self.folders_at(idn_common::epoch::secs())

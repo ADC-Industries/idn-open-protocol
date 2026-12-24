@@ -24,7 +24,9 @@ impl SyncGroup {
         w.retain(|(i, _, at)| *i != id && now.duration_since(*at) < SYNC_FORGET);
         w.push((id, want_ms, now));
         let floor = f64::from_bits(self.floor.load(Ordering::Relaxed));
-        w.iter().map(|(_, m, _)| *m).fold(want_ms.max(floor), f64::max)
+        w.iter()
+            .map(|(_, m, _)| *m)
+            .fold(want_ms.max(floor), f64::max)
     }
 
     /// The largest fresh need of its lanes (the floor left out): what the receiver tells

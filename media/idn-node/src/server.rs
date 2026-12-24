@@ -71,6 +71,7 @@ mod config;
 mod elements;
 mod node_core;
 pub mod offline_desk;
+pub(crate) mod operations;
 use config::installed_with_node;
 pub(crate) use config::same_path;
 pub use config::{

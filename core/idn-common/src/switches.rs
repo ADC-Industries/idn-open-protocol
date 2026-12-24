@@ -643,6 +643,11 @@ pub const ALL: &[Switch] = &[
         "glibc's allocator kept from holding freed memory (idn_common::memory; off: glibc's own behaviour)",
     ),
     s(
+        "IDN_MEDIA_OPEN_WAIT_S",
+        Value,
+        "files played from a network address: how long opening one waits for its server, and then reading what it holds, s (default 10; 1 to 600)",
+    ),
+    s(
         "IDN_MEDIA_PORTS",
         Value,
         "media ports, one per connection: FIRST-LAST (default 29300-29499), or off (the system picks)",

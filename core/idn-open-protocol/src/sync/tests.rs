@@ -1,5 +1,14 @@
 use super::*;
 
+/// What is kept of the session, by its fields' own names in these tests.
+impl std::ops::Deref for Receiver {
+    type Target = Peer;
+
+    fn deref(&self) -> &Peer {
+        &self.peer
+    }
+}
+
 fn video() -> InputEvent {
     InputEvent::Log("frame".into())
 }
@@ -606,4 +615,128 @@ fn a_stuck_receiver_holds_up_no_one_elses_delay() {
     assert!(told(&mut stuck_end, "delay_ms=\"90.0\""));
     leave(a);
     leave(b);
+}
+
+/// The moment of what is presented, case by case: on time, just due, late, at the edges of
+/// a clock step, the second field of a pair, and without the sender's clock.
+#[test]
+fn the_moment_follows_the_timestamp_or_the_arrival() {
+    let (now, now_wall) = (Instant::now(), 1_700_000_000_000_000_i64);
+    let us = |v: i64| {
+        let d = Duration::from_micros(v.unsigned_abs());
+        if v >= 0 { now + d } else { now - d }
+    };
+    let timed = |stamped: i64, field_id: u32| Timed {
+        timestamp: (now_wall + stamped) * 10,
+        metadata: None,
+        frame_rate: Some((25, 1)),
+        field_id,
+        received: now,
+        lateness: None,
+    };
+    let clocked = || system_clocked(SyncDelay::Millis(100), Duration::from_millis(500));
+    // Stamped so many microseconds from now, with a delay of 100 ms (the lead changes
+    // nothing here): presented when, and how so.
+    for (stamped, at, due) in [
+        (0, 100_000, Due::In(100_000)),
+        (-100_000, 0, Due::In(0)),
+        (-150_000, -50_000, Due::In(-50_000)),
+        (2_000_000, 2_100_000, Due::In(2_100_000)),
+        (2_000_001, 0, Due::Step),
+        (-2_200_000, -2_100_000, Due::In(-2_100_000)),
+        (-2_200_001, 0, Due::Step),
+    ] {
+        let m = clocked().moment(&timed(stamped, 0), now, now_wall);
+        let wall = now_wall + at;
+        let at = us(at);
+        assert_eq!(m, Moment { at, wall, due }, "stamped {stamped}");
+    }
+    // Two fields with one timestamp: the second half a frame (20 ms) later; with its own
+    // timestamp, at that.
+    let mut r = clocked();
+    let mut due = |stamped, field| r.moment(&timed(stamped, field), now, now_wall).due;
+    assert_eq!(due(0, 1), Due::In(100_000));
+    assert_eq!(due(0, 2), Due::In(120_000));
+    assert_eq!(due(20_000, 2), Due::In(120_000));
+    // The sender's clock not known: the delay from the arrival, whatever the timestamp.
+    for (arrived, at) in [(0, 100_000), (-50_000, 50_000), (-150_000, -50_000)] {
+        let t = Timed {
+            received: us(arrived),
+            ..timed(77, 0)
+        };
+        let mut r = Receiver::new(SyncConfig::new("g", SyncDelay::Millis(100)));
+        let m = r.moment(&t, now, now_wall);
+        assert_eq!(
+            m,
+            Moment {
+                at: us(at),
+                wall: now_wall + at,
+                due: Due::FromArrival
+            },
+            "arrived {arrived}"
+        );
+    }
+}
+
+/// How late pictures were counts in the need, a compressed one's time to the screen with
+/// it; sound doesn't count, and a clock step forgets it all.
+#[test]
+fn only_pictures_count_in_the_need() {
+    let (now, now_wall) = (Instant::now(), 1_700_000_000_000_000_i64);
+    let mut r = system_clocked(SyncDelay::Millis(100), Duration::ZERO);
+    let mut counted = |stamped: i64, lateness| {
+        let t = Timed {
+            timestamp: (now_wall + stamped) * 10,
+            metadata: None,
+            frame_rate: None,
+            field_id: 0,
+            received: now,
+            lateness,
+        };
+        r.moment(&t, now, now_wall);
+        r.lateness.iter().map(|(_, l)| *l).collect::<Vec<f64>>()
+    };
+    assert_eq!(counted(-30_000, None), [0.0; 0], "sound");
+    assert_eq!(counted(-30_000, Some(0.0)), [30.0], "a picture");
+    assert_eq!(
+        counted(-30_000, Some(12.0)),
+        [30.0, 42.0],
+        "one still to decode"
+    );
+    assert_eq!(counted(9_000_000, Some(0.0)), [0.0; 0], "a step");
+}
+
+/// A new session starts with nothing of the last one's: neither the sender's clock and the
+/// pings that measured it, nor its delay, its fields, or how late its pictures were. One
+/// that only moved to the link keeps the last of these.
+#[test]
+fn a_new_session_starts_without_the_last_ones_clock() {
+    let used = || {
+        let mut r = Receiver::new(SyncConfig::new("g", SyncDelay::Auto));
+        r.set_peer(true);
+        r.ping_sent(1);
+        let sent = r.pings[0].1;
+        r.pong(1, 400, sent + 200);
+        r.announced("g", 80.0);
+        r.peer.site = true;
+        r.peer.field1_ts = Some(1);
+        r.peer.lateness.push_back((Instant::now(), 5.0));
+        r
+    };
+    for same_source in [false, true] {
+        let mut r = used();
+        r.new_session(same_source);
+        let Peer {
+            clocked,
+            pings,
+            samples,
+            announced_ms,
+            field1_ts,
+            site,
+            lateness,
+        } = &r.peer;
+        assert!(!clocked && !site && pings.is_empty() && samples.is_empty());
+        assert_eq!((*announced_ms, *field1_ts), (None, None));
+        assert_eq!(lateness.len(), usize::from(same_source));
+    }
 }

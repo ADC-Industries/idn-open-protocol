@@ -538,6 +538,30 @@ impl Place for FolderPlace {
         Ok(())
     }
 
+    /// (In one step, unless a folder is at `to` already.)
+    fn rename_folder(
+        &self,
+        from: &str,
+        to: &str,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> io::Result<()> {
+        let (a, b) = (self.at(from)?, self.at(to)?);
+        if stop() {
+            return Err(stopped());
+        }
+        if !a.is_dir() || fs::symlink_metadata(&b).is_ok() {
+            return super::folder_by_files(self, from, to, stop);
+        }
+        if let Some(dir) = b.parent() {
+            fs::create_dir_all(dir).map_err(|e| about(dir, e))?;
+        }
+        fs::rename(&a, &b).map_err(|e| about(&a, e))
+    }
+
+    fn renames_folders(&self) -> bool {
+        true
+    }
+
     /// (The folders it leaves empty go with it, up to the top.)
     fn remove(&self, path: &str) -> io::Result<()> {
         if self.size(path)?.is_none() {
@@ -801,6 +825,32 @@ mod tests {
         let later = idn_common::epoch::secs() + 3_600;
         assert_eq!(p.clear_unfinished("in", later, &|| false).unwrap(), 1);
         assert_eq!(files(&p, "in").unwrap(), ["x.mov", &only[3..]]);
+    }
+
+    #[test]
+    fn a_folder_is_moved_whole_and_never_over_files_that_are_there() {
+        let d = TempDir::new("place-folder-rename-folder");
+        let p = FolderPlace::new(&remote(d.path(), None, false)).unwrap();
+        for path in ["in/a/1", "in/a/b/2", "in/c/1"] {
+            p.put_bytes(path, path.as_bytes()).unwrap();
+        }
+        let between = "in/a.0123abcd.new.partial";
+        let e = p.rename_folder("in/a", between, &mut || true).unwrap_err();
+        assert_eq!(trouble(&e), Trouble::Stopped);
+        p.rename_folder("in/a", between, &mut || false).unwrap();
+        assert!(!d.join("in/a").exists());
+        // Its name free: never removed, however old.
+        let later = idn_common::epoch::secs() + 3_600;
+        assert_eq!(p.clear_unfinished("in", later, &|| false).unwrap(), 0);
+        assert!(d.join(between).join("b/2").exists());
+        // Into one that is there: what that one has stays, and so does the other of its name.
+        p.rename_folder(between, "in/c", &mut || false).unwrap();
+        assert_eq!(p.get("in/c/1").unwrap().unwrap(), b"in/c/1");
+        assert_eq!(p.get("in/c/b/2").unwrap().unwrap(), b"in/a/b/2");
+        assert_eq!(files(&p, between).unwrap(), ["1"]);
+        // One that isn't there: nothing to move, nothing made.
+        p.rename_folder("in/none", "in/new", &mut || false).unwrap();
+        assert!(!d.join("in/new").exists());
     }
 
     #[test]

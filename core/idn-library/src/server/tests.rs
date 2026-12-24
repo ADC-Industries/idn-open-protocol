@@ -1995,6 +1995,16 @@ fn the_check_puts_items_right_in_the_background() {
     assert_eq!((s.id_of("a.mp4"), s.id_of("b.mp4")), (Some(a), Some(b)));
     let v = run();
     assert_eq!((&v["put_right"], &v["skipped"]), (&json!(0), &json!(0)));
+    assert_eq!(v["edited"], 0);
+    // Edited in place, its size and time kept: the same item, counted.
+    let a = s.id_of("a.mp4").unwrap();
+    put_with_time(&dir, "a.mp4", b"AAAA", 1_000_000);
+    let v = run();
+    assert_eq!((&v["edited"], &v["new_ids"]), (&json!(1), &json!(0)));
+    assert_eq!(s.id_of("a.mp4").as_deref(), Some(a.as_str()));
+    let it = s.item(&a).unwrap();
+    assert_eq!(it.title, "A");
+    assert_eq!(it.sha256, index::sha256_of(&dir.join("a.mp4"), 0).ok());
     // Stopped when none runs: as it was.
     assert_eq!(s.check_stop()["state"], "done");
 }

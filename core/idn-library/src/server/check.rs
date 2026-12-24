@@ -1,7 +1,8 @@
 //! The check of the library's files against their items ([`LibraryServer::check_start`]):
 //! every file read again and its SHA-256 compared with its item's, then the items that
 //! carry another file's put right in one step ([`Index::put_right`]). For a library where
-//! files of one size and time were once taken for one another. Asked for by a program;
+//! files of one size and time were once taken for one another, or files were edited with
+//! their size and time kept. Asked for by a program;
 //! kept in memory: one cut by the library's end is asked for again.
 
 use super::*;
@@ -26,6 +27,7 @@ pub(super) struct Check {
     skipped: u64,
     put_right: u64,
     new_ids: u64,
+    edited: u64,
     kept_aside: u64,
     started: u64,
     ended: u64,
@@ -44,7 +46,7 @@ impl Check {
         };
         json!({"state": state, "files": self.files, "hashed": self.hashed,
             "bytes": self.bytes, "hashed_bytes": self.hashed_bytes, "skipped": self.skipped,
-            "put_right": self.put_right, "new_ids": self.new_ids,
+            "put_right": self.put_right, "new_ids": self.new_ids, "edited": self.edited,
             "kept_aside": self.kept_aside, "started": self.started, "ended": self.ended})
     }
 }
@@ -54,7 +56,10 @@ impl LibraryServer {
     /// background, once new files are hashed, at [`HASH_RATE`] at most (about 26 s a GB).
     /// Only when all are read is anything changed, at once: each file whose item carries
     /// another file's SHA-256 is given the item its bytes are (id, title, tags, programs'
-    /// data, sets), else a new id; an item no file is found for is kept aside, as one
+    /// data, sets), else a new id; one edited where it is, its size and time kept, keeps its
+    /// item (only when that is certain: its SHA-256 was read from the file at that place
+    /// before, [`Entry::sha_here`](index::Entry::sha_here)); an item no file is found for
+    /// is kept aside, as one
     /// whose file went away. Not recordings (they have no SHA-256) nor archived items (no
     /// file here). A file that changed meanwhile or can't be read is passed over
     /// (`skipped`). Refused while one is under way. Its state now
@@ -92,8 +97,8 @@ impl LibraryServer {
 
     /// The check under way, or the last one since the library was opened: `{"state":
     /// "none" | "running" | "finishing" | "done" | "stopped", "files", "hashed", "bytes",
-    /// "hashed_bytes", "skipped", "put_right", "new_ids", "kept_aside", "started",
-    /// "ended"}` (times in Unix seconds, 0: not yet).
+    /// "hashed_bytes", "skipped", "put_right", "new_ids", "edited", "kept_aside",
+    /// "started", "ended"}` (times in Unix seconds, 0: not yet).
     pub fn check_status(&self) -> Value {
         self.check.lock_ok().to_json()
     }
@@ -136,10 +141,11 @@ impl LibraryServer {
         c.ended = idn_common::epoch::secs();
         c.skipped += r.skipped;
         (c.put_right, c.new_ids, c.kept_aside) = (r.put_right, r.new_ids, r.kept_aside);
+        c.edited = r.edited;
         idn_open_protocol::log::log(&format!(
             "library: checked {} files against their items: {} put right, {} given a new id, \
-             {} items without a file kept aside, {} files passed over",
-            c.files, c.put_right, c.new_ids, c.kept_aside, c.skipped
+             {} edited in place, {} items without a file kept aside, {} files passed over",
+            c.files, c.put_right, c.new_ids, c.edited, c.kept_aside, c.skipped
         ));
     }
 }
@@ -186,8 +192,7 @@ pub(super) fn step(
     if sha.as_ref() == Some(&x.was) {
         // (One just moved: its SHA-256 is checked with this.)
         let mut ix = s.index.lock_ok();
-        if ix.items.get(&x.id).is_some_and(|e| e.unsettled) {
-            ix.set_sha(&x.id, x.at, x.was.clone());
+        if ix.sha_found_here(&x) {
             s.touched(&ix);
         }
     }

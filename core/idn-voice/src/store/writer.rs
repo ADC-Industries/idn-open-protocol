@@ -219,6 +219,8 @@ pub(super) struct Writer {
     /// Told each recording to be sent to the bucket, then each one indexed.
     pub(super) to_send: Recorded,
     pub(super) to_tell: Recorded,
+    /// The recordings whose sound is on this machine: each one handed in.
+    pub(super) here: super::SoundsHere,
     /// What waited at the last stop, until it is asked for ([`Job::TakeUp`]).
     pub(super) held: Vec<Entry>,
     /// What isn't written yet, in order.
@@ -246,6 +248,7 @@ impl Writer {
             shared: Arc::default(),
             to_send: Recorded::default(),
             to_tell: Recorded::default(),
+            here: super::SoundsHere::default(),
             held,
             pending: VecDeque::new(),
             ours: false,
@@ -355,6 +358,12 @@ impl Writer {
     }
 
     fn push(&mut self, entry: Entry, size: u64, again: bool) {
+        // (Now, not once it is written: while it waits for the store its file is needed too.)
+        if let Entry::Transmission(t) | Entry::Recorded(t) = &entry
+            && t.object.is_none()
+        {
+            self.here.add(t.id);
+        }
         self.pending.push_back(Item { entry, size, again });
         self.changed = true;
     }

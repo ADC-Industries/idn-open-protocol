@@ -348,28 +348,11 @@ pub(crate) fn name_ok(name: &str) -> bool {
 
 /// The least role that may run command `cmd` (`POST /api/v1/<cmd>`) with `body`
 /// (idn-site-manager.md §SM.3.2): operators route, recall and save presets, switch routers and fetch logs;
-/// everything else is the administrators'.
+/// everything else is the administrators' (`crate::ops`, each command's own row).
 pub fn needs(cmd: &str, body: &Value) -> Role {
     // (A path, `/api/v1/route`, is taken too.)
-    match cmd.strip_prefix("/api/v1/").unwrap_or(cmd) {
-        // A token for the engines (idn-site-manager.md §SM.3.5): what it may be is checked by role there.
-        "logout" | "token" => Role::Viewer,
-        // (No sign-in in it: the status shows it too.)
-        "storage.locations" => Role::Viewer,
-        "route"
-        | "route_cell"
-        | "receiver_latency"
-        | "logs"
-        | "identify"
-        | "link_test"
-        | "storage.live"
-        | "network-devices/do"
-        | "network-devices/pool" => Role::Operator,
-        "routing_preset" if body["action"] != "delete" => Role::Operator,
-        // Switching routers (§N.29): `routers.route` alone, to machines.
-        "apply" if routers_only(body) => Role::Operator,
-        _ => Role::Admin,
-    }
+    let cmd = cmd.strip_prefix("/api/v1/").unwrap_or(cmd);
+    crate::ops::command_named(cmd).map_or(Role::Admin, |c| c.needs.role(body))
 }
 
 /// Every change the API takes (`POST /api/v1/<path>`), but the login.
@@ -654,7 +637,7 @@ pub(crate) fn follow_site_password(
 }
 
 /// An apply (idn-site-manager.md §SM.5.1) that only switches routers.
-fn routers_only(body: &Value) -> bool {
+pub(crate) fn routers_only(body: &Value) -> bool {
     body["settings"]
         .as_object()
         .is_some_and(|s| !s.is_empty() && s.keys().all(|k| k == "routers.route"))

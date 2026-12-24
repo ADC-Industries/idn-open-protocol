@@ -213,6 +213,33 @@ fn waiting_layers_go_back_in_their_places() {
     assert_eq!(put(&[5], &waiting[1..2]), [3, 5]);
 }
 
+/// A small service in `dir`, with no Node.
+fn small_service(dir: &std::path::Path) -> Arc<Service> {
+    Service::start(ServiceConfig {
+        switcher: SwitcherConfig {
+            name: "RetryTest".into(),
+            width: 320,
+            height: 180,
+            fps: (25, 1),
+            mdns: Some(false),
+            gpu: false,
+            ..Default::default()
+        },
+        dir: Some(dir.to_path_buf()),
+        inputs: Vec::new(),
+        node: None,
+        rate: Some(48_000),
+        machine_rate: None,
+        recordings: None,
+    })
+    .unwrap()
+}
+
+/// The saved inputs that couldn't be made tried again now, as their thread does.
+fn retry(svc: &Arc<Service>) {
+    Service::retry_unrestored(&Arc::downgrade(svc));
+}
+
 /// A saved input that couldn't be made at the start is made when tried again, and its layer
 /// is in its scene at its place.
 #[test]
@@ -233,24 +260,7 @@ fn an_input_that_could_not_be_made_is_tried_again() {
         json!([{"uid": "scene", "label": "Scene",
             "items": [layer(1, "low"), layer(2, "late"), layer(3, "top")]}]),
     );
-    let svc = Service::start(ServiceConfig {
-        switcher: SwitcherConfig {
-            name: "RetryTest".into(),
-            width: 320,
-            height: 180,
-            fps: (25, 1),
-            mdns: Some(false),
-            gpu: false,
-            ..Default::default()
-        },
-        dir: Some(dir.to_path_buf()),
-        inputs: Vec::new(),
-        node: None,
-        rate: Some(48_000),
-        machine_rate: None,
-        recordings: None,
-    })
-    .unwrap();
+    let svc = small_service(&dir);
     let scene = svc.sw.input_by_uid("scene").unwrap();
     let ids = || -> Vec<u32> { svc.sw.scene(scene).unwrap().iter().map(|l| l.id).collect() };
     assert_eq!(ids(), [1, 3]);
@@ -268,7 +278,7 @@ fn an_input_that_could_not_be_made_is_tried_again() {
     assert_eq!((&p["label"], &p["uid"]), (&json!("Late"), &json!("late")));
     assert!(!p["error"].as_str().unwrap().is_empty(), "{p}");
     // Still not there: kept, in its place in the saved scene too.
-    svc.retry_unrestored();
+    retry(&svc);
     assert_eq!(svc.unrestored.lock_ok().len(), 1);
     assert!(problem().is_some());
     svc.save_scenes();
@@ -279,7 +289,7 @@ fn an_input_that_could_not_be_made_is_tried_again() {
     let folder = super::files_dir_in(&dir).join("Late");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("a.png"), b"x").unwrap();
-    svc.retry_unrestored();
+    retry(&svc);
     assert!(svc.sw.input_by_uid("late").is_some());
     assert_eq!(ids(), [1, 2, 3]);
     assert!(svc.unrestored.lock_ok().is_empty());
@@ -288,6 +298,236 @@ fn an_input_that_could_not_be_made_is_tried_again() {
     // Without a Node, a front's token check refuses all, and there is none of its own.
     assert!(svc.token_check().is_none());
     assert!(!svc.token_check_to_come().available());
+    svc.close(Duration::from_secs(1));
+}
+
+/// Saved inputs tried again and scenes saved while a setup is loaded: the setup's scenes
+/// come whole, here and in the file; an input tried twice at once is made once; why it
+/// can't be made is said once.
+#[test]
+fn a_retry_never_runs_into_a_setup_being_loaded() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = idn_common::testing::TempDir::new("switcher-retry-setup");
+    let layer = |id: u32, uid: &str| json!({"id": id, "source": {"input": uid}, "rect": [0.0, 0.0, 1.0, 1.0]});
+    let setup = json!({"name": "Sunday", "files": {
+        SOURCES_FILE: [
+            {"uid": "low", "label": "Low", "colour": "#ff0000"},
+            {"uid": "late", "label": "Late", "slideshow": {"folder": "Late", "every": 0.0}},
+            {"uid": "top", "label": "Top", "colour": "#0000ff"},
+        ],
+        SCENES_FILE: [
+            {"uid": "one", "label": "One",
+                "items": [layer(1, "low"), layer(2, "late"), layer(3, "top")]},
+            {"uid": "two", "label": "Two", "items": [layer(1, "top")]},
+        ],
+    }});
+    std::fs::create_dir_all(dir.join(SETUPS_DIR)).unwrap();
+    std::fs::write(dir.join(SETUPS_DIR).join("Sunday.json"), setup.to_string()).unwrap();
+    let svc = small_service(&dir);
+    let layers = |uid: &str| -> Vec<u32> {
+        let scene = svc.sw.input_by_uid(uid).and_then(|id| svc.sw.scene(id));
+        scene.iter().flatten().map(|l| l.id).collect()
+    };
+    let saved_layers = || -> Vec<usize> {
+        let saved = super::saved::load_saved_list(SCENES_FILE).unwrap_or_default();
+        let items = saved.iter().map(|s| s["items"].as_array());
+        items.map(|i| i.map_or(0, Vec::len)).collect()
+    };
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                svc.save_scenes();
+                retry(&svc);
+            }
+        });
+        let loads: Vec<_> = (0..5)
+            .map(|_| {
+                svc.setup_load("Sunday")
+                    .map(|()| (layers("one"), layers("two"), saved_layers()))
+            })
+            .collect();
+        // (Before any assert: a failed one would wait for that thread for ever.)
+        done.store(true, Ordering::Relaxed);
+        for l in loads {
+            assert_eq!(l, Ok((vec![1, 3], vec![1], vec![3, 1])));
+        }
+    });
+    // Why it can't be made: said when it is another reason, once.
+    let late = svc.unrestored.lock_ok()[0].saved.clone();
+    assert!(svc.still_unmade(&late, "another reason".into()));
+    assert!(!svc.still_unmade(&late, "another reason".into()));
+    // Its folder is there: not made while a setup is loaded, then once by two tries.
+    let folder = super::files_dir_in(&dir).join("Late");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.png"), b"x").unwrap();
+    let made = || {
+        let all = svc.sw.input_names();
+        all.iter().filter(|i| i.label == "Late").count()
+    };
+    std::thread::scope(|s| {
+        let loading = svc.restoring.lock_ok();
+        for _ in 0..2 {
+            s.spawn(|| retry(&svc));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let early = made();
+        drop(loading);
+        assert_eq!(early, 0);
+    });
+    assert_eq!(made(), 1);
+    assert_eq!(layers("one"), [1, 2, 3]);
+    assert!(svc.unrestored.lock_ok().is_empty());
+    svc.close(Duration::from_secs(1));
+}
+
+/// A folder's slideshow as `sources.json` keeps it: not made while the folder isn't there.
+fn saved_folder(uid: &str) -> Value {
+    json!({"uid": uid, "label": uid, "slideshow": {"folder": uid, "every": 0.0}})
+}
+
+/// Makes the folder [`saved_folder`] shows, with a picture in it.
+fn make_folder(dir: &std::path::Path, uid: &str) {
+    let folder = super::files_dir_in(dir).join(uid);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.png"), b"x").unwrap();
+}
+
+/// A service dropped while a saved input is waited for goes at once, not when the wait is
+/// over; the inputs after it aren't tried.
+#[test]
+fn a_service_dropped_during_a_retry_goes_at_once() {
+    let dir = idn_common::testing::TempDir::new("switcher-retry-drop");
+    let saved = json!([saved_folder("one"), saved_folder("two")]);
+    std::fs::write(dir.join(SOURCES_FILE), saved.to_string()).unwrap();
+    let svc = small_service(&dir);
+    assert_eq!(svc.unrestored.lock_ok().len(), 2);
+    let weak = Arc::downgrade(&svc);
+    let (begin, began) = std::sync::mpsc::channel();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let service = weak.clone();
+    let trying = std::thread::spawn(move || {
+        let tries = std::cell::Cell::new(0);
+        Service::retry_with(&service, |_, _| {
+            tries.set(tries.get() + 1);
+            let _ = begin.send(());
+            // (Until `go_on` is dropped.)
+            let _ = wait.recv_timeout(Duration::from_secs(60));
+            Ok(())
+        });
+        tries.get()
+    });
+    began.recv_timeout(Duration::from_secs(20)).unwrap();
+    drop(svc);
+    // (Its other threads hold it for a moment at a time.)
+    let end = Instant::now() + Duration::from_secs(20);
+    while weak.strong_count() > 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let held = weak.strong_count();
+    drop(go_on);
+    assert_eq!(trying.join().unwrap(), 1);
+    assert_eq!(held, 0, "held while an input was waited for");
+}
+
+/// A setup loaded while a saved input is waited for: the load doesn't wait, and the input
+/// of the setup before isn't made in it. Nor is one made once the service is closed.
+#[test]
+fn a_retry_makes_nothing_of_an_older_setup_or_once_closed() {
+    let dir = idn_common::testing::TempDir::new("switcher-retry-older");
+    std::fs::write(
+        dir.join(SOURCES_FILE),
+        json!([saved_folder("old")]).to_string(),
+    )
+    .unwrap();
+    let setup = json!({"name": "New", "files": {SOURCES_FILE: [saved_folder("new")]}});
+    std::fs::create_dir_all(dir.join(SETUPS_DIR)).unwrap();
+    std::fs::write(dir.join(SETUPS_DIR).join("New.json"), setup.to_string()).unwrap();
+    let svc = small_service(&dir);
+    let loaded = std::cell::Cell::new(None);
+    Service::retry_with(&Arc::downgrade(&svc), |_, x| {
+        assert_eq!(x["uid"], "old");
+        make_folder(&dir, "old");
+        loaded.set(Some(svc.setup_load("New")));
+        Ok(())
+    });
+    assert_eq!(loaded.take(), Some(Ok(())));
+    assert!(svc.sw.input_by_uid("old").is_none());
+    let waiting: Vec<Value> = svc
+        .unrestored
+        .lock_ok()
+        .iter()
+        .map(|u| u.saved["uid"].clone())
+        .collect();
+    assert_eq!(waiting, ["new"]);
+    // What is waited for stops being so between two files.
+    let files = &svc.media.files;
+    let list = json!({"list": {"items": [{"path": "library:a.mp4"}]}});
+    let e = files.make_ready(&list, &|| true).unwrap_err();
+    assert!(e.contains("no longer"), "{e}");
+    // Closed: its folder there now, but no longer tried; still kept.
+    make_folder(&dir, "new");
+    svc.close(Duration::from_secs(1));
+    retry(&svc);
+    assert!(svc.sw.input_by_uid("new").is_none());
+    assert_eq!(svc.unrestored.lock_ok().len(), 1);
+}
+
+/// Saved inputs just like one here (the same source and label) but with uids of their own
+/// are inputs of their own: each is made, with its scene's layer, and stays saved.
+#[test]
+fn inputs_that_look_the_same_are_each_made() {
+    use super::saved::is_made;
+    let x = |uid: &str| json!({"uid": uid, "label": "Same", "file": "a.mp4"});
+    let none = json!({"label": "Same", "file": "a.mp4"});
+    assert!(is_made(&x("a"), &[x("b"), x("a")]));
+    assert!(!is_made(&x("a"), &[x("b")]));
+    // Without a uid: by what it is made from.
+    assert!(is_made(&none, &[x("b")]));
+    assert!(is_made(&x("a"), std::slice::from_ref(&none)));
+    assert!(!is_made(
+        &none,
+        &[json!({"uid": "b", "label": "Other", "file": "a.mp4"})]
+    ));
+
+    let dir = idn_common::testing::TempDir::new("switcher-retry-same");
+    let write = |name: &str, v: Value| std::fs::write(dir.join(name), v.to_string()).unwrap();
+    write(
+        SOURCES_FILE,
+        json!([{"uid": "a", "label": "Same", "colour": "#ff0000"}]),
+    );
+    let layer = |id: u32, uid: &str| json!({"id": id, "source": {"input": uid}, "rect": [0.0, 0.0, 1.0, 1.0]});
+    write(
+        SCENES_FILE,
+        json!([{"uid": "scene", "label": "Scene",
+            "items": [layer(1, "a"), layer(2, "b"), layer(3, "c")]}]),
+    );
+    let svc = small_service(&dir);
+    let saved = || super::saved::load_saved_list(SOURCES_FILE).unwrap_or_default();
+    svc.save_sources();
+    // The two others, saved just as the one here is, wait to be made.
+    let here = saved();
+    assert_eq!(here.len(), 1, "{here:?}");
+    for uid in ["b", "c"] {
+        let mut x = here[0].clone();
+        x["uid"] = json!(uid);
+        svc.unrestored.lock_ok().push(Unmade {
+            saved: x,
+            error: "not there".into(),
+        });
+    }
+    // Kept in the file while they wait.
+    svc.save_sources();
+    assert_eq!(saved().len(), 3);
+    retry(&svc);
+    assert!(svc.unrestored.lock_ok().is_empty());
+    for uid in ["a", "b", "c"] {
+        assert!(svc.sw.input_by_uid(uid).is_some(), "{uid}");
+        assert!(saved().iter().any(|x| x["uid"] == uid), "{uid}");
+    }
+    let scene = svc.sw.input_by_uid("scene").unwrap();
+    let ids: Vec<u32> = svc.sw.scene(scene).unwrap().iter().map(|l| l.id).collect();
+    assert_eq!(ids, [1, 2, 3]);
     svc.close(Duration::from_secs(1));
 }
 

@@ -15,7 +15,7 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.51-Beta86`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.52-Beta87`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
@@ -164,7 +164,10 @@ out.send(f)?;                  // returns at once
   Pictures lost on the way count above `cfg.loss_pct` of a second's (default 0.5 %, the
   site option `adapt.loss_pct`), and never one alone; file transfers with that device slow
   down by the same rule, for sound too. Below the floor frames are skipped instead. NDI
-  receivers keep the fixed quality.
+  receivers keep the fixed quality. `loss_pct` is about pictures lost for good, which
+  only UDP and multicast have: the IDN link, QUIC and TCP send lost packets again, so on a
+  bad network the sender falls behind and skips pictures there, and every skipped picture
+  lowers the quality whatever `loss_pct` is.
   `idn send --adapt --floor 60`.
 - **Changed regions (`regions/1`, off by default).** With `cfg.regions = true`, IDN
   receivers that also have it on get only the parts of each picture that changed: a
@@ -319,7 +322,9 @@ input.codec = Some(CodecInput::new(ff, CodecUse::Prefer));
   software can't decode either is one `InputEvent::Error` (`this video can't be decoded
   here`), then only counted in `video_errors`. Your own `DecoderFactory` gives the
   software decoder in `open_software` (by default `open`); a decoder that leaves the GPU
-  by itself says so in `VideoDecoder::gpu_refused`. On an AMD APU reading 4K pictures
+  by itself says so in `VideoDecoder::gpu_refused`. A site link and the file player follow the
+  same rule: what the link can't decode is in `LinkStatus::refused`, its errors in
+  `LinkStatus::video_errors`; a file's are in `PlayerStatus::video_errors`. On an AMD APU reading 4K pictures
   back from the GPU can cost more than decoding them on the CPU (184 pictures/s and 5 ms
   in software, 90 and ~40 ms through the GPU): the measuring finds that. Outputs above
   1080p encode four slices so that software decoders split each picture.
@@ -535,7 +540,11 @@ for d in monitor.devices() {                            // or monitor.recv() for
 ```
 
 NDI devices appear too if their application advertises them, with NDI's standard values
-(no frame counters for NDI receivers). While the server is unreachable the last known
+(no frame counters for NDI receivers). Pictures that didn't get through are in three
+counts: `x-idn-frames-lost` (a receiver's: lost on the way for good, UDP and multicast
+only), `x-idn-frames-skipped` (a source's: not sent, or given up, for receivers that were
+behind, which is what a bad network does to the IDN link) and `x-idn-frames-dropped` (a
+receiver's: its program was too slow). While the server is unreachable the last known
 list stays and `monitor.server_reachable()` is false. On the command line:
 `idn dsctl --server HOST status`. Outputs and inputs re-register by themselves when the
 Discovery Server restarts, and an output starts fine even if the server is down.

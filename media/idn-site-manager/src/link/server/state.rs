@@ -34,6 +34,10 @@ pub(super) struct Shared {
     /// theirs end (§SM.3.1).
     #[allow(clippy::type_complexity)]
     pub(super) user_changed: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// Told what a machine says of its cloud copies unasked, by its fingerprint
+    /// ([`idn_cloud::LINK_CLOUD_TOLD`]).
+    #[allow(clippy::type_complexity)]
+    pub(super) copies_told: Mutex<Option<Arc<dyn Fn(&str, &serde_json::Value) + Send + Sync>>>,
     /// The DDNS updater's state, while it runs (idn-site-manager.md §SM.17).
     pub(super) ddns: Arc<Mutex<Option<crate::link::ddns::Status>>>,
     /// The tunnel's state, while it runs, and the link's address through it (one more

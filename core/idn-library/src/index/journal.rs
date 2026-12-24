@@ -39,6 +39,7 @@
 
 use super::{
     Entry, Index, META_DIR, Replaced, Rights, Set, SetEntry, SetFolder, Sets, Touch, Trashed,
+    Unneeded,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -123,6 +124,7 @@ pub(crate) struct Written {
     items: BTreeMap<String, Entry>,
     trash: BTreeMap<String, Trashed>,
     replaced: BTreeMap<String, Replaced>,
+    unneeded: BTreeMap<String, Unneeded>,
     /// (Kept up to date part by part as sets' parts are written: never copied whole but
     /// when a whole set is written, or the whole index.)
     sets: BTreeMap<String, Set>,
@@ -146,6 +148,7 @@ impl Written {
             items: ix.items.clone(),
             trash: ix.trash.clone(),
             replaced: ix.replaced.clone(),
+            unneeded: ix.unneeded.clone(),
             sets: (**sets).clone(),
             aliases: ix.aliases.clone(),
             marks: ix.marks.clone(),
@@ -242,6 +245,7 @@ struct Undo {
     items: Vec<(String, Option<Entry>)>,
     trash: Vec<(String, Option<Trashed>)>,
     replaced: Vec<(String, Option<Replaced>)>,
+    unneeded: Vec<(String, Option<Unneeded>)>,
     aliases: Option<BTreeMap<String, String>>,
     marks: Option<BTreeMap<String, BTreeSet<String>>>,
     meta: Option<Value>,
@@ -253,6 +257,7 @@ impl Undo {
         put_back(&mut w.items, self.items);
         put_back(&mut w.trash, self.trash);
         put_back(&mut w.replaced, self.replaced);
+        put_back(&mut w.unneeded, self.unneeded);
         if let Some(a) = self.aliases {
             w.aliases = a;
         }
@@ -563,6 +568,16 @@ pub(super) fn save(ix: &Index, sets: &Sets, whole: bool) -> io::Result<()> {
     }
     let mut undo = Undo::default();
     let mut out: Vec<Value> = Vec::new();
+    // (Before the items: a write cut short never leaves an item without its object's key
+    // and the object noted nowhere.)
+    diff(
+        &ix.unneeded,
+        &mut w.unneeded,
+        |u| json!({ "unneeded": u.to_json() }),
+        |name| json!({ "unneeded_gone": name }),
+        &mut out,
+        &mut undo.unneeded,
+    );
     diff(
         &ix.items,
         &mut w.items,
@@ -896,6 +911,16 @@ fn take_op(ix: &mut Index, op: &str, x: &Value, parted: &mut BTreeSet<String>) -
         "replaced_gone" => {
             let Some(id) = s(x) else { return false };
             ix.replaced.remove(&id);
+        }
+        "unneeded" => match Unneeded::from_json(x) {
+            Some(u) => {
+                ix.unneeded.insert(u.name(), u);
+            }
+            None => return false,
+        },
+        "unneeded_gone" => {
+            let Some(name) = s(x) else { return false };
+            ix.unneeded.remove(&name);
         }
         "set" => match Set::from_json(x) {
             Some(st) => {

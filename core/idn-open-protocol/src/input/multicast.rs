@@ -8,16 +8,18 @@ impl Worker {
     pub(super) fn join_multicast(&mut self, xml: &str) {
         // The same groups at another quality (`LowBandwidth`): the ones joined stay until
         // the new ones are, so a join that fails loses nothing.
-        let rejoin = self.multicast.is_some() && self.mc_announcement.as_deref() == Some(xml);
-        self.mc_announcement = Some(xml.to_owned());
+        let rejoin = self.session.multicast.is_some()
+            && self.session.mc_announcement.as_deref() == Some(xml);
+        self.session.mc_announcement = Some(xml.to_owned());
         let s = trx::parse_multicast_announcement(xml);
         let low = self.quality == "low";
         // Encrypted (§E.17.2): only on the session's link, with its keys.
         let encrypted = parse_element(xml).is_some_and(|e| e.attr("x_idn_mc") == Some("1"));
         let keys = self
+            .session
             .mc_keys
             .clone()
-            .filter(|k| self.link.is_some() && k.has_keys());
+            .filter(|k| self.session.link.is_some() && k.has_keys());
         let start = if encrypted && keys.is_none() {
             Err(io::Error::other(
                 "encrypted multicast without keys from the link",
@@ -27,7 +29,7 @@ impl Worker {
             // port) delivered every sound message twice until the old one went.
             // Not for a rejoin: the old one goes as soon as the new one is in.
             if !rejoin {
-                self.multicast = None;
+                self.session.multicast = None;
             }
             trx::start_multicast(
                 &s,
@@ -52,7 +54,7 @@ impl Worker {
                     if encrypted { "encrypted " } else { "" },
                     s.len()
                 ));
-                self.multicast = Some(ep); // leaves the previous groups
+                self.session.multicast = Some(ep); // leaves the previous groups
             }
             // Still in the groups of the quality before: kept.
             Err(e) if rejoin => self.emit(InputEvent::Error(format!(
@@ -78,7 +80,12 @@ impl Worker {
     /// (§E.17.4, §E.17.6): checked, put in order (asking for lost ones), then handled as
     /// media from multicast.
     pub(super) fn on_mc_message(&mut self, f: Frame, via: &'static str) {
-        let Some(keys) = self.mc_keys.clone().filter(|_| self.link.is_some()) else {
+        let Some(keys) = self
+            .session
+            .mc_keys
+            .clone()
+            .filter(|_| self.session.link.is_some())
+        else {
             return;
         };
         let Some((&stream, msg)) = f.payload.split_first() else {
@@ -100,7 +107,7 @@ impl Worker {
         // Wait for re-sent messages about two round trips (at least 20 ms, at most 120).
         let rtt = self.queue.stats.lock_ok().rtt_ms.unwrap_or(1.0);
         let hold = Duration::from_secs_f64(((2.0 * rtt + 15.0).clamp(20.0, 120.0)) / 1000.0);
-        let (ready, ask) = self.mc_seq[stream as usize].push(number, frame, hold);
+        let (ready, ask) = self.session.mc_seq[stream as usize].push(number, frame, hold);
         self.count_mc_lost(stream as usize);
         if let Some((from, count)) = ask {
             self.send_active(
@@ -116,8 +123,8 @@ impl Worker {
     /// Releases multicast messages whose wait for a lost one is over (§E.17.6).
     pub(super) fn expire_mc(&mut self) {
         let now = Instant::now();
-        for i in 0..self.mc_seq.len() {
-            let released = self.mc_seq[i].expire(now);
+        for i in 0..self.session.mc_seq.len() {
+            let released = self.session.mc_seq[i].expire(now);
             self.count_mc_lost(i);
             for fr in released {
                 self.mc_media(fr);
@@ -128,7 +135,7 @@ impl Worker {
     /// The messages of encrypted multicast stream `i` given up on since the last look, in
     /// the input's counters (§E.5).
     fn count_mc_lost(&mut self, i: usize) {
-        let n = self.mc_seq[i].take_lost();
+        let n = self.session.mc_seq[i].take_lost();
         if n > 0 {
             let kind = if i == usize::from(MC_AUDIO_STREAM) {
                 MediaKind::Audio

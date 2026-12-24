@@ -16,6 +16,12 @@ pub fn secs() -> u64 {
     now().as_secs()
 }
 
+/// `at` (Unix seconds) unless it has passed: when something is tried next, said a while ago,
+/// is no longer said once that time has come.
+pub fn still_to_come(at: u64) -> Option<u64> {
+    (at > secs()).then_some(at)
+}
+
 /// Milliseconds since 1970 now.
 pub fn millis() -> u64 {
     now().as_millis() as u64
@@ -45,6 +51,15 @@ mod tests {
         assert_eq!(c(-1), (1969, 12, 31));
         assert_eq!(c(11_016), (2000, 2, 29));
         assert_eq!(c(20_454), (2026, 1, 1));
+    }
+
+    #[test]
+    fn a_time_that_has_come_is_not_still_to_come() {
+        let now = super::secs();
+        assert_eq!(super::still_to_come(now + 60), Some(now + 60));
+        assert_eq!(super::still_to_come(now), None);
+        assert_eq!(super::still_to_come(now - 60), None);
+        assert_eq!(super::still_to_come(0), None);
     }
 
     #[test]

@@ -67,7 +67,10 @@ impl Service {
             .map_err(|e| format!("setup {name:?}: {e}"))?
             .ok_or(format!("no setup {name:?}"))?;
         let files = &doc["files"];
-        let target: Vec<Value> = files[SOURCES_FILE].as_array().cloned().unwrap_or_default();
+        let list = |file: &str| files[file].as_array().cloned().unwrap_or_default();
+        let target = list(SOURCES_FILE);
+        // (One setup at a time, and no saved input tried again meanwhile.)
+        let _restoring = self.restoring.lock_ok();
         // The inputs' sound offsets: the setup's; without them they stay as they are
         // (taken before its inputs go).
         let offsets = match files[AUDIO_OFFSETS_FILE].as_object() {
@@ -128,9 +131,11 @@ impl Service {
                 });
             }
         }
-        self.restore_globals();
-        self.restore_scenes();
-        self.restore_mixes();
+        // (From the setup, not from its files just written: a command that saves the scenes
+        // as they are meanwhile, or the mixes' thread, may have written over those.)
+        self.restore_globals(list(GLOBALS_FILE));
+        self.restore_scenes(list(SCENES_FILE));
+        self.restore_mixes(list(MIXES_FILE));
         self.restore_multiview(false);
         // The offsets at once (not a moment after, by the thread that keeps them), then the
         // program's transition and the stingers it keeps (a setup without them: left as
@@ -150,7 +155,10 @@ impl Service {
         *self.show.lock_ok() = crate::show::Runner::new(show);
         self.show_errors.lock_ok().clear();
         *self.undo.lock_ok() = UndoLog::default();
+        // (What was saved half loaded goes.)
         self.save_sources();
+        self.save_globals();
+        self.save_scenes();
         self.show_changed();
         let _ = idn_common::fsutil::write(state_dir().join(SETUP_CURRENT), name.trim());
         Ok(())
@@ -687,6 +695,8 @@ impl Service {
     /// transition and stingers ([`saved_live`](Self::saved_live)).
     pub(super) fn setup_save(&self, name: &str) -> Result<(), String> {
         let path = Self::setup_path(name)?;
+        // (Not of a setup half loaded.)
+        let _restoring = self.restoring.lock_ok();
         self.save_sources();
         self.save_globals();
         self.save_scenes();

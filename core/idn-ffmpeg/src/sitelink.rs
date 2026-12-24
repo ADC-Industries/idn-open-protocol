@@ -50,6 +50,7 @@ mod media;
 mod offers;
 pub use direct::DIRECT_MBPS;
 mod rate;
+mod video;
 
 /// A hand-off's first line is read within this.
 const HANDOFF_WAIT: Duration = Duration::from_secs(5);
@@ -204,6 +205,9 @@ pub struct LinkStatus {
     /// Sources that don't come across, with why: those the far side won't send, those
     /// this side can't decode, and those sent that the far side can't decode.
     pub refused: Vec<(String, String)>,
+    /// The far side's pictures that couldn't be decoded here since the link connected, also
+    /// those of a video said in `refused` (its errors are logged no more).
+    pub video_errors: u64,
 }
 
 impl LinkStatus {
@@ -215,6 +219,7 @@ impl LinkStatus {
             "sending": self.sending, "offered": self.offered.len(), "receiving": self.receiving,
             "loss_pct": self.loss_pct, "video_pct": self.video_pct,
             "refused": self.refused.iter().map(|(source, why)| json!({"source": source, "why": why})).collect::<Vec<_>>(),
+            "video_errors": self.video_errors,
         })
     }
 }
@@ -720,6 +725,8 @@ struct Session {
     /// crosses as AAC, as its video crosses as it came, not decoded and coded again.
     far_aac: AtomicBool,
     refusals: Mutex<Refusals>,
+    /// [`LinkStatus::video_errors`].
+    video_errors: AtomicU64,
 }
 
 impl Session {
@@ -742,6 +749,7 @@ impl Session {
             far_opus: AtomicBool::new(false),
             far_aac: AtomicBool::new(false),
             refusals: Default::default(),
+            video_errors: AtomicU64::new(0),
         }
     }
 

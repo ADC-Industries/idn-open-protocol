@@ -382,3 +382,199 @@ fn a_refused_source_is_in_the_status() {
     assert_eq!(r.at(t + REFUSED_KEPT).len(), 1, "said again since");
     assert!(r.at(t + REFUSED_RETRY + REFUSED_KEPT).is_empty());
 }
+
+/// Stand-in decoders, by an access unit's first byte: `b` fails everywhere, `g` on the GPU
+/// only; the rest decode.
+#[derive(Default)]
+struct Decoders {
+    /// The GPU's errors come with the unit after (a picture converted on another thread).
+    late: bool,
+    /// The GPU's goes on in software by itself, and says so.
+    refuses: bool,
+    opened: Mutex<Vec<&'static str>>,
+}
+
+struct StandIn {
+    gpu: bool,
+    late: bool,
+    owed: bool,
+    refuses: bool,
+}
+
+impl VideoDecoder for StandIn {
+    fn decode(
+        &mut self,
+        data: &[u8],
+        _keyframe: bool,
+        pts: i64,
+    ) -> io::Result<Option<idn_open_protocol::codec::Decoded>> {
+        if std::mem::take(&mut self.owed) {
+            return Err(io::Error::other("no such format"));
+        }
+        if data[0] == b'b' || (self.gpu && data[0] == b'g') {
+            if self.late {
+                self.owed = true;
+                return Ok(None);
+            }
+            return Err(io::Error::other("no such format"));
+        }
+        Ok(Some(idn_open_protocol::codec::Decoded {
+            width: 2,
+            height: 2,
+            planes: Vec::new(),
+            full_range: None,
+            matrix: None,
+            pts: Some(pts),
+        }))
+    }
+
+    fn gpu_refused(&self) -> bool {
+        self.refuses
+    }
+}
+
+impl DecoderFactory for Decoders {
+    fn codecs(&self) -> Vec<Codec> {
+        vec![Codec::H264]
+    }
+
+    fn open(&self, _: Codec) -> io::Result<Box<dyn VideoDecoder>> {
+        self.opened.lock_ok().push("gpu");
+        Ok(Box::new(StandIn {
+            gpu: true,
+            late: self.late,
+            owed: false,
+            refuses: self.refuses,
+        }))
+    }
+
+    fn open_software(&self, _: Codec) -> io::Result<Box<dyn VideoDecoder>> {
+        self.opened.lock_ok().push("software");
+        Ok(Box::new(StandIn {
+            gpu: false,
+            late: false,
+            owed: false,
+            refuses: false,
+        }))
+    }
+}
+
+fn unit(data: &[u8], keyframe: bool) -> idn_open_protocol::link::site_media::VideoMsg<'_> {
+    idn_open_protocol::link::site_media::VideoMsg {
+        codec: Codec::H264,
+        keyframe,
+        width: 2,
+        height: 2,
+        fps: (30, 1),
+        pts: 0,
+        extra: &[],
+        data,
+    }
+}
+
+/// A far source's video the GPU fails goes to software at its third keyframe, that keyframe
+/// shown, with one line about it; until then nothing but a keyframe goes to a decoder.
+#[test]
+fn a_far_video_the_gpu_cant_decode_moves_to_software() {
+    let (ff, now) = (Decoders::default(), Instant::now());
+    let mut far = video::FarVideo::default();
+    for _ in 0..2 {
+        let got = far.unit(&ff, &unit(b"g", true), now);
+        assert!(got.fed && got.pictures.is_empty());
+        assert_eq!(got.errors, 1);
+        assert_eq!(got.said.last(), Some(&video::Said::Keyframe));
+        let got = far.unit(&ff, &unit(b"g", false), now);
+        assert!(!got.fed && got.said.is_empty(), "waits for a keyframe");
+    }
+    let got = far.unit(&ff, &unit(b"g", true), now);
+    assert_eq!(got.pictures.len(), 1, "that keyframe, decoded");
+    let line = "h264 decoder: the GPU can't decode this video (no such format); software from \
+                here on";
+    assert_eq!(got.said, [video::Said::Log(line.into())]);
+    let got = far.unit(&ff, &unit(b"g", false), now);
+    assert!(got.pictures.len() == 1 && got.said.is_empty());
+    assert_eq!(*ff.opened.lock_ok(), ["gpu", "gpu", "gpu", "software"]);
+    // Opened again after a damaged picture: software at once.
+    assert_eq!(far.unit(&ff, &unit(b"b", false), now).errors, 1);
+    assert_eq!(far.unit(&ff, &unit(b"g", true), now).pictures.len(), 1);
+    assert_eq!(ff.opened.lock_ok().last(), Some(&"software"));
+}
+
+/// The same where each error comes with the unit after its own.
+#[test]
+fn a_far_video_whose_errors_come_late_moves_to_software() {
+    let ff = Decoders {
+        late: true,
+        ..Default::default()
+    };
+    let mut far = video::FarVideo::default();
+    let shown: Vec<usize> = (0..7)
+        .map(|_| {
+            let got = far.unit(&ff, &unit(b"g", true), Instant::now());
+            got.pictures.len()
+        })
+        .collect();
+    assert_eq!(shown, [0, 0, 0, 0, 0, 1, 1]);
+    assert_eq!(*ff.opened.lock_ok(), ["gpu", "gpu", "gpu", "software"]);
+}
+
+/// Damaged keyframes with a picture between them leave the video on the GPU; a decoder that
+/// left it by itself is followed by software's.
+#[test]
+fn a_far_video_leaves_the_gpu_only_for_a_reason() {
+    let (ff, now) = (Decoders::default(), Instant::now());
+    let mut far = video::FarVideo::default();
+    for _ in 0..4 {
+        far.unit(&ff, &unit(b"b", true), now);
+        far.unit(&ff, &unit(b"b", true), now);
+        assert_eq!(far.unit(&ff, &unit(b"k", true), now).pictures.len(), 1);
+    }
+    assert!(ff.opened.lock_ok().iter().all(|o| *o == "gpu"));
+
+    let ff = Decoders {
+        refuses: true,
+        ..Default::default()
+    };
+    let mut far = video::FarVideo::default();
+    assert_eq!(far.unit(&ff, &unit(b"k", true), now).pictures.len(), 1);
+    assert_eq!(far.unit(&ff, &unit(b"b", true), now).errors, 1);
+    assert_eq!(far.unit(&ff, &unit(b"k", true), now).pictures.len(), 1);
+    assert_eq!(*ff.opened.lock_ok(), ["gpu", "software"]);
+}
+
+/// A far video nothing decodes is said once, then only counted, with no keyframe asked for;
+/// it stays in the status until a picture comes out.
+#[test]
+fn a_far_video_nothing_decodes_is_said_once() {
+    let (ff, t) = (Decoders::default(), Instant::now());
+    let mut far = video::FarVideo::default();
+    let mut errors = 0;
+    for _ in 0..4 {
+        let got = far.unit(&ff, &unit(b"b", true), t);
+        assert_eq!(got.said.last(), Some(&video::Said::Keyframe));
+        errors += got.errors;
+    }
+    let cant = |first| video::Said::Cant {
+        why: "h264 2x2: this video can't be decoded here (no such format)".into(),
+        first,
+    };
+    let got = far.unit(&ff, &unit(b"b", true), t);
+    assert_eq!(got.said, [cant(true)]);
+    errors += got.errors;
+    for _ in 0..3 {
+        let got = far.unit(&ff, &unit(b"b", true), t);
+        assert!(got.said.is_empty());
+        errors += got.errors;
+    }
+    // (The third keyframe failed on the GPU and in software.)
+    assert_eq!(errors, 9);
+    let got = far.unit(&ff, &unit(b"b", true), t + REFUSED_RETRY);
+    assert_eq!(got.said, [cant(false)], "for the status, not the log");
+    assert_eq!(
+        *ff.opened.lock_ok(),
+        ["gpu", "gpu", "gpu", "software", "software", "software"]
+    );
+    let got = far.unit(&ff, &unit(b"k", true), t + REFUSED_RETRY);
+    assert_eq!(got.pictures.len(), 1);
+    assert_eq!(got.said, [video::Said::Over]);
+}

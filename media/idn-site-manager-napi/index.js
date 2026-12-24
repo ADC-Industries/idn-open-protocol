@@ -185,6 +185,31 @@ function forwardedProto(req) {
   return Array.isArray(got) ? got[0] : got;
 }
 
+/**
+ * The options each call takes, as index.d.ts lists them (a test of the engine's holds the two
+ * together). The addon reads those it knows and passes over the rest, so a misspelled one
+ * would do nothing and not be said.
+ */
+const OPTIONS = {
+  EndpointOptions: [
+    'dataDir', 'publicUrls', 'link', 'quic', 'quicPublic', 'stun', 'revocationsFirst',
+    'snapshotDirs', 'workerThreads', 'maxBlockingThreads', 'store', 'trustProxy', 'name', 'voice',
+    'inbox', 'files', 'linkLimits', 'voiceRecordings', 'storageFolders', 'storageRawRclone',
+  ],
+  StoreOptions: ['url', 'schema', 'ca', 'migrate', 'key', 'keyOld'],
+  DoorOptions: ['quicPublic', 'stun', 'handshakesPerSite', 'handshakes'],
+};
+
+/** Refuses an option of `given` that `kind` doesn't have, naming it after `at`. */
+function known(kind, given, at = '') {
+  // (Not an object: the addon refuses it.)
+  if (given === null || typeof given !== 'object') return;
+  const no = Object.keys(given).find((k) => !OPTIONS[kind].includes(k));
+  if (no !== undefined) {
+    throw new IdnError(0, `${at}${no}: no such option (${OPTIONS[kind].join(', ')})`, null, 'bad_request');
+  }
+}
+
 /** One endpoint: a site of its own (CA, machines, inbox) in this process. */
 class Endpoint {
   #native;
@@ -194,6 +219,8 @@ class Endpoint {
 
   /** Makes the endpoint; `start()` runs it. `Endpoint.open()` does both. */
   constructor(options) {
+    known('EndpointOptions', options);
+    known('StoreOptions', options?.store, 'store.');
     this.#native = now(() => new native.NativeEndpoint(options));
   }
 
@@ -500,8 +527,9 @@ class Endpoint {
       await later(() => this.#native.storageRequest('PUT', `/api/storage/${enc(id)}`, change)),
     );
   }
-  removeStorageLocation(id) {
-    return this.request('DELETE', `/api/storage/${enc(id)}`);
+  /** Refused while something uses it; `force`: removed all the same. */
+  removeStorageLocation(id, { force } = {}) {
+    return this.request('DELETE', `/api/storage/${enc(id)}${query({ force })}`);
   }
   testStorageLocation(id) {
     return this.request('POST', `/api/storage/${enc(id)}/test`);
@@ -812,7 +840,10 @@ function restoreSnapshot(from, dataDir, { replace = false } = {}) {
  * Rejects while an endpoint runs on that schema.
  */
 function markRestored(store) {
-  return later(() => native.markRestored(store));
+  return later(() => {
+    known('StoreOptions', store, 'store.');
+    return native.markRestored(store);
+  });
 }
 
 /**
@@ -821,7 +852,10 @@ function markRestored(store) {
  * { addr }.
  */
 function openDoor(addr, opts) {
-  return later(() => native.openDoor(addr, opts ?? null));
+  return later(() => {
+    known('DoorOptions', opts, 'openDoor: ');
+    return native.openDoor(addr, opts ?? null);
+  });
 }
 
 /** Closes the door `openDoor()` opened; rejects while an endpoint uses it. */

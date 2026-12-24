@@ -38,6 +38,7 @@ impl Worker {
                 "x_idn_machine_from"
                     if from_active
                         && self
+                            .session
                             .machine
                             .as_ref()
                             .is_some_and(|m| Some(m.generation.as_str()) == e.attr("gen")) =>
@@ -48,7 +49,7 @@ impl Worker {
                 // The same rings again (a repeated offer): taken already.
                 "x_idn_machine"
                     if from_active
-                        && self.machine.as_ref().is_some_and(|m| {
+                        && self.session.machine.as_ref().is_some_and(|m| {
                             Some(m.generation.as_str()) == e.attr("gen")
                                 && Some(m.control.as_str()) == e.attr("control")
                         }) =>
@@ -63,33 +64,34 @@ impl Worker {
                     )));
                 }
                 // The key memory (§E.11.4), by the name the source announces.
-                "ndi_identify" if from_active && self.link_peer_key.is_some() => {
+                "ndi_identify" if from_active && self.session.link_peer_key.is_some() => {
                     self.check_link_key(&e);
                 }
                 // Group keys, only from the session's own link (§E.17.2).
-                "x_idn_mc_key" if from_active && self.link.is_some() => {
+                "x_idn_mc_key" if from_active && self.session.link.is_some() => {
                     self.on_mc_key(&e);
                     return;
                 }
                 "ndi_version" if from_active => self.on_version(&e),
-                "x_idn_color" if from_active && self.ext.has("color") => {
-                    self.color
+                "x_idn_color" if from_active && self.session.ext.has("color") => {
+                    self.session
+                        .color
                         .get_or_insert_with(Default::default)
                         .apply_x_idn_color(&e);
                     return;
                 }
-                "x_idn_bye" if from_active && self.ext.has("resume") => {
+                "x_idn_bye" if from_active && self.session.ext.has("resume") => {
                     let d = crate::ext::parse_bye(&e);
                     self.log(format!("source is leaving: {d:?}"));
-                    self.bye = Some(d);
+                    self.session.bye = Some(d);
                     return;
                 }
-                "x_idn_sender_stats" if from_active && self.ext.has("stats") => {
+                "x_idn_sender_stats" if from_active && self.session.ext.has("stats") => {
                     let r = crate::ext::SenderReport::parse(&e);
                     self.stat(|s| s.sender_report = Some(r));
                     return;
                 }
-                "x_idn_pong" if from_active && self.ext.has("stats") => {
+                "x_idn_pong" if from_active && self.session.ext.has("stats") => {
                     self.on_pong(&e);
                     return;
                 }
@@ -98,14 +100,14 @@ impl Worker {
                     self.on_sync(&e);
                     return;
                 }
-                "x_idn_ping" if from_active && self.ext.has("stats") => {
+                "x_idn_ping" if from_active && self.session.ext.has("stats") => {
                     let m = crate::ext::pong_for(&e);
                     self.send_active(kind::CONTROL, &m);
                     return;
                 }
                 // The source asks this input to identify itself (§E.29): kept for the
                 // application, the latest one; logged at most once a second.
-                "x_idn_identify" if from_active && self.ext.has("identify") => {
+                "x_idn_identify" if from_active && self.session.ext.has("identify") => {
                     self.on_identify_request(&e);
                     return;
                 }
@@ -161,7 +163,7 @@ impl Worker {
     /// the rings.
     fn on_machine_from(&mut self, e: &control::Element) {
         let num = |k: &str| e.attr(k).and_then(|v| v.parse::<u64>().ok());
-        let Some(m) = self.machine.as_mut() else {
+        let Some(m) = self.session.machine.as_mut() else {
             return;
         };
         let (epoch, seen) = (m.epoch, m.seen);
@@ -186,7 +188,11 @@ impl Worker {
     /// `x_idn_machine` for the rings taken already: answered as before.
     fn on_machine_again(&mut self, e: &control::Element) {
         #[cfg(feature = "gpu")]
-        let gpu = self.machine.as_ref().is_some_and(|m| m.gpu.is_some());
+        let gpu = self
+            .session
+            .machine
+            .as_ref()
+            .is_some_and(|m| m.gpu.is_some());
         #[cfg(not(feature = "gpu"))]
         let gpu = false;
         let ok = format!(
@@ -247,7 +253,7 @@ impl Worker {
                     .name("idn-machine-watch".into())
                     .spawn(move || watch_machine(control, inbox, stop2, epoch, seen));
                 // (The rings before these, if any, and their watcher go.)
-                self.machine = Some(MachineIn {
+                self.session.machine = Some(MachineIn {
                     control: name,
                     generation: generation.clone(),
                     epoch,
@@ -268,7 +274,7 @@ impl Worker {
                 );
             }
             Err(err) => {
-                self.machine = None;
+                self.session.machine = None;
                 self.log(format!(
                     "<- media: the source's shared memory: {err}; over the connection"
                 ));
@@ -282,7 +288,7 @@ impl Worker {
     fn check_link_key(&mut self, e: &control::Element) {
         let (name, fp) = (
             e.attr("name").unwrap_or("").to_owned(),
-            self.link_peer_key.take().unwrap_or_default(),
+            self.session.link_peer_key.take().unwrap_or_default(),
         );
         let changed = self
             .link_cfg
@@ -300,6 +306,7 @@ impl Worker {
     fn on_mc_key(&mut self, e: &control::Element) {
         let rejected = self.queue.mc_rejected.clone();
         let keys = self
+            .session
             .mc_keys
             .get_or_insert_with(|| crate::mcast::Keyring::new(rejected));
         if !keys.add(e) {
@@ -311,8 +318,8 @@ impl Worker {
     /// while it started sent again, and a resume after a reconnect (§E.4).
     fn on_version(&mut self, e: &control::Element) {
         // A new session: keys and message order of the last one are no use.
-        self.mc_keys = None;
-        self.mc_seq = Default::default();
+        self.session.mc_keys = None;
+        self.session.mc_seq = Default::default();
         if e.attr("x_idn_ext").is_some_and(crate::link::offered) {
             self.try_upgrade();
         }
@@ -322,14 +329,15 @@ impl Worker {
                     .is_some_and(|l| l.split_whitespace().any(|t| t == crate::sync::TOKEN)),
             );
         }
-        self.ext = crate::ext::Active::negotiate_with(e.attr("x_idn_ext"), self.cfg.identify);
-        self.queue.identify.lock_ok().supported = self.ext.has("identify");
-        self.peer_instance = e.attr("x_idn_instance").map(str::to_owned);
+        self.session.ext =
+            crate::ext::Active::negotiate_with(e.attr("x_idn_ext"), self.cfg.identify);
+        self.queue.identify.lock_ok().supported = self.session.ext.has("identify");
+        self.session.peer_instance = e.attr("x_idn_instance").map(str::to_owned);
         self.requests_changed_while_starting();
         let names = self.extensions_in_use(e);
         self.stat(|s| s.extensions = names);
         // A reconnect: tell the sender who we were talking to (§E.4).
-        if self.ext.has("resume")
+        if self.session.ext.has("resume")
             && let Some(prev) = self.resume_from.take()
         {
             let m = crate::ext::resume(&prev, self.hx_last_counter);
@@ -342,7 +350,9 @@ impl Worker {
     /// while the session started.
     fn requests_changed_while_starting(&mut self) {
         // A channel list changed while the session started (§E.21.1).
-        if !self.ext.names().is_empty() && self.cfg.audio_channels != self.channels_requested {
+        if !self.session.ext.names().is_empty()
+            && self.cfg.audio_channels != self.session.channels_requested
+        {
             let list = self
                 .cfg
                 .audio_channels
@@ -356,10 +366,11 @@ impl Worker {
                     &format!(r#"<x_idn_channels list="{list}"/>"#),
                 );
             }
-            self.channels_requested = self.cfg.audio_channels.clone();
+            self.session.channels_requested = self.cfg.audio_channels.clone();
         }
         // A size changed while the session started.
-        if !self.ext.names().is_empty() && self.cfg.max_size != self.size_requested {
+        if !self.session.ext.names().is_empty() && self.cfg.max_size != self.session.size_requested
+        {
             let (w, h) = self.cfg.max_size.unwrap_or((0, 0));
             if let Some(s) = self.conns.get_mut(&self.active) {
                 let _ = send_text(
@@ -368,15 +379,17 @@ impl Worker {
                     &format!(r#"<x_idn_size width="{w}" height="{h}"/>"#),
                 );
             }
-            self.size_requested = self.cfg.max_size;
+            self.session.size_requested = self.cfg.max_size;
         }
         // A picture rate changed while the session started.
-        if !self.ext.names().is_empty() && self.cfg.picture_every != self.every_requested {
+        if !self.session.ext.names().is_empty()
+            && self.cfg.picture_every != self.session.every_requested
+        {
             let xml = super::worker::every_xml(self.cfg.picture_every);
             if let Some(s) = self.conns.get_mut(&self.active) {
                 let _ = send_text(s, kind::CONTROL, &xml);
             }
-            self.every_requested = self.cfg.picture_every;
+            self.session.every_requested = self.cfg.picture_every;
         }
     }
 
@@ -384,7 +397,7 @@ impl Worker {
     /// link's, encryption, changed regions and compressed video. Notes whether the source
     /// takes changed regions.
     fn extensions_in_use(&mut self, e: &control::Element) -> Vec<String> {
-        let mut names = self.ext.names();
+        let mut names = self.session.ext.names();
         let st = self.queue.stats.lock_ok().clone();
         match st.link_mode {
             // The link, and the authentication it runs with (§E.11.7).
@@ -426,10 +439,10 @@ impl Worker {
             None => {}
         }
         // Changed regions, when both sides have it on (§E.15.1).
-        self.regions_peer = e
+        self.session.source.regions_peer = e
             .attr("x_idn_ext")
             .is_some_and(|l| l.split_whitespace().any(|t| t == crate::regions::TOKEN));
-        if self.cfg.regions && self.regions_peer {
+        if self.cfg.regions && self.session.source.regions_peer {
             names.push(crate::regions::TOKEN.into());
             names.sort();
         }

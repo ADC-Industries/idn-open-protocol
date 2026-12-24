@@ -6,6 +6,7 @@
 //! tells whether one already answers, and [`start`] refuses with an error
 //! [`already_running`] recognises.
 
+use crate::NodeError;
 use crate::server::NodeCore;
 /// The host program's releases (it carries the Node, [`Config::product`]) installed by the
 /// host: see [`crate::update::on_host_release`].
@@ -408,6 +409,8 @@ fn node_services(
         core.take_host_issued(&site_manager_dir);
         // And of the one the hosting program runs beside it, when it said which.
         core.take_own_issued();
+        // What its programs have to copy, to whichever of the two there is.
+        core.hand_over_folders();
         // The machine's rate worked out now, before the commands carry it (
         // at the start they had 48 kHz, then started again at the real rate).
         core.audio_rate();
@@ -611,6 +614,10 @@ fn answers(endpoint: &str) -> bool {
 /// The Node running in this process ([`start`]); stopped by [`Handle::stop`] or when
 /// dropped. One a process: the Node's log, crash reports and programs folder are the
 /// process's.
+///
+/// Its calls that change something refuse with [`NodeError`]: its `code` for the program,
+/// its text for a person. Those that return an `io::Error` carry the same code
+/// (`idn_common::code::code_of`).
 pub struct Handle {
     core: Arc<NodeCore>,
     endpoint: String,
@@ -719,15 +726,15 @@ impl Handle {
     /// search), or a code for the site this machine is already in (`already_in_site`).
     ///
     /// [`site_status`]: Self::site_status
-    pub fn join_with_code(&self, code: &str) -> Result<(), String> {
-        self.core.join_code(code).map_err(|e| e.to_string())
+    pub fn join_with_code(&self, code: &str) -> Result<(), NodeError> {
+        self.core.join_code(code)
     }
 
     /// Leaves the site, or cancels a join still waiting (§N.42): the site is told, its
     /// certificates on this machine forgotten, its address cleared. Refused on a machine
     /// its site locked, or that runs the site's Site Manager.
-    pub fn leave_site(&self) -> Result<(), String> {
-        self.core.leave_site().map_err(|e| e.to_string())
+    pub fn leave_site(&self) -> Result<(), NodeError> {
+        self.core.leave_site()
     }
 
     /// The sites found on the network by site search (their name, address and join mode),
@@ -751,16 +758,14 @@ impl Handle {
     /// is its slot, id or name. Refused while the active site locks this machine, while
     /// this machine runs its site's Site Manager, or for a site that revoked it. The
     /// `site_switched {from, to, why}` notice follows ([`notices_since`]).
-    pub fn switch_site(&self, which: &str) -> Result<(), String> {
-        self.core
-            .switch_site(which, false)
-            .map_err(|e| e.to_string())
+    pub fn switch_site(&self, which: &str) -> Result<(), NodeError> {
+        self.core.switch_site(which, false)
     }
 
     /// Forgets a remembered site that isn't active (§N.43.3): its certificates and pushed
     /// settings deleted here; the site isn't told.
-    pub fn forget_site(&self, which: &str) -> Result<(), String> {
-        self.core.forget_site(which).map_err(|e| e.to_string())
+    pub fn forget_site(&self, which: &str) -> Result<(), NodeError> {
+        self.core.forget_site(which)
     }
 
     /// The machine's site membership, typed ([`site_status`] of this Node).
@@ -796,14 +801,14 @@ impl Handle {
     /// clears an optional one. A name, server or passphrase changed starts the membership
     /// again with it, as `idn-node set` does. Refused with why: a value out of range, or a
     /// machine its site locked (its settings come from the Site Manager then).
-    pub fn set_settings(&self, settings: &serde_json::Value) -> Result<(), String> {
-        let c = crate::server::change_from_panel(settings, false).map_err(|e| e.to_string())?;
-        self.core.set(c).map_err(|e| e.to_string())
+    pub fn set_settings(&self, settings: &serde_json::Value) -> Result<(), NodeError> {
+        let c = crate::server::change_from_panel(settings, false)?;
+        self.core.set(c).map_err(NodeError::from)
     }
 
     /// Names this machine (the Node's `name`, what its site and the network see), as
     /// `idn-node set name=…` does: [`set_settings`](Self::set_settings) with `{"name"}`.
-    pub fn set_name(&self, name: &str) -> Result<(), String> {
+    pub fn set_name(&self, name: &str) -> Result<(), NodeError> {
         self.set_settings(&serde_json::json!({ "name": name }))
     }
 
@@ -813,8 +818,8 @@ impl Handle {
     /// key not in the document has its default. The shape
     /// [`set_document`](Self::set_document) takes. Refused with why: a document that
     /// doesn't read.
-    pub fn settings(&self) -> Result<serde_json::Value, String> {
-        crate::link::settings::node_settings(self.core.state_dir()).map_err(|e| e.to_string())
+    pub fn settings(&self) -> Result<serde_json::Value, NodeError> {
+        crate::link::settings::node_settings(self.core.state_dir()).map_err(NodeError::from)
     }
 
     /// Changes this Node's settings given in the shape [`settings`](Self::settings) reads
@@ -822,11 +827,11 @@ impl Handle {
     /// /settings/node` does: checked as a whole first, nothing taken when one is wrong;
     /// null or "" clears an optional one; a key that isn't the Node's is refused. Refused
     /// with why too on a machine its site locked.
-    pub fn set_document(&self, settings: &serde_json::Value) -> Result<(), String> {
+    pub fn set_document(&self, settings: &serde_json::Value) -> Result<(), NodeError> {
         let node: &dyn crate::link::sites::SiteStore = &*self.core;
         crate::link::settings::set_node(self.core.state_dir(), settings, Some(node))
             .map(drop)
-            .map_err(|e| e.to_string())
+            .map_err(NodeError::from)
     }
 
     /// This machine's offline desk (idn-mixer.md §M.33): a desk on a recording, started
@@ -840,8 +845,8 @@ impl Handle {
     /// (the key is that run's password for `POST /api/v1/login`; the site's desk tokens
     /// are taken too). One per machine. (A program hosting the desk itself has
     /// `Console::start_offline` instead: no process.)
-    pub fn offline_desk(&self, ask: &serde_json::Value) -> Result<serde_json::Value, String> {
-        self.core.offline_desk(ask, true).map_err(|e| e.to_string())
+    pub fn offline_desk(&self, ask: &serde_json::Value) -> Result<serde_json::Value, NodeError> {
+        self.core.offline_desk(ask, true)
     }
 
     /// As [`offline_desk`](Self::offline_desk), on machine `machine` of the site (its
@@ -852,10 +857,8 @@ impl Handle {
         &self,
         machine: &str,
         ask: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        self.core
-            .offline_desk_on(machine, ask)
-            .map_err(|e| e.to_string())
+    ) -> Result<serde_json::Value, NodeError> {
+        self.core.offline_desk_on(machine, ask)
     }
 
     /// The Node itself (its internal interface: not a stable API).

@@ -33,6 +33,336 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [v0.4.52-Beta87] — 2026-12-24 (pre-release)
+
+### Added
+
+- **`discovery::Device::new`**: a device of a program's own, for the tests of a panel.
+- **A storage location of an embedded Site Manager can be removed though in use**:
+  `DELETE /api/storage/{id}?force=true`, and `removeStorageLocation(id, { force: true })` of the
+  Node.js binding. The answer's `used_by`, the audit and the log say who still names it; nothing
+  in the place itself is touched. Refused (`busy`) while a transfer to or from it is under way.
+  `Storage::remove_in_use` in `idn-storage`.
+- **A host reads how backups and restores do**: `Handle::backups_status()` gives the
+  `backups` and `cloud` parts of the Site Manager's status, `Handle::restore_status()` its
+  `cloud.restore`, the same values as `GET /api/v1/status`, with no command run. Refused
+  (`not_running`) without the API.
+
+### Changed
+
+- **A storage location with archive objects still to delete counts as in use**: taking it
+  out of the list is refused until they are deleted (`force=true` still takes it out).
+- **Node.js binding: an option it doesn't know is refused** (`bad_request`, naming it), in the
+  options of an endpoint, of its `store`, and of a door. A misspelt one was passed over.
+- **The addresses given to machines are checked at the start**: `publicUrls` of the Node.js
+  binding (by the constructor), `listen.public_urls` in Rust, `IDN_PUBLIC_URLS` and a tenants
+  file's. Each is `idn://HOST:PORT`, `wss://HOST[:PORT]/idn/link` or `ws://…`; any other is
+  refused, named. (It was put in the tokens, and machines couldn't connect with it.) A machine
+  passes over a Site Manager's list with an `idn://` address without a port in it.
+  `idn_link::transport::check_url` is new.
+- **IDN Voice: `recordings_cut_short` counts what a kill cut short too**: a recording listed
+  `cut_short` at the start, after the program was killed during its talk. It counted only those
+  the disk didn't take whole.
+- **The Node's operations are in one table** (`media/idn-node/src/server/operations/table.rs`):
+  each with its name, its doors (the panel, the local API, the requests of programs) and who may
+  ask at each. The panel's commands, the local API's routes and the programs' requests are read
+  from it. Nothing changes for a caller.
+- **`backup_schedule` with nothing set only reads.** It answers `{ok: true, backups}`, the
+  schedule and its status, over HTTP, the push channel and `SiteCommand::BackupSchedule`
+  alike. (It answered `{ok: true}` alone, wrote `backup-schedule.json` anew, had backups that
+  waited to be sent tried again at once, and left a line in the log and the audit.)
+
+- **Archived objects have a random part in their names**: `LIBRARY/FOLDER/NAME (ID-RANDOM).EXT`,
+  a recording's files `LIBRARY/PATH (ID-RANDOM)/FILE`, RANDOM 8 hex digits, new each time an item
+  is archived. Items archived before keep their keys. Read an item's key from the library;
+  don't build it from its path and id.
+- **The rest of the machine link refuses with a code too**, in the same form: the hello and a
+  machine's admission, hole punching and direct links, live streams, file offers and fetches,
+  the update pieces, the link test, and a command no program took or answered in time. The
+  texts are as before, and plain text is still read. An error of `open_stream` carries the
+  code the other side gave (`too_many`, `timeout`, `machine_offline`, …; `code::code_of`),
+  its `ErrorKind` as before. In Rust, `idn_link::stream::refuse` takes a `Refusal`.
+- **The Node's hosting calls refuse with `idn_node::NodeError {code, text}`**, not a `String`:
+  `Handle::join_with_code`, `leave_site`, `switch_site`, `forget_site`, `set_settings`,
+  `set_name`, `settings`, `set_document`, `offline_desk`, `offline_desk_on`. `to_string()` is
+  the text as before.
+- **A location id that no storage location has is the state `no_location`**, not `never_used`:
+  in `voice_recordings.state` of `GET /api/health` and of the Node.js binding's `health()`, and
+  in `Storage::health` (`State::NoLocation`). A program that matched `never_used` for this case
+  sees `no_location` now. It ends by itself once a location with that id is added; it is no
+  failure and no event is told. A library's archive says `not_here` for it, as before.
+- **An adapting lane's latency comes down gradually.** Each 1 ms step moves in at
+  `LaneConfig::slew_ppm` (new, default 200 ppm: the 5 s until the next one; 0: at once), and
+  so does a margin given back. A lane that resamples goes on resampling until the latency has
+  stood still for 15 s. A latency held for a whole group of lanes or receivers moves in the
+  same way when it falls by up to 15 ms. Rises, larger falls, a latency set lower and the first
+  settling are taken as before.
+- **An adapting lane's latency far above its need comes down up to four times as fast**: 1 ms
+  every 1.25 s, resampled at 800 ppm at most (four times `slew_ppm`, never over 80 % of
+  `max_correction_ppm`), until it is 10 ms above; then 1 ms every 5 s as before. (One stall
+  that raised it by 130 ms took 12 minutes to undo; now about 4.)
+- **An underrun raises an adapting lane's latency for longer, and by more when it happens
+  again.** It isn't brought back below what it was raised to for 10 minutes. Dry again after a
+  calm time: 4 ms and 20 minutes, then 8 ms and 40 minutes. When what was missing was measured
+  and is up to 8 ms, it is raised by that at once.
+- **`LaneStats::card_late_ms`** is new, and `card_late_ms` in the desk's `lanes`: how late the
+  consumer's callbacks ran, the latest of the last 30 s.
+- **Another user of a storage location needs its own sign-in**: a change of an SMB `user`, S3
+  `access_key` or Drive `client_id` without its `pass`, `secret_key` or `client_secret` is
+  refused where one is kept. A needed setting given as `null` in a change is refused too; it was
+  passed over. `Listed::remote_after` (`idn-storage`) is new.
+
+### Fixed
+
+- **A removal or an archive job on a store that answers an unknown key with `AccessDenied`.**
+  Such a store gives a key it doesn't know (or one whose secret is wrong) the code it gives a
+  call the key isn't allowed. A removal owed there was given up after its tries and the object
+  stayed in the bucket once the key was put right; an archive job ended for good. A removal
+  refused that way now asks for the object itself, any other archive call asks the location:
+  refused there too, it is the sign-in's refusal, waited out until the location has the right
+  key. A store that only won't allow the removal (an object lock, a key that may read but not
+  delete) is given up as before.
+- **A removal owed because the question to its place was refused** now says why in the
+  recordings' status (`last_error` was empty).
+- **A machine removed while on the link alone** has a line in the log for the connection that
+  ended, as one on the LAN has. One that stays on and keeps asking is said once in ten minutes,
+  in plain words, not as an unexpected error at every try. The line for a link that ended no
+  longer says "offline": a machine with another connection isn't.
+- **A file at a network address whose server takes the connection and never answers** was
+  waited for without end: a switcher with such a saved input didn't serve its API after a
+  start. Opening one, and reading what it holds, is given up after `IDN_MEDIA_OPEN_WAIT_S`
+  (10 s; 1 to 600), and at once when its player is stopped. An address this side listens at
+  waits for its caller as before. The start still makes its saved inputs before it answers:
+  each silent address holds it up for that long.
+
+- **A machine that changes its connection is not left `offline` in the events.** A machine
+  that joined over the link goes from its first connection to QUIC at once; when the old
+  connection's end was handled while the new one came in, its `offline` was written after the
+  new one's `online`, and the machine stayed `offline` in the journal, online in the health,
+  until it connected again. An old connection's end tells nothing while a newer one is there, and a WebSocket's end
+  waits up to a second for the machine's next connection: the move itself (some milliseconds
+  with no connection) is no `offline` and `online` pair either. A machine left so also got no
+  `offline` at its next real disconnect.
+- **The archive object of a restored library item is deleted later when the bucket doesn't
+  take the delete at once.** It is noted with the other objects no longer needed
+  (`delete_waiting`). (One failed try left it in the bucket for good.)
+- **Pictures a source skipped are in the Site Manager's metrics**:
+  `idn_source_frames_skipped_total`, and `skipped` of each source in the status' `streams`.
+  Over the IDN link lost packets are sent again, so a bad network makes the source skip
+  pictures and `idn_stream_frames_lost_total` rightly stays at 0; the skipped ones were in no
+  metric.
+- **`idn_stream_frames_dropped_total`, and `dropped` in the status' `streams`, no longer have the
+  lost pictures in them**, which have their own count.
+- **A source's count of skipped pictures (`SenderStatus::skipped`, `x-idn-frames-skipped`) no
+  longer falls when a receiver leaves**: it is the total since the source started.
+- **`idn doctor` names a network card that has an address but no link.** It said that no interface
+  had an IPv4 address.
+- **A program that has saved nothing yet logs no failed settings copy.** `settings copy in DIR: No
+  such file or directory` came every minute until its state folder was there, for an offline desk
+  above all; the copy is made once there are settings.
+- **IDN Voice: a program killed during a talk loses about 0.2 s of the recording**, not a second:
+  frames are written to the file at least every 200 ms. They are not synced, so a power cut can
+  still take what the system hadn't put on the disk (seconds; up to about half a minute on
+  common Linux settings).
+- **The Node's `route` and `receiver_latency` refuse another machine's `fingerprint`** (404
+  `not_found`). They answered `ok` and kept the route as this machine's own. A receiver no program
+  offers yet is still taken, and listed `offline`.
+- **Removing a connected machine at the Site Manager logs one line for its connections**, with
+  their number and addresses. Each connection's end was logged as an error of its own.
+- **Node.js binding: `close()` with a database that refuses connections says `closed: true`** once
+  it is let go of, as with one that doesn't answer. It looked for half a second only and said
+  `false`; it now waits up to 3 s, still within 10 s in all. `closed` is about the databases alone:
+  the endpoint is closed either way, and `late` says what wasn't sent.
+- **A file put by hand at an archived library item's place is taken in.** It had no item, `rescan`
+  answered `changed: false`, and `archive_restore` of the archived item was refused, for as long
+  as the file was there. It is now an item of its own at that place, and the archived item is
+  listed beside it (`NAME (2).EXT`) with its id, title, tags and sets, to be brought back there.
+  The same for a folder made at its place. The archived item's own file put back by hand makes
+  it an item with its file here again (`restored`), and its object is deleted.
+- **A library's archive waits while an S3 store is busy or refuses the sign-in.** A 408 or 429, a
+  replaced key or a wrong clock failed the job, and deletes were given up after `delete_tries`,
+  their objects left in the bucket. The job and the deletes now go on once the store answers or
+  the sign-in is put right; until then `archive_status` says `bucket unreachable: the sign-in is
+  refused: …` in `last_error`, and `refused` in `location_state`.
+- **The object of an archived library item whose own file was put back by hand is deleted after a
+  restart too, and where it is.** What was still to be deleted was kept in memory: with the
+  bucket out of reach at a restart the object stayed there for good, and nothing said so. After a
+  change of the archive's location the delete went to the new one. Each is now noted in the
+  library's index with its location and folder until it is gone; one the bucket refuses to delete
+  is tried `delete_tries` times, as any other. New in `archive_status`: `delete_waiting`, how many
+  wait.
+- **IDN Voice: a recording plays from where it was put after `voice_recordings` changes.** Each
+  entry notes the storage location and the folder its sound went to (`place`, `{location,
+  folder}`, in `GET /api/recordings`), and playing, replays, waveforms, transcripts and exports
+  read it there, whatever the setting says now. (After a change to another location, another
+  folder or `database`, every recording made before answered 404: "its sound is gone from the
+  bucket".) One whose location isn't in the list any more is answered with 404 and says so.
+- **IDN Voice: a removed recording's sound is removed where it was put.** Removing one, by hand
+  or by `keep_days`, after the setting had changed asked the location in use now, which had no
+  such file and answered as if it were done: the entry was gone and the sound stayed in the
+  other location. Look for such files there and remove them by hand. A removal whose location
+  can't be reached, or isn't in the list, is now owed and tried until it is done (it was given up
+  after `delete_tries`); `delete_waiting` in `voice_recordings` of the health and in `recordings`
+  of Voice's status counts them. `delete_tries` counts refusals of the removal
+  only. A location that is busy (an S3 store's 408, 429) or refuses the sign-in (a replaced key,
+  a wrong clock, an expired Google sign-in) counts as one out of reach, and
+  the location's health says `refused` for the second.
+  With no place noted, a removal stays owed too when the store in use refuses to say whether
+  the file is there; once found, its mark says where, so a stop before it is taken off leaves
+  nothing owed for good. In Rust, `idn_voice::store::Store::clip_delete_done`, `set_object`, `clip_deletes` and `prune`
+  take or give a `ClipAt`, and `ClipStore::has` has no default: every store writes it.
+- **IDN Voice: a recording sent just before the program ended leaves no second file behind.**
+  When the location had it but its entry didn't say so yet, and then the setting or the
+  channel's name changed, or the recording was removed, before it was sent again, the first file
+  stayed in the location for good. Where each is being put is now noted first, and that file is
+  removed.
+- **`idn_rclone::place::trouble` says `NotReached`, not `Refused`, of an S3 store's 408, 429 and
+  `RequestTimeout`**; new: `place::sign_in_refused` (and `rc::sign_in_refused`, for rclone's
+  words) tells a refused sign-in from a refused access.
+- **IDN Voice: recordings kept in the database stay there after `voice_recordings` changes to a
+  location.** With the state folder's files in Postgres, the database's copy of `voice/rec` was
+  deleted at the next sync after the change, and a start on an empty state folder came up without
+  the recordings made before: their entries were there, their sound was lost. Which files the
+  database keeps now follows the recordings: as long as one's sound is in `voice/rec` (made
+  before the change, or waiting to be sent) its file is kept and written back into an empty
+  folder; removed or sent, its file goes from both. Files in `voice/rec/unlisted` are kept too.
+- **IDN Voice: removing many recordings at once no longer stops the state folder's sync.** When
+  more than half of the files kept were recordings removed since the last sync, by hand or by
+  `keep_days`, the sync took the folder for one that had lost its files and sent nothing more.
+- **`idn_store::Store::files_keep_if(folder, keep)`** says file by file what the store keeps of
+  one folder; `idn_voice::store::Store::sounds_here()` tells which recordings' sound is on this
+  machine. `RecordingsStore::leaves_folder_out` and `RecordingsStore::folders_left_out` are gone
+  (`VoiceRecordings::folders_left_out` has the folders).
+- **IDN Voice: recordings made before places were noted** are looked for in the location and
+  folder in use at each start, and their place is noted once found. If yours lie in two places,
+  start once with `voice_recordings` naming each of them. One not found yet has `place` null
+  and answers 404, saying what to do.
+- **`idn_voice::ClipStore` has `has(key)`**, `ClipsConfig` a `place`, `VoiceConfig` `places` (how
+  a host opens the places of before) and `Hub::with_recordings` the same as its last argument.
+- **An SMB location changed to another user, `guest` too, no longer keeps the password of the
+  user before.** The old password was still stored and used to sign in to that server under the
+  new name. A change to `guest` drops it, and `has_sign_in` is false then. Locations changed that
+  way before still have it: change them with `"pass": ""`.
+- **A setting of a storage location can be taken away**: `null` in a change's `remote` clears an
+  optional one (a folder's `mount`, an SMB `domain` or `port`, an S3 `region`, `ca`…); it was
+  answered with ok and ignored. A `mount` left out stays while the folder is inside it, and is
+  cleared with a `path` elsewhere, which was refused.
+- **A share whose password can't be opened on this machine can be changed to `guest` or to
+  another kind** without a `pass`.
+- **The cloud backup copies the programs' folders of the machine that runs the Site Manager**
+  (`recordings-…`, `settings-…`: the desk's, the switcher's, a hosting program's own). (They were
+  left out without a word: that machine's Node has no link to its own Site Manager, so it was
+  sent no plan.) The Node hands them to that Site Manager, which copies, watches and checks them
+  with its own: the status's `cloud.here` lists them. `cloud_backup_restore` restores them there,
+  with no `machine` or this one's. A host that sets the Node's `own_site_manager` has nothing
+  more to call. New: `node::folders::{hand_over, handed_over, HOST_FOLDERS}`.
+- **An input keeps nothing of its last source**: as a session ends, or a route names another
+  source, everything kept of the last one goes at once. (Some things stayed, each for the first
+  moments of the next source: a picture still waiting to decode, the reference for changed
+  regions, the picture on its way to the GPU, the AAC decoder, a link's key not yet checked,
+  whether the source was HDR, and the decoding time in the input's first report.) While an
+  input is not connected, its monitoring properties say what it last received, as before.
+- **Two libraries with the same item no longer archive it under one key.** With one restored
+  from the other's copy and both archiving to the same location, both could send an item under
+  the same key; bringing it back in one, or its trash running out there, then deleted the only
+  copy the other had.
+- **A library file edited in place with its size and time kept keeps its item** (id, title,
+  tags, data, sets) when the library is checked: it got a new id. Counted in the check's new
+  `edited`. Only for an item whose SHA-256 is known to have been read from the file at its place
+  (new: `index::Entry::sha_here`); an existing library's items have that after one check that
+  finds them right ("Checking a library's items" in `docs/MEDIA-API.md`).
+- **`compat_changed` is told for the Site Manager's own update too**: at its first start
+  working with other machine versions than when it last ran, once for each machine whose
+  compatibility is another by it. (Only a machine's own update was told, so an application
+  kept a warning that was over, or never had one.)
+- **IDN Voice: every replay ends with one `replay_end`**, also when its session ends or its
+  connection is closed by the server (before the `bye`), and after a handset's resume (on the
+  new connection). (Such a replay just stopped, and an app waiting for its end waited on.)
+- **An item not hashed yet, or a recording, could give its id to another file** of the same
+  size and second found in its stead, with its title, tags and sets, and nothing checked it
+  later. The library now keeps the SHA-256 of such a file's first and last 64 KiB (a
+  recording's: of its `session.json`) until the file has its own, read soon after it is found,
+  and a file with other ends is a new item. New: `index::Entry::ends`.
+- **A look at a restore from an S3 store took very long for a large copy** when many of its
+  files were here already: the store was asked for the SHA-256 of one file after the other. It
+  is asked about 16 at a time, while the files here are read; a restore begins sooner by the
+  same. As of a past day, `current` and `removed` are listed at the same time, from any
+  destination. What a look says is unchanged.
+- **An adapting lane no longer comes down below what a sound card with late callbacks needs.**
+  Only the blocks' arrivals were measured: on a busy machine whose card's callbacks ran late the
+  latency walked down until the lane ran dry, several times over. The callbacks' lateness is
+  measured too and added, with a fifth more, to where the latency stops. It raises no latency
+  by itself; an underrun does.
+- **An adapting lane that ran dry no longer goes back to nearly the latency it ran dry at.** It
+  was brought back to half a millisecond above it after 30 s. And a lane of a group that held
+  more than the lane itself needed raised its own need, not the group's latency: nothing
+  changed, and it ran dry again.
+- **After an underrun, a lane passing its samples through no longer takes the next 1 ms step
+  down as a cut in steady sound.** The underrun's own raise was still counted as an offset to
+  come and hid the step, which then passed for a fault of the clocks (three such ended with
+  "the clocks drifted").
+- **The pitch no longer moves by up to 0.1 % while a latency comes down.** A 1 ms step swung the
+  drift correction to −700 ppm and more within a second, up to its limit, and was learned as
+  drift. The correction is now about the slew's 200 ppm, steady all the way.
+- **A saved input the switcher couldn't make is tried again every 30 s**, not only once its
+  Node is there: a file or folder that comes later is taken up without a restart. The log says
+  why it can't be made when the reason changes, not at each try, and when it is made.
+- **A switcher service dropped while a saved input is tried again goes at once.** Its engine,
+  outputs and streams ran on until the input's address gave up or its file was fetched, for
+  each waiting input in turn. `Service::close` ends the tries too.
+- **Saved inputs with the same source and label are each made when tried again.** Once one of
+  them was there the others were taken for it: they left the saved inputs, and their scenes'
+  layers never came back. Two inputs that both have a uid are the same only by it, so an input
+  added again by hand no longer stands in for a saved one that waits: once that one can be
+  made there are two.
+- **A setup's scenes, global layers and mixes come whole whatever else runs while it is
+  loaded.** A saved input tried again just then, or a command that saves the scenes, could
+  write the half-loaded ones over the setup's before they were read. No saved input is tried
+  again during a load, and none is made twice.
+- **A folder renamed only in its letters' case gets its new name in the cloud copy** on a
+  location that takes the two names for one (an SMB share; a folder on such a disk or share), as
+  a file's does, once the run has sent everything. It kept the old one, and a restore into an
+  empty folder brought that back, which the library's index then didn't match. In one step
+  where the location moves folders, else file by file; a run cut short leaves every file in one
+  place, and the next one finishes it. Where the location can't, the job's `warning` names the
+  folder. New: `Place::rename_folder` and `Place::renames_folders`,
+  `idn_rclone::place::rename_folder_case`, `folder_by_files` and `folder_on_its_way`.
+- **Two files whose names differ only in their letters' case no longer overwrite each other in a
+  cloud copy** on such a location, run after run. The first in byte order is copied, the job's
+  `warning` names the other; of two such folders the second is left out whole. The check of the
+  copies tells a library's items left out so as `not_copied` (`not_copied_files`: `path`,
+  `reason`; `CopyCheck::not_copied`), not as missing or changed.
+- **`next_retry` of a storage location's health is never a cloud copy's try that has passed**:
+  it is `null` while a try runs too (it showed the time just passed, for about 20 s). A job's
+  `retry_at` is 0 then.
+- **Nor is a machine's shown once it has passed**: `storage.locations` had the time a machine
+  said until it was next asked, up to 30 seconds after the try began or the copy had worked. The
+  Site Manager shows `null` from that time on, and a job's `retry_at` as 0 (also in
+  `cloud_backup_failed`).
+- **A machine's cloud copies are shown as they are** in the status's `cloud.machines`: the
+  machine tells its Site Manager within about 2 seconds when a try begins and when it ends.
+  (`running`, `failed_at` and `retry_at` were as of the last asking, up to 5 minutes before, and a
+  short try was never seen.) `running` is true from the look at the location on, also when that
+  is away; it was false until the first file.
+- **Nor is it a try of the scheduled site backups' sending that has passed**: it is `null` while
+  they are sent and when no further try waits, and theirs and the cloud copy's leave each other's
+  time alone. The try begins at the time said, no longer up to a minute after it.
+- **A library's archive goes on as soon as its location is put right.** After a corrected address
+  or sign-in its queued jobs still waited out the time of the last failure, up to 5 minutes.
+- **An item archived beside an object that is there already gets a key with a random part**,
+  no longer `NAME (ID-2).EXT`.
+- **Site link: video the GPU can't decode moves to software there too**, by the same rule as an
+  input's: after three keyframes in a row that failed, a picture that decodes but can't be
+  converted counted as a failure (it counted as a success, and never left the GPU). Video
+  software can't decode either is logged once, stands in the link's status (`refused`) on both
+  sides until a picture comes out, and is only counted then: `LinkStatus::video_errors`, a new
+  field, also in its JSON. Each failure was logged, and asked for a keyframe that failed too.
+- **A file nothing decodes is logged once** (after three keyframes in a row, in software too),
+  and one error between two keyframes; each picture's was. A file whose pictures come from the
+  GPU but can't be converted goes to software after three keyframes. The errors are counted:
+  `PlayerStatus::video_errors`, a new field (add it where you build one), and `video_errors` of
+  a file's `media` entry in the switcher's state.
+
 ## [v0.4.51-Beta86] — 2026-12-24 (pre-release)
 
 ### Added

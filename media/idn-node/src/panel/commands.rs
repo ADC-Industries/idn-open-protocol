@@ -3,36 +3,18 @@
 //! caller refused, the audit); see panel/front.rs.
 
 use super::*;
+use crate::server::operations::{
+    AnswerPair, Ask, AskPair, CheckUpdates, ConfirmPair, ConfirmSite, FindPairs, ForgetSite, Join,
+    LeaveSite, PanelAccess, ReceiverLatency, RemovePair, Retry, SetRoutes, SwitchSite,
+    asked_by_panel, command_access, commands, count_commands,
+};
 
-/// The commands this panel takes (its schema; a test checks each has its branch).
-pub(super) const COMMANDS: &[&str] = &[
-    "settings",
-    "route",
-    "receiver_latency",
-    "service",
-    "vscreens",
-    "drivers/install",
-    "update/check",
-    "apps/find",
-    "aes67/find",
-    "sites/search",
-    "retry",
-    "pairs/find",
-    "pairs/request",
-    "pairs/confirm",
-    "pairs/answer",
-    "site/create",
-    "site/join",
-    "site/leave",
-    "site/switch",
-    "site/forget",
-    "site/confirm",
-    "pairs/remove",
-];
+/// The commands this panel takes, from the table of operations (its schema; a test checks
+/// each has its branch).
+pub(super) const COMMANDS: &[&str] = &commands::<{ count_commands() }>();
 
-/// The commands a session opened by a program (`limited`) is refused: they change the
-/// site, which such a panel can't do otherwise (it set the site and the site password).
-/// `site/confirm` stays open to it (by design).
+/// The commands a session opened by a program is refused ([`PanelAccess::Full`]).
+#[cfg(test)]
 pub(super) const NOT_FROM_PROGRAMS: &[&str] = &[
     "site/create",
     "site/join",
@@ -42,15 +24,48 @@ pub(super) const NOT_FROM_PROGRAMS: &[&str] = &[
 ];
 
 impl State {
-    /// Command `cmd` with its JSON `body`, from a session opened by a program (`limited`:
-    /// [`NOT_FROM_PROGRAMS`] refused).
+    /// Operation `O` of the Node, asked with the JSON `body`.
+    fn ask<O: Ask>(&self, body: &[u8]) -> Response {
+        match asked_by_panel::<O>(&self.core, body) {
+            Ok(done) => Response::json(done.to_string()),
+            Err(e) => refused::http("400 Bad Request", e),
+        }
+    }
+
+    /// Whether a command's `fingerprint` is this machine's, or it names none.
+    fn named_here(&self, body: &[u8]) -> bool {
+        let v: Value = serde_json::from_slice(body).unwrap_or_default();
+        match v.get("fingerprint") {
+            None | Some(Value::Null) => true,
+            Some(f) => f.as_str().is_some_and(|f| {
+                let f = f.trim();
+                f.is_empty() || f.eq_ignore_ascii_case(&self.core.fingerprint())
+            }),
+        }
+    }
+
+    /// Command `cmd` with its JSON `body`, from a session opened by a program (`limited`)
+    /// or another, once the table's rule for it lets it.
     pub(super) fn command(&self, cmd: &str, body: &[u8], limited: bool) -> Response {
-        if limited && NOT_FROM_PROGRAMS.contains(&cmd) {
+        let no = match command_access(cmd) {
+            Some(PanelAccess::Full) if limited => Some(Code::NotAllowed.why(
+                "this panel was opened by a program: the site is changed from the IDN Node's own panel",
+            )),
+            Some(PanelAccess::Unlocked) if self.core.site_locked() => Some(
+                Code::SiteLocked
+                    .why("this machine is locked by the site: change it from the Site Manager"),
+            ),
+            _ => None,
+        };
+        if let Some(why) = no {
+            return refused::http("403 Forbidden", why);
+        }
+        // (Before a route is kept: the Site Manager's commands of the same names go to the
+        // machine named, this Node's are its own.)
+        if matches!(cmd, "route" | "receiver_latency") && !self.named_here(body) {
             return refused::http(
-                "403 Forbidden",
-                Code::NotAllowed.why(
-                    "this panel was opened by a program: the site is changed from the IDN Node's own panel",
-                ),
+                "404 Not Found",
+                Code::NotFound.why("no such machine here: a Node routes its own receivers only"),
             );
         }
         match cmd {
@@ -59,26 +74,10 @@ impl State {
                 Err(e) => refused::http("400 Bad Request", e),
             },
             // Routes of this machine's receivers (idn-routing.md §A.3).
-            "route" => match self.set_routes(body) {
-                Ok(()) => Response::json(r#"{"ok":true}"#),
-                Err(e) => refused::http("400 Bad Request", e),
-            },
+            "route" => self.ask::<SetRoutes>(body),
             // A receiver's latency (idn-routing.md §A.12): `ms` a number, or null for the
             // program's own.
-            "receiver_latency" => {
-                let v: Value = serde_json::from_slice(body).unwrap_or_default();
-                match latency_of(&v) {
-                    Ok(ms) => match self.core.set_receiver_latency(
-                        v["receiver"].as_str().unwrap_or(""),
-                        ms,
-                        false,
-                    ) {
-                        Ok(()) => Response::json(r#"{"ok":true}"#),
-                        Err(e) => refused::http("400 Bad Request", e),
-                    },
-                    Err(e) => refused::http("400 Bad Request", e),
-                }
-            }
+            "receiver_latency" => self.ask::<ReceiverLatency>(body),
             // A service switched on or off, keeping its settings (§N.14.4).
             "service" => {
                 // `on`: running now (until the Node starts again); `auto`: whether it
@@ -101,13 +100,6 @@ impl State {
                     Err(e) => refused::http("400 Bad Request", e),
                 }
             }
-            // (These two change the computer itself: refused on a machine the site has
-            // locked, idn-site-manager.md §SM.3.4, as every other change made here.)
-            "vscreens" | "drivers/install" if self.core.site_locked() => refused::http(
-                "403 Forbidden",
-                Code::SiteLocked
-                    .why("this machine is locked by the site: change it from the Site Manager"),
-            ),
             // A virtual screen added or removed (§N.36): on Windows here and now (the
             // service is LocalSystem); on Linux left for the root helper, done at the next
             // start of the computer.
@@ -137,10 +129,7 @@ impl State {
                     Err(e) => refused::http("400 Bad Request", e),
                 }
             }
-            "update/check" => match self.core.check_updates() {
-                Ok(()) => Response::json(r#"{"ok":true}"#),
-                Err(e) => refused::http("400 Bad Request", e),
-            },
+            "update/check" => self.ask::<CheckUpdates>(body),
             // The programs with sound open, asked of the session runner for the next minute.
             "apps/find" => {
                 self.core.want_audio_apps();
@@ -155,69 +144,19 @@ impl State {
                 self.core.search_sites_now();
                 Response::json(r#"{"ok":true}"#)
             }
-            "retry" => {
-                self.core.retry();
-                Response::json(r#"{"ok":true}"#)
-            }
+            "retry" => self.ask::<Retry>(body),
             // Linked computers (§N.32): a window showing a PIN, linking to a machine that
             // shows one, and forgetting a link.
-            "pairs/find" => {
-                let found: Vec<Value> = self
-                    .core
-                    .pair_find()
-                    .iter()
-                    .map(
-                        |f| json!({"name": f.instance, "addr": f.addr.to_string(), "port": f.port}),
-                    )
-                    .collect();
-                Response::json(json!({"ok": true, "machines": found}).to_string())
-            }
+            "pairs/find" => self.ask::<FindPairs>(body),
             // Asks another computer to link: the code both show; its answer comes in the
             // status (`pairs.outgoing`).
-            "pairs/request" => {
-                let v: Value = serde_json::from_slice(body).unwrap_or_default();
-                // An address and port (found on the network), or `host` typed in: a name
-                // or an address, `:port` only when not the usual one.
-                let addr = match (v["addr"].as_str(), v["port"].as_u64(), v["host"].as_str()) {
-                    (Some(a), Some(p), _) => format!("{a}:{p}").parse().ok(),
-                    (_, _, Some(h)) => crate::pairs::lookup_v4(h),
-                    _ => None,
-                };
-                match addr {
-                    Some(a) => match self.core.pair_ask(a) {
-                        Ok((name, code)) => Response::json(
-                            json!({"ok": true, "name": name, "code": code}).to_string(),
-                        ),
-                        Err(e) => refused::http("400 Bad Request", e),
-                    },
-                    None => refused::http("400 Bad Request", crate::pairs::not_looked_up()),
-                }
-            }
+            "pairs/request" => self.ask::<AskPair>(body),
             // This computer's word on the request it made: `{"ok": true}` the codes match,
             // `false` cancel.
-            "pairs/confirm" => {
-                let v: Value = serde_json::from_slice(body).unwrap_or_default();
-                match self
-                    .core
-                    .pair_confirm(v["ok"].as_bool().unwrap_or(false), v["code"].as_str())
-                {
-                    Ok(()) => Response::json(r#"{"ok":true}"#),
-                    Err(e) => refused::http("400 Bad Request", e),
-                }
-            }
+            "pairs/confirm" => self.ask::<ConfirmPair>(body),
             // This computer's answer to a request waiting: accept (remembered or this time
             // only) or reject.
-            "pairs/answer" => {
-                let v: Value = serde_json::from_slice(body).unwrap_or_default();
-                match self.core.pair_answer(
-                    v["accept"].as_bool().unwrap_or(false),
-                    v["remember"].as_bool().unwrap_or(false),
-                    v["code"].as_str(),
-                ) {
-                    Ok(()) => Response::json(r#"{"ok":true}"#),
-                    Err(e) => refused::http("400 Bad Request", e),
-                }
-            }
+            "pairs/answer" => self.ask::<AnswerPair>(body),
             // A new site on this machine (§N.11.7):
             // `{"password"}`, its Site Manager's site password.
             "site/create" => {
@@ -229,58 +168,15 @@ impl State {
             }
             // The one join (§N.46): a join code from the site's Site Manager (§N.11.8),
             // `{"code": "482 913"}`, or a token, `{"token": "IDNJ1-…"}`.
-            "site/join" => {
-                let v: Value = serde_json::from_slice(body).unwrap_or_default();
-                let what = v["token"]
-                    .as_str()
-                    .filter(|t| !t.trim().is_empty())
-                    .or(v["code"].as_str())
-                    .unwrap_or("");
-                match self.core.join_any(what) {
-                    Ok(()) => Response::json(r#"{"ok":true}"#),
-                    Err(e) => refused::http("400 Bad Request", e),
-                }
-            }
+            "site/join" => self.ask::<Join>(body),
             // Leaves the site (§N.42): its certificates forgotten, no site after.
-            "site/leave" => match self.core.leave_site() {
-                Ok(()) => Response::json(r#"{"ok":true}"#),
-                Err(e) => refused::http("400 Bad Request", e),
-            },
+            "site/leave" => self.ask::<LeaveSite>(body),
             // Remembered sites (§N.43): one made active, or one not active forgotten.
-            "site/switch" | "site/forget" => {
-                let v: Value = serde_json::from_slice(body).unwrap_or_default();
-                let which = v["site"].as_str().unwrap_or("");
-                let r = if cmd == "site/switch" {
-                    self.core.switch_site(which, false)
-                } else {
-                    self.core.forget_site(which)
-                };
-                match r {
-                    Ok(()) => Response::json(r#"{"ok":true}"#),
-                    Err(e) => refused::http("400 Bad Request", e),
-                }
-            }
+            "site/switch" => self.ask::<SwitchSite>(body),
+            "site/forget" => self.ask::<ForgetSite>(body),
             // Joining a site by code: the Site Manager shows the same code, or not.
-            "site/confirm" => {
-                let v: Value = serde_json::from_slice(body).unwrap_or_default();
-                match self.core.enrollment() {
-                    Some(e) => {
-                        e.confirm_code(v["matches"].as_bool().unwrap_or(false));
-                        Response::json(r#"{"ok":true}"#)
-                    }
-                    None => refused::http(
-                        "400 Bad Request",
-                        Code::Conflict.why("no site being joined"),
-                    ),
-                }
-            }
-            "pairs/remove" => {
-                let v: Value = serde_json::from_slice(body).unwrap_or_default();
-                match self.core.pair_remove(v["fp"].as_str().unwrap_or("")) {
-                    Ok(()) => Response::json(r#"{"ok":true}"#),
-                    Err(e) => refused::http("400 Bad Request", e),
-                }
-            }
+            "site/confirm" => self.ask::<ConfirmSite>(body),
+            "pairs/remove" => self.ask::<RemovePair>(body),
             _ => refused::http(
                 "404 Not Found",
                 Code::NotFound.why(format!("no command {cmd:?}")),

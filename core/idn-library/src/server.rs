@@ -77,6 +77,8 @@ pub const SHARES_FOLLOW_EVERY: Duration = Duration::from_secs(2);
 /// A file that couldn't be read for its hash (no permission, a share down) is tried
 /// again after this long, others hashed meanwhile.
 const HASH_RETRY: Duration = Duration::from_secs(600);
+/// How many new files' first and last bytes are read before the index is given them.
+const ENDS_AT_ONCE: usize = 64;
 /// An upload offered and not sent, or stopped, ends after this long without a byte
 /// arriving, its room on the disk and its place among the uploads given back (an offer
 /// whose push never came held both for a day).
@@ -580,12 +582,35 @@ impl LibraryServer {
         // (The folders walked without the index held: a big library or a slow share
         // takes a while, and every request waits on the index.)
         let (dir, roots) = self.index.lock_ok().look_at();
-        let Some(look) = index::look(&dir, &roots) else {
+        let Some(mut look) = index::look(&dir, &roots) else {
             return false;
         };
+        let (ends, at_archived) = {
+            let ix = self.index.lock_ok();
+            (ix.ends_to_read(&look), ix.at_archived_places(&look))
+        };
+        look.read_ends(ends);
+        let back = self.read_at_archived(at_archived, &mut look);
         let mut ix = self.index.lock_ok();
-        let mut changed = ix.apply(look, true);
+        // (An archived item's own file put back by hand: the item is here again.)
+        let back: Vec<_> = back
+            .iter()
+            .filter_map(|x| {
+                let a = ix.back_by_hand(x)?;
+                Some((x.id.clone(), a))
+            })
+            .collect();
+        let mut changed = !back.is_empty();
+        changed |= ix.apply(look, true);
         changed |= self.coming_taken(&mut ix);
+        // (Their objects noted in the same write: the index no longer says where they are.)
+        let place = self.archive.place();
+        for (id, a) in back {
+            if ix.may_delete_object(&a, &id) {
+                ix.note_unneeded(a.key, place.clone());
+                self.archive.jobs.lock_ok().tidy_at = None;
+            }
+        }
         if changed {
             self.saved(&ix);
         }
@@ -848,6 +873,8 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
     let mut last_follow = Instant::now();
     let mut last_purge: Option<Instant> = None;
     let mut failed: BTreeMap<String, Instant> = BTreeMap::new();
+    // (Files whose ends couldn't be read, each as it was then: its size and time.)
+    let mut no_ends: BTreeMap<String, ((u64, u64), Instant)> = BTreeMap::new();
     let mut no_names: std::collections::BTreeSet<String> = Default::default();
     // (Files probed since the preview copies were last told: told once all are.)
     let mut probed = false;
@@ -887,6 +914,41 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
             // (Transcripts of items gone for good, or of their old bytes: removed.)
             s.transcripts_tidy();
             last_purge = Some(Instant::now());
+        }
+        // The ends of files with no SHA-256 first (outside the lock, at the same rate): a
+        // large library is soon known by them, long before all of it is hashed.
+        no_ends.retain(|_, (_, at)| at.elapsed() < HASH_RETRY);
+        let ends: Vec<_> = {
+            let ix = s.index.lock_ok();
+            ix.without_ends()
+                .filter(|(id, f)| no_ends.get(*id).is_none_or(|(at, _)| *at != f.at))
+                .take(ENDS_AT_ONCE)
+                .map(|(id, f)| (id.to_owned(), f))
+                .collect()
+        };
+        if !ends.is_empty() {
+            drop(s);
+            let mut read = Vec::new();
+            for (id, f) in ends {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                read.push((id, f.at, f.read()));
+                let bytes = f.at.0.min(2 * index::END_BYTES);
+                std::thread::sleep(Duration::from_secs_f64(bytes as f64 / HASH_RATE as f64));
+            }
+            let Some(s) = lib.upgrade() else { return };
+            let mut ix = s.index.lock_ok();
+            for (id, at, ends) in read {
+                match ends {
+                    Some(ends) => ix.set_ends(&id, at, ends),
+                    None => {
+                        no_ends.insert(id, (at, Instant::now()));
+                    }
+                }
+            }
+            s.touched(&ix);
+            continue;
         }
         // One file hashed at a time, outside the lock (one that couldn't be read is left
         // a while, the others hashed meanwhile: no spinning on it).

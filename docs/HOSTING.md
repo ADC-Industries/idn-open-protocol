@@ -62,7 +62,8 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
   - `door: Door`: the UDP port for QUIC links (`Door::Own(addr)`; `Door::Shared(door)`:
     one several Site Managers in the process share, see below; `Door::None`: WebSocket
     only);
-  - `listen: Listen`: `public_urls` (the addresses tokens give machines), `mqtt` (the
+  - `listen: Listen`: `public_urls` (the addresses tokens give machines:
+    `idn://HOST:PORT`, `wss://HOST/idn/link` or `ws://…`; any other is refused), `mqtt` (the
     broker's TCP port), `mqtt_commands`, `http`, `discovery`;
   - `off_site: OffSite`: how machines off the site reach the door: `quic_public`,
     `stun`, `portmap`, `portmap_gateway`, `ddns`, `tunnel`, `cloudflared`;
@@ -99,7 +100,8 @@ records not written yet; `failing_since_ms`: since when writing fails, null whil
 site's Voice settings can't be read: Voice runs on the defaults and removes no recording by
 itself), `set_aside` (`files`, `bytes`: recordings' files that can't be listed, kept in
 `voice/rec/unlisted/`; `moved`: those moved there at this start), `recordings_cut_short`
-(files the disk didn't take whole, since the start) and `problems`, what is wrong now
+(recordings whose sound ends before their talk did, since the start: files the disk didn't
+take whole, and those a killed program left, listed at this start) and `problems`, what is wrong now
 (empty: nothing), each `{problem, level, text}`:
 
 | `problem` | `level` | When |
@@ -125,22 +127,31 @@ the log have that.
   first 16 hex digits) and the sender's `uploads` (at once, default 2), `retry_min` (5 s),
   `retry_max` (5 min), `timeout` (one recording, 120 s) and `delete_tries` (3: a store with
   versioning or an object lock may refuse a removal; after the last try the file is left
-  there, counted in the health's `delete_failed`).
+  there, counted in the health's `delete_failed`; a location out of reach, or one
+  that refuses the sign-in, isn't counted as a try: the removal is owed, `delete_waiting`,
+  until it is done).
 
   Each recording is sent as an Ogg Opus file once its talk ended, and its file here removed
   once the location has it whole: plain `.opus` files, readable without IDN. While the
   location can't be reached, isn't set up yet, or transfers are paused (`storage.live`),
   recordings wait in the folder and are tried again (after a restart too). Removing a
   recording or its retention removes its file there too. Changing the store later leaves
-  recordings where they are. docs/VOICE-CLIENT.md §10 has the names and the rest.
+  recordings where they are: each notes its location and folder, and is played and removed
+  there as long as that location is in the list. Those made with `Database` stay files in
+  `<dir>/voice/rec/`, and a Postgres store goes on keeping its copy of them until they are
+  removed, as it does of recordings waiting to be sent: a host without a lasting state folder
+  gets them back at its next start. A talk still being recorded isn't copied while the store is
+  a location (it is with `Database`). (Recordings of a version that didn't note
+  it: start once with the store set to each location and folder they were made in.) docs/VOICE-CLIENT.md §10 has the names and the rest.
 
   The address, the sign-in and the speed limit are the location's, set once and shared with
   whatever else uses that location. A location changed while Voice runs is followed with no restart.
 
 `GET /api/health` says how it goes in `voice_recordings`: `store` (`database` or
 `location`), `location` (its id) and `state` (how the location does, whatever uses it: `ok`,
-`refused`, `not_mounted`…; both null for the database), `waiting`, `waiting_bytes`,
-`last_error`, `uploaded`, `delete_failed`. An outage is told once by the location's own events,
+`refused`, `not_mounted`…, or `no_location` until one with that id is added; both null for the
+database), `waiting`, `waiting_bytes`,
+`last_error`, `uploaded`, `delete_failed`, `delete_waiting`. An outage is told once by the location's own events,
 `storage_location_failed`, at its end with `over: true`.
 
 `Config::check()` refuses a `location` store that names none, a folder that isn't a plain
@@ -157,15 +168,24 @@ program reads the same from `IDN_VOICE_TRANSCRIPT_MODELS`, `_WORKER`, `_IN_PROCE
 store's copy of the state folder), checked by its
 constructor.
 
+**What an endpoint doesn't run.** An application's own endpoint (the Node.js binding's, or
+`Config::endpoint`) is the link part alone: it makes no scheduled site backups, no cloud copies
+and no cloud restores, so it has no status of them. Those are the whole Site Manager's
+(`Handle::backups_status()`, `Handle::restore_status()`). An endpoint's own are `snapshot()`,
+`restoreSnapshot()` and `markRestored()`, and its storage locations (below).
+
 **Storage locations of an embedded Site Manager.** One with the LAN API has the `storage.…`
 commands. One that hands its inbox to the event stream (a sidecar, the Node.js binding) has
 them on its link server: `GET /api/storage` (`{locations, live, worst}`), `POST /api/storage
 {name, remote, limit?, id?}` → `{ok, id, location}`, `PUT /api/storage/{id} {name?, remote?,
-limit?, moved?}`, `DELETE /api/storage/{id}` (refused while something uses it) and `POST
+limit?, moved?}`, `DELETE /api/storage/{id}` (refused while something uses it; `?force=true`:
+removed all the same, unless a transfer to or from it is under way) and `POST
 /api/storage/{id}/test`; changes and tests for admins. The binding's `storageLocations`,
 `addStorageLocation`, `changeStorageLocation`, `removeStorageLocation` and
 `testStorageLocation` are these. The locations are this machine's; sign-ins are write-only.
-A `remote` that is another place (another folder, bucket, share or host) is refused while
+In a change's `remote`, a setting left out stays and `null` clears it (a folder's `mount`, a
+share's `domain`); another user or another server needs its sign-in given with it
+(docs/MEDIA-API.md, "Storage locations"). A `remote` that is another place (another folder, bucket, share or host) is refused while
 something uses the location, unless `moved` is `true`; a new sign-in is always taken.
 
 An admin of an endpoint may be a tenant's, who must not reach your machine's files. Over this
@@ -276,7 +296,9 @@ HTTP port, `Handle::link_error()` says why.
 | `events(since)`, `events_wait(since, timeout)` | The site's typed events after place `since` (0: all still kept), as `SiteEvents { events, next, missed }`. `events_wait` waits up to `timeout` when there is none yet. |
 | `device_health()` | `Vec<DeviceHealth>`: each machine, online and how (`trust`, `link`), last report, build, services, update, health values, `relay`, `attention`. A machine on the link alone: its build from its hello, `last_seen` when the link last heard from it, its services as its Node sends them there. |
 | `run(user, &SiteCommand)`, `run_from(user, &Caller, &SiteCommand)` | A change made as `user`: their role is checked and it is audited as theirs. `run_from` adds the caller's address and client to the audit. Needs the API. |
-| `cloud_status()` | The status's `cloud` part, as `GET /api/v1/status` has it (§SM.8.2): the settings (`location`: the storage location's id; `location_error`), `machine` (this machine's folder), `here` (this machine's own copy and its `jobs`; null until it first ran), `machines` (each other machine by fingerprint: `online`, `folder`, its last `answer`, `at`), `now_at`, `copies`, `verify`, `rclone` (the rclone version IDN pins, as a text: not whether an rclone program is there; one that is needed and missing is said in the location's health). Needs the API. Changed with `run`: `SiteCommand::CloudBackup`, `CloudBackupNow`, `CloudBackupVerify`. |
+| `cloud_status()` | The status's `cloud` part, as `GET /api/v1/status` has it (§SM.8.2): the settings (`location`: the storage location's id; `location_error`), `machine` (this machine's folder), `here` (this machine's own copy and its `jobs`, its programs' folders among them; null until it first ran), `machines` (each other machine by fingerprint: `online`, `folder`, its last `answer`, `at`), `now_at`, `copies`, `verify`, `rclone` (the rclone version IDN pins, as a text: not whether an rclone program is there; one that is needed and missing is said in the location's health). Needs the API. Changed with `run`: `SiteCommand::CloudBackup`, `CloudBackupNow`, `CloudBackupVerify`. |
+| `backups_status()` | `{backups, cloud}`: those two parts of `GET /api/v1/status`, the scheduled site backups (§SM.8.1: the schedule, `passphrase_set`, the last run, `sent_at`, `unsent`, `files`) and what `cloud_status()` gives. A read: no user, nothing changed or audited. Needs the API (refused with `not_running` without). |
+| `restore_status()` | The status's `cloud.restore`: `{site: {running, last}, machines: {FOLDER: {running, last}}}`, a restore or a look (a preview) under way and the last one ended. A read, as `backups_status()`. A new machine's list of copies and `take_place` are answered by `SiteCommand::RestoreSources` with no place given (a command: audited). |
 | `issue_token(user, &TokenAud, scope, ttl)` | An engine token (§SM.3.5) for one of the host's users. No role is checked here. `ttl` at most 12 hours. Works without the API. |
 | `verify_token(token, app)` | Checks a token for the host's own API (audience `app:<app>`): signature, audience, life, withdrawal. Gives `SiteToken` with its claims and the holder's role. |
 | `join_own_site(dir, name, role)` | A service of the host on this machine joins the site, approved at once without a click. Waits up to 15 s. |
@@ -289,8 +311,8 @@ HTTP port, `Handle::link_error()` says why.
 | `backup(passphrase)`, `stage_restore(…)` | See "Backup and restore". |
 | `stop()` | Stops it and waits for its database to close. |
 
-`run`, `issue_token`, `verify_token`, the key requests' calls, `withdraw_tokens` and
-`waiting` refuse with `idn_site_manager::SiteError { code, text }`. Act on `code`
+`run`, `backups_status`, `restore_status`, `issue_token`, `verify_token`, the key requests'
+calls, `withdraw_tokens` and `waiting` refuse with `idn_site_manager::SiteError { code, text }`. Act on `code`
 ([the list](MEDIA-API.md#refusal-codes)); `to_string()` is the text for a person. The calls
 that return an `io::Error` carry the same code: `idn_common::code::code_of(&e)`.
 
@@ -349,6 +371,11 @@ pairings. It shows as `DeviceHealth::relay`.
   a process that is killed may leave the last of those out. A stop that can't send them, or not
   in time, says so in the log. `SiteManager::shutdown()` (the link part alone, an endpoint)
   then answers `false`, and `close()` of the Node.js binding has `files` in its `late`.
+- `close()` of the Node.js binding always closes the endpoint; its `closed` says whether every
+  database was let go of by the end (the same folder or schema can be opened again at once),
+  not whether everything was written, which `late` says. A Postgres that is stopped (it refuses
+  connections) and one that doesn't answer both give `{closed: true, late: ["files"]}`, within
+  about 2 to 4 s.
 - A stop ends every wait for a machine's answer at once (a machine being named, an
   update being sent): none keeps the site's files open after it.
 - A `Handle` that is only dropped stops the same way, **without** that wait. Call
@@ -412,6 +439,8 @@ pub fn stage_restore(&self, backup: &[u8], passphrase: &str,
   Node which Site Manager is its own: start the Node with
   `Config::own_site_manager = Some((site_manager_dir, "127.0.0.1:5959".into()))` (the
   folder and the address of its Discovery Server), then start the Site Manager. The
+  folders this machine's programs tell the Node for the cloud backup are then copied by that
+  Site Manager (`cloud_status()`'s `here`), with no other call to make. The
   Node knows it before it can join or pick any other site; it doesn't ask to join a site
   it finds on the network meanwhile. (`node.set_own_site_manager(Some((&dir, server)))`
   does the same for a Site Manager started later.) The Node is then in the site with no
@@ -709,7 +738,14 @@ The settings come two ways:
   ignored, as the panel ignores it.
 
 Both are refused on a machine its site locked (its settings come from the Site Manager
-then), with why.
+then), with why (`site_locked`).
+
+`join_with_code`, `leave_site`, `switch_site`, `forget_site`, `set_name`, `set_settings`,
+`settings`, `set_document`, `offline_desk` and `offline_desk_on` refuse with
+`idn_node::NodeError { code, text }`. Act on `code`
+([the list](MEDIA-API.md#refusal-codes)); `to_string()` is the text for a person. The calls
+that return an `io::Error` (`start`, `set_site`, the link's) carry the same code:
+`idn_common::code::code_of(&e)`.
 
 `link().library(timeout)` is the site's media library over the link, for a machine off
 site: the same `idn_library::Library` as on the site's network, served by the program
@@ -729,7 +765,7 @@ share or a raw rclone remote, rclone (the pinned version IDN ships, found as for
 backup) is started on the archive's thread, not as the library opens. While the location
 can't be reached, its share isn't mounted, or it isn't set up yet, nothing is written and
 jobs wait, said in `archive_status()`'s `last_error` and `location_state`; a location changed
-is followed with no restart. In a site, `location` may name one of the site's: the Node tells
+is followed with no restart, and the wait ends then. In a site, `location` may name one of the site's: the Node tells
 the Site Manager that it is used here, and it comes, with its sign-in, within about 40 seconds
 (`location_state` is `not_here` until then). A machine is sent no location it doesn't use, and
 one it no longer uses is taken from it.

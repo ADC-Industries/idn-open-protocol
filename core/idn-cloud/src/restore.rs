@@ -28,7 +28,8 @@
 use crate::own::Filter;
 use idn_rclone::path::{self, join, under};
 use idn_rclone::place::{
-    Entry, Place, Trouble, on_its_way, stopped as cut, trouble, wait_unless_stopped, write_whole,
+    Entry, Place, Trouble, folder_on_its_way, on_its_way, replaced_by, stopped as cut, trouble,
+    wait_unless_stopped, write_whole,
 };
 use idn_rclone::walk::{Found, modified_of, walk};
 
@@ -45,8 +46,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// How what is brought back meets what is here.
@@ -113,6 +114,33 @@ fn day_of(stamp: &str) -> &str {
     stamp.split('/').next().unwrap_or(stamp)
 }
 
+/// The path a file of the copy is to have: one in a folder left between two names (a
+/// rename only in letter case, cut short) is in the folder that one was on its way to.
+fn settled(path: &str) -> std::borrow::Cow<'_, str> {
+    match folder_on_its_way(path).and_then(|d| Some((d, replaced_by(d)?))) {
+        Some((dir, name)) => format!("{name}{}", &path[dir.len()..]).into(),
+        None => path.into(),
+    }
+}
+
+/// `e` of the copy's `current` among `out` at its [`settled`] path; a file already in the
+/// folder under its name stays the one taken.
+fn put_settled(out: &mut BTreeMap<String, Version>, e: &Entry) {
+    let v = Version {
+        at: join("current", &e.path),
+        size: e.size,
+        modified: e.modified,
+    };
+    match settled(&e.path) {
+        std::borrow::Cow::Owned(path) => {
+            out.entry(path).or_insert(v);
+        }
+        std::borrow::Cow::Borrowed(path) => {
+            out.insert(path.to_owned(), v);
+        }
+    }
+}
+
 /// The files of a copy as they were at the end of the day `as_of` (`YYYY-MM-DD`; `None`:
 /// as they are now), by their path in the job's folder.
 ///
@@ -140,14 +168,7 @@ pub(crate) fn state_at(
     let mut out: BTreeMap<String, Version> = BTreeMap::new();
     let Some(day) = as_of else {
         for e in current {
-            out.insert(
-                e.path.clone(),
-                Version {
-                    at: join("current", &e.path),
-                    size: e.size,
-                    modified: e.modified,
-                },
-            );
+            put_settled(&mut out, &e);
         }
         return out;
     };
@@ -182,20 +203,13 @@ pub(crate) fn state_at(
         *end = run;
     }
     for e in current {
-        if first.contains_key(&e.path) {
+        if first.contains_key(settled(&e.path).as_ref()) {
             continue;
         }
         if end.is_some_and(|end| e.modified >= end) {
             continue;
         }
-        out.insert(
-            e.path.clone(),
-            Version {
-                at: join("current", &e.path),
-                size: e.size,
-                modified: e.modified,
-            },
-        );
+        put_settled(&mut out, &e);
     }
     for (path, (stamp, e)) in first {
         debug_assert_eq!(day_of(&stamp).len(), 10);
@@ -321,7 +335,20 @@ impl Compared<'_> {
         if (self.stopped)() {
             return Err(cut());
         }
-        if let Some(noted) = self.noted(&join(self.base, &v.at))? {
+        let noted = noted(self.place, &join(self.base, &v.at), self.stopped)?;
+        self.same_as_noted(at, h, v, noted)
+    }
+
+    /// [`Compared::same`] for two files of one size in a place that keeps no file's own
+    /// time, `noted` being the SHA-256 it has of the copy's.
+    fn same_as_noted(
+        &self,
+        at: &Path,
+        h: &Here,
+        v: &Version,
+        noted: Option<String>,
+    ) -> io::Result<bool> {
+        if let Some(noted) = noted {
             match sha256_here(at, self.stopped) {
                 Ok(sum) => return Ok(sum == noted),
                 Err(e) if trouble(&e) == Trouble::Stopped => return Err(e),
@@ -332,23 +359,102 @@ impl Compared<'_> {
         Ok(same(h, v, false) && !changed_since(h, v, self.day_end))
     }
 
-    /// [`Place::kept_sha256`], asked again when the place didn't answer: one of many
-    /// questions lost doesn't end a restore.
-    fn noted(&self, path: &str) -> io::Result<Option<String>> {
-        const AGAIN: Duration = Duration::from_secs(1);
-        let mut tries = 1;
-        loop {
-            match self.place.kept_sha256(path) {
-                Err(e) if trouble(&e) == Trouble::NotReached && tries < FETCH_TRIES => {
-                    tries += 1;
-                    if !pause(AGAIN, self.stopped) {
-                        return Err(cut());
-                    }
+    /// [`Compared::same`] of many files at once, by where the copy's is ([`Version::at`]),
+    /// for a place that keeps no file's own time: `pairs`, each a file here (its path in
+    /// `target`) of the copy's size. The place is asked about [`ASKED_AT_ONCE`] of them at
+    /// a time (a request each: one after the other took very long for a large copy); the files here
+    /// are read one after the other meanwhile, as one disk does best.
+    fn same_of(
+        &self,
+        target: &Path,
+        pairs: &[(&str, Here, &Version)],
+    ) -> io::Result<HashMap<String, bool>> {
+        let (place, base) = (self.place, self.base);
+        let mut out = HashMap::new();
+        several(
+            ASKED_AT_ONCE,
+            pairs.len(),
+            self.stopped,
+            &|n, stopped| noted(place, &join(base, &pairs[n].2.at), stopped),
+            &mut |n, noted| {
+                let (path, h, v) = &pairs[n];
+                let same = self.same_as_noted(&under(target, path), h, v, noted)?;
+                out.insert(v.at.clone(), same);
+                Ok(())
+            },
+        )?;
+        Ok(out)
+    }
+}
+
+/// How many files a place is asked about at once ([`Compared::same_of`]).
+const ASKED_AT_ONCE: usize = 16;
+
+/// [`Place::kept_sha256`], asked again when the place didn't answer: one of many questions
+/// lost doesn't end a restore.
+fn noted(place: &dyn Place, path: &str, stopped: &dyn Fn() -> bool) -> io::Result<Option<String>> {
+    const AGAIN: Duration = Duration::from_secs(1);
+    let mut tries = 1;
+    loop {
+        match place.kept_sha256(path) {
+            Err(e) if trouble(&e) == Trouble::NotReached && tries < FETCH_TRIES => {
+                tries += 1;
+                if !pause(AGAIN, stopped) {
+                    return Err(cut());
                 }
-                other => return other,
             }
+            other => return other,
         }
     }
+}
+
+/// What [`several`] runs for each: given its number and what to ask whether to give up.
+type One<'a, T> = dyn Fn(usize, &dyn Fn() -> bool) -> io::Result<T> + Sync + 'a;
+
+/// `one` done for each number below `count`, up to `most` at once on threads of their own
+/// (it is given what to ask whether to give up); `each` is given what came of each, on this
+/// thread, in the order they end. The first error, of either, ends it all, as does
+/// `stopped()`.
+fn several<T: Send>(
+    most: usize,
+    count: usize,
+    stopped: &dyn Fn() -> bool,
+    one: &One<'_, T>,
+    each: &mut dyn FnMut(usize, T) -> io::Result<()>,
+) -> io::Result<()> {
+    const LOOK_EVERY: Duration = Duration::from_millis(100);
+    let next = &AtomicUsize::new(0);
+    let halt = &AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        let (say, heard) = mpsc::channel();
+        for _ in 0..most.min(count) {
+            let say = say.clone();
+            threads.spawn(move || {
+                let halted = || halt.load(Ordering::Relaxed);
+                while !halted() {
+                    let n = next.fetch_add(1, Ordering::Relaxed);
+                    if n >= count || say.send((n, one(n, &halted))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(say);
+        let mut ended = Ok(());
+        loop {
+            if ended.is_ok() && stopped() {
+                ended = Err(cut());
+            }
+            if ended.is_err() {
+                halt.store(true, Ordering::Relaxed);
+            }
+            match heard.recv_timeout(LOOK_EVERY) {
+                Ok((n, got)) if ended.is_ok() => ended = got.and_then(|v| each(n, v)),
+                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return ended,
+            }
+        }
+    })
 }
 
 /// The SHA-256 (hex) of the file at `at` here, read a piece at a time; `stopped` ends it
@@ -490,11 +596,22 @@ pub(crate) fn copy_as_of(
     as_of: Option<&str>,
     stopped: &dyn Fn() -> bool,
 ) -> io::Result<BTreeMap<String, Version>> {
-    let current = list_files(place, &join(base, "current"), stopped)?;
-    let removed = match as_of {
-        Some(_) => list_files(place, &join(base, "removed"), stopped)?,
-        None => Vec::new(),
+    // (Both lists asked for at once: each may take many requests, one after the other.)
+    let dirs: &[&str] = match as_of {
+        Some(_) => &["current", "removed"],
+        None => &["current"],
     };
+    let (mut current, mut removed) = (Vec::new(), Vec::new());
+    several(
+        dirs.len(),
+        dirs.len(),
+        stopped,
+        &|n, stopped| list_files(place, &join(base, dirs[n]), stopped),
+        &mut |n, files| {
+            *(if n == 0 { &mut current } else { &mut removed }) = files;
+            Ok(())
+        },
+    )?;
     if current.is_empty() && removed.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -558,6 +675,26 @@ fn todo(
     } else {
         HashMap::new()
     };
+    // Where sizes and times don't decide: those of one size told apart by content, many at
+    // once. (The pairs are those looked at below.)
+    let by_content = if place.keeps_times() {
+        HashMap::new()
+    } else {
+        let pairs: Vec<(&str, Here, &Version)> = copy
+            .iter()
+            .filter_map(|(path, v)| {
+                let (name, h) = local
+                    .get_key_value(path)
+                    .or_else(|| local.get_key_value(cased.get(&path.to_lowercase())?))?;
+                (h.size == v.size).then_some((name.as_str(), *h, v))
+            })
+            .collect();
+        compared.same_of(target, &pairs)?
+    };
+    let same = |name: &str, h: &Here, v: &Version| match by_content.get(&v.at) {
+        Some(same) => Ok(*same),
+        None => compared.same(&under(target, name), h, v),
+    };
     for (path, v) in copy {
         t.preview.copy_files += 1;
         t.preview.copy_bytes += v.size;
@@ -571,7 +708,7 @@ fn todo(
         if !local.contains_key(&path)
             && let Some(name) = cased.get(&path.to_lowercase())
             && let Some(h) = local.get(name).copied()
-            && compared.same(&under(target, name), &h, &v)?
+            && same(name, &h, &v)?
         {
             local.remove(name);
             t.preview.same += 1;
@@ -584,7 +721,7 @@ fn todo(
                 t.preview.missing_bytes += v.size;
                 t.fetch.push((path, v));
             }
-            Some(h) if compared.same(&under(target, &path), &h, &v)? => {
+            Some(h) if same(&path, &h, &v)? => {
                 t.preview.same += 1;
                 t.same.push((path, v));
             }

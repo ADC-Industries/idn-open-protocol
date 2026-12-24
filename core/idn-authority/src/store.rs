@@ -248,6 +248,7 @@ impl Authority {
         let sessions = Sessions {
             next_conn: 1,
             online: Vec::new(),
+            peers: BTreeMap::new(),
             streams: Vec::new(),
             endpoints: BTreeMap::new(),
             directory_subs: BTreeSet::new(),

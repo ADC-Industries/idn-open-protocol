@@ -304,6 +304,20 @@ fn settings_are_copied_once_a_day_and_old_days_go() {
     assert_eq!(super::utc_date(1_795_000_000), "2026-11-18");
 }
 
+/// A program that has saved nothing yet has no folder: nothing to copy, no error, and the
+/// folder isn't made for it. Copied once there is something.
+#[test]
+fn a_folder_not_made_yet_has_no_settings_to_copy() {
+    let t = crate::testing::TempDir::new("daily-copy-none");
+    let d = t.join("state");
+    assert!(super::daily_settings_copy(&d, 14).unwrap().is_none());
+    assert!(!d.exists());
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join("desk.json"), b"{}").unwrap();
+    let made = super::daily_settings_copy(&d, 14).unwrap().unwrap();
+    assert!(made.join("desk.json").exists());
+}
+
 #[test]
 fn a_failed_days_working_folder_goes_with_the_next_copy() {
     let d = crate::testing::TempDir::new("daily-copy-part");

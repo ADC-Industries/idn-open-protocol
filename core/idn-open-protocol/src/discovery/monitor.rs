@@ -45,6 +45,20 @@ pub struct Device {
 }
 
 impl Device {
+    /// A device with nothing reported yet: a program's own (a panel's test, say); the
+    /// monitor makes those it sees itself.
+    pub fn new(kind: DeviceKind, name: &str) -> Self {
+        Device {
+            kind,
+            id: String::new(),
+            name: name.to_owned(),
+            address: None,
+            properties: BTreeMap::new(),
+            sent_sample: None,
+            est_fps_milli: None,
+        }
+    }
+
     /// A property's latest value.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.properties.get(name).map(String::as_str)
@@ -281,18 +295,14 @@ fn wanted(item: &Element, subject: Subject) -> Vec<String> {
 
 fn new_device(kind: DeviceKind, id: &str, item: &Element) -> Device {
     Device {
-        kind,
         id: id.to_owned(),
-        name: item.child_text("name").to_owned(),
         address: item
             .child_text("address")
             .trim()
             .parse()
             .ok()
             .filter(|a: &IpAddr| !a.is_unspecified()),
-        properties: BTreeMap::new(),
-        sent_sample: None,
-        est_fps_milli: None,
+        ..Device::new(kind, item.child_text("name"))
     }
 }
 

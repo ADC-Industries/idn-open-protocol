@@ -37,7 +37,8 @@ impl Play {
                 self.take_picture(frame, gpu, t);
             }
             d.flush();
-            self.vdec = Some(d);
+            // (Unless its last pictures moved the file to a software decoder.)
+            self.vdec.get_or_insert(d);
         }
         // The sound too: without it the last AAC frame or two (about 21 ms) went missing, and
         // at a loop's seam receivers keeping the sound to a sample count heard it a frame

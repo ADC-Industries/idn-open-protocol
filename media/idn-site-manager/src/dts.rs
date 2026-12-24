@@ -236,3 +236,27 @@ fn the_reader_reads_nested_and_optional_fields() {
         ["c", "d"].map(String::from).into()
     );
 }
+
+/// The options `index.js` takes (it refuses any other) are those index.d.ts lists.
+#[test]
+fn the_options_index_js_takes_are_the_d_ts_s() {
+    let p = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../idn-site-manager-napi/index.js"
+    );
+    let js = std::fs::read_to_string(p).expect("index.js");
+    for name in ["EndpointOptions", "StoreOptions", "DoorOptions"] {
+        let open = format!("  {name}: [");
+        let at = js
+            .find(&open)
+            .unwrap_or_else(|| panic!("{name} in index.js"))
+            + open.len();
+        let list = &js[at..at + js[at..].find(']').expect("its end")];
+        let takes: BTreeSet<String> = list
+            .split(',')
+            .map(|o| o.trim().trim_matches('\'').to_owned())
+            .filter(|o| !o.is_empty())
+            .collect();
+        assert_eq!(takes, interface(name), "{name}");
+    }
+}

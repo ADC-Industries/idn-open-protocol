@@ -1131,8 +1131,24 @@ fn the_certificate_of_the_site_manager_run_beside_it_makes_its_site_active() {
     assert!(e.text.contains("Site Manager"), "{e}");
     assert!(core.may_join_by_token().is_err());
     assert_eq!(core.settings().site, Some(restored.clone()));
-    // Told none: nothing taken.
+    // Its programs' folders are that Site Manager's to copy: handed over, under the names
+    // their copies have.
+    use idn_open_protocol::node::folders::{OwnFolder, handed_over};
+    let programs = idn_common::testing::TempDir::new("idn-node-own-sm-programs");
+    let desk = |sub: &str| OwnFolder::recordings("desk", programs.join(sub));
+    core.cloud().told(vec![desk("one"), desk("two")]).unwrap();
+    core.hand_over_folders();
+    let handed = handed_over(sm.path()).unwrap().expect("handed over");
+    let names: Vec<&str> = handed.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["recordings-desk", "recordings-desk-2"]);
+    assert_eq!(handed[1].path, programs.join("two"));
+    // Put back from a backup, without them: at the Node's next pass again.
+    std::fs::remove_file(sm.join(idn_open_protocol::node::folders::HOST_FOLDERS)).unwrap();
+    core.hand_over_folders();
+    assert_eq!(handed_over(sm.path()).unwrap(), Some(handed));
+    // Told none: nothing taken, and the folders taken back.
     core.set_own_site_manager(None);
+    assert_eq!(handed_over(sm.path()).unwrap(), None);
     issue("first");
     core.take_own_issued();
     assert!(sm.join(HOST_CERT).exists());

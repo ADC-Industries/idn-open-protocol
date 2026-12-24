@@ -28,6 +28,7 @@ pub use list::{ListConfig, ListItem, ListPlayer, ListStatus, Skipped};
 use crate::Ffmpeg;
 use crate::ffi::{
     Demuxer, Description, FileDecoder, Frame, FrameRef, ReadPacket, Resampler, Scaler, StreamInfo,
+    address_wait,
 };
 use ffmpeg_sys_next as ff;
 use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, PlanarFrame, Publisher};
@@ -45,12 +46,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod convert;
+mod errors;
 mod memory;
 mod passthrough;
 mod pick;
 use crate::Way;
 
 pub use convert::*;
+use errors::Errors;
 use memory::*;
 pub(crate) use passthrough::*;
 use pick::{Pick, fourcc_of};
@@ -186,6 +189,9 @@ pub struct PlayerStatus {
     /// Times the decoder rested until a keyframe to keep up with the sound (a file with
     /// sound whose pictures came out over four frames late).
     pub caught_up: u64,
+    /// Failures to decode or convert a picture, also those not logged: a video nothing here
+    /// decodes is said once.
+    pub video_errors: u64,
     /// What its clock runs at: `"site"` (the site clock's rate, while this machine's is
     /// usable) or `"own"` (this machine's).
     pub paced_by: &'static str,
@@ -200,7 +206,9 @@ enum Cmd {
 struct Control {
     cmds: Mutex<VecDeque<Cmd>>,
     status: Mutex<PlayerStatus>,
-    stop: AtomicBool,
+    /// (The file's own flag: it ends a wait on the network too, so a stop doesn't wait for
+    /// a server gone quiet.)
+    stop: Arc<AtomicBool>,
     /// The application's GPU ([`FilePlayer::use_gpu`]): pictures the GPU decodes kept
     /// there while only this process's inputs on that GPU take them (§E.27).
     #[cfg(feature = "gpu")]
@@ -227,6 +235,8 @@ impl FilePlayer {
     ) -> io::Result<Self> {
         let path = path.as_ref().to_string_lossy().into_owned();
         let mut demux = Demuxer::open(&path)?;
+        // (Read a little before it plays: not waited for longer than the opening.)
+        demux.set_read_timeout(Some(address_wait()));
         let video = demux.streams.iter().position(|s| s.video);
         let audio = demux.streams.iter().position(|s| !s.video);
         if video.is_none() && audio.is_none() {
@@ -238,6 +248,7 @@ impl FilePlayer {
             None => Err("no video".to_owned()),
         };
         demux.rewind()?;
+        demux.set_read_timeout(None);
         if let Some(v) = video {
             let (n, d) = demux.streams[v].frame_rate;
             if n > 0 && d > 0 {
@@ -289,9 +300,10 @@ impl FilePlayer {
                 shifted: Duration::ZERO,
                 late_pictures: 0,
                 caught_up: 0,
+                video_errors: 0,
                 paced_by: "own",
             }),
-            stop: AtomicBool::new(false),
+            stop: demux.stop_flag(),
             #[cfg(feature = "gpu")]
             gpu: Mutex::new(None),
         });
@@ -394,6 +406,8 @@ struct Play {
     want: Option<Way>,
     /// The process's CPU at the last picture out of the decoder.
     cpu_mark: Duration,
+    /// How decoding the file's video went, and what is said of its errors.
+    errors: Errors,
     /// Pictures decoded since the decoder was (re)opened.
     decoded: u32,
     /// Pictures decoded since the file started playing, whatever decoder: a switch of
@@ -629,6 +643,7 @@ impl Play {
             pick,
             want: None,
             cpu_mark: Duration::ZERO,
+            errors: Errors::default(),
             decoded: 0,
             played: 0,
             retiring: None,

@@ -2,13 +2,13 @@
 //! an Ogg Opus file any player takes (or its packets as stored), its waveform and loudness,
 //! protecting it from removal, who listened to it, a recording removed, and those of a time
 //! range (or named by their ids) exported as one file. Administrators and the site's
-//! program only. A recording's sound is read from disk, else from the site's bucket once it
-//! was sent there.
+//! program only. A recording's sound is read from disk, else from where it was put (the site's
+//! bucket then), whatever the setting says now.
 
 use super::{admin, asked_here, bad, err, not_here};
 use crate::Voice;
 use crate::hub::Sound;
-use crate::store::{ListenedPick, Pick, Removal, Transmission};
+use crate::store::{ClipAt, ListenedPick, Pick, Removal, Transmission};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -148,7 +148,8 @@ pub(super) fn pick_of(
 
 /// A transmission as listed: its record, `duration_ms`, the languages of its `transcripts`
 /// and its sound's `bytes`: its file's while that is on disk, else its object's in the
-/// bucket (as its entry says), else none. Its waveform only when asked (`peaks`).
+/// bucket (as its entry says), else none. Where that object was put is `place`, none with an
+/// `object` whose place was never noted. Its waveform only when asked (`peaks`).
 pub(super) fn entry(v: &Voice, t: &Transmission, peaks: bool) -> Value {
     let mut e = json!(t);
     if !peaks && let Some(o) = e.as_object_mut() {
@@ -160,6 +161,8 @@ pub(super) fn entry(v: &Voice, t: &Transmission, peaks: bool) -> Value {
     // (Always there: none outside a dispatch line, and for an announcement in one.)
     e["conversation"] = json!(t.conversation);
     e["conversation_name"] = json!(t.conversation_name);
+    // (Always there: none while its sound is on this machine, or never noted.)
+    e["place"] = json!(t.place);
     // (Always there: none made yet.)
     e["transcripts"] = json!(t.transcripts);
     match std::fs::metadata(crate::record::path(&v.hub.dir, t.id)) {
@@ -229,10 +232,10 @@ pub(super) async fn remove(
             );
         }
         Ok(Removal::Gone(t)) => {
-            // (Marked in the store with the entry's removal: with no bucket set now, it
-            // waits.)
-            if let (Some(key), Some(c)) = (t.object, v.hub.clips()) {
-                c.delete(key);
+            // (Marked in the store with the entry's removal: until it is gone from where it
+            // was put, it waits.)
+            if let (Some(at), Some(c)) = (t.clip(), v.hub.clips()) {
+                c.delete(at);
             }
         }
         Ok(Removal::Missing) => {}
@@ -410,6 +413,7 @@ async fn analyse_now(v: Voice, id: u64) -> Response {
     match r {
         Ok(Some(t)) => axum::Json(entry(&v, &t, true)).into_response(),
         Ok(None) => err(StatusCode::NOT_FOUND, "no such recording"),
+        Err(e) if crate::clips::not_found(&e) => err(StatusCode::NOT_FOUND, e),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             err(StatusCode::NOT_FOUND, "its sound is gone")
         }
@@ -449,9 +453,10 @@ enum Format {
 
 /// `GET BASE/api/recordings/{id}/sound`: the recording as an Ogg Opus file
 /// (`?format=raw`: its packets, each its length as u16 LE then its bytes), sent as it is
-/// read (never held whole) from its file; once sent to the site's bucket, read from there
-/// (the object is that Ogg Opus file). The whole file each time: no `Range`. 404 for a
-/// recording not listed or whose sound is gone; 502 when the bucket can't be read.
+/// read (never held whole) from its file; once sent to the site's bucket, read from where it
+/// was put (the object is that Ogg Opus file). The whole file each time: no `Range`. 404 for a
+/// recording not listed, whose sound is gone, or whose place isn't known or listed now; 502
+/// when that place can't be read.
 pub(super) async fn sound(
     State(v): State<Voice>,
     headers: HeaderMap,
@@ -477,7 +482,7 @@ pub(super) async fn sound(
     .unwrap_or_else(|e| Err(io::Error::other(e)));
     let frames = match opened {
         Ok(Sound::Disk(f)) => f,
-        Ok(Sound::Bucket(key)) => return from_bucket(&v, id, &key, format).await,
+        Ok(Sound::Bucket(at)) => return from_bucket(&v, id, &at, format).await,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return err(StatusCode::NOT_FOUND, "no such recording");
         }
@@ -491,19 +496,16 @@ pub(super) async fn sound(
     sound_answer(format, id, body)
 }
 
-/// A recording's sound from its object in the site's bucket: the Ogg Opus file as it is,
+/// A recording's sound from its object, where that was put: the Ogg Opus file as it is,
 /// or its packets read out of it.
-async fn from_bucket(v: &Voice, id: u64, key: &str, format: Format) -> Response {
+async fn from_bucket(v: &Voice, id: u64, at: &ClipAt, format: Format) -> Response {
     let Some(c) = v.hub.clips() else {
-        return err(
-            StatusCode::NOT_FOUND,
-            "its sound is in the site's bucket, and no bucket is set",
-        );
+        return err(StatusCode::NOT_FOUND, crate::clips::not_open(at));
     };
-    let file = match c.fetch(key).await {
-        Ok(Some(f)) => f,
-        Ok(None) => return err(StatusCode::NOT_FOUND, "its sound is gone from the bucket"),
-        Err(e) => return err(StatusCode::BAD_GATEWAY, format!("the site's bucket: {e}")),
+    let file = match c.fetch(id, at).await {
+        Ok(f) => f,
+        Err(e) if crate::clips::not_found(&e) => return err(StatusCode::NOT_FOUND, e),
+        Err(e) => return err(StatusCode::BAD_GATEWAY, e),
     };
     let body = match format {
         Format::Ogg => file,

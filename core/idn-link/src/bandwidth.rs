@@ -15,6 +15,7 @@
 
 use crate::transport::{Link, LinkStats, Recv, Send};
 use crate::wire::{self, Item};
+use idn_common::code::{Code, Refusal};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -277,14 +278,18 @@ pub async fn ask_on(mut s: Send, mut r: Recv, ask: Ask) -> io::Result<Leg> {
     }
 }
 
-/// An answer other than `ST_OK` as an error.
+/// An answer other than `ST_OK` as an error, with the code the machine gave.
 fn refused(st: u8, p: &[u8]) -> io::Error {
-    let why = String::from_utf8_lossy(p);
-    io::Error::other(match st {
-        wire::ST_UNKNOWN => "the machine doesn't run link tests".to_owned(),
-        _ if why.is_empty() => format!("the machine refused the link test ({st})"),
-        _ => format!("the machine refused the link test: {why}"),
-    })
+    let no = Refusal::read(p, Code::MachineRefused);
+    let (code, text) = match st {
+        wire::ST_UNKNOWN => (
+            Code::Unsupported,
+            "the machine doesn't run link tests".to_owned(),
+        ),
+        _ if no.text.is_empty() => (no.code, format!("the machine refused the link test ({st})")),
+        _ => (no.code, format!("the machine refused the link test: {no}")),
+    };
+    code.io_as(io::ErrorKind::Other, text)
 }
 
 /// The machine's side of one way of a test, its item `it` read from the stream already;
@@ -293,13 +298,18 @@ pub async fn answer(mut s: Send, mut r: Recv, it: &Item, busy: &AtomicBool) {
     let ask = match serde_json::from_slice::<Ask>(&it.payload) {
         Ok(a) => a.bounded(),
         Err(e) => {
-            let why = format!("the link test: {e}");
-            let _ = wire::write_answer(&mut s, wire::ST_ERROR, why.as_bytes()).await;
+            let why = Code::BadRequest.why(format_args!("the link test: {e}"));
+            let _ = wire::write_refusal(&mut s, wire::ST_ERROR, why).await;
             return;
         }
     };
     if busy.swap(true, Ordering::AcqRel) {
-        let _ = wire::write_answer(&mut s, wire::ST_REFUSED, b"a link test runs already").await;
+        let _ = wire::write_refusal(
+            &mut s,
+            wire::ST_REFUSED,
+            Code::Busy.why("a link test runs already"),
+        )
+        .await;
         return;
     }
     struct Done<'a>(&'a AtomicBool);
@@ -317,7 +327,7 @@ pub async fn answer(mut s: Send, mut r: Recv, it: &Item, busy: &AtomicBool) {
                 let _ = wire::write_answer(&mut s, wire::ST_OK, &p).await;
             }
             Err(e) => {
-                let _ = wire::write_answer(&mut s, wire::ST_ERROR, e.to_string().as_bytes()).await;
+                let _ = wire::write_refusal(&mut s, wire::ST_ERROR, e).await;
             }
         },
         Dir::Up => {
@@ -337,6 +347,35 @@ pub async fn answer(mut s: Send, mut r: Recv, it: &Item, busy: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use idn_common::code::code_of;
+
+    #[test]
+    fn a_refused_test_keeps_its_code() {
+        let said = |st, p: &[u8]| {
+            let e = refused(st, p);
+            (code_of(&e), e.to_string())
+        };
+        assert_eq!(
+            said(wire::ST_REFUSED, &Code::Busy.why("one runs").wire()),
+            (
+                Code::Busy,
+                "the machine refused the link test: one runs".into()
+            )
+        );
+        // Plain text, no words, and a machine that knows no link tests.
+        assert_eq!(
+            said(wire::ST_ERROR, b"no"),
+            (
+                Code::MachineRefused,
+                "the machine refused the link test: no".into()
+            )
+        );
+        assert_eq!(
+            said(wire::ST_ERROR, b"").1,
+            "the machine refused the link test (1)"
+        );
+        assert_eq!(said(wire::ST_UNKNOWN, b"").0, Code::Unsupported);
+    }
 
     #[test]
     fn rates_in_kilobits_per_second() {

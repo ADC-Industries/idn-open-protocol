@@ -14,6 +14,9 @@
 //!   /api/v1/restore`). What a replace puts aside goes into
 //!   [`idn_cloud::restore::REPLACED_DIR`] there, which the copies and the backups' list
 //!   leave out.
+//! - **A program's folder of this machine** (its recordings or settings, which its Node
+//!   handed over, [`here`]): restored here too, the machine not named, or named by its folder
+//!   here or its fingerprint (the site's, or its Node's while that has no link).
 //! - **A machine's copy** (its library, its programs' recordings or settings): passed on to
 //!   that machine as a [`idn_cloud::LINK_CLOUD`] item `{"restore": {…}}` ([`relay_body`]),
 //!   which does it itself; each answer it gives carries its `restore`, kept with its other
@@ -99,6 +102,11 @@ fn is_here(a: &Asked) -> Result<bool, SiteError> {
         );
     }
     Ok(false)
+}
+
+/// Whether `job` is a program's folder that a machine's Node knows of.
+fn of_a_program(job: &str) -> bool {
+    job != VOICE_JOB && matches!(Part::of(job), Some(Part::Recordings | Part::Settings))
 }
 
 /// The machine named `name` (its fingerprint or its folder's name) among the machines'
@@ -266,8 +274,26 @@ impl State {
                 "to: a folder is named only on its machine (its Node's restore request)".into(),
             );
         }
-        let here = is_here(&a)?;
         let s = self.cloud_settings();
+        // (This machine named: as none named, but for the site's backups, whose copy it says.)
+        let named = a.job != SITE_JOB && self.is_this_machine(&s, &a.machine);
+        if named {
+            a.machine.clear();
+        }
+        let program = match a.machine.is_empty() {
+            true => self.program_job(&a.job),
+            false => None,
+        };
+        if named && program.is_none() && a.act != Act::Stop && of_a_program(&a.job) {
+            return Err(Code::NotFound.why(format!(
+                "{}: no folder of that name is copied from this machine (no program here has \
+                 said where it is, or it lies in or around the Site Manager's own folder): \
+                 start the program it is of once, with this machine's Node, then restore \
+                 (or name the folder in the Node's own restore request)",
+                a.job
+            )));
+        }
+        let here = program.is_some() || is_here(&a)?;
         let at = match a.act {
             Act::Stop => None,
             _ => Where::given(v, &self.storage.here)?,
@@ -282,10 +308,26 @@ impl State {
             return Err(Code::NotRunning.why("the Site Manager is stopping"));
         }
         if here {
-            self.restore_here(&s, &a, at)
+            self.restore_here(&s, &a, at, program)
         } else {
             self.restore_on_machine(&s, &a, at)
         }
+    }
+
+    /// Whether `name` is the machine this Site Manager runs on: its folder's name or the
+    /// site's fingerprint, or its Node's fingerprint while that Node has no link (one that has
+    /// is asked as any machine).
+    pub(super) fn is_this_machine(&self, s: &Settings, name: &str) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        if name == self.authority.ca_fingerprint() || name.eq_ignore_ascii_case(&self.own_folder(s))
+        {
+            return true;
+        }
+        let link = self.link_side.lock_ok().clone();
+        crate::backups::this_machine(&self.dir).is_some_and(|fp| fp == name)
+            && !link.is_some_and(|l| l.online(name))
     }
 
     /// `a` passed on to its machine.
@@ -437,8 +479,15 @@ impl State {
         }
     }
 
-    /// `a` for the site's backups, or the library served here.
-    fn restore_here(&self, s: &Settings, a: &Asked, at: Option<Where>) -> Result<Value, SiteError> {
+    /// `a` for the site's backups, the library served here, or the folder of a program of
+    /// this machine (`program`, its copy).
+    fn restore_here(
+        &self,
+        s: &Settings,
+        a: &Asked,
+        at: Option<Where>,
+        program: Option<idn_cloud::Job>,
+    ) -> Result<Value, SiteError> {
         let runner = &self.cloud.runner;
         let state = || Ok(json!({"ok": true, "restore": runner.restore_state()}));
         if a.act == Act::Stop {
@@ -453,7 +502,7 @@ impl State {
             )?),
             false => None,
         };
-        if !of_library && crate::backups::on_postgres(&self.dir) {
+        if !of_library && program.is_none() && crate::backups::on_postgres(&self.dir) {
             return Err(Code::Conflict.why(
                 "nothing to restore here: the site's state is in Postgres, backed up with the \
                  database",
@@ -487,25 +536,26 @@ impl State {
         {
             self.reached_here(&plan.location)?;
         }
-        let folder = match &library {
-            Some(l) => Folder::library(l.dir().to_owned()),
-            None => Folder::site(self.backups_folder()),
+        let of = match (&library, &program) {
+            (Some(_), _) => "the library served here".to_owned(),
+            (None, Some(_)) => format!("{} on this machine", a.job),
+            (None, None) => "the site's backups".to_owned(),
+        };
+        let job = match (&library, program) {
+            (Some(l), _) => Folder::library(l.dir().to_owned()).job,
+            (None, Some(job)) => job,
+            (None, None) => Folder::site(self.backups_folder()).job,
         };
         let from = Source {
             plan,
-            job: folder.job,
+            job,
             library,
             kept_plan,
         };
         runner.restore(a, from).map_err(busy)?;
         self.log(&format!(
-            "cloud backup: a restore {} of {} began{}",
+            "cloud backup: a restore {} of {of} began{}",
             a.act.name(),
-            if of_library {
-                "the library served here"
-            } else {
-                "the site's backups"
-            },
             a.act
                 .mode()
                 .map(|m| format!(" ({})", m.name()))

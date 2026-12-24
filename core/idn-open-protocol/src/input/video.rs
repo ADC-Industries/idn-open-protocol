@@ -2,12 +2,13 @@
 //! regions, compressed video, colour, and handing pictures over.
 
 use super::*;
+use crate::codec::Failed;
 
 impl Worker {
     pub(super) fn on_video(&mut self, f: Frame, via: &'static str, received: Instant) {
         self.stat(|s| s.video_bytes += f.payload.len() as u64);
         // Whatever the format (also HX), and before any skip.
-        self.last_via = via;
+        self.session.source.last_via = via;
         let vh = match VideoHeader::parse(&f.ext) {
             Ok(h) => h,
             Err(e) => {
@@ -15,7 +16,7 @@ impl Worker {
                 return self.emit(InputEvent::Error(format!("video: bad header ({e})")));
             }
         };
-        self.last_video = Some(vh.clone());
+        self.session.source.last_video = Some(vh.clone());
         // A first field still waiting: only its second makes a frame of it.
         if vh.field_id != 2 {
             self.forget_first_field();
@@ -60,31 +61,34 @@ impl Worker {
                 .is_some_and(|c| pkt.counter == c.wrapping_add(1));
             if self.queue.hx_broken.swap(false, Ordering::Relaxed) {
                 // Frames were dropped in the application queue.
-                if !self.hx_need_key {
-                    self.hx_wait = Some("frames dropped in the input queue");
+                if !self.session.source.hx_need_key {
+                    self.session.source.hx_wait = Some("frames dropped in the input queue");
                 }
-                self.hx_need_key = true;
+                self.session.source.hx_need_key = true;
             }
-            if !pkt.keyframe() && (self.hx_need_key || !in_sequence) {
-                if !self.hx_need_key {
+            if !pkt.keyframe() && (self.session.source.hx_need_key || !in_sequence) {
+                if !self.session.source.hx_need_key {
                     self.log(format!(
                         "<- video: HX counter gap ({:?} -> {}); waiting for a keyframe",
                         self.hx_last_counter, pkt.counter
                     ));
-                    self.hx_wait = None;
+                    self.session.source.hx_wait = None;
                 }
-                self.hx_need_key = true;
+                self.session.source.hx_need_key = true;
                 self.stat(|s| s.hx_discarded += 1);
                 // File transfers with this source's device make room (§E.12.5).
                 crate::channel::video_trouble(
-                    self.link.as_ref().map(|l| l.peer_fingerprint.as_str()),
+                    self.session
+                        .link
+                        .as_ref()
+                        .map(|l| l.peer_fingerprint.as_str()),
                 );
                 self.ask_keyframe();
                 self.hx_last_counter = Some(pkt.counter);
                 return;
             }
-            self.hx_need_key = false;
-            self.hx_wait = None;
+            self.session.source.hx_need_key = false;
+            self.session.source.hx_wait = None;
             self.hx_last_counter = Some(pkt.counter);
             // Keyframes always reach the decoder with the parameter sets in-band, also from
             // senders that put them only in the extra data (§7.1.1).
@@ -137,14 +141,14 @@ impl Worker {
         }
         // Changed regions (§E.15.4): a picture lost on arrival leaves the reference stale.
         if self.tx.video_lost.swap(false, Ordering::Relaxed) {
-            self.reference = None;
+            self.session.source.reference = None;
         }
         if vh.fourcc == crate::regions::FOURCC {
             return self.on_regions(f, vh, via, received);
         }
         // A newer picture is already waiting: skip this one. Fields are skipped in pairs:
         // a first field when its second and a newer picture are waiting, then that second.
-        if std::mem::take(&mut self.skip_second_field) && vh.field_id == 2 {
+        if std::mem::take(&mut self.session.source.skip_second_field) && vh.field_id == 2 {
             self.stat(|s| s.late += 1);
             return;
         }
@@ -153,6 +157,7 @@ impl Worker {
         if weave
             && vh.field_id == 2
             && !self
+                .session
                 .first_field
                 .as_ref()
                 .is_some_and(|f| one_frame(&f.vh, &vh))
@@ -166,17 +171,17 @@ impl Worker {
         if self.cfg.skip_late
             && ((vh.field_id == 0 && waiting > 0) || (vh.field_id == 1 && waiting > 1))
         {
-            self.skip_second_field = vh.field_id == 1;
+            self.session.source.skip_second_field = vh.field_id == 1;
             self.stat(|s| s.late += 1);
             // Region updates that follow need this picture (§E.15.4).
-            self.reference = None;
+            self.session.source.reference = None;
             return;
         }
         // Above the rate wanted: not decoded at all (SpeedHQ pictures stand alone). Not
         // with fields (they go in pairs) or changed regions (each is the next's reference).
         if vh.field_id == 0
-            && !(self.cfg.regions && self.regions_peer)
-            && let Some(t) = &mut self.thin
+            && !(self.cfg.regions && self.session.source.regions_peer)
+            && let Some(t) = &mut self.session.source.thin
         {
             t.arrived(vh.timecode);
             if !t.keep(vh.timecode) {
@@ -190,7 +195,7 @@ impl Worker {
         // Pictures decoding on the side are handed over first.
         self.collect_ahead(true);
         let t_dec = Instant::now();
-        self.last_via = via;
+        self.session.source.last_via = via;
         // A decoder bug on hostile or odd input costs this one frame, not the input: a
         // panic here used to end the worker thread for good.
         let (mode, mut limits) = (self.shq_mode(&vh), self.cfg.max_picture);
@@ -209,20 +214,21 @@ impl Worker {
         };
         match decoded {
             Ok(picture) => {
-                self.dec_time += t_dec.elapsed().as_secs_f64();
-                self.dec_n += 1;
+                self.session.source.dec_time += t_dec.elapsed().as_secs_f64();
+                self.session.source.dec_n += 1;
                 // The reference for changed regions (§E.15.4): progressive pictures only.
-                self.reference = (self.cfg.regions && self.regions_peer && vh.field_id == 0)
-                    .then(|| picture.pooled_clone());
+                self.session.source.reference =
+                    (self.cfg.regions && self.session.source.regions_peer && vh.field_id == 0)
+                        .then(|| picture.pooled_clone());
                 if weave {
                     return self.on_field(vh, picture, cpu, via, received);
                 }
-                self.decode_cpu = cpu;
+                self.session.source.decode_cpu = cpu;
                 self.stat(|s| s.video += 1);
                 self.show(vh, picture, via, received);
             }
             Err(e) => {
-                self.reference = None;
+                self.session.source.reference = None;
                 self.decode_failed(&vh, Some(e), f.payload.len(), f.payload.first().copied());
             }
         }
@@ -241,10 +247,10 @@ impl Worker {
     ) {
         if vh.field_id == 1 {
             self.more_fields += 1;
-            self.first_field = Some(FirstField { vh, picture, cpu });
+            self.session.first_field = Some(FirstField { vh, picture, cpu });
             return;
         }
-        let Some(first) = self.first_field.take() else {
+        let Some(first) = self.session.first_field.take() else {
             return; // (cannot happen: checked before it was decoded)
         };
         let whole = weave_fields(&first.picture, &picture);
@@ -258,14 +264,14 @@ impl Worker {
         let mut header = first.vh;
         header.height = header.height.saturating_add(vh.height);
         header.field_id = VideoHeader::BOTH_FIELDS;
-        self.decode_cpu = first.cpu + cpu;
+        self.session.source.decode_cpu = first.cpu + cpu;
         self.stat(|s| s.video += 1);
         self.show(header, whole, via, received);
     }
 
     /// Lets go of a first field whose second didn't come.
     fn forget_first_field(&mut self) {
-        if let Some(f) = self.first_field.take() {
+        if let Some(f) = self.session.first_field.take() {
             f.picture.recycle();
             self.stat(|s| s.fields_unpaired += 1);
         }
@@ -323,26 +329,31 @@ impl Worker {
         let upd = match crate::regions::Update::parse(&f.payload, w, h) {
             Ok(u) => u,
             Err(e) => {
-                self.reference = None;
+                self.session.source.reference = None;
                 self.stat(|s| s.video_errors += 1);
                 self.ask_refresh();
                 return self.emit(InputEvent::Error(format!("video IDNR {w}x{h}: {e}")));
             }
         };
-        let fits = self.reference.as_ref().is_some_and(|r| {
+        let fits = self.session.source.reference.as_ref().is_some_and(|r| {
             (r.width, r.height) == (w, h)
                 && crate::shq::Fourcc::from_bytes(upd.base) == Some(r.fourcc)
         });
         if !fits {
-            self.reference = None;
+            self.session.source.reference = None;
             return self.ask_refresh();
         }
         vh.fourcc = upd.base;
-        if let Some(v) = &mut self.last_video {
+        if let Some(v) = &mut self.session.source.last_video {
             v.fourcc = upd.base;
         }
         let (precise, limits) = (self.precise_now(), self.cfg.max_picture);
-        let reference = self.reference.as_mut().expect("checked above");
+        let reference = self
+            .session
+            .source
+            .reference
+            .as_mut()
+            .expect("checked above");
         let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             for (r, payload) in &upd.regions {
                 let p = crate::shq::VideoParams {
@@ -376,7 +387,7 @@ impl Worker {
             Err(_) => Some("decoder failed (internal error)".to_owned()),
         };
         if let Some(e) = failed {
-            self.reference = None;
+            self.session.source.reference = None;
             self.stat(|s| s.video_errors += 1);
             self.ask_refresh();
             return self.emit(InputEvent::Error(format!(
@@ -389,13 +400,15 @@ impl Worker {
             return;
         }
         let picture = self
+            .session
+            .source
             .reference
             .as_ref()
             .expect("checked above")
             .pooled_clone();
-        self.dec_time += t_dec.elapsed().as_secs_f64();
-        self.dec_n += 1;
-        self.last_via = via;
+        self.session.source.dec_time += t_dec.elapsed().as_secs_f64();
+        self.session.source.dec_n += 1;
+        self.session.source.last_via = via;
         self.stat(|s| s.video += 1);
         self.show(vh, picture, via, received);
     }
@@ -414,18 +427,25 @@ impl Worker {
         received: Instant,
     ) {
         let t_dec = Instant::now();
-        if self.decoder.as_ref().is_none_or(|(c, _)| *c != codec) && !self.open_decoder(codec) {
+        if self
+            .session
+            .source
+            .decoder
+            .as_ref()
+            .is_none_or(|(c, _)| *c != codec)
+            && !self.open_decoder(codec)
+        {
             return;
         }
         if keyframe {
-            self.decoding.keyframe_open = true;
+            self.session.source.decoding.keyframe();
         }
         let mut r = self.decode_unit(data, keyframe, pts);
         // (In software already: counted with the error below.)
         if keyframe
             && !matches!(r, Ok(Ok(_)))
             && !self.in_software()
-            && self.decoding.failed(false) == Failed::LeaveGpu
+            && self.session.source.decoding.failed(false) == Failed::LeaveGpu
             && self.open_decoder(codec)
         {
             let why = match &r {
@@ -434,17 +454,20 @@ impl Worker {
             };
             self.log_left_gpu(codec, &why);
             self.stat(|s| s.video_errors += 1);
-            self.codec_meta.clear();
+            self.session.source.codec_meta.clear();
             // The same keyframe again: otherwise nothing shows until the next one (seconds
             // away on many cameras).
-            self.decoding.keyframe_open = true;
+            self.session.source.decoding.keyframe();
             r = self.decode_unit(data, keyframe, pts);
         }
         // Kept until its picture comes out: a pipelined decoder hands pictures over
         // later than their access units (Decoded::pts).
-        self.codec_meta.push_back((pts, vh, via, received));
-        if self.codec_meta.len() > 32 {
-            self.codec_meta.pop_front();
+        self.session
+            .source
+            .codec_meta
+            .push_back((pts, vh, via, received));
+        if self.session.source.codec_meta.len() > 32 {
+            self.session.source.codec_meta.pop_front();
         }
         self.decoded(codec, r, Some(t_dec));
     }
@@ -453,14 +476,9 @@ impl Worker {
     /// it can, or in software once the GPU failed this video. Returns whether it opened
     /// (else said).
     fn open_decoder(&mut self, codec: Codec) -> bool {
-        if self.decoding.codec != Some(codec) {
-            self.decoding = Decoding {
-                codec: Some(codec),
-                ..Default::default()
-            };
-        }
+        self.session.source.decoding.about(codec);
         let factory = self.cfg.codec.as_ref().expect("checked").decoder.clone();
-        let software = self.decoding.software;
+        let software = self.session.source.decoding.software();
         // Given a GPU: a decoder that may keep its pictures there (§E.27).
         #[cfg(feature = "gpu")]
         let opened = match &self.cfg.gpu {
@@ -476,7 +494,7 @@ impl Worker {
         };
         match opened {
             Ok(d) => {
-                self.decoder = Some((codec, d));
+                self.session.source.decoder = Some((codec, d));
                 true
             }
             Err(e) => {
@@ -493,17 +511,16 @@ impl Worker {
     /// Whether the video is decoded in software now: the GPU given up, or the decoder says
     /// so.
     fn in_software(&self) -> bool {
-        self.decoding.software
-            || self
-                .decoder
-                .as_ref()
-                .is_some_and(|(_, d)| d.decoding() == "cpu")
+        let source = &self.session.source;
+        source
+            .decoding
+            .in_software(source.decoder.as_ref().map(|(_, d)| &**d))
     }
 
     fn log_left_gpu(&self, codec: Codec, why: &str) {
         self.log(format!(
-            "<- video: {} decoder: the GPU can't decode this video ({why}); software from here on",
-            codec.name()
+            "<- video: {}",
+            crate::codec::line_refused(codec.name(), &why)
         ));
     }
 
@@ -514,21 +531,21 @@ impl Worker {
         keyframe: bool,
         pts: i64,
     ) -> std::thread::Result<io::Result<Option<crate::codec::Decoded>>> {
-        let (_, d) = self.decoder.as_mut().expect("opened before");
+        let (_, d) = self.session.source.decoder.as_mut().expect("opened before");
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             d.decode(data, keyframe, pts)
         }));
         // It found the GPU can't and went on in software: the source's next decoder (after a
         // damaged picture) isn't tried on the GPU again.
         if r.is_ok() && d.gpu_refused() {
-            self.decoding.software = true;
+            self.session.source.decoding.stay_in_software();
         }
         r
     }
 
     /// Pictures a pipelined decoder finished without new input.
     pub(super) fn poll_decoder(&mut self) {
-        while let Some((codec, d)) = self.decoder.as_mut() {
+        while let Some((codec, d)) = self.session.source.decoder.as_mut() {
             let codec = *codec;
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.poll()));
             if matches!(r, Ok(Ok(None))) {
@@ -558,16 +575,20 @@ impl Worker {
                 // were all dropped, and with them one picture in three).
                 // Headers whose pictures never come go with the queue's limit.
                 Some(pts) => self
+                    .session
+                    .source
                     .codec_meta
                     .iter()
                     .position(|m| m.0 == pts)
-                    .and_then(|i| self.codec_meta.remove(i)),
+                    .and_then(|i| self.session.source.codec_meta.remove(i)),
                 None => self
+                    .session
+                    .source
                     .codec_meta
                     .pop_back()
-                    .inspect(|_| self.codec_meta.clear()),
+                    .inspect(|_| self.session.source.codec_meta.clear()),
             },
-            _ => self.codec_meta.back().cloned(),
+            _ => self.session.source.codec_meta.back().cloned(),
         };
         let Some((_, vh, via, received)) = meta else {
             return; // a picture whose access unit is unknown (its header aged out)
@@ -576,7 +597,12 @@ impl Worker {
         // On the GPU (§E.27): the planes have their sizes, no samples.
         #[cfg(feature = "gpu")]
         let on_gpu = match &r {
-            Ok(Ok(Some(_))) => self.decoder.as_mut().and_then(|(_, d)| d.take_gpu()),
+            Ok(Ok(Some(_))) => self
+                .session
+                .source
+                .decoder
+                .as_mut()
+                .and_then(|(_, d)| d.take_gpu()),
             _ => None,
         };
         #[cfg(not(feature = "gpu"))]
@@ -595,9 +621,9 @@ impl Worker {
                             && samples(c.width * c.height, c.data.len())
                     }) =>
             {
-                self.decoding.picture_out();
+                self.session.source.decoding.picture_out();
                 let tags = (p.full_range, p.matrix);
-                if self.dec_color_logged != Some(tags) {
+                if self.session.source.dec_color_logged != Some(tags) {
                     self.log(format!(
                         "<- video: {} decoder reports range {}, matrix {}",
                         codec.name(),
@@ -608,9 +634,9 @@ impl Worker {
                         },
                         p.matrix.unwrap_or("unspecified")
                     ));
-                    self.dec_color_logged = Some(tags);
+                    self.session.source.dec_color_logged = Some(tags);
                 }
-                self.dec_color = Some(tags);
+                self.session.source.dec_color = Some(tags);
                 Picture {
                     fourcc: if p.planes[1].height == p.height && p.height > 1 {
                         shq::Fourcc::Shq2
@@ -637,19 +663,20 @@ impl Worker {
                 };
                 // (Here also a keyframe whose error came later than itself: a pipelined
                 // decoder.)
-                let failed = self.decoding.failed(self.in_software());
+                let in_software = self.in_software();
+                let failed = self.session.source.decoding.failed(in_software);
                 let cant = matches!(failed, Failed::Cant | Failed::StillCant);
                 // Kept where nothing decodes this video: a new one at every keyframe fails
                 // the same way, and each said it opened.
                 if panicked || !cant {
-                    self.decoder = None;
+                    self.session.source.decoder = None;
                 }
                 if failed == Failed::LeaveGpu {
                     self.log_left_gpu(codec, &why);
                 }
-                self.codec_meta.clear();
-                self.hx_need_key = true;
-                self.hx_wait = None; // the error below says why
+                self.session.source.codec_meta.clear();
+                self.session.source.hx_need_key = true;
+                self.session.source.hx_wait = None; // the error below says why
                 self.stat(|s| s.video_errors += 1);
                 self.ask_keyframe();
                 return match failed {
@@ -667,18 +694,23 @@ impl Worker {
             }
         };
         if let Some(t) = t_dec {
-            self.dec_time += t.elapsed().as_secs_f64();
-            self.dec_n += 1;
+            self.session.source.dec_time += t.elapsed().as_secs_f64();
+            self.session.source.dec_n += 1;
         }
-        self.last_via = via;
+        self.session.source.last_via = via;
         // What decoded it, as its decoder says (lab: a switcher's input said `cpu` while
         // VA-API decoded it and the picture was downloaded).
-        self.next_decoder = self.decoder.as_ref().map_or("", |(_, d)| d.decoding());
+        self.session.source.next_decoder = self
+            .session
+            .source
+            .decoder
+            .as_ref()
+            .map_or("", |(_, d)| d.decoding());
         // On the GPU: handed over as it is, with no RGBA made from it.
         #[cfg(feature = "gpu")]
         if let Some(g) = on_gpu {
-            self.next_gpu = Some(g);
-            let dec_color = self.dec_color.take();
+            self.session.source.next_gpu = Some(g);
+            let dec_color = self.session.source.dec_color.take();
             let (color, conv) = self.picture_color(&vh, picture.height, dec_color);
             return self.deliver(vh, picture, None, color, conv, via, received);
         }
@@ -688,12 +720,14 @@ impl Worker {
     /// Asks the source for a whole picture (§E.15.4), at most every 250 ms.
     pub(super) fn ask_refresh(&mut self) {
         if self
+            .session
+            .source
             .refresh_asked
             .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
         {
             return;
         }
-        self.refresh_asked = Some(Instant::now());
+        self.session.source.refresh_asked = Some(Instant::now());
         self.stat(|s| s.region_refreshes += 1);
         self.send_active(kind::CONTROL, crate::regions::REFRESH_REQUEST);
     }
@@ -722,7 +756,7 @@ impl Worker {
         via: &'static str,
         received: Instant,
     ) {
-        let dec_color = self.dec_color.take();
+        let dec_color = self.session.source.dec_color.take();
         let (color, conv) = self.picture_color(&vh, picture.height, dec_color);
         // Guarded like the decode: a conversion bug skips the frame, not the input.
         let rgba = match self.cfg.rgba.map(|a| {
@@ -753,13 +787,13 @@ impl Worker {
         height: usize,
         dec_color: Option<(Option<bool>, Option<&'static str>)>,
     ) -> (crate::ext::ColorInfo, ColorConfig) {
-        let mut color = self.color.clone().unwrap_or_default();
+        let mut color = self.session.color.clone().unwrap_or_default();
         let mut named_matrix = color.apply_frame_metadata(vh.metadata.as_deref());
         // A compressed stream's own tags (VUI) stand in for x_idn_color when the sender
         // has none (§7.1.2); frame metadata naming a matrix still wins. Untagged: limited
         // range, BT.709 from 720 lines up and BT.601 below.
         let mut tagged = false;
-        if self.color.is_none()
+        if self.session.color.is_none()
             && let Some((range, matrix)) = dec_color
         {
             if let Some(full) = range {
@@ -779,7 +813,7 @@ impl Worker {
         let conv = conversion_config(
             &self.cfg.color,
             &color,
-            self.color.is_some() || tagged,
+            self.session.color.is_some() || tagged,
             named_matrix.then_some(color.matrix.as_str()),
         );
         (color, conv)
@@ -798,14 +832,14 @@ impl Worker {
         received: Instant,
     ) {
         // (Taken first: a picture not handed over leaves nothing for the next one.)
-        let decoder = std::mem::take(&mut self.next_decoder);
+        let decoder = std::mem::take(&mut self.session.source.next_decoder);
         // Without x_idn_color, the wrapper's high-precision bit is the only hint
         // (§3.3.1 bit 50): NDI sets it for 16-bit input.
-        if self.color.is_none() && picture.high_precision {
+        if self.session.color.is_none() && picture.high_precision {
             color.bits = 16;
         }
-        self.hdr_seen = color.bits > 8 || color.transfer.starts_with("bt_2100");
-        self.hdr_match = self
+        self.session.source.hdr_seen = color.bits > 8 || color.transfer.starts_with("bt_2100");
+        self.session.source.hdr_match = self
             .cfg
             .precise_hdr
             .is_some_and(|t| crate::color::Transfer::from_name(&color.transfer) == t);
@@ -816,15 +850,15 @@ impl Worker {
         );
         // Never back in time when the way changes (within 2 s: a sender's clock stepped
         // back further is the sender's, and its pictures still come).
-        if let Some((last, way)) = self.delivered
+        if let Some((last, way)) = self.session.delivered
             && way != via
             && ts <= last
             && last - ts < 20_000_000
         {
             return;
         }
-        self.delivered = Some((ts, via));
-        self.session_media = true;
+        self.session.delivered = Some((ts, via));
+        self.session.media = true;
         let ev = InputEvent::Video(VideoIn {
             color,
             header: vh,
@@ -833,10 +867,10 @@ impl Worker {
             rgb,
             via,
             received,
-            decode_cpu: std::mem::take(&mut self.decode_cpu),
+            decode_cpu: std::mem::take(&mut self.session.source.decode_cpu),
             decoder,
             #[cfg(feature = "gpu")]
-            gpu: self.next_gpu.take(),
+            gpu: self.session.source.next_gpu.take(),
             // (Set by sync when it schedules the picture.)
             present_at: None,
             present_site_us: None,
@@ -847,7 +881,7 @@ impl Worker {
     /// Pictures decoded with fraction bits: always when asked, or (`precise_hdr`) for a
     /// source in that HDR transfer.
     pub(super) fn precise_now(&self) -> bool {
-        self.cfg.precise || self.hdr_match
+        self.cfg.precise || self.session.source.hdr_match
     }
 
     /// Whether this picture goes as coefficients ([`InputConfig::coefficients`]): a
@@ -856,10 +890,10 @@ impl Worker {
     /// regions' references).
     pub(super) fn as_coefficients(&self, vh: &VideoHeader) -> bool {
         self.cfg.coefficients
-            && !(self.cfg.precise && self.hdr_seen)
-            && !self.hdr_match
+            && !(self.cfg.precise && self.session.source.hdr_seen)
+            && !self.session.source.hdr_match
             && self.cfg.rgba.is_none()
-            && !(self.cfg.regions && self.regions_peer)
+            && !(self.cfg.regions && self.session.source.regions_peer)
             && vh.field_id == 0
             && matches!(&vh.fourcc, b"SHQ2" | b"SHQ7" | b"SHQ0")
             && !self.half_size(vh)
@@ -868,11 +902,9 @@ impl Worker {
     /// Whether to decode this picture at half size: [`InputConfig::max_size`] is half
     /// its size or less (the source didn't scale it, e.g. an NDI source).
     pub(super) fn half_size(&self, vh: &VideoHeader) -> bool {
-        let Some((mw, mh)) = self
-            .cfg
-            .max_size
-            .filter(|_| !(self.cfg.precise && self.hdr_seen) && !self.hdr_match)
-        else {
+        let Some((mw, mh)) = self.cfg.max_size.filter(|_| {
+            !(self.cfg.precise && self.session.source.hdr_seen) && !self.session.source.hdr_match
+        }) else {
             return false;
         };
         // (A field is half its frame's height.)
@@ -890,7 +922,7 @@ impl Worker {
     pub(super) fn decodes_ahead(&self, vh: &VideoHeader) -> bool {
         self.cfg.parallel_decode != Some(false)
             && vh.field_id == 0
-            && !(self.cfg.regions && self.regions_peer)
+            && !(self.cfg.regions && self.session.source.regions_peer)
     }
 
     /// Starts decoding a picture on the side; with both threads busy, it waits as the
@@ -903,10 +935,15 @@ impl Worker {
         via: &'static str,
         received: Instant,
     ) {
-        self.reference = None;
+        self.session.source.reference = None;
         if self.ahead.in_flight.len() >= AHEAD {
             if self.cfg.skip_late {
-                if self.ahead.next.replace((f, vh, via, received)).is_some() {
+                if self
+                    .session
+                    .ahead_next
+                    .replace((f, vh, via, received))
+                    .is_some()
+                {
                     self.stat(|s| s.late += 1);
                 }
                 return;
@@ -1014,7 +1051,7 @@ impl Worker {
             self.finish_ahead(p, d);
         }
         if self.ahead.in_flight.len() < AHEAD
-            && let Some((f, vh, via, received)) = self.ahead.next.take()
+            && let Some((f, vh, via, received)) = self.session.ahead_next.take()
         {
             self.dispatch_ahead(f, vh, via, received);
         }
@@ -1032,9 +1069,9 @@ impl Worker {
             Err(()) => self.decode_failed(&vh, None, p.bytes, p.b0),
             Ok(Err(e)) => self.decode_failed(&vh, Some(e), p.bytes, p.b0),
             Ok(Ok(picture)) => {
-                self.dec_time += d.secs;
-                self.dec_n += 1;
-                self.decode_cpu = d.cpu;
+                self.session.source.dec_time += d.secs;
+                self.session.source.dec_n += 1;
+                self.session.source.decode_cpu = d.cpu;
                 self.stat(|s| s.video += 1);
                 match d.rgba {
                     Some(Err(())) => self.rgba_failed(&vh),
@@ -1050,63 +1087,6 @@ impl Worker {
                 }
             }
         }
-    }
-}
-
-/// How decoding a source's compressed video went. An error closes the decoder, so this is
-/// kept beside it.
-#[derive(Default)]
-pub(super) struct Decoding {
-    /// The codec it is about: another starts afresh.
-    codec: Option<Codec>,
-    /// Keyframes failed in a row.
-    keyframes: crate::codec::KeyframesFailed,
-    /// A keyframe was decoded and nothing came out since, neither picture nor error.
-    keyframe_open: bool,
-    /// Three failed in a row: decoded in software from then on
-    /// ([`DecoderFactory::open_software`](crate::codec::DecoderFactory::open_software)).
-    software: bool,
-    /// Three failed in a row in software too: said once, until a picture comes out.
-    cant: bool,
-}
-
-/// What a decoder's failure means for the video ([`Decoding::failed`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Failed {
-    /// Perhaps one damaged picture: the next keyframe may do.
-    Wait,
-    /// The GPU can't decode this video: in software from now on.
-    LeaveGpu,
-    /// Software can't either: to be said now.
-    Cant,
-    /// The same again, said already.
-    StillCant,
-}
-
-impl Decoding {
-    /// The decoder (`in_software`, or on the GPU) failed. Counted once for a keyframe with
-    /// no picture out since.
-    fn failed(&mut self, in_software: bool) -> Failed {
-        let third = std::mem::take(&mut self.keyframe_open) && self.keyframes.failed();
-        if self.cant {
-            Failed::StillCant
-        } else if !third {
-            Failed::Wait
-        } else if in_software {
-            self.cant = true;
-            Failed::Cant
-        } else {
-            self.software = true;
-            // Software's own failures count from none.
-            self.keyframes = Default::default();
-            Failed::LeaveGpu
-        }
-    }
-
-    fn picture_out(&mut self) {
-        self.cant = false;
-        self.keyframe_open = false;
-        self.keyframes.picture_out();
     }
 }
 

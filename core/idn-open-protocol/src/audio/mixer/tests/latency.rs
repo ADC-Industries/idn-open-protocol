@@ -491,3 +491,245 @@ fn a_device_late_at_the_start_is_kept_not_stepped() {
     );
     assert_eq!(shared.underruns.load(Ordering::Relaxed), 0);
 }
+
+/// A lane whose blocks arrive on time, its consumer's callbacks 128 frames each, one in a
+/// hundred of them `late_ms` late (those after it at once until caught up), simulated for
+/// 25 s from 20 ms: the target it comes to.
+fn walks_down_to(late_ms: f64, measured: bool) -> f64 {
+    let (shared, mut inner, mut cfg, stats) = rig(20);
+    cfg.adaptive = true;
+    inner.auto_ms = 20.0;
+    inner.measured = measured;
+    let cfg = PushCfg::of(&cfg);
+    let (t0, m0) = (Instant::now(), 1_000_000_000_000i64);
+    let block_ns = 128 * 1_000_000_000i64 / 48_000;
+    let (mut pulls, mut free_at) = (0i64, 0i64);
+    for push in 0..12_500i64 {
+        let at = push * 2_000_000;
+        while pulls * block_ns <= at {
+            let late = if pulls % 100 == 50 {
+                late_ms * 1e6
+            } else {
+                0.0
+            };
+            free_at = free_at.max(pulls * block_ns + late as i64);
+            shared.card.note(m0 + free_at, 128, 48_000);
+            pulls += 1;
+        }
+        adapt_target(
+            &shared,
+            &mut inner,
+            &cfg,
+            &stats,
+            Arrival {
+                now: t0 + Duration::from_nanos(at as u64),
+                mono: m0 + at,
+                paused: false,
+                steady: true,
+                underruns: 0,
+                in_block_ms: 2.0,
+                age_ms: None,
+            },
+        );
+    }
+    let seen = stats.lock_ok().card_late_ms;
+    assert!((seen - late_ms).abs() < 0.1, "callbacks {seen} ms late");
+    inner.auto_ms
+}
+
+/// The target stops where the arrivals' need and the callbacks' lateness are both covered,
+/// walking down or settling the first time (it went by the arrivals alone, down to where
+/// the lane ran dry); with callbacks on time it comes down as far as before, and
+/// late ones raise nothing.
+#[test]
+fn a_target_stops_above_the_cards_late_callbacks() {
+    for measured in [true, false] {
+        let on_time = walks_down_to(0.0, measured);
+        assert!((2.0..=3.0).contains(&on_time), "{on_time} ms");
+        let late = walks_down_to(6.0, measured);
+        assert!(
+            (7.6..=8.8).contains(&late),
+            "measured {measured}: {late} ms"
+        );
+        assert_eq!(walks_down_to(60.0, measured), 20.0, "never raised");
+    }
+}
+
+/// An adapting lane fed 2 ms blocks in simulated time, its consumer's callbacks on time.
+struct Fed {
+    shared: Shared,
+    inner: Inner,
+    cfg: PushCfg,
+    stats: Mutex<LaneStats>,
+    t0: Instant,
+    /// The time of the last block, ns, and the underruns so far.
+    at: u64,
+    underruns: u64,
+}
+
+impl Fed {
+    /// Already measured, holding `auto_ms`.
+    fn new(auto_ms: f64) -> Fed {
+        let (shared, mut inner, mut cfg, stats) = rig(20);
+        cfg.adaptive = true;
+        inner.auto_ms = auto_ms;
+        inner.measured = true;
+        Fed {
+            shared,
+            inner,
+            cfg: PushCfg::of(&cfg),
+            stats,
+            t0: Instant::now(),
+            at: 0,
+            underruns: 0,
+        }
+    }
+
+    fn now(&self) -> Instant {
+        self.t0 + Duration::from_nanos(self.at)
+    }
+
+    fn block(&mut self) {
+        let a = Arrival {
+            now: self.now(),
+            mono: 1_000_000_000_000 + self.at as i64,
+            paused: false,
+            steady: true,
+            underruns: self.underruns,
+            in_block_ms: 2.0,
+            age_ms: None,
+        };
+        adapt_target(&self.shared, &mut self.inner, &self.cfg, &self.stats, a);
+        self.inner.underruns_seen = self.underruns;
+    }
+
+    /// Blocks on time for `ms`.
+    fn run(&mut self, ms: u64) {
+        for _ in 0..ms / 2 {
+            self.at += 2_000_000;
+            self.block();
+        }
+    }
+
+    /// The lane has run dry when the next block comes, `late_ms` late (the blocks after it
+    /// at once until caught up): what the target was raised by.
+    fn dry(&mut self, late_ms: u64) -> f64 {
+        let was = self.inner.group_ms.max(self.inner.auto_ms);
+        self.underruns += 1;
+        self.at += (2 + late_ms) * 1_000_000;
+        self.block();
+        let raised = self.inner.auto_ms - was;
+        for _ in 0..late_ms / 2 {
+            self.block();
+        }
+        raised
+    }
+}
+
+/// A lane that ran dry holds what it was raised to for the whole time it is remembered (it
+/// went back to half a millisecond over where it had run dry); dry again after a calm time,
+/// the raise and the time are doubled, up to four times; dry again at once, one step more;
+/// long after, a first step again.
+#[test]
+fn a_target_that_ran_dry_is_held_above_it() {
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let mut l = Fed::new(20.0);
+    l.run(1500);
+    assert!(near(l.dry(0), 2.0));
+    l.run(3000); // of the 4 s it is held in tests
+    assert!(near(l.inner.auto_ms, 22.0), "{} ms", l.inner.auto_ms);
+    let more = l.dry(0);
+    assert!(near(more, 4.0), "the second time: {more} ms");
+    l.run(600);
+    assert!(near(l.dry(0), 2.0), "the same trouble: a step");
+    l.run(7500); // of 8 s
+    assert!(near(l.inner.auto_ms, 28.0), "{} ms", l.inner.auto_ms);
+    l.run(1500);
+    assert!(l.inner.auto_ms < 28.0, "never came down");
+    // Down once more, and dry once more.
+    let more = l.dry(0);
+    assert!(near(more, 8.0), "the third time: {more} ms");
+    let held = l.inner.auto_ms;
+    l.run(15_500); // of 16 s
+    assert!(near(l.inner.auto_ms, held), "{} ms", l.inner.auto_ms);
+    l.run(20_000);
+    let low = l.inner.auto_ms;
+    assert!(low < 4.0, "down to its need again: {low} ms");
+    let more = l.dry(0);
+    assert!(near(more, (low / 2.0).clamp(0.5, 2.0)), "anew: {more} ms");
+}
+
+/// A lane whose group holds more than it needs itself, and that ran dry there: raised from
+/// what it played at (raised from its own need, the group's target stayed as it was and the
+/// lane ran dry again).
+#[test]
+fn an_underrun_raises_the_groups_target() {
+    let mut l = Fed::new(12.0);
+    l.shared.sync.publish(77, 20.0, l.t0);
+    l.run(1000);
+    assert_eq!(l.inner.group_ms, 20.0);
+    l.dry(0);
+    assert!((l.inner.auto_ms - 22.0).abs() < 1e-6);
+    assert!((l.inner.group_ms - 22.0).abs() < 1e-6);
+}
+
+/// An underrun by a little is made good at once, what was measured with its margin; one by
+/// a stall that no such latency covers is a step alone.
+#[test]
+fn an_underrun_raises_by_what_was_short() {
+    let mut l = Fed::new(4.0);
+    l.run(1500);
+    l.dry(6);
+    // (6 ms, a fifth more and 0.5 ms.)
+    assert!(
+        (l.inner.auto_ms - 7.7).abs() < 0.01,
+        "{} ms",
+        l.inner.auto_ms
+    );
+    let mut l = Fed::new(4.0);
+    l.run(1500);
+    l.dry(100);
+    assert!(
+        (l.inner.auto_ms - 6.0).abs() < 0.01,
+        "{} ms",
+        l.inner.auto_ms
+    );
+}
+
+/// A target far above the need (a stall raised it by 130 ms) comes down four times as fast
+/// until 10 ms above it, then as ever; at the old speed where steps are taken at once.
+#[test]
+fn a_target_far_above_its_need_comes_down_faster() {
+    let mut l = Fed::new(155.0);
+    l.run(15_000);
+    // (In tests a step is 0.3 s, a fast one 75 ms, from 3 s on.)
+    assert!(
+        (7.0..=12.5).contains(&l.inner.auto_ms),
+        "{} ms",
+        l.inner.auto_ms
+    );
+    let mut l = Fed::new(155.0);
+    l.cfg.slew_ppm = 0.0;
+    l.run(15_000);
+    assert!(l.inner.auto_ms > 110.0, "{} ms", l.inner.auto_ms);
+}
+
+/// The callbacks' lateness: against the earliest around, forgotten after the window, and a
+/// consumer that stopped for a while is not late.
+#[test]
+fn a_callbacks_lateness_is_measured() {
+    let c = CardLate::default();
+    assert_eq!(c.worst_ms(5_000_000_000, 30), 0.0);
+    let base = 7_000_000_000i64;
+    for n in 0..1000i64 {
+        let late = if n == 500 { 4_000_000 } else { 0 };
+        c.note(base + n * 10_000_000 + late, 480, 48_000);
+    }
+    let end = base + 10_000_000_000;
+    assert!((c.worst_ms(end, 30) - 4.0).abs() < 1e-6);
+    assert_eq!(c.worst_ms(end, 3), 0.0, "outside the window");
+    // Stopped for 2 s and started again.
+    c.note(end + 2_000_000_000, 480, 48_000);
+    c.note(end + 2_010_000_000, 480, 48_000);
+    assert_eq!(c.worst_ms(end + 2_010_000_000, 3), 0.0);
+}

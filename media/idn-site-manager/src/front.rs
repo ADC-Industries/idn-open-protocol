@@ -191,12 +191,11 @@ impl Engine for State {
     }
 
     fn run_for(&self, who: &Who, cmd: &str, body: &Value) -> Result<Value, Refusal> {
-        let resp = self.command(
-            cmd,
-            body.to_string().as_bytes(),
-            &who.user,
-            self.role_of(who),
-        );
+        // (Nothing to set: a read, so nothing is changed, logged or audited.)
+        if cmd == "backup_schedule" && crate::backups::sets_nothing(body) {
+            return Ok(serde_json::json!({"backups": self.backups_state()}));
+        }
+        let resp = self.command(cmd, body, &who.user, self.role_of(who));
         self.status_changed();
         match self.audit_answer(&who.user, (&who.peer, &who.client), cmd, body, &resp) {
             None => Ok(

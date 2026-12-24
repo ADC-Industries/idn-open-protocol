@@ -9,9 +9,13 @@
 //!
 //! And restores of them, and of the media library, from a backup's destination onto this
 //! machine ([`Node::restore`]).
+//!
+//! On the machine that runs its site's Site Manager the Node hands the folders to that one
+//! ([`hand_over`]), which copies them with its own: it sends its own machine no plan.
 
 use super::Node;
 use crate::xml::Element;
+use serde_json::{Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -92,6 +96,62 @@ pub fn from_element(e: &Element) -> Vec<OwnFolder> {
         .collect()
 }
 
+/// In a Site Manager's folder: the folders of the machine it runs on, as that machine's
+/// Node hands them over ([`hand_over`]). None there: no program has told of any, or the
+/// Node copies them itself.
+pub const HOST_FOLDERS: &str = "host-folders.json";
+
+/// `folders`, each under the name its copy has, handed to the Site Manager whose folder is
+/// `dir`; none: what was handed over taken back. Whether that changed anything (a folder
+/// `dir` that isn't there yet takes nothing).
+pub fn hand_over(dir: &Path, folders: &[OwnFolder]) -> io::Result<bool> {
+    let file = dir.join(HOST_FOLDERS);
+    if folders.is_empty() {
+        return match std::fs::remove_file(&file) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        };
+    }
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    // (A path that isn't text can't be told either.)
+    let list: Vec<Value> = folders
+        .iter()
+        .filter_map(|f| {
+            Some(json!({"name": f.name, "path": f.path.to_str()?, "leave_out": f.leave_out}))
+        })
+        .collect();
+    let body = json!(list).to_string();
+    if std::fs::read(&file).is_ok_and(|b| b == body.as_bytes()) {
+        return Ok(false);
+    }
+    idn_common::fsutil::write_private(&file, body.as_bytes())?;
+    Ok(true)
+}
+
+/// What was handed to the Site Manager whose folder is `dir` ([`hand_over`]); `None`:
+/// nothing.
+pub fn handed_over(dir: &Path) -> io::Result<Option<Vec<OwnFolder>>> {
+    // (The Node's file: one that can't be read is left for it to write again.)
+    let Some(v) = idn_common::fsutil::load_json_readonly::<Value>(&dir.join(HOST_FOLDERS))? else {
+        return Ok(None);
+    };
+    let text = |v: &Value| v.as_str().unwrap_or("").to_owned();
+    let list = v.as_array().into_iter().flatten().map(|f| OwnFolder {
+        name: text(&f["name"]),
+        path: PathBuf::from(text(&f["path"])),
+        leave_out: f["leave_out"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(text)
+            .collect(),
+    });
+    Ok(Some(list.collect()))
+}
+
 impl Node {
     /// What a backup's destination holds and a restore from it onto this machine, with no
     /// site needed (approved programs): `ask` has `"op"` (`sources`, `preview`, `start`,
@@ -161,5 +221,24 @@ mod tests {
         let sent = crate::xml::parse(&element(&folders).to_xml()).unwrap();
         assert_eq!(from_element(&sent), folders);
         assert!(from_element(&Element::new("folders")).is_empty());
+    }
+
+    #[test]
+    fn folders_handed_to_the_site_manager_are_read_back() {
+        let d = idn_common::testing::TempDir::new("idn-host-folders");
+        let folders = [
+            OwnFolder::recordings("desk", "/srv/desk/recordings").without(&["edit.*.lock"]),
+            OwnFolder::settings("desk", Path::new("/srv/desk")),
+        ];
+        // (Its folder not made yet: nothing is.)
+        assert!(!hand_over(&d.join("site"), &folders).unwrap());
+        assert!(!d.join("site").exists());
+        assert_eq!(handed_over(&d).unwrap(), None);
+        assert!(hand_over(&d, &folders).unwrap());
+        assert!(!hand_over(&d, &folders).unwrap(), "the same again");
+        assert_eq!(handed_over(&d).unwrap().unwrap(), folders);
+        assert!(hand_over(&d, &[]).unwrap());
+        assert!(!hand_over(&d, &[]).unwrap());
+        assert_eq!(handed_over(&d).unwrap(), None);
     }
 }

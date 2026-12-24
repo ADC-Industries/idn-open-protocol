@@ -1,5 +1,6 @@
 //! Sources over the link: subscribing, sending one, receiving the far side's.
 
+use super::video::{FarVideo, Said};
 use super::*;
 use idn_open_protocol::api::AudioOptions;
 
@@ -448,16 +449,12 @@ impl Session {
             return;
         };
         receiving.store(true, Ordering::Relaxed);
-        let mut dec: Option<(Codec, Box<dyn VideoDecoder>)> = None;
-        let mut waiting_key = true;
+        let mut video = FarVideo::default();
         let mut coded = crate::coded::CodedByPts::<CodedPicture>::new(8);
         let mut rate = (0u32, 0u32);
         let mut opus: Option<crate::opus::OpusDecoder> = None;
-        let (mut no_video, mut no_opus, mut no_aac) = (
-            NoDecoder::<Codec>::default(),
-            NoDecoder::<()>::default(),
-            NoDecoder::<Vec<u8>>::default(),
-        );
+        let (mut no_opus, mut no_aac) =
+            (NoDecoder::<()>::default(), NoDecoder::<Vec<u8>>::default());
         // Sound packets the decoder refuses.
         let mut bad = idn_open_protocol::log::Throttle::new(DECODE_LOG_EVERY);
         // AAC as the source sent it: decoded here for receivers that take samples, and
@@ -473,54 +470,31 @@ impl Session {
                         rate = v.fps;
                         output.set_frame_rate(rate);
                     }
-                    if dec.as_ref().is_none_or(|d| d.0 != v.codec) {
-                        let now = Instant::now();
-                        if no_video.waits(&v.codec, now) {
-                            continue;
-                        }
-                        match DecoderFactory::open(&*self.ff, v.codec) {
-                            Ok(d) => dec = Some((v.codec, d)),
-                            Err(e) => {
-                                let why = format!("no {} decoder here: {e}", v.codec.name());
-                                self.cant_decode(&name, why, no_video.failed(v.codec, now));
-                                continue;
+                    let got = video.unit(&*self.ff, &v, Instant::now());
+                    self.video_errors.fetch_add(got.errors, Ordering::Relaxed);
+                    for s in got.said {
+                        match s {
+                            Said::Log(m) => log(&format!("{name}: {m}")),
+                            Said::Cant { why, first } => self.cant_decode(&name, why, first),
+                            Said::Over => self.refusals.lock_ok().over(&name),
+                            Said::Keyframe => {
+                                self.send_ctl(json!({"t": "keyframe", "source": name}))
                             }
                         }
-                        if no_video.opened() {
-                            self.refusals.lock_ok().over(&name);
-                            // (In the middle of a group: not left to wait for its end.)
-                            if !v.keyframe {
-                                self.send_ctl(json!({"t": "keyframe", "source": name}));
-                            }
-                        }
-                        waiting_key = true;
                     }
-                    if waiting_key && !v.keyframe {
-                        continue;
+                    if got.fed {
+                        coded.push(
+                            v.pts,
+                            CodedPicture {
+                                codec: v.codec,
+                                keyframe: v.keyframe,
+                                data: v.data.to_vec(),
+                                extra: v.extra.to_vec(),
+                            },
+                        );
                     }
-                    waiting_key = false;
-                    coded.push(
-                        v.pts,
-                        CodedPicture {
-                            codec: v.codec,
-                            keyframe: v.keyframe,
-                            data: v.data.to_vec(),
-                            extra: v.extra.to_vec(),
-                        },
-                    );
-                    let d = dec.as_mut().unwrap();
-                    let mut out = match d.1.decode(v.data, v.keyframe, v.pts) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            log(&format!("{name}: {e}; asking for a keyframe"));
-                            waiting_key = true;
-                            self.send_ctl(json!({"t": "keyframe", "source": name}));
-                            continue;
-                        }
-                    };
-                    while let Some(p) = out {
-                        let pts = p.pts.unwrap_or(v.pts);
-                        let c = coded.take(pts);
+                    for p in got.pictures {
+                        let c = coded.take(p.pts.unwrap_or(v.pts));
                         let _ = output.send_planes(PlanarFrame {
                             layout: idn_open_protocol::shq::Fourcc::Shq0,
                             width: p.width,
@@ -531,7 +505,6 @@ impl Session {
                             audio: None,
                             coded: c,
                         });
-                        out = d.1.poll().ok().flatten();
                     }
                 }
                 Some(b'A') => {

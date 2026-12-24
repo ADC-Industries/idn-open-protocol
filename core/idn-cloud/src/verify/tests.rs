@@ -204,6 +204,46 @@ fn a_folder_named_in_another_case_is_the_same_where_the_place_says_so() {
     assert_eq!(missing(&share()), ["intro.mp4"]);
 }
 
+/// Of two items whose names differ only in their letters' case, one is in the copy of a
+/// place that takes both for one: the other isn't copied, not missing nor changed.
+#[test]
+fn an_item_left_out_for_anothers_sake_is_told_as_not_copied() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-verify-clash");
+    let lib = d.join("remote/IDN/library/box/current");
+    put(&lib, "A.txt", b"first");
+    put(&lib, "songs/x", b"x");
+    let item = |path: &str, body: &[u8]| json!({"id": path, "path": path, "size": body.len(), "sha256": sha(body)});
+    let index = json!({"items": [
+        item("songs/y", b"y"), item("a.txt", b"other"), item("A.txt", b"first"),
+        item("Songs/x", b"x"),
+    ]});
+    put(&lib, READABLE_INDEX, index.to_string().as_bytes());
+    let share = |ignores_case: bool| Stand {
+        info: Some(json!({"Precision": 100, "Features": {"CaseInsensitive": ignores_case}})),
+        ..Default::default()
+    };
+    let rep = run(&share(true), &d, &Only::default());
+    let c = &rep.copies[0];
+    assert!(rep.ok(), "{c:?}");
+    assert_eq!(c.listed, 2);
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    assert_eq!(
+        c.not_copied,
+        [pair("a.txt", "A.txt"), pair("songs/y", "Songs/")]
+    );
+    let j = rep.to_json();
+    assert_eq!(j["not_copied"], 2);
+    assert_eq!(
+        j["results"][0]["not_copied_files"][0],
+        json!({"path": "a.txt",
+            "reason": "not copied: its name differs only in case from A.txt"})
+    );
+    // Where both can be, each is missing.
+    let rep = run(&share(false), &d, &Only::default());
+    assert_eq!(rep.copies[0].missing, ["Songs/x", "a.txt", "songs/y"]);
+    assert!(rep.copies[0].not_copied.is_empty());
+}
+
 #[test]
 fn an_index_that_cant_be_read_fails_its_copy() {
     let d = idn_common::testing::TempDir::new("idn-cloud-verify-index");

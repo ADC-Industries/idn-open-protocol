@@ -61,14 +61,14 @@ mod decode {
     /// A recording's frames, as read from disk or out of its object in the bucket.
     pub type FrameIter = Box<dyn Iterator<Item = io::Result<(u32, Vec<u8>)>> + Send>;
 
-    /// A recording's frames: its file while it is on disk, else its object in the site's
-    /// bucket (fetched whole: a recording's Opus is small), as `Hub::sound_of` finds it.
+    /// A recording's frames: its file while it is on disk, else its object where
+    /// it was put (fetched whole: a recording's Opus is small), as `Hub::sound_of` finds it.
     /// On a thread that may wait.
     pub fn frames_of(hub: &Hub, t: &Transmission) -> io::Result<FrameIter> {
         match hub.sound_of(t)? {
             Sound::Disk(f) => Ok(Box::new(f)),
-            Sound::Bucket(key) => {
-                let frames = hub.bucket_frames(&key).map_err(io::Error::other)?;
+            Sound::Bucket(at) => {
+                let frames = hub.bucket_frames(t.id, &at)?;
                 Ok(Box::new(frames.into_iter().map(Ok)))
             }
         }

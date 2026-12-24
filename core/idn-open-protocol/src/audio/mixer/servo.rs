@@ -48,6 +48,7 @@ pub(crate) fn relevel_step(
         watch,
         late_sum,
         late_n,
+        ramp,
         ..
     } = inner;
     let (_, _, rate) = rate.as_mut().expect("set above");
@@ -66,10 +67,22 @@ pub(crate) fn relevel_step(
         if !done {
             *quiet_looked = Some(since);
         }
+        // (With what a target still coming down has added since it was asked for.)
+        let over = off + watch.moved;
         if !done && watch.filter_own(rate, off, since, now) {
-            // (The level's own change in steady sound: the servo brings it in.)
+            // (The level's own change in steady sound: the servo brings it in, what the
+            // lane holds too much gradually, as the rest of the way down. Pulled in as an
+            // offset, it came on top of that: 2 ms over was 400 ppm.)
             *relevel = None;
             *quiet_looked = None;
+            if ramp.glide_from_above(over) {
+                // (Measured from here: this second's readings so far are from before.)
+                *late_sum = 0.0;
+                *late_n = 0;
+                shared.fill_sum.store(0, Ordering::Relaxed);
+                shared.fill_n.store(0, Ordering::Relaxed);
+                *servo_at = Some(now);
+            }
             servo.resync();
             return dropped;
         }
@@ -116,6 +129,7 @@ pub(crate) fn relevel_step(
             // after it.)
             *late_sum = 0.0;
             *late_n = 0;
+            ramp.mean();
             shared.fill_sum.store(0, Ordering::Relaxed);
             shared.fill_n.store(0, Ordering::Relaxed);
             *servo_at = Some(now);
@@ -183,6 +197,7 @@ pub(crate) fn servo_second(
         relevel,
         watch,
         fade_left,
+        ramp,
         ..
     } = inner;
     let (_, _, rate) = rate.as_mut().expect("set above");
@@ -202,10 +217,34 @@ pub(crate) fn servo_second(
             // in between. The next second's is of the new level alone. Small changes
             // are judged as ever: a level that moves a little every second, with a
             // device's uneven blocks, must not stop the servo.)
-            if watch.level(hold) && *timed {
+            // (A gradual move as its mean over the second, as the offset is.)
+            let slid = ramp.mean();
+            if watch.level(hold + ramp.slid - slid) && *timed {
                 *late_sum = 0.0;
                 *late_n = 0;
                 *prev_late = None;
+            }
+            watch.slide(ramp.sliding());
+            // Far to go, passing through: resampled from here on, what the lane holds too
+            // much moved in with the rest. This second's offset is from before it: not
+            // judged.
+            let over = relevel.map_or(0.0, |(off, _)| off) + watch.moved + ramp.slid - slid;
+            let far = watch.filter_far(rate, ramp.left());
+            if far {
+                *relevel = None;
+                ramp.glide_from_above(over);
+                *late_sum = 0.0;
+                *late_n = 0;
+                *prev_late = None;
+                servo.resync();
+            }
+            // The correction a target moving down takes, known: given to the resampler
+            // rather than left for the servo to find as an offset and learn as drift.
+            let slew = if ramp.sliding() { ramp.ppm } else { 0.0 };
+            let limit = cfg.max_correction_ppm.max(0.0);
+            if far {
+                *applied_ppm = (-slew).clamp(-limit, limit);
+                rate.set_relative(1.0 + *applied_ppm * 1e-6);
             }
             shared.fill_sum.store(0, Ordering::Relaxed);
             shared.fill_n.store(0, Ordering::Relaxed);
@@ -257,9 +296,13 @@ pub(crate) fn servo_second(
                         if !own {
                             watch.leave(rate, "jump");
                         }
-                    } else if let Some((t, prev)) = *prev_late {
+                    } else if let Some((t, prev, was)) = *prev_late {
                         let dt = now.duration_since(t).as_secs_f64().max(0.1);
-                        let residual = -(late - prev) / dt * 1000.0;
+                        // (Between the means of two seconds each one's correction worked
+                        // for half: with the last one's alone, a correction that begins
+                        // read as 60 ppm of drift.)
+                        let residual = -(late - slid - prev) / dt * 1000.0;
+                        let in_force = (was + *applied_ppm) / 2.0;
                         // (A second's move beyond what any correction may be is a step
                         // of the source's sound against its stamps, not a clock's drift:
                         // the proportional part pulls it in. Learned as drift, a 2 ms
@@ -270,11 +313,10 @@ pub(crate) fn servo_second(
                         if rate.is_through() {
                             *drift_ppm = 0.0;
                         } else if residual.abs() <= cfg.max_correction_ppm.max(200.0) {
-                            *drift_ppm += 0.6 * (*applied_ppm + residual - *drift_ppm);
+                            *drift_ppm += 0.6 * (in_force + residual - *drift_ppm);
                         }
                     }
-                    *prev_late = Some((now, late));
-                    let limit = cfg.max_correction_ppm;
+                    *prev_late = Some((now, late - slid, *applied_ppm));
                     *drift_ppm = drift_ppm.clamp(-limit, limit);
                     // (Not on what was just set right at once.)
                     // (Nor by a second the level changed in: `Watch::level`.)
@@ -294,7 +336,7 @@ pub(crate) fn servo_second(
                         // waiting, nothing ever took it, and the lane was never steady
                         // again.)
                         *relevel = None;
-                        *applied_ppm = (*drift_ppm - 100.0 * late).clamp(-limit, limit);
+                        *applied_ppm = (*drift_ppm - slew - 100.0 * late).clamp(-limit, limit);
                         rate.set_relative(1.0 + *applied_ppm * 1e-6);
                         let steady = shared.through && !recovering && relevel.is_none();
                         // The source paced by the site clock and the consumer too: one
@@ -315,7 +357,7 @@ pub(crate) fn servo_second(
                 // this one has been steady.
                 watch.leave(rate, "measure");
             }
-            let lead = (!*timed).then_some(fill_ms - hold);
+            let lead = (!*timed && !far).then_some(fill_ms - hold);
             if let Some(lead) = lead
                 && !recovering
                 && hold_until.is_none_or(|h| now >= h)
@@ -352,10 +394,12 @@ pub(crate) fn servo_second(
                     }
                 } else if relevel.is_none() {
                     let dt = servo_at.map_or(1.0, |t| now.duration_since(t).as_secs_f64());
-                    let rel = servo.update(lead, dt);
-                    rate.set_relative(rel);
+                    servo.update(lead, dt);
+                    *applied_ppm = (servo.ppm() - slew).clamp(-limit, limit);
+                    rate.set_relative(1.0 + *applied_ppm * 1e-6);
                     let steady = shared.through && !*starting;
-                    if let Some(d) = watch.watch(rate, steady, servo.ppm(), lead, now, false, false)
+                    if let Some(d) =
+                        watch.watch(rate, steady, *applied_ppm, lead, now, false, false)
                     {
                         stats.lock_ok().calm_drift_ppm = d;
                     }
@@ -377,11 +421,7 @@ pub(crate) fn servo_second(
     st.by_time = *timed;
     st.source_block_ms = in_block_ms;
     st.dropped_ms += dropped;
-    st.correction_ppm = match (*timed, rate.is_through()) {
-        (_, true) => 0.0,
-        (true, false) => *applied_ppm,
-        (false, false) => servo.ppm(),
-    };
+    st.correction_ppm = if rate.is_through() { 0.0 } else { *applied_ppm };
     st.through = rate.is_through();
     st.through_ended = watch.ended;
     st.device_block = shared.block.load(Ordering::Relaxed);

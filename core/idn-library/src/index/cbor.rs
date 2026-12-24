@@ -109,6 +109,16 @@ const KEYS: &[&str] = &[
     "lists_gone",
     // An item not known yet for the one it is by its bytes.
     "unsettled",
+    // The SHA-256 of a file's first and last bytes, until it has its own.
+    "ends",
+    // An item whose SHA-256 was read from the file at its path.
+    "sha_here",
+    // The archive's objects still to be deleted.
+    "unneeded",
+    "unneeded_gone",
+    "key",
+    "location",
+    "folder",
 ];
 
 /// How deep lists and maps may nest (well above what programs' data may nest, its own

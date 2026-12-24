@@ -310,21 +310,4 @@ impl NodeCore {
     pub(in crate::server) fn req_sites(&self, rq: &Req<'_>) -> Element {
         self.sites_element().with_attr("id", &rq.id)
     }
-
-    /// Remembered sites (§N.43): one made active, or forgotten. (As leaving: while
-    /// programs need approval, only root or an elevated administrator; the request
-    /// table's `AdminWhileApproving`.)
-    pub(in crate::server) fn req_site_switch_or_forget(&self, rq: &Req<'_>) -> Element {
-        let m = rq.m;
-        let which = m.attr("site").unwrap_or("");
-        let r = if m.name == "site_switch" {
-            self.switch_site(which, false)
-        } else {
-            self.forget_site(which)
-        };
-        match r {
-            Ok(()) => rq.ok(),
-            Err(e) => rq.refused(e),
-        }
-    }
 }

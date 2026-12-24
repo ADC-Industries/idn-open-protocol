@@ -233,7 +233,7 @@ pub(super) struct Observed {
     /// Its last run's failure (0: none) and why.
     pub failed_at: u64,
     pub error: String,
-    /// When it is tried again (0: not waiting).
+    /// When it is tried again (0: not waiting, or that time has come).
     pub retry_at: u64,
 }
 
@@ -263,7 +263,10 @@ pub(super) fn observed(status: &Value, fingerprint: &str, machine: &str) -> Vec<
                 last_ok: j["last_ok"].as_u64().unwrap_or(0),
                 failed_at,
                 error,
-                retry_at: j["retry_at"].as_u64().unwrap_or(0),
+                retry_at: j["retry_at"]
+                    .as_u64()
+                    .and_then(idn_common::epoch::still_to_come)
+                    .unwrap_or(0),
             })
         })
         .collect()
@@ -390,10 +393,13 @@ fn let_go_untold(rec: &mut Record, untold: &[(String, String)]) -> Vec<Said> {
     let of = |s: &Seen| {
         untold.iter().any(|(fp, part)| {
             *fp == s.fingerprint
-                && (part == VOICE_JOB && s.job == VOICE_JOB
-                    || s.job
+                && match s.job.as_str() {
+                    // (No program's.)
+                    VOICE_JOB => part == VOICE_JOB,
+                    job => job
                         .strip_prefix(part.as_str())
-                        .is_some_and(|rest| rest.starts_with('-')))
+                        .is_some_and(|rest| rest.starts_with('-')),
+                }
         })
     };
     let gone: Vec<String> = rec
@@ -674,6 +680,12 @@ impl State {
                 .filter(|p| p == VOICE_JOB)
                 .map(|p| (own.clone(), p))
                 .collect();
+            // (Nor those of this machine's programs before its Node handed any over: the
+            // site put back from a backup, its Node not started yet.)
+            if followed && !self.cloud.here.told() {
+                let parts = [Part::Recordings, Part::Settings];
+                untold.extend(parts.map(|p| (own.clone(), p.name().to_owned())));
+            }
             let mut known: Vec<(String, Vec<Observed>)> = Vec::new();
             if followed && (broken.is_none() || !here.is_empty()) {
                 known.push((own.clone(), here));

@@ -150,6 +150,20 @@ impl Stand {
                     .map(|()| json!({}))
                     .map_err(|e| e.to_string())
             }
+            // (A folder in one step; never asked for one that is there.)
+            "sync/move" => {
+                let (from, to) = (PathBuf::from(text("srcFs")), PathBuf::from(text("dstFs")));
+                if !from.is_dir() {
+                    return Err("directory not found".into());
+                }
+                if to.exists() {
+                    return Err("directory already exists".into());
+                }
+                make_folder_of(&to);
+                std::fs::rename(from, to)
+                    .map(|()| json!({}))
+                    .map_err(|e| e.to_string())
+            }
             "operations/deletefile" => std::fs::remove_file(dir.join(text("remote")))
                 .map(|()| json!({}))
                 .map_err(|_| "object not found".into()),

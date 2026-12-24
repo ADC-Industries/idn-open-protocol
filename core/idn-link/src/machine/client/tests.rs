@@ -243,6 +243,9 @@ fn a_command_refused_for_a_full_queue_runs_when_sent_again() {
         (first, again)
     });
     assert_eq!(first.0, wire::ST_UNKNOWN);
+    let no = idn_common::code::Refusal::read(&first.1, idn_common::code::Code::Internal);
+    assert_eq!(no.code, idn_common::code::Code::NotRunning);
+    assert_eq!(no.text, "no program takes commands on this machine");
     assert_eq!(again, (wire::ST_OK, b"done".to_vec()));
     c.stop();
 }

@@ -174,6 +174,29 @@ impl Handle {
         self.api.as_ref().map(|p| p.state.cloud_state())
     }
 
+    /// How the site's backups do, as `GET /api/v1/status` answers it: its two parts
+    /// `{"backups", "cloud"}`. `backups` (§SM.8.1): the schedule, `passphrase_set` (never the
+    /// passphrase), the last run (`last_at`, `last_file`, `last_error`), `sent_at`, `unsent`
+    /// and the `files` here. `cloud` (§SM.8.2): [`cloud_status`](Self::cloud_status). A read:
+    /// nothing is changed or audited. Needs the API ([`Config::api_port`]).
+    pub fn backups_status(&self) -> Result<serde_json::Value, SiteError> {
+        let state = &self.api.as_ref().ok_or_else(no_api)?.state;
+        Ok(serde_json::json!({
+            "backups": state.backups_state(),
+            "cloud": state.cloud_state(),
+        }))
+    }
+
+    /// How the restores from the cloud copies do, as the status's `cloud.restore` has it
+    /// (§SM.8.2): `{"site": {running, last}, "machines": {FOLDER: {running, last}}}`, the
+    /// restore or look (a preview) under way and the last one ended, here and on each machine
+    /// that says one. A read: nothing is changed or audited. Needs the API
+    /// ([`Config::api_port`]).
+    pub fn restore_status(&self) -> Result<serde_json::Value, SiteError> {
+        let state = &self.api.as_ref().ok_or_else(no_api)?.state;
+        Ok(state.cloud_state()["restore"].take())
+    }
+
     /// The site's typed events after place `since` (0: all still kept), oldest first, and
     /// the place to ask from next: join requests and their end, devices joined, denied,
     /// refused, removed, online and offline, join codes used, expired, burned and tried

@@ -374,6 +374,26 @@ impl Index {
         !a.from_copy && !self.holds_object(&a.key, id)
     }
 
+    /// The object `key`, in `place`, is needed no more: noted to be deleted.
+    pub(crate) fn note_unneeded(&mut self, key: String, place: Option<ObjectPlace>) {
+        let u = Unneeded { key, place };
+        self.unneeded.insert(u.name(), u);
+    }
+
+    /// The objects noted while the library had no archive set are in `place`. Whether there
+    /// were any.
+    pub(crate) fn place_unneeded(&mut self, place: &ObjectPlace) -> bool {
+        let (none, placed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unneeded)
+            .into_values()
+            .partition(|u| u.place.is_none());
+        self.unneeded = placed.into_iter().map(|u| (u.name(), u)).collect();
+        let any = !none.is_empty();
+        for u in none {
+            self.note_unneeded(u.key, Some(place.clone()));
+        }
+        any
+    }
+
     /// An id no item here has or had lately.
     pub(super) fn unused_id(&self) -> String {
         loop {

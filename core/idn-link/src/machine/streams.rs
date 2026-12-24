@@ -15,6 +15,7 @@ use crate::machine::client::LinkClient;
 use crate::stream::{self, Counter, LinkStream};
 use crate::transport::{Recv, Send};
 use crate::wire::{self, Item};
+use idn_common::code::Code;
 use idn_common::sync::LockOk as _;
 use std::collections::HashMap;
 use std::io;
@@ -227,7 +228,7 @@ impl Streams {
             .unwrap_or_default();
         let Some(slot) = self.slot() else {
             say(&format!("{service}{from} refused: {}", stream::TOO_MANY));
-            stream::refuse(s, wire::ST_REFUSED, stream::TOO_MANY).await;
+            stream::refuse(s, wire::ST_REFUSED, Code::TooMany.why(stream::TOO_MANY)).await;
             return;
         };
         let asked = stream::class_in(&payload);
@@ -247,7 +248,7 @@ impl Streams {
         let target = self.configured.lock_ok().get(&service).copied();
         let Some(target) = target else {
             say(&format!("{service}{from} refused: no such service"));
-            stream::refuse(s, wire::ST_UNKNOWN, "no such service").await;
+            stream::refuse(s, wire::ST_UNKNOWN, Code::NotFound.why("no such service")).await;
             return;
         };
         let tcp =
@@ -257,12 +258,14 @@ impl Streams {
                 Ok(Ok(t)) => t,
                 Ok(Err(e)) => {
                     say(&format!("{service}{from} refused: {target}: {e}"));
-                    stream::refuse(s, wire::ST_ERROR, &format!("{target}: {e}")).await;
+                    let why = Code::OutsideFailed.why(format_args!("{target}: {e}"));
+                    stream::refuse(s, wire::ST_ERROR, why).await;
                     return;
                 }
                 Err(_) => {
                     say(&format!("{service}{from} refused: {target}: no answer"));
-                    stream::refuse(s, wire::ST_ERROR, &format!("{target}: no answer")).await;
+                    let why = Code::Timeout.why(format_args!("{target}: no answer"));
+                    stream::refuse(s, wire::ST_ERROR, why).await;
                     return;
                 }
             };
@@ -298,9 +301,9 @@ impl LinkClient {
         let streams = self.streams();
         let Some(slot) = streams.slot() else {
             say(&format!("{service} not opened: {}", stream::TOO_MANY));
-            return Err(io::Error::new(
+            return Err(Code::TooMany.io_as(
                 io::ErrorKind::PermissionDenied,
-                format!("{service}: refused: {}", stream::TOO_MANY),
+                format_args!("{service}: refused: {}", stream::TOO_MANY),
             ));
         };
         let r = stream::open(

@@ -137,6 +137,9 @@ pub struct SendTotals {
     pub metadata_frames: std::sync::atomic::AtomicU64,
     /// Metadata bytes sent.
     pub metadata_bytes: std::sync::atomic::AtomicU64,
+    /// Frames skipped for receivers that have left since (those still here count their
+    /// own, [`ClientShared::skipped`](super::ClientShared::skipped)).
+    pub skipped_for_gone: std::sync::atomic::AtomicU64,
 }
 
 /// A sender's state for monitoring (§E.5.1), from [`Sender::status`].
@@ -146,7 +149,8 @@ pub struct SenderStatus {
     pub receivers: usize,
     /// Of those, encrypted.
     pub encrypted: usize,
-    /// Frames skipped for receivers that were behind, summed.
+    /// Frames skipped for receivers that were behind, summed, since the sender started
+    /// (receivers that have left included: it never falls when one goes).
     pub skipped: u64,
     /// Some receiver has this source on program / on preview.
     pub on_program: bool,

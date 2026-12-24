@@ -251,6 +251,9 @@ impl SiteManager {
             Event::Online(fp) => {
                 journal.connected(fp, Way::Link, true, || !self.gone_from_site(fp), || v);
             }
+            // (Not while a link of the machine is there: one that came in after this was
+            // sent. Its own `Online` was no news, so nothing would say it is back.)
+            Event::Offline(fp) if self.0.online.lock_ok().contains_key(fp) => {}
             Event::Offline(fp) => {
                 journal.connected(fp, Way::Link, false, || !self.gone_from_site(fp), || v);
             }

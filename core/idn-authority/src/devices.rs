@@ -356,7 +356,7 @@ impl Authority {
     /// a machine that left by itself: "revoked" is not what happened to it).
     pub(super) fn end_sessions(&self, fingerprint: &str, notice: Option<&str>) {
         // Taken off the list under the lock, told after releasing it (see reissue_crl).
-        let (gone, unlisted): (Vec<_>, Vec<Element>) = {
+        let (gone, unlisted, from): (Vec<_>, Vec<Element>, BTreeSet<IpAddr>) = {
             let mut st = self.0.sessions.lock_ok();
             let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut st.online)
                 .into_iter()
@@ -365,13 +365,18 @@ impl Authority {
             // Its endpoints, reports and directory watch go now, not when its connection
             // ends (a device that ignores the notice and stays connected stayed listed).
             let mut unlisted = Vec::new();
+            let mut from = BTreeSet::new();
             for (_, id, _) in &gone {
+                from.extend(st.peers.remove(id).flatten());
                 st.node_reports.remove(id);
                 st.directory_subs.remove(id);
                 unlisted.extend(st.drop_endpoint(*id));
             }
-            (gone, unlisted)
+            (gone, unlisted, from)
         };
+        if notice.is_some() && !gone.is_empty() {
+            idn_open_protocol::log::log(&revoked_line(fingerprint, gone.len(), &from));
+        }
         if !unlisted.is_empty() {
             self.directory_changed(unlisted, 0);
         }
@@ -387,6 +392,17 @@ impl Authority {
             let _ = w.shutdown(std::net::Shutdown::Write);
         }
     }
+}
+
+/// The one line of a revoked machine's connections, `n` of them, ended.
+fn revoked_line(fingerprint: &str, n: usize, from: &BTreeSet<IpAddr>) -> String {
+    let from: Vec<String> = from.iter().map(IpAddr::to_string).collect();
+    let from = match from.is_empty() {
+        true => String::new(),
+        false => format!(" (from {})", from.join(", ")),
+    };
+    let connections = if n == 1 { "connection" } else { "connections" };
+    format!("trust: {fingerprint} revoked: its {n} {connections}{from} ended")
 }
 
 impl Lists {
@@ -423,5 +439,25 @@ fn enrolled(r: &Record, st: &Lists, up: &Sessions) -> EnrolledDevice {
         revoked: r.revoked,
         online: up.online.iter().any(|(fp, _, _)| *fp == r.info.fingerprint),
         relay: st.relays.contains(&r.info.fingerprint),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_revoked_machines_connections_are_one_line() {
+        let from = |a: &[&str]| -> BTreeSet<IpAddr> {
+            a.iter().map(|a| a.parse().expect("an address")).collect()
+        };
+        assert_eq!(
+            revoked_line("ab12", 2, &from(&["10.0.0.5"])),
+            "trust: ab12 revoked: its 2 connections (from 10.0.0.5) ended"
+        );
+        assert_eq!(
+            revoked_line("ab12", 1, &from(&[])),
+            "trust: ab12 revoked: its 1 connection ended"
+        );
     }
 }

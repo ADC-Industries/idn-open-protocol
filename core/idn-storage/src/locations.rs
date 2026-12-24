@@ -3,7 +3,7 @@
 //! are sealed with this machine's key ([`crate::Sealed`]), so the file is of no use on
 //! another machine (a recovery file is, [`crate::recovery`]).
 
-use crate::location::{Location, overlaid, set_scope};
+use crate::location::{Location, is_guest, overlaid, remote_changed, set_scope};
 use crate::{Scope, Sealed};
 use idn_common::code::Code;
 use idn_common::sync::LockOk as _;
@@ -32,6 +32,18 @@ pub struct Listed {
     /// It whole, or why its sign-in can't be opened here (the list was copied from another
     /// machine, or this one's key is gone): it is entered again then.
     pub location: Result<Location, String>,
+}
+
+impl Listed {
+    /// The settings of its place ([`idn_rclone::Remote::to_json`]), sign-in too, once `change`
+    /// is made to it ([`Location::changed`]). Of one whose sign-in can't be opened here, only
+    /// what is known of it and what `change` gives is there.
+    pub fn remote_after(&self, change: &Value) -> Result<Value, String> {
+        match &self.location {
+            Ok(old) => Ok(old.changed(change)?.remote.to_json()),
+            Err(_) => remote_changed(&known(self), &self.public["remote"], &change["remote"]),
+        }
+    }
 }
 
 /// What became of the locations a site gave ([`Locations::take_site`]).
@@ -379,11 +391,10 @@ fn read_entry(v: &Value, key: &Result<Sealed, String>) -> Option<Listed> {
     })
 }
 
-/// The location `l`, whose sign-in can't be opened, with `change`'s fields: what is shown of
-/// it is all there is to start from, so the change brings the sign-in.
-fn without_sign_in(l: &Listed, change: &Value) -> Result<Location, String> {
-    let mut full = l.public.clone();
-    if let Some(r) = full["remote"].as_object_mut() {
+/// What is known of the place's settings of `l`, whose sign-in can't be opened here.
+fn known(l: &Listed) -> Value {
+    let mut remote = l.public["remote"].clone();
+    if let Some(r) = remote.as_object_mut() {
         // (Cut short or only said to be there: no value of theirs.)
         for k in ["access_key", "service_account", "signed_in", "client_email"] {
             r.remove(k);
@@ -391,12 +402,23 @@ fn without_sign_in(l: &Listed, change: &Value) -> Result<Location, String> {
         if l.kind == "rclone" {
             r.remove("fs");
         }
-        if l.kind == "smb" && change["remote"]["pass"].is_null() {
-            return Err("remote: pass: needed again (it can't be opened on this machine)".into());
-        }
     }
+    remote
+}
+
+/// The location `l`, whose sign-in can't be opened, with `change`'s fields: what is shown of
+/// it is all there is to start from, so the change brings the sign-in.
+fn without_sign_in(l: &Listed, change: &Value) -> Result<Location, String> {
+    let new = &change["remote"];
+    let same_kind = new["kind"].is_null() || new["kind"] == l.kind.as_str();
+    let guest = new["user"].as_str().is_some_and(is_guest);
+    if l.kind == "smb" && same_kind && new["pass"].is_null() && !guest {
+        return Err("remote: pass: needed again (it can't be opened on this machine)".into());
+    }
+    let mut full = l.public.clone();
+    full["remote"] = known(l);
     set_scope(&mut full, &l.scope);
-    overlaid(&full, &Value::Null, change)
+    overlaid(&full, &l.public, change)
 }
 
 #[cfg(test)]
@@ -492,6 +514,29 @@ mod tests {
         assert!(again.get(&a.id).is_ok() && again.get(&b.id).is_err());
         let text = std::fs::read_to_string(d.join(FILE)).unwrap();
         assert!(!text.contains("\"sealed\": null"), "{text}");
+    }
+
+    /// Its password can't be opened: a guest needs none, any other user gives one.
+    #[test]
+    fn a_share_whose_sign_in_is_lost_can_be_a_guests() {
+        let d = TempDir::new("locations-lost-guest");
+        let nas = Location::from_call(
+            &json!({"name": "NAS", "remote": {"kind": "smb", "host": "nas", "user": "idn",
+                "pass": "hunter2hunter2", "share": "media"}}),
+            SITE_MANAGER,
+        )
+        .unwrap();
+        Locations::load(&d).add(nas.clone()).unwrap();
+        std::fs::remove_file(d.join(crate::sealed::KEY_FILE)).unwrap();
+        let l = Locations::load(&d);
+        for bad in [json!({"share": "other"}), json!({"user": "v"})] {
+            assert!(l.change(&nas.id, &json!({ "remote": bad })).is_err());
+        }
+        let c = l
+            .change(&nas.id, &json!({"remote": {"user": "guest"}}))
+            .unwrap();
+        assert!(!c.has_sign_in());
+        assert_eq!(l.listed(&nas.id).unwrap().public["has_sign_in"], false);
     }
 
     #[test]

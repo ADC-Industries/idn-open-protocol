@@ -225,16 +225,17 @@ impl State {
     }
 
     /// Sends `settings` to each machine of `to` (idn-site-manager.md §SM.5.1): each one's result.
-    pub(super) fn apply(&self, b: &[u8]) -> Result<serde_json::Value, SiteError> {
-        let v: serde_json::Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
+    pub(super) fn apply(&self, v: &serde_json::Value) -> Result<serde_json::Value, SiteError> {
         let settings = machine_settings(&v["settings"])?;
         self.send_settings(&strings(&v["to"]), &settings)
     }
 
     /// `POST /api/v1/apply_template {name, to}`: the template's settings to the machines
     /// `to`, its machine-own keys left out whatever an older template holds.
-    pub(super) fn apply_template(&self, b: &[u8]) -> Result<serde_json::Value, SiteError> {
-        let v: serde_json::Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
+    pub(super) fn apply_template(
+        &self,
+        v: &serde_json::Value,
+    ) -> Result<serde_json::Value, SiteError> {
         let name = v["name"].as_str().unwrap_or("").trim();
         let t = self
             .templates()
@@ -252,8 +253,10 @@ impl State {
     /// [`COPY_DEFAULT`](crate::settings::COPY_DEFAULT)) of the machine `from`'s settings
     /// now, onto the machines `to`. Never a machine's own keys nor its PIN (a `pin` given
     /// with the Simple mode group sets theirs).
-    pub(super) fn copy_settings(&self, b: &[u8]) -> Result<serde_json::Value, SiteError> {
-        let v: serde_json::Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
+    pub(super) fn copy_settings(
+        &self,
+        v: &serde_json::Value,
+    ) -> Result<serde_json::Value, SiteError> {
         let from = v["from"].as_str().unwrap_or("");
         let mut groups = strings(&v["groups"]);
         if groups.is_empty() {

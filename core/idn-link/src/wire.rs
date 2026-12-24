@@ -6,6 +6,7 @@
 //! length (u16 LE) and type (UTF-8, at most 128 bytes), payload length (u32 LE, at most
 //! 16 MiB) and payload. Answer: status (u8), length (u32 LE), payload.
 
+use idn_common::code::Refusal;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -44,11 +45,12 @@ pub const OP_STREAM: u8 = 16;
 
 /// Stored (or answered) as asked.
 pub const ST_OK: u8 = 0;
-/// Failed; the payload says why (UTF-8).
+/// Failed; the payload says why: `{"error", "code"}` ([`refused`]), or a program's own
+/// words.
 pub const ST_ERROR: u8 = 1;
 /// No one here handles this type.
 pub const ST_UNKNOWN: u8 = 2;
-/// Refused.
+/// Refused; the payload says why, as [`ST_ERROR`]'s.
 pub const ST_REFUSED: u8 = 3;
 /// Seen before (by id): already stored, nothing done again.
 pub const ST_DUPLICATE: u8 = 4;
@@ -187,6 +189,22 @@ pub async fn write_answer(
     w.shutdown().await
 }
 
+/// An answer that says no: `status` and why, as its payload (`{"error", "code"}`,
+/// [`Refusal::wire`]; [`Refusal::read`] reads it).
+pub fn refused(status: u8, why: impl Into<Refusal>) -> (u8, Vec<u8>) {
+    (status, why.into().wire())
+}
+
+/// Writes an answer that says no ([`refused`]), then closes the sending side.
+pub async fn write_refusal(
+    w: &mut (impl AsyncWrite + Unpin),
+    status: u8,
+    why: impl Into<Refusal>,
+) -> io::Result<()> {
+    let (status, payload) = refused(status, why);
+    write_answer(w, status, &payload).await
+}
+
 /// Reads the answer to an item: its status and payload.
 pub async fn read_answer(r: &mut (impl AsyncRead + Unpin)) -> io::Result<(u8, Vec<u8>)> {
     let status = r.read_u8().await?;
@@ -210,6 +228,17 @@ pub async fn read_answer(r: &mut (impl AsyncRead + Unpin)) -> io::Result<(u8, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use idn_common::code::Code;
+
+    #[tokio::test]
+    async fn a_refusal_crosses_a_stream_with_its_code() {
+        let (mut a, mut b) = tokio::io::duplex(1 << 10);
+        let why = Code::TooLarge.why("batch too large");
+        write_refusal(&mut a, ST_ERROR, why.clone()).await.unwrap();
+        let (st, p) = read_answer(&mut b).await.unwrap();
+        assert_eq!(st, ST_ERROR);
+        assert_eq!(Refusal::read(&p, Code::Internal), why);
+    }
 
     #[tokio::test]
     async fn items_and_answers_cross_a_stream() {

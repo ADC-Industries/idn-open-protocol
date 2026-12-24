@@ -1,6 +1,5 @@
 //! The Node itself: starting it, its accessors, and joining and leaving a site.
 
-use super::requests::Req;
 use super::*;
 
 impl NodeCore {
@@ -797,42 +796,6 @@ impl NodeCore {
     /// single one found is joined, as always: §N.11.4).
     pub fn search_sites_now(&self) {
         self.search_now.store(true, Ordering::Relaxed);
-    }
-
-    /// This machine's person: the Site Manager shows the same code, or not (§N.11).
-    pub(super) fn req_site_confirm(&self, rq: &Req<'_>) -> Element {
-        let m = rq.m;
-        match self.enrollment() {
-            Some(e) => {
-                e.confirm_code(m.attr("matches") == Some("true"));
-                rq.ok()
-            }
-            None => rq.error(Code::Conflict, "no site being joined"),
-        }
-    }
-
-    /// A join code from the site's Site Manager, typed here (§N.11.8), or an `IDNJ1-…`
-    /// token (`token`).
-    pub(super) fn req_site_join(&self, rq: &Req<'_>) -> Element {
-        let m = rq.m;
-        let what = m
-            .attr("token")
-            .filter(|t| !t.trim().is_empty())
-            .or(m.attr("code"));
-        match self.join_any(what.unwrap_or("")) {
-            Ok(()) => rq.ok(),
-            Err(e) => rq.refused(e),
-        }
-    }
-
-    /// Leaves the site (§N.42); as changing the site's address: while programs need
-    /// approval, only root or an elevated administrator (the request table's
-    /// `AdminWhileApproving`).
-    pub(super) fn req_site_leave(&self, rq: &Req<'_>) -> Element {
-        match self.leave_site() {
-            Ok(()) => rq.ok(),
-            Err(e) => rq.refused(e),
-        }
     }
 }
 

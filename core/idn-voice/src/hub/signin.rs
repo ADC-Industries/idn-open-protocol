@@ -255,6 +255,9 @@ impl Hub {
                 send(s, json!({"t": "sos", "sos": a.json()}));
             }
         }
+        // A replay on the connection it left doesn't go on here: over, told where the
+        // handset is now. (Its app waited for a `replay_end` that never came.)
+        Self::end_replay_locked(&mut st, sid);
         Self::presence_changed(&mut st);
         drop(st);
         Some((sid, frames, generation))

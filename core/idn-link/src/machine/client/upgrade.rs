@@ -3,6 +3,7 @@
 //! now and then while on the WebSocket.
 
 use super::*;
+use idn_common::code::{Code, Refusal};
 
 /// While on the WebSocket, QUIC is tried again after the first of these, the wait
 /// doubling up to the last (`IDN_LINK_QUIC_RETRY_S`, idn-link.md §L.4.3).
@@ -34,7 +35,7 @@ impl LinkClient {
     /// The Site Manager's offer arrived (idn-link.md §L.4.4): its timings taken, its addresses tried.
     pub(super) fn offered(&self, payload: &[u8]) -> (u8, Vec<u8>) {
         let Ok(offer) = serde_json::from_slice::<Offer>(payload) else {
-            return (wire::ST_ERROR, b"not an offer".to_vec());
+            return wire::refused(wire::ST_ERROR, Code::BadRequest.why("not an offer"));
         };
         let t = offer.timings.clamped();
         self.0
@@ -231,7 +232,7 @@ impl LinkClient {
         if st != wire::ST_OK {
             return Err(format!(
                 "hole punching failed: the Site Manager said {}",
-                String::from_utf8_lossy(&answer)
+                Refusal::read(&answer, Code::MachineRefused)
             ));
         }
         // Its address now (the router may have moved it since the offer), if it is one.

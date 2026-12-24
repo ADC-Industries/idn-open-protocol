@@ -959,6 +959,38 @@ fn a_changed_location_is_followed_without_a_restart() {
     assert_eq!(h.state, idn_storage::State::Ok);
 }
 
+/// The place an earlier recording was put in is opened by its own location and folder,
+/// whatever the store is now; one taken off the list says so, and is out of reach.
+#[test]
+fn a_place_of_before_is_opened_by_its_own_name() {
+    let base = idn_common::testing::TempDir::new("sm-voice-location-before");
+    let (state, dest) = (base.join("state"), base.join("dest"));
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(dest.join("before/site")).unwrap();
+    std::fs::write(dest.join("before/site/a.opus"), b"OggS").unwrap();
+    folder_location(&state, &dest, None);
+    let places = super::recording_places(&state);
+    let place = idn_voice::ClipPlace {
+        location: "loc-clips".into(),
+        folder: "before".into(),
+    };
+    let store = places.open(&place);
+    let rt = runtime();
+    let key = "site/a.opus";
+    assert_eq!(rt.block_on(store.get(key)).unwrap().unwrap(), b"OggS");
+    assert!(rt.block_on(store.has(key)).unwrap());
+    assert!(!rt.block_on(store.has("site/b.opus")).unwrap());
+    let storage = idn_storage::Storage::at(&state);
+    storage.remove("loc-clips", &[]).unwrap();
+    let e = rt.block_on(store.delete(key)).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotConnected, "{e}");
+    assert_eq!(
+        idn_common::code::code_of(&e),
+        idn_common::code::Code::NotFound
+    );
+    assert!(dest.join("before/site/a.opus").exists());
+}
+
 /// The database needs no location, and no use of one is kept.
 #[test]
 fn the_database_uses_no_location() {
@@ -969,6 +1001,191 @@ fn the_database_uses_no_location() {
     let r = super::recordings(&Default::default(), "", base.path());
     assert!(matches!(r, idn_voice::Recordings::Database));
     assert!(storage.used_by("loc-clips").is_empty());
+}
+
+/// Which of the recordings' files the store's copy has goes by their entries: the sound of
+/// one that is here in both settings, a talk being recorded only while recordings are kept
+/// here, a file set aside as long as it is there.
+#[test]
+fn the_stores_copy_of_recordings_follows_their_entries() {
+    let d = idn_common::testing::TempDir::new("sm-voice-copied");
+    let s = idn_voice::store::Store::open(d.path(), None).unwrap();
+    // The entries not read yet: everything is kept.
+    let unread = super::copied(s.sounds_here(), true);
+    assert!(unread("7.vfr", true) && unread("7.vfr", false));
+    drop(s);
+    let base = idn_common::testing::TempDir::new("sm-voice-copied-hub");
+    let s = idn_voice::store::Store::open(base.path(), None).unwrap();
+    let hub = idn_voice::hub::Hub::new(s, base.path().to_owned(), quiet_host(), None).unwrap();
+    hub.store.put_transmission(&talk(1)).unwrap();
+    hub.store.flush().unwrap();
+    for sends in [false, true] {
+        let keep = super::copied(hub.store.sounds_here(), sends);
+        for there in [false, true] {
+            assert!(keep("1.vfr", there));
+            assert_eq!(keep("2.vfr", there), there && !sends);
+            assert_eq!(keep("2.talk", there), there && !sends);
+            assert_eq!(keep("unlisted/2026-01-02/3.vfr", there), there);
+        }
+    }
+}
+
+/// A recording's entry, its sound on this machine.
+fn talk(id: u64) -> idn_voice::store::Transmission {
+    idn_voice::store::Transmission {
+        id,
+        channel: Some(1),
+        from: "ann".into(),
+        start_ms: 1_797_775_389_000,
+        end_ms: 1_797_775_390_000,
+        frames: 1,
+        // (Whatever the retention is.)
+        protected: true,
+        ..Default::default()
+    }
+}
+
+/// A host for a Voice of a test's own: no users.
+fn quiet_host() -> std::sync::Arc<dyn idn_voice::Host> {
+    struct Quiet;
+    impl idn_voice::Host for Quiet {
+        fn session_user(&self, _: &axum::http::HeaderMap) -> Option<idn_voice::User> {
+            None
+        }
+        fn login(
+            &self,
+            _: &str,
+            _: &str,
+            _: std::net::IpAddr,
+        ) -> Result<idn_voice::User, idn_voice::LoginRefused> {
+            Err(idn_voice::LoginRefused::Wrong)
+        }
+        fn users(&self) -> Vec<idn_voice::User> {
+            Vec::new()
+        }
+        fn audit(&self, _: &str, _: &str, _: serde_json::Value) {}
+    }
+    std::sync::Arc::new(Quiet)
+}
+
+/// Recordings made with `database` outlive a change to a location and back, each start on
+/// an empty state folder; removed (most of the files at once), they are gone from the
+/// folder and from the database; with none left a talk's file isn't copied while
+/// recordings go to a location.
+#[cfg(feature = "postgres")]
+#[test]
+fn recordings_kept_here_outlive_a_change_of_the_setting() {
+    use crate::link::server::{RecordingsLocation, RecordingsStore, VoiceRecordings};
+    use std::sync::Arc;
+    use std::time::Duration;
+    let Some(url) = idn_common::testing::need_value("postgres", "IDN_TEST_POSTGRES") else {
+        return;
+    };
+    let schema = format!("idn_sm_test_{}", idn_open_protocol::random::token_hex(6));
+    let cfg = idn_store::PgConfig::new(&url, &schema)
+        .unwrap()
+        .migrate(true);
+    let backend = idn_store::Backend::Postgres(cfg);
+    let base = idn_common::testing::TempDir::new("sm-voice-kept-here");
+    std::fs::create_dir_all(base.join("dest")).unwrap();
+    let authority = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: base.join("authority"),
+        passphrase: Some("voice".into()),
+    })
+    .unwrap();
+    // One run in the empty folder `name`: started as the Site Manager does, `f` with
+    // Voice's hub and folder, a sync, and everything closed.
+    let run =
+        |name: &str, set: RecordingsStore, f: &dyn Fn(&idn_voice::hub::Hub, &std::path::Path)| {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = idn_store::Store::open(&backend).unwrap();
+            let recordings = VoiceRecordings {
+                store: set.clone(),
+                ..Default::default()
+            };
+            store.files_skip(recordings.folders_left_out(&dir));
+            store.files_start(&dir).unwrap();
+            std::fs::write(dir.join("settings.json"), b"{}").unwrap();
+            folder_location(&dir, &base.join("dest"), None);
+            let kept = crate::files::keep_store(&dir, &store, None);
+            let running = super::start_inner(super::Parts {
+                public_urls: None,
+                door_addrs: None,
+                dir: dir.clone(),
+                users: Arc::new(crate::users::Users::new(&base, None)),
+                authority: authority.clone(),
+                logins: Default::default(),
+                broker: None,
+                notices: None,
+                backend: Some(backend.clone()),
+                caller: None,
+                sessions: None,
+                audit: Arc::new(|_: &str, _: &str, _: serde_json::Value| {}),
+                trust: Default::default(),
+                api_port: None,
+                https: Some(None),
+                door: None,
+                door_site: None,
+                log_name: None,
+                recordings: set,
+                transcripts: Default::default(),
+            })
+            .unwrap();
+            f(&running.voice.as_ref().unwrap().hub, &dir.join("voice"));
+            store.files_sync(&dir).unwrap();
+            let closed = [running.store.clone().unwrap(), store.probe()];
+            drop(running);
+            drop(kept);
+            drop(store);
+            idn_common::testing::wait_for("the stores closed", Duration::from_secs(20), || {
+                closed.iter().all(idn_store::Probe::is_closed)
+            });
+        };
+    let location = || {
+        RecordingsStore::Location(RecordingsLocation {
+            location: "loc-clips".into(),
+            ..Default::default()
+        })
+    };
+    let sound = |voice: &std::path::Path, id: u64| {
+        let path = idn_voice::record::path(voice, id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, [0, 0, 0, 0, 3, 0, 0xF8, 1, 1]).unwrap();
+    };
+    let all_play = |hub: &idn_voice::hub::Hub, voice: &std::path::Path| {
+        for id in 1..=20 {
+            assert!(hub.store.transmission(id).unwrap().is_some());
+            let frames = idn_voice::record::read(voice, id).unwrap();
+            assert_eq!(frames, [(0, vec![0xF8, 1, 1])], "recording {id}");
+        }
+    };
+    run("a", RecordingsStore::Database, &|hub, voice| {
+        for id in 1..=20 {
+            sound(voice, id);
+            hub.store.put_transmission(&talk(id)).unwrap();
+        }
+        hub.store.flush().unwrap();
+    });
+    run("b", location(), &all_play);
+    run("c", location(), &all_play);
+    run("d", RecordingsStore::Database, &all_play);
+    run("e", location(), &|hub, voice| {
+        all_play(hub, voice);
+        for id in 1..=20 {
+            hub.store.remove_transmission(id).unwrap();
+            idn_voice::record::remove(voice, id);
+        }
+        // A talk being recorded.
+        sound(voice, 30);
+    });
+    run("f", location(), &|_, voice| {
+        assert!(idn_voice::record::files(voice).is_empty());
+    });
+    let voices = backend.sibling(&base.join("x"), "voice").unwrap();
+    for b in [&voices, &backend] {
+        idn_store::Store::open(b).unwrap().drop_schema().unwrap();
+    }
 }
 
 /// The names' site part: the one set, else the site CA's fingerprint's first 16 hex

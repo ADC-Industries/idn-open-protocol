@@ -46,8 +46,10 @@ impl Hub {
     /// readable, nothing is touched.
     fn sort_files(&self) {
         let files = record::files(&self.dir);
-        let (mut moved, mut listed) = (0, 0);
-        if !files.is_empty() {
+        let (mut moved, mut listed, mut cut_short) = (0, 0, 0);
+        if files.is_empty() {
+            self.store.no_sounds_here();
+        } else {
             let entries = match self.store.transmission_ids() {
                 Ok(e) => e,
                 Err(e) => {
@@ -65,6 +67,7 @@ impl Hub {
                     None if bytes == 0 => record::remove(&self.dir, id),
                     None => {
                         if let Some(t) = record::rebuilt(&self.dir, id) {
+                            cut_short += u64::from(t.cut_short);
                             self.store.put_transmission_when_recorded(move || Some(t));
                             listed += 1;
                             continue;
@@ -79,6 +82,7 @@ impl Hub {
             }
         }
         record::remove_lone_notes(&self.dir);
+        self.recorder.found_cut_short(cut_short);
         if listed > 0 {
             // (Not written now: they wait as any entry does.)
             let _ = self.store.flush();
@@ -323,6 +327,56 @@ mod tests {
         assert!(record::path(&d, 1).exists());
     }
 
+    /// Which recordings' sound is on this machine follows the entries: those of before, a
+    /// new one, one sent to a bucket, one removed, those the retention takes.
+    #[test]
+    fn the_sounds_on_this_machine_follow_the_entries() {
+        let d = TempDir::new("voice-sounds-here");
+        {
+            let s = store(&d);
+            assert_eq!(s.sounds_here().has(1), None, "not read yet");
+            for id in [1, 2, 3] {
+                s.put_transmission(&entry(id, now_ms())).unwrap();
+            }
+            let sent = Transmission {
+                object: Some("site/4.opus".into()),
+                ..entry(4, now_ms())
+            };
+            s.put_transmission(&sent).unwrap();
+            s.flush().unwrap();
+        }
+        for id in [1, 2, 3, 9] {
+            file(&d, id);
+        }
+        let h = hub(&d);
+        let here = h.store.sounds_here();
+        let all = |ids: [u64; 6]| ids.map(|id| here.has(id).unwrap());
+        assert_eq!(
+            all([1, 2, 3, 4, 9, 10]),
+            [true, true, true, false, false, false]
+        );
+        h.store.put_transmission(&entry(10, now_ms())).unwrap();
+        h.store.flush().unwrap();
+        let at = crate::store::ClipAt {
+            key: "site/1.opus".into(),
+            place: None,
+        };
+        assert!(h.store.set_object(1, &at, 3).unwrap());
+        h.store.remove_unprotected(2).unwrap();
+        assert_eq!(
+            all([1, 2, 3, 4, 9, 10]),
+            [false, false, true, false, false, true]
+        );
+        h.store.prune(i64::MAX).unwrap();
+        assert_eq!(all([1, 2, 3, 4, 9, 10]), [false; 6]);
+        // It says the same once Voice is gone.
+        drop(h);
+        assert_eq!(here.has(3), Some(false));
+        // No files at all: known, and none.
+        let e = TempDir::new("voice-sounds-none");
+        assert_eq!(hub(&e).store.sounds_here().has(1), Some(false));
+    }
+
     /// The program ended before a running talk's entry reached the store: the next start
     /// lists it from its note, as whose it was, and only once; its note is gone then.
     #[test]
@@ -356,6 +410,29 @@ mod tests {
             assert!(record::path(&d, 5).exists() && !note.exists());
             assert_eq!(h.store.next_transmission().unwrap(), 6);
         }
+    }
+
+    /// The program was killed during a talk: its recording is listed cut short at the next
+    /// start, and counted there.
+    #[test]
+    fn a_recording_a_kill_cut_short_is_counted() {
+        let d = TempDir::new("voice-killed");
+        drop(store(&d));
+        file(&d, 5);
+        // (The note as the talk's start wrote it.)
+        let talk = Transmission {
+            frames: 0,
+            ..entry(5, now_ms())
+        };
+        std::fs::write(
+            d.join("rec").join("5.talk"),
+            serde_json::to_vec(&talk).unwrap(),
+        )
+        .unwrap();
+        let h = hub(&d);
+        assert!(h.store.transmission(5).unwrap().unwrap().cut_short);
+        assert_eq!(h.recordings_cut_short(), 1);
+        assert_eq!(h.status()["recordings_cut_short"], 1);
     }
 
     /// With the store taking no writes, a recording's entry left from the last stop still

@@ -1,6 +1,36 @@
 //! Tests of inputs: configuration, the event queue, fields, limits and the inbox.
 
+use super::session::Source;
 use super::*;
+
+/// What is kept of the session and of its source, by its fields' own names in these tests.
+impl std::ops::Deref for Worker {
+    type Target = Session;
+
+    fn deref(&self) -> &Session {
+        &self.session
+    }
+}
+
+impl std::ops::DerefMut for Worker {
+    fn deref_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+}
+
+impl std::ops::Deref for Session {
+    type Target = Source;
+
+    fn deref(&self) -> &Source {
+        &self.source
+    }
+}
+
+impl std::ops::DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut Source {
+        &mut self.source
+    }
+}
 
 #[test]
 fn lossless_by_default_but_not_for_previews() {
@@ -1491,4 +1521,275 @@ fn a_decoder_that_left_the_gpu_isnt_followed_by_the_gpu() {
     assert!(!keyframe_shown(&mut w, 2, b"x"));
     assert!(keyframe_shown(&mut w, 3, b"k"));
     assert_eq!(*opened.lock_ok(), ["gpu", "software"]);
+}
+
+struct Silent;
+
+impl crate::codec::AudioDecoder for Silent {
+    fn decode(&mut self, _: &[u8]) -> io::Result<Vec<Vec<f32>>> {
+        Ok(Vec::new())
+    }
+}
+
+/// A worker in a session that has used everything it keeps of one (but shared memory and
+/// the GPU, which need a source on this machine).
+fn worker_in_a_used_session() -> Worker {
+    let header = |field_id: u32| VideoHeader {
+        fourcc: *b"SHQ2",
+        width: 2,
+        height: 2,
+        frame_rate_n: 30,
+        frame_rate_d: 1,
+        aspect_ratio: 1.0,
+        field_id,
+        stream: 1,
+        timecode: 0,
+        timestamp: 0,
+        metadata: None,
+    };
+    let picture = || Picture {
+        fourcc: crate::shq::Fourcc::Shq2,
+        width: 2,
+        height: 2,
+        format: crate::shq::Format::New,
+        quality: 90,
+        short_dc: false,
+        high_precision: false,
+        planes: Vec::new(),
+        precise: None,
+        coefficients: None,
+    };
+    let message = || Frame {
+        kind: kind::VIDEO,
+        scrambled: false,
+        version: 0,
+        ext: Vec::new(),
+        payload: Vec::new(),
+    };
+    let cfg = InputConfig {
+        transports: Vec::new(),
+        picture_rate: Some((30, 1)),
+        sync: Some(crate::sync::SyncConfig::new(
+            "g",
+            crate::sync::SyncDelay::Auto,
+        )),
+        ..InputConfig::new("HOST (Test)")
+    };
+    let mut w = Worker::new(cfg, queue(), Arc::new(AtomicBool::new(false))).unwrap();
+    // An endpoint standing for multicast groups.
+    let groups = trx::UdpUnicast::start(
+        0,
+        0,
+        Limits::default(),
+        trx::Allowed::default(),
+        w.sink.clone(),
+        Arc::default(),
+    )
+    .unwrap();
+    let s = &mut w.session;
+    s.started = Instant::now() - Duration::from_secs(5);
+    s.media = true;
+    s.ext = crate::ext::Active::negotiate_with(Some("stats/1 resume/1"), false);
+    s.peer_instance = Some("A".into());
+    s.bye = Some(crate::ext::Departure::Shutdown);
+    s.color = Some(Default::default());
+    (s.secure, s.squic_offered, s.fallback_reported) = (true, true, true);
+    s.quic_peer = Some(([10, 0, 0, 1], 6000).into());
+    s.multicast = Some(groups.endpoint);
+    s.mc_announcement = Some(UNJOINABLE.into());
+    s.mc_keys = Some(crate::mcast::Keyring::new(Arc::default()));
+    for number in [1, 3] {
+        s.mc_seq[0].push(number, message(), Duration::from_secs(9));
+    }
+    (s.link_late_seen, s.link_peer_key) = (5, Some("key".into()));
+    s.report_base = [1; 7];
+    s.channels_requested = Some(vec![0]);
+    (s.size_requested, s.every_requested) = (Some((640, 360)), Some(2));
+    s.delivered = Some((1, "quic"));
+    s.first_field = Some(FirstField {
+        vh: header(1),
+        picture: picture(),
+        cpu: Duration::ZERO,
+    });
+    s.ahead_next = Some((message(), header(0), "quic", Instant::now()));
+    let decoders = Decoders {
+        cant: false,
+        late: false,
+        refuses: false,
+        software_cant: false,
+        opened: Arc::default(),
+    };
+    let decoder = crate::codec::DecoderFactory::open(&decoders, Codec::H264).unwrap();
+    let s = &mut s.source;
+    s.decoder = Some((Codec::H264, decoder));
+    s.codec_meta
+        .push_back((0, header(0), "quic", Instant::now()));
+    s.dec_color = Some((Some(true), None));
+    s.dec_color_logged = s.dec_color;
+    (s.hx_need_key, s.hx_wait) = (false, None);
+    (s.dec_time, s.dec_n) = (1.0, 9);
+    (s.decode_cpu, s.next_decoder) = (Duration::from_secs(1), "cpu");
+    (s.regions_peer, s.reference) = (true, Some(picture()));
+    s.refresh_asked = Some(Instant::now());
+    (s.hdr_seen, s.hdr_match, s.skip_second_field) = (true, true, true);
+    for n in 0..32 {
+        s.thin.as_mut().unwrap().arrived(n * 166_667);
+    }
+    s.aac = Some((vec![1], Box::new(Silent)));
+    s.last_video = Some(header(0));
+    s.last_audio = Some(AudioHeader {
+        fourcc: AudioHeader::FOWT,
+        samples: 0,
+        channels: 0,
+        sample_rate: 48_000,
+        timecode: 0,
+        timestamp: 0,
+        metadata: None,
+    });
+    s.last_via = "quic";
+    w
+}
+
+/// Nothing in `s` is a last source's. (Every field named: one added is looked at here too.)
+fn assert_nothing_of_a_source(s: &Source) {
+    let Source {
+        decoder,
+        // (Its fields are its own: the codec decides whether it starts afresh.)
+        decoding: _,
+        codec_meta,
+        dec_color,
+        dec_color_logged,
+        hx_need_key,
+        hx_wait,
+        dec_time,
+        dec_n,
+        decode_cpu,
+        next_decoder,
+        #[cfg(feature = "gpu")]
+        next_gpu,
+        regions_peer,
+        reference,
+        refresh_asked,
+        hdr_seen,
+        hdr_match,
+        skip_second_field,
+        thin,
+        aac,
+        // (Kept for the monitoring from a session's end to the next one's start.)
+        last_video: _,
+        last_audio: _,
+        last_via: _,
+    } = s;
+    assert!(decoder.is_none() && codec_meta.is_empty() && aac.is_none());
+    assert_eq!((*dec_color, *dec_color_logged), (None, None));
+    assert_eq!((*hx_need_key, *hx_wait), (true, Some(HX_WAIT_NEW)));
+    assert_eq!((*dec_time, *dec_n), (0.0, 0));
+    assert_eq!((*decode_cpu, *next_decoder), (Duration::ZERO, ""));
+    #[cfg(feature = "gpu")]
+    assert!(next_gpu.is_none());
+    assert!(!regions_peer && reference.is_none() && refresh_asked.is_none());
+    assert!(!hdr_seen && !hdr_match && !skip_second_field);
+    let fresh = crate::thin::Thin::new((30, 1));
+    assert_eq!(format!("{thin:?}"), format!("{fresh:?}"));
+}
+
+/// Nothing in `s` is a last session's, but what is said to stay until the next one starts.
+fn assert_nothing_of_a_session(s: &Session) {
+    let Session {
+        started: _,
+        media: _,
+        ext: _,
+        peer_instance,
+        bye: _,
+        color,
+        secure,
+        squic_offered,
+        fallback_reported,
+        quic_peer,
+        multicast,
+        mc_announcement,
+        mc_keys,
+        mc_seq,
+        link,
+        link_late_seen,
+        link_peer_key,
+        machine,
+        report_base,
+        channels_requested,
+        size_requested,
+        every_requested,
+        delivered,
+        first_field,
+        ahead_next,
+        source: _,
+    } = s;
+    assert!(peer_instance.is_none() && color.is_none());
+    assert!(!secure && !squic_offered && !fallback_reported);
+    assert!(quic_peer.is_none() && multicast.is_none() && mc_announcement.is_none());
+    assert!(mc_keys.is_none() && mc_seq.iter().all(|q| q.next_deadline().is_none()));
+    assert!(link.is_none() && *link_late_seen == 0 && link_peer_key.is_none());
+    assert!(machine.is_none());
+    assert_eq!(*report_base, [0; 7]);
+    assert_eq!(*channels_requested, None);
+    assert_eq!((*size_requested, *every_requested), (None, None));
+    assert_eq!(*delivered, None);
+    assert!(first_field.is_none() && ahead_next.is_none());
+}
+
+/// A connection for a session, and the source's end of it.
+fn control_connection() -> (SocketAddr, TcpStream, TcpStream) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let sock = TcpStream::connect(addr).unwrap();
+    (addr, sock, l.accept().unwrap().0)
+}
+
+/// A session's end leaves nothing of it but what its loss is judged by and what the
+/// monitoring last saw; the next session doesn't have these either.
+#[test]
+fn a_new_session_has_nothing_of_the_last_one() {
+    let mut w = worker_in_a_used_session();
+    w.end_session();
+    assert_nothing_of_a_session(&w.session);
+    assert_nothing_of_a_source(&w.session.source);
+    let s = &w.session;
+    assert!(s.media && s.started.elapsed() >= Duration::from_secs(5));
+    assert!(s.ext.has("resume"));
+    assert_eq!(s.bye, Some(crate::ext::Departure::Shutdown));
+    assert!(s.source.last_video.is_some() && s.source.last_audio.is_some());
+    assert_eq!(s.source.last_via, "quic");
+    assert_eq!(w.resume_from.as_deref(), Some("A"));
+
+    let started_new = |w: &Worker| {
+        let s = &w.session;
+        assert!(!s.media && s.started.elapsed() < Duration::from_secs(5));
+        assert!(s.ext.names().is_empty());
+        assert_eq!(s.bye, None);
+        assert!(s.source.last_video.is_none() && s.source.last_audio.is_none());
+        assert_eq!(s.source.last_via, "inline");
+        assert_nothing_of_a_session(s);
+        assert_nothing_of_a_source(&s.source);
+        assert_eq!(w.resume_from.as_deref(), Some("A"));
+    };
+    let (addr, sock, _source) = control_connection();
+    w.start_session(addr, sock, None).unwrap();
+    started_new(&w);
+    // One that starts while another runs (a route names its next target).
+    let mut w = worker_in_a_used_session();
+    let (addr, sock, _source) = control_connection();
+    w.start_session(addr, sock, None).unwrap();
+    started_new(&w);
+}
+
+/// A session that only moves to the link keeps what is known of its source, and nothing
+/// of the session.
+#[test]
+fn a_session_moved_to_the_link_keeps_its_source() {
+    let mut w = worker_in_a_used_session();
+    w.replace_session(Session::new(w.cfg.picture_rate), true);
+    assert_nothing_of_a_session(&w.session);
+    let s = &w.session.source;
+    assert!(s.decoder.is_some() && s.codec_meta.len() == 1 && s.aac.is_some());
+    assert!(!s.hx_need_key && s.regions_peer && s.reference.is_some() && s.hdr_seen);
+    assert_eq!((s.dec_n, s.last_via), (9, "quic"));
 }

@@ -16,6 +16,7 @@ use crate::config::FilesConfig;
 use crate::files::{self as lf, Budget, FileInfo, Folder, Offer, Pacer, Refused};
 use crate::machine::client::LinkClient;
 use crate::wire::{self, Item};
+use idn_common::code::Code;
 use idn_common::sync::LockOk as _;
 use std::collections::HashSet;
 use std::io;
@@ -372,7 +373,7 @@ impl NodeFiles {
                 let _ = self.out.remove(&id);
                 (wire::ST_OK, Vec::new())
             }
-            _ => (wire::ST_REFUSED, b"not a file id".to_vec()),
+            _ => wire::refused(wire::ST_REFUSED, Code::BadRequest.why("not a file id")),
         }
     }
 
@@ -380,17 +381,20 @@ impl NodeFiles {
     /// fetch, now or when the link is next up. Answered for the item sent down.
     pub(crate) fn offered(&self, payload: &[u8]) -> (u8, Vec<u8>) {
         let Ok(o) = serde_json::from_slice::<Offer>(payload) else {
-            return (wire::ST_REFUSED, b"not a file offer".to_vec());
+            return wire::refused(wire::ST_REFUSED, Code::BadRequest.why("not a file offer"));
         };
         if !lf::valid_id(&o.id) || !lf::valid_sha256(&o.sha256) {
-            return (wire::ST_REFUSED, b"not a file offer".to_vec());
+            return wire::refused(wire::ST_REFUSED, Code::BadRequest.why("not a file offer"));
         }
         if o.size > self.max {
             idn_open_protocol::log::log(&format!(
                 "files: {} ({} bytes) offered: over [files] max_gb; refused",
                 o.name, o.size
             ));
-            return (wire::ST_REFUSED, b"too large for this machine".to_vec());
+            return wire::refused(
+                wire::ST_REFUSED,
+                Code::TooLarge.why("too large for this machine"),
+            );
         }
         if self
             .inbox
@@ -404,7 +408,7 @@ impl NodeFiles {
             idn_common::fsutil::write_atomic(&at, &serde_json::to_vec(&o).unwrap_or_default())
         });
         if let Err(e) = saved {
-            return (wire::ST_ERROR, e.to_string().into_bytes());
+            return wire::refused(wire::ST_ERROR, e);
         }
         self.wake.notify_one();
         (wire::ST_OK, Vec::new())
@@ -513,7 +517,12 @@ impl NodeFiles {
         // Site Manager would stop waiting for an answer).
         let wait = tokio::time::timeout(lf::QUEUE_WAIT, self.serving.clone().acquire_owned());
         let Ok(Ok(_permit)) = wait.await else {
-            let _ = wire::write_answer(&mut send, wire::ST_ERROR, b"busy: too many fetches").await;
+            let _ = wire::write_refusal(
+                &mut send,
+                wire::ST_ERROR,
+                Code::Busy.why("busy: too many fetches"),
+            )
+            .await;
             return;
         };
         let out = self.out.clone();

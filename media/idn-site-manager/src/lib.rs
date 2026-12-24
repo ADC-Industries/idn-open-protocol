@@ -65,6 +65,7 @@ pub mod host;
 pub mod host_api;
 pub mod journal;
 pub mod link;
+mod ops;
 pub mod presets;
 pub mod typed;
 pub mod users;
@@ -890,7 +891,11 @@ fn site_mqtt(
 
 /// The JSON body's string field.
 fn field(body: &[u8], k: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    text_in(&serde_json::from_slice(body).ok()?, k)
+}
+
+/// The text or number `k` of the JSON body `v`, as text.
+fn text_in(v: &serde_json::Value, k: &str) -> Option<String> {
     match v.get(k)? {
         serde_json::Value::String(s) => Some(s.clone()),
         serde_json::Value::Number(n) => Some(n.to_string()),
@@ -901,7 +906,11 @@ fn field(body: &[u8], k: &str) -> Option<String> {
 /// The JSON body's yes/no field: a boolean, or a form's text value (on/off, true/false,
 /// yes/no, 1/0).
 fn field_bool(body: &[u8], k: &str) -> Option<bool> {
-    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    flag_in(&serde_json::from_slice(body).ok()?, k)
+}
+
+/// The yes/no `k` of the JSON body `v`, as [`field_bool`] takes it.
+fn flag_in(v: &serde_json::Value, k: &str) -> Option<bool> {
     match v.get(k)? {
         serde_json::Value::Bool(b) => Some(*b),
         serde_json::Value::String(s) => idn_common::text::parse_on_off(s),

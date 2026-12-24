@@ -965,6 +965,53 @@ fn postgres_keeps_its_files_when_the_folder_is_emptied() {
     drop_schema(&s);
 }
 
+/// Files kept by a rule stay in the store and come back into an empty folder; many it no
+/// longer keeps go at once without the sync being held back, one it keeps that is gone
+/// from the folder still counts.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_keeps_the_files_a_rule_says() {
+    use idn_common::sync::LockOk as _;
+    use std::sync::Mutex;
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    let s = Store::open_postgres(&cfg).unwrap();
+    let a = TempDir::new("kv-pg-files-rule");
+    std::fs::create_dir_all(a.join("rec")).unwrap();
+    std::fs::write(a.join("settings.json"), b"{}").unwrap();
+    for n in 0..20 {
+        std::fs::write(a.join(format!("rec/{n}")), b"sound").unwrap();
+    }
+    assert_eq!(s.files_start(a.path()).unwrap(), 21);
+    let kept: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec!["1".into(), "2".into()]));
+    let asked = kept.clone();
+    s.files_keep_if("/rec/", move |file, _| {
+        asked.lock_ok().iter().any(|k| k == file)
+    });
+    // Eighteen of twenty-one gone from the folder, none of them kept.
+    for n in (0..20).filter(|n| !(1..=2).contains(n)) {
+        std::fs::remove_file(a.join(format!("rec/{n}"))).unwrap();
+    }
+    assert_eq!(s.files_sync(a.path()).unwrap(), 18);
+    // A file not kept isn't sent, and stays in the folder.
+    std::fs::write(a.join("rec/30"), b"sound").unwrap();
+    assert_eq!(s.files_sync(a.path()).unwrap(), 0);
+    assert!(a.join("rec/30").exists());
+    let b = TempDir::new("kv-pg-files-rule-b");
+    assert_eq!(s.files_start(b.path()).unwrap(), 3);
+    assert!(b.join("rec/1").exists() && b.join("rec/2").exists());
+    // The folder emptied while they are kept: held back.
+    let c = TempDir::new("kv-pg-files-rule-c");
+    std::fs::create_dir_all(c.path()).unwrap();
+    assert!(s.files_sync(c.path()).is_err());
+    // None kept any more: their rows go.
+    kept.lock_ok().clear();
+    assert_eq!(s.files_sync(b.path()).unwrap(), 2);
+    assert_eq!(file_rows(&s).len(), 1);
+    drop_schema(&s);
+}
+
 /// A folder the opener keeps out: its rows already in the store go at the next sync, its
 /// files are never sent, and a restore neither writes into it nor removes from it.
 #[cfg(feature = "postgres")]

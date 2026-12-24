@@ -24,7 +24,7 @@ pub(super) async fn file_put(
     Query(q): Query<NameQuery>,
     body: axum::body::Body,
 ) -> Response {
-    let c = match require(&app, &h, Role::Operator) {
+    let c = match require(&app, &h, link_needs("PUT", "file")) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -50,7 +50,7 @@ pub(super) async fn file_put(
 
 /// `GET /api/files`: [`ops::files_list`], `[{id, name, size, sha256, from, time_ms}]`.
 pub(super) async fn files_list(State(app): State<App>, h: HeaderMap) -> Response {
-    if let Err(e) = require(&app, &h, Role::Operator) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "files")) {
         return e;
     }
     match ops::files_list(&app.sm).await {
@@ -65,7 +65,7 @@ pub(super) async fn file_get(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Operator) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "file")) {
         return e;
     }
     match ops::file_open(&app.sm, &id).await {
@@ -80,7 +80,7 @@ pub(super) async fn file_delete(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let c = match require(&app, &h, Role::Operator) {
+    let c = match require(&app, &h, link_needs("DELETE", "file")) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -105,7 +105,7 @@ pub(super) async fn machine_file(
     Path(fp): Path<String>,
     Json(b): Json<OfferBody>,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Operator) {
+    if let Err(e) = c.need(&app, link_needs("POST", "file_offer")) {
         return e;
     }
     match ops::file_offer(&app.sm, &fp, &b.file, b.name.as_deref(), &c.name) {

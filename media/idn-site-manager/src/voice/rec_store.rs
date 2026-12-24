@@ -9,8 +9,9 @@
 //! later. The network and the disk wait, so each call runs where waiting is allowed (they
 //! come from Voice's own sender runtime, never from the hub's or the sound's threads).
 
+use idn_common::code::Code;
 use idn_common::sync::LockOk as _;
-use idn_rclone::place::{PutAs, Trouble, trouble};
+use idn_rclone::place::{PutAs, Trouble, sign_in_refused, trouble};
 use idn_storage::{LiveMode, Opened, SITE_MANAGER, Storage};
 use idn_voice::{ClipFuture, ClipStore};
 use std::io;
@@ -42,9 +43,8 @@ struct Here {
 }
 
 impl InLocation {
-    /// Nothing is opened yet. What a run before left in `work` goes.
+    /// Nothing is opened yet.
     pub(super) fn new(storage: Arc<Storage>, id: &str, folder: &str, work: PathBuf) -> InLocation {
-        let _ = std::fs::remove_dir_all(&work);
         InLocation(Arc::new(Inner {
             storage,
             id: id.to_owned(),
@@ -107,7 +107,14 @@ impl Inner {
         own: impl Fn(&io::Error) -> bool,
         call: impl FnOnce(&Here) -> io::Result<T>,
     ) -> io::Result<T> {
-        let place = self.place().inspect_err(|e| self.failed(e))?;
+        let place = self.place().map_err(|e| {
+            self.failed(&e);
+            // (Out of reach as Voice takes it, whatever the reason: a removal stays owed.)
+            if self.storage.locations().listed(&self.id).is_none() {
+                return idn_voice::clips::no_location(&e);
+            }
+            Code::OutsideFailed.io_as(io::ErrorKind::NotConnected, &e)
+        })?;
         match call(&place) {
             Ok(v) => {
                 self.storage.report_ok(&self.id);
@@ -119,7 +126,7 @@ impl Inner {
                     self.failed(&e);
                 }
                 let text = place.opened.location().remote.hide(&e.to_string());
-                Err(io::Error::new(e.kind(), text))
+                Err(io::Error::new(kind_for_voice(&e), text))
             }
         }
     }
@@ -182,10 +189,28 @@ impl Inner {
         )
     }
 
+    fn has(&self, key: &str) -> io::Result<bool> {
+        self.with(|_| false, |p| Ok(p.opened.size(key)?.is_some()))
+    }
+
     fn delete(&self, key: &str) -> io::Result<()> {
-        // (An object lock refuses a removal in a location that works.)
-        let locked = |e: &io::Error| trouble(e) == Trouble::Refused;
+        // (An object lock refuses a removal in a location that works; a refused sign-in is
+        // the location's.)
+        let locked = |e: &io::Error| trouble(e) == Trouble::Refused && !sign_in_refused(e);
         self.with(locked, |p| p.opened.remove(key))
+    }
+}
+
+/// The kind Voice tells a refusal from a location out of reach by. A refused sign-in is the
+/// second: a removal stays owed until the location has the right one. (It was given up after a
+/// few tries when a key was replaced before the location had the new one.)
+fn kind_for_voice(e: &io::Error) -> io::ErrorKind {
+    match trouble(e) {
+        Trouble::Refused if !sign_in_refused(e) => io::ErrorKind::PermissionDenied,
+        Trouble::Refused | Trouble::NotMounted | Trouble::NotReached | Trouble::NotThere => {
+            io::ErrorKind::NotConnected
+        }
+        _ => e.kind(),
     }
 }
 
@@ -209,8 +234,47 @@ impl ClipStore for InLocation {
         self.off(move |s| s.get(&key))
     }
 
+    fn has(&self, key: &str) -> ClipFuture<'_, bool> {
+        let key = key.to_owned();
+        self.off(move |s| s.has(&key))
+    }
+
     fn delete(&self, key: &str) -> ClipFuture<'_, ()> {
         let key = key.to_owned();
         self.off(move |s| s.delete(&key))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_sign_in_is_a_location_out_of_reach_to_voice() {
+        let of = |status: u16, code: &str| {
+            kind_for_voice(&io::Error::other(idn_s3::Refusal {
+                status,
+                code: Some(code.to_owned()),
+                key_refused: false,
+            }))
+        };
+        for (status, code) in [
+            (403, "InvalidAccessKeyId"),
+            (403, "SignatureDoesNotMatch"),
+            (401, "Unauthorized"),
+            (429, "TooManyRequests"),
+            (503, "SlowDown"),
+        ] {
+            assert_eq!(of(status, code), io::ErrorKind::NotConnected, "{code}");
+        }
+        assert_eq!(of(403, "AccessDenied"), io::ErrorKind::PermissionDenied);
+        // Through rclone too; the location's health says that it was refused.
+        let told = |why: &str| idn_rclone::place::told(Trouble::Refused, why);
+        let expired = told("oauth2: \"invalid_grant\" \"Token has been expired\"");
+        assert_eq!(kind_for_voice(&expired), io::ErrorKind::NotConnected);
+        let shown = idn_storage::health::of_error(&expired);
+        assert_eq!(shown.map(|s| s.1), Some("refused"));
+        let denied = told("googleapi: Error 403: insufficientFilePermissions");
+        assert_eq!(kind_for_voice(&denied), io::ErrorKind::PermissionDenied);
     }
 }

@@ -35,7 +35,7 @@ impl Authority {
         let registered = if revoked {
             None
         } else {
-            self.go_online(&tls, &info)?
+            self.go_online(&tls, &info, peer)?
         };
         let Some((w, conn_id, crl)) = registered else {
             // Inside TLS, so the notice is authentic; flushed before closing.
@@ -63,6 +63,10 @@ impl Authority {
                 gate: super::node_traffic::MessageGate::new(rates),
             },
         );
+        // (Ended by the site, as a revoked machine's: said once there, for all its
+        // connections. Each was said again here, as an error of its own.)
+        let ended_here = !self.0.sessions.lock_ok().peers.contains_key(&conn_id);
+        let r = if ended_here { Ok(()) } else { r };
         self.enrolled_gone(conn_id);
         let _ = raw.shutdown(std::net::Shutdown::Both);
         r
@@ -124,6 +128,7 @@ impl Authority {
         &self,
         tls: &TcpStream,
         info: &CertInfo,
+        peer: Option<IpAddr>,
     ) -> io::Result<Option<(Arc<Mutex<TcpStream>>, u64, String)>> {
         tls.set_write_timeout(Some(idn_open_protocol::transport::WRITE_TIMEOUT))?;
         let w = Arc::new(Mutex::new(tls.try_clone()?));
@@ -142,6 +147,7 @@ impl Authority {
         let id = up.next_conn;
         up.next_conn += 1;
         up.online.push((info.fingerprint.clone(), id, w.clone()));
+        up.peers.insert(id, peer);
         let crl = format!(r#"<idn_crl crl="{}"/>"#, b64(&st.crl_der));
         Ok(Some((w, id, crl)))
     }
@@ -403,6 +409,7 @@ impl Authority {
         let gone = {
             let mut st = self.0.sessions.lock_ok();
             st.online.retain(|(_, id, _)| *id != conn_id);
+            st.peers.remove(&conn_id);
             st.node_reports.remove(&conn_id);
             st.directory_subs.remove(&conn_id);
             st.drop_endpoint(conn_id)

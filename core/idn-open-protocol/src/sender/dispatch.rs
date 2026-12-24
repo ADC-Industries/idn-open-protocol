@@ -318,11 +318,15 @@ impl Sender {
             // went on making pictures for it).
             .retain(|c| {
                 if c.tx.is_closed() {
+                    c.gone();
                     return false;
                 }
                 c.shared.coded.load(Ordering::Relaxed)
                     || match c.tx.push_keeping(f.clone(), &kept) {
-                        None => false,
+                        None => {
+                            c.gone();
+                            false
+                        }
                         Some(dropped) => {
                             let sh = &c.shared;
                             sh.skipped.fetch_add(dropped.pictures, Ordering::Relaxed);

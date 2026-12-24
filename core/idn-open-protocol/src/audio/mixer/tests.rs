@@ -24,6 +24,7 @@ fn rig(latency_ms: u32) -> (Shared, Inner, LaneConfig, Mutex<LaneStats>) {
         fill_sum: AtomicU64::new(0),
         fill_n: AtomicU64::new(0),
         block: Arc::new(AtomicU32::new(0)),
+        card: Arc::default(),
         underruns: AtomicU64::new(0),
         pauses: AtomicU64::new(0),
         jitter_underruns: AtomicU64::new(0),
@@ -82,12 +83,14 @@ fn rig(latency_ms: u32) -> (Shared, Inner, LaneConfig, Mutex<LaneStats>) {
         auto_ms: 0.0,
         auto_at: None,
         underrun_at: None,
-        underran_ms: 0.0,
+        raised_ms: 0.0,
+        underran_n: 0,
         resumed_at: None,
         measured: false,
         settled_from: None,
         published: (None, 0.0),
         group_ms: 0.0,
+        ramp: Ramp::default(),
         cost_window: CostWindow::default(),
     };
     (shared, inner, cfg, Mutex::new(LaneStats::default()))

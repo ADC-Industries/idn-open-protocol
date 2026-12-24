@@ -88,6 +88,7 @@ impl Service {
             return Err(ANOTHER_FOLDER.into());
         }
         let displays = start_displays(&sw);
+        let (retry_now, retry_asked) = std::sync::mpsc::channel();
         let api = Arc::new(Service {
             show: Mutex::new(crate::show::Runner::new(load_show())),
             show_errors: Arc::default(),
@@ -100,6 +101,9 @@ impl Service {
             sw: sw.clone(),
             pending_shots: Mutex::new(Vec::new()),
             unrestored: Mutex::new(Vec::new()),
+            restoring: Mutex::new(()),
+            retry_now: Mutex::new(Some(retry_now)),
+            saving: Mutex::new(()),
             unplaced_items: Mutex::new(std::collections::BTreeMap::new()),
             unplaced_globals: Mutex::new(std::collections::BTreeMap::new()),
             unapplied: Mutex::default(),
@@ -126,6 +130,7 @@ impl Service {
         api.restore_saved(cfg.restart_within);
         api.start_show_follow();
         api.keep_saved();
+        api.keep_retrying(retry_asked);
         #[cfg(feature = "ffmpeg")]
         api.start_stream_watch();
         Ok(api)
@@ -180,14 +185,16 @@ impl Service {
         self.restore_chroma();
         self.restore_clock();
         let inputs = self.restore_sources();
-        self.restore_globals();
-        let scenes = self.restore_scenes();
+        self.restore_globals(saved::load_saved_list(GLOBALS_FILE).unwrap_or_default());
+        let scenes = saved::load_saved_list(SCENES_FILE);
+        let scenes_read = scenes.is_some();
+        self.restore_scenes(scenes.unwrap_or_default());
         // (Only when both files were read: with one set aside as damaged, its inputs
         // aren't gone.)
-        if inputs && scenes {
+        if inputs && scenes_read {
             self.forget_gone_inputs();
         }
-        self.restore_mixes();
+        self.restore_mixes(saved::load_saved_list(MIXES_FILE).unwrap_or_default());
         self.restore_program();
         // Black, unless the switcher restarted itself a moment ago.
         self.sw.empty_buses();
@@ -480,7 +487,7 @@ impl Media {
                 .gpu()
                 .filter(|_| idn_common::switches::on("IDN_SWITCHER_GPU_INPUTS")),
             #[cfg(feature = "ffmpeg")]
-            ff: mk.ff,
+            ff: mk.ff.clone(),
             #[cfg(feature = "ffmpeg")]
             fps: cfg.fps,
             #[cfg(feature = "ffmpeg")]
@@ -489,10 +496,14 @@ impl Media {
             publishers: Mutex::new(vec![Arc::new(mk.publisher)]),
             #[cfg(feature = "ffmpeg")]
             players: Mutex::default(),
-            node: mk.node,
-            late: std::sync::atomic::AtomicBool::new(false),
-            roots: mk.roots,
-            library: Mutex::new(None),
+            files: Arc::new(MediaFiles {
+                #[cfg(feature = "ffmpeg")]
+                ff: mk.ff,
+                node: mk.node,
+                late: std::sync::atomic::AtomicBool::new(false),
+                roots: mk.roots,
+                library: Mutex::new(None),
+            }),
             #[cfg(feature = "ffmpeg")]
             lists: Mutex::default(),
             streams_in: Mutex::default(),
@@ -617,6 +628,7 @@ impl Service {
             self.sw.allow_data_dir(m);
         }
         self.media
+            .files
             .late
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = self.node.set(node.clone());
@@ -624,27 +636,19 @@ impl Service {
         self.events.log.to_node(node);
         // (The program's sound kept as the routed one: possible from now on.)
         self.place_waiting();
-        // (On a thread of its own: a file may be fetched from the site's library first.)
-        let api = Arc::downgrade(self);
-        let spawned = std::thread::Builder::new()
-            .name("idn-switcher-restore".into())
-            .spawn(move || {
-                if let Some(api) = api.upgrade() {
-                    api.retry_unrestored();
-                }
-            });
-        if let Err(e) = spawned {
-            idn_open_protocol::log::log(&format!(
-                "switcher: the saved inputs that weren't made aren't tried again: {e}"
-            ));
+        // (On their own thread: a file may be fetched from the site's library first.)
+        if let Some(ask) = &*self.retry_now.lock_ok() {
+            let _ = ask.send(());
         }
         true
     }
 
     /// Every recording finishes its file and every stream closes, the inputs' own (ISO),
     /// the mixes' and those with extra tracks too, all within `within`: before the program
-    /// ends. The program's settings are saved as they are.
+    /// ends. The program's settings are saved as they are. Saved inputs that couldn't be
+    /// made are no longer tried again (they stay in the saved inputs).
     pub fn close(&self, within: Duration) {
+        *self.retry_now.lock_ok() = None;
         self.save_program();
         #[cfg(feature = "ffmpeg")]
         self.streams.close(within);

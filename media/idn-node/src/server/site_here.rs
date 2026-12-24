@@ -106,9 +106,27 @@ impl NodeCore {
     /// no code or approval ([`Self::take_own_issued`], at once and at every pass of the
     /// Node's loop). Not kept: the host says it at each start.
     pub fn set_own_site_manager(&self, sm: Option<(PathBuf, String)>) {
-        *self.own_site_manager.lock_ok() = sm.map(|(d, s)| (d, s.trim().to_owned()));
+        let sm = sm.map(|(d, s)| (d, s.trim().to_owned()));
+        let dir = sm.as_ref().map(|(d, _)| d.clone());
+        let before = std::mem::replace(&mut *self.own_site_manager.lock_ok(), sm);
+        if let Some((old, _)) = before.filter(|(d, _)| dir.as_ref() != Some(d)) {
+            self.cloud.hand_over(&old, false);
+        }
         self.take_own_issued();
         self.follow_own_address();
+        self.hand_over_folders();
+    }
+
+    /// The folders this machine's programs told the Node, handed to the Site Manager it runs
+    /// (the hosting program's beside it, else the Node's own) while its site is the active
+    /// one: that Site Manager copies them, as it sends its own machine no plan
+    /// ([`crate::cloud::CloudCopy::hand_over`]). At each change, and at every pass of the
+    /// Node's loop (its folder made, or put back from a backup, since).
+    pub(crate) fn hand_over_folders(&self) {
+        let beside = self.own_site_manager.lock_ok().clone();
+        let dir = beside.map_or_else(|| self.site_manager_dir(), |(d, _)| d);
+        let own = self.runs_own_site_now(&self.settings());
+        self.cloud.hand_over(&dir, own);
     }
 
     /// The id of the site whose Site Manager the hosting program runs beside this Node

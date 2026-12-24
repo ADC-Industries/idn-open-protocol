@@ -187,13 +187,12 @@ impl LinkClient {
     }
 }
 
-/// The most addresses taken from a Site Manager's hello, and the longest.
+/// The most addresses taken from a Site Manager's hello.
 const MAX_URLS: usize = 16;
-const MAX_URL_LEN: usize = 512;
 
 /// A hello's `urls` (idn-link.md §L.4.5) when they are a usable list: 1 to [`MAX_URLS`]
-/// `idn://`, `wss://` or `ws://` addresses with a host, none too long. Anything else:
-/// `None` (the addresses kept as they are).
+/// `idn://`, `wss://` or `ws://` addresses ([`crate::transport::check_url`]). Anything
+/// else: `None` (the addresses kept as they are).
 fn link_urls(v: &serde_json::Value) -> Option<Vec<String>> {
     let a = v.as_array()?;
     if a.is_empty() || a.len() > MAX_URLS {
@@ -202,15 +201,8 @@ fn link_urls(v: &serde_json::Value) -> Option<Vec<String>> {
     a.iter()
         .map(|u| {
             let u = u.as_str()?.trim();
-            let rest = ["idn://", "wss://", "ws://"]
-                .iter()
-                .find_map(|p| u.strip_prefix(p))?;
-            let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-            let ok = u.len() <= MAX_URL_LEN
-                && !host.is_empty()
-                && !host.starts_with(':')
-                && !u.chars().any(|c| c.is_whitespace() || c.is_control());
-            ok.then(|| u.to_owned())
+            crate::transport::check_url(u).ok()?;
+            Some(u.to_owned())
         })
         .collect()
 }
@@ -280,8 +272,10 @@ mod tests {
         assert_eq!(link_urls(&json!(["idn://:29201"])), None);
         assert_eq!(link_urls(&json!(["idn://a b"])), None);
         assert_eq!(link_urls(&json!(["idn://a", 5])), None);
-        assert_eq!(link_urls(&json!(vec!["idn://a"; MAX_URLS + 1])), None);
-        let long = format!("idn://{}", "a".repeat(MAX_URL_LEN));
+        let many = |n| json!(vec!["idn://a:1"; n]);
+        assert!(link_urls(&many(MAX_URLS)).is_some());
+        assert_eq!(link_urls(&many(MAX_URLS + 1)), None);
+        let long = format!("wss://{}", "a".repeat(crate::transport::MAX_URL_LEN));
         assert_eq!(link_urls(&json!([long])), None);
     }
 }

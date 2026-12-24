@@ -224,8 +224,35 @@ impl Place for S3Place {
         }
     }
 
+    /// (A store may answer a key it doesn't know, or one whose secret is wrong, with the
+    /// code it gives for a removal it won't allow. The removal was given up then, and the
+    /// object stayed in the bucket after the key was put right. So a removal refused that
+    /// way asks for the object itself: a key refused there too is the sign-in's refusal.)
     fn remove(&self, path: &str) -> io::Result<()> {
-        self.client.delete(&self.key(path)?)
+        let key = self.key(path)?;
+        let refused = match self.client.delete(&key) {
+            Err(e) => e,
+            Ok(()) => return Ok(()),
+        };
+        let unclear = idn_s3::refusal(&refused).is_some_and(|r| {
+            r.status == 403 && r.code.as_deref().is_none_or(|c| c == "AccessDenied")
+        });
+        if !unclear {
+            return Err(refused);
+        }
+        match self.client.head(&key) {
+            // (Readable, or gone meanwhile: the removal is what the store won't allow.)
+            Ok(_) => Err(refused),
+            Err(e) => match idn_s3::refusal(&e) {
+                Some(r) if matches!(r.status, 401 | 403) => {
+                    let mut r = idn_s3::refusal(&refused).cloned().expect("a refusal");
+                    r.key_refused = true;
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, r))
+                }
+                // (Not reached now: that is said, and waited out.)
+                _ => Err(e),
+            },
+        }
     }
 
     fn remove_all(&self, dir: &str) -> io::Result<()> {
@@ -421,6 +448,74 @@ mod tests {
         let mut both = old(&["removed/song"]);
         both.insert("current/song".into(), b"new".to_vec());
         assert_eq!(replace(Puts::Unanswered), both);
+    }
+
+    /// A store that refuses every removal with `AccessDenied`, and every other call too
+    /// when `key_known` is false, as one does that gives a key it doesn't know that code.
+    fn refusing(key_known: bool) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut r = io::BufReader::new(s.unwrap());
+                let mut first = String::new();
+                r.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    match r.read_line(&mut line) {
+                        Ok(n) if n > 0 && line != "\r\n" => {}
+                        _ => break,
+                    }
+                }
+                let body = "<Error><Code>AccessDenied</Code></Error>";
+                let answer = match first.split(' ').next().unwrap() {
+                    "HEAD" if key_known => "200 OK\r\nContent-Length: 0".to_owned(),
+                    "HEAD" => "403 Forbidden\r\nContent-Length: 0".to_owned(),
+                    _ => format!(
+                        "403 Forbidden\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    ),
+                };
+                let end = if answer.ends_with(body) {
+                    ""
+                } else {
+                    "\r\n\r\n"
+                };
+                let _ = write!(r.get_mut(), "HTTP/1.1 {answer}{end}");
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn a_removal_refused_with_the_key_is_told_from_one_the_store_wont_allow() {
+        let removal = |key_known: bool| {
+            let p = S3Place::new(&remote(&refusing(key_known), "garage", "")).unwrap();
+            let e = p.remove("voice/1.opus").unwrap_err();
+            (
+                trouble(&e),
+                super::super::sign_in_refused(&e),
+                e.to_string(),
+            )
+        };
+        // The object can be read with this key: the removal is what isn't allowed.
+        let (t, sign_in, said) = removal(true);
+        assert_eq!(
+            (t, sign_in),
+            (super::super::Trouble::Refused, false),
+            "{said}"
+        );
+        // The key is refused for reading too: it is the sign-in.
+        let (t, sign_in, said) = removal(false);
+        assert_eq!(
+            (t, sign_in),
+            (super::super::Trouble::Refused, true),
+            "{said}"
+        );
+        assert!(
+            said.contains("AccessDenied") && said.contains("this key"),
+            "{said}"
+        );
     }
 
     fn remote(endpoint: &str, region: &str, path: &str) -> Remote {

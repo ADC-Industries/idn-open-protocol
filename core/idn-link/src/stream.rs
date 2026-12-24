@@ -12,6 +12,7 @@
 
 use crate::transport::{Link, Recv, Send};
 use crate::wire::{self, Item};
+use idn_common::code::{Code, Refusal};
 use idn_common::sync::LockOk as _;
 use std::future::Future as _;
 use std::io;
@@ -236,15 +237,21 @@ impl AsyncWrite for LinkStream {
 
 /// The error for a stream's refusal: `ST_UNKNOWN` → `NotFound`, `ST_REFUSED` →
 /// `PermissionDenied`, `ST_ERROR` (its target unreachable) → `ConnectionRefused`; the
-/// reason in the text.
+/// reason in the text, with the code the other side gave (`code_of` reads it; one that
+/// gave none: `not_found`, `not_allowed`, `outside_failed`).
 pub fn refusal(service: &str, status: u8, why: &[u8]) -> io::Error {
-    let why = String::from_utf8_lossy(why);
-    let (kind, what) = match status {
-        wire::ST_UNKNOWN => (io::ErrorKind::NotFound, "no such service".to_owned()),
-        wire::ST_REFUSED => (io::ErrorKind::PermissionDenied, format!("refused: {why}")),
-        _ => (io::ErrorKind::ConnectionRefused, why.into_owned()),
+    let (kind, otherwise) = match status {
+        wire::ST_UNKNOWN => (io::ErrorKind::NotFound, Code::NotFound),
+        wire::ST_REFUSED => (io::ErrorKind::PermissionDenied, Code::NotAllowed),
+        _ => (io::ErrorKind::ConnectionRefused, Code::OutsideFailed),
     };
-    io::Error::new(kind, format!("{service}: {what}"))
+    let no = Refusal::read(why, otherwise);
+    let what = match status {
+        wire::ST_UNKNOWN => "no such service".to_owned(),
+        wire::ST_REFUSED => format!("refused: {no}"),
+        _ => no.text,
+    };
+    no.code.io_as(kind, format_args!("{service}: {what}"))
 }
 
 /// Opens `service` on the other side of `link` (idn-link.md §L.9.3) with `payload` as the
@@ -320,8 +327,8 @@ pub async fn accept(
 }
 
 /// Refuses an `OP_STREAM` with `status` and why; the stream ends.
-pub async fn refuse(mut send: Send, status: u8, why: &str) {
-    let _ = wire::write_answer(&mut send, status, why.as_bytes()).await;
+pub async fn refuse(mut send: Send, status: u8, why: Refusal) {
+    let _ = wire::write_refusal(&mut send, status, why).await;
 }
 
 /// Copies bytes both ways between a link stream and `other` until both have ended (or
@@ -590,6 +597,7 @@ impl io::Write for Blocking {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use idn_common::code::code_of;
 
     #[test]
     fn the_cap_counts_open_streams() {
@@ -614,6 +622,23 @@ mod tests {
         );
         let e = refusal("a.b", wire::ST_ERROR, b"connection refused");
         assert!(e.to_string().contains("connection refused"), "{e}");
+        assert_eq!(code_of(&e), Code::OutsideFailed);
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_code_it_was_sent_with() {
+        let e = refusal("a.b", wire::ST_REFUSED, &Code::TooMany.why(TOO_MANY).wire());
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(e.to_string(), "a.b: refused: too many streams");
+        assert_eq!(code_of(&e), Code::TooMany);
+        let e = refusal(
+            "a.b",
+            wire::ST_ERROR,
+            &Code::Timeout.why("127.0.0.1:9: no answer").wire(),
+        );
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
+        assert_eq!(e.to_string(), "a.b: 127.0.0.1:9: no answer");
+        assert_eq!(code_of(&e), Code::Timeout);
     }
 
     #[tokio::test]

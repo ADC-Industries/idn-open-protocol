@@ -1,7 +1,6 @@
 use super::*;
 use idn_rclone::testing::Stand;
 use idn_rclone::{FolderPlace, RclonePlace, Remote};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1059,11 +1058,23 @@ fn a_share() -> Option<Value> {
 /// A copy of `src` to the folder `root` through rclone, a share to it, ended at its call number `at` (0
 /// the first): whether it got that far.
 fn through_rclone(src: &Path, root: &Path, stamp: &str, ends: Ends, at: usize) -> bool {
+    through_rclone_as(a_share(), src, root, stamp, ends, at)
+}
+
+/// [`through_rclone`], the remote being what `info` says.
+fn through_rclone_as(
+    info: Option<Value>,
+    src: &Path,
+    root: &Path,
+    stamp: &str,
+    ends: Ends,
+    at: usize,
+) -> bool {
     let stop = Arc::new(AtomicBool::new(false));
     let calls = Arc::new(AtomicUsize::new(0));
     let (told, seen) = (stop.clone(), calls.clone());
     let r = Stand {
-        info: a_share(),
+        info,
         fails: Some(Box::new(move |_, _| {
             let n = seen.fetch_add(1, Ordering::Relaxed);
             if n >= at && ends == Ends::Stop {
@@ -1225,7 +1236,7 @@ fn several_files_go_at_once_where_the_place_takes_them() {
 
 /// A name changed only in its letters' case, on a place that takes both for one file: the
 /// copy is given the new name, not sent again nor moved away; a file changed too is replaced
-/// under it. A folder keeps the name it has there.
+/// under it. A folder there gets its new name too, file by file as this share moves none.
 #[test]
 fn a_name_in_other_letters_is_the_same_file_where_the_place_says_so() {
     let d = idn_common::testing::TempDir::new("idn-own-case");
@@ -1259,7 +1270,8 @@ fn a_name_in_other_letters_is_the_same_file_where_the_place_says_so() {
         all.sort();
         all
     };
-    assert_eq!(there(), ["Sunday/a.txt", "Sunday/b.txt", "song.txt"]);
+    assert_eq!(there(), ["song.txt", "sunday/a.txt", "sunday/b.txt"]);
+    assert!(done.old_folders.is_empty());
     assert_eq!(
         read(&base.join("current"), "song.txt").as_deref(),
         Some("one")
@@ -1278,7 +1290,7 @@ fn a_name_in_other_letters_is_the_same_file_where_the_place_says_so() {
     write(&src, "SONG.txt", "newer", 5_000);
     let done = run(&p, &src, &[], "2030-01-05/030405", &mut sent);
     assert_eq!(done.files, 1);
-    assert_eq!(there(), ["SONG.txt", "Sunday/a.txt", "Sunday/b.txt"]);
+    assert_eq!(there(), ["SONG.txt", "sunday/a.txt", "sunday/b.txt"]);
     assert_eq!(
         read(&base.join("current"), "SONG.txt").as_deref(),
         Some("newer")
@@ -1325,6 +1337,469 @@ fn a_name_in_other_letters_given_anywhere_ended_loses_no_file() {
         }
     }
     assert!(between > 0, "no run ended between the two moves");
+}
+
+/// [`a_share`] that moves a whole folder in one step.
+fn a_share_moving_folders() -> Option<Value> {
+    let can = json!({"CaseInsensitive": true, "DirMove": true});
+    Some(json!({"Precision": 100, "Features": can}))
+}
+
+/// Folders whose names changed only in their letters' case, one in the other, get them there
+/// each in two steps, whatever is in them; nothing is sent again.
+#[test]
+fn folders_named_in_other_letters_are_named_anew_whole() {
+    let d = idn_common::testing::TempDir::new("idn-own-case-folders");
+    let (src, root) = (d.join("src"), d.join("dest"));
+    std::fs::create_dir_all(&root).unwrap();
+    for name in ["Songs/Live/1", "Songs/Live/2", "Songs/3", "Songs/gone"] {
+        write(&src, name, name, 1_000);
+    }
+    let r = Stand {
+        info: a_share_moving_folders(),
+        ..Default::default()
+    };
+    let stop = AtomicBool::new(false);
+    let remote = folder(&root).remote().clone();
+    let p = RclonePlace::new(&r, &remote, &d.join("tmp"), &stop);
+    let mut sent = Sent::default();
+    run(&p, &src, &[], "2030-01-02/030405", &mut sent);
+    std::fs::rename(src.join("Songs"), src.join("songs")).unwrap();
+    std::fs::rename(src.join("songs/Live"), src.join("songs/live")).unwrap();
+    std::fs::remove_file(src.join("songs/gone")).unwrap();
+    write(&src, "songs/live/new", "new", 2_000);
+    let done = run(&p, &src, &[], "2030-01-03/030405", &mut sent);
+    assert_eq!((done.files, done.old_folders.len()), (1, 0));
+    let folder_moves = || {
+        let calls = r.methods();
+        calls.iter().filter(|m| *m == "sync/move").count()
+    };
+    assert_eq!(folder_moves(), 4);
+    let base = root.join("site/job/box");
+    let cur = base.join("current");
+    assert_eq!(std::fs::read_dir(&cur).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(cur.join("songs")).unwrap().count(), 2);
+    assert_eq!(
+        read(&cur, "songs/live/1").as_deref(),
+        Some("Songs/Live/1"),
+        "whole"
+    );
+    assert_eq!(read(&cur, "songs/live/new").as_deref(), Some("new"));
+    assert!(base.join("removed/2030-01-03/030405/Songs/gone").exists());
+    // Named as they are to be: nothing more is moved or sent.
+    let done = run(&p, &src, &[], "2030-01-04/030405", &mut sent);
+    assert_eq!((done.files, folder_moves()), (0, 4));
+}
+
+/// The new name of a folder given ended at every call to rclone in turn: its files are all
+/// there after each, and the next run leaves the folder under its new name.
+#[test]
+fn a_folder_named_anew_through_rclone_ended_anywhere_loses_no_file() {
+    let d = idn_common::testing::TempDir::new("idn-own-case-folder-steps");
+    let mut between = 0;
+    for ends in [Ends::Stop, Ends::Lost] {
+        for at in 0.. {
+            assert!(at < 500, "the copy never ends");
+            let dir = d.join(format!("{ends:?}-{at}"));
+            let (src, root) = (dir.join("src"), dir.join("dest"));
+            std::fs::create_dir_all(&root).unwrap();
+            write(&src, "Songs/1", "one", 1_000);
+            write(&src, "Songs/2", "two", 1_000);
+            let first = "2030-01-02/030405";
+            run(&folder(&root), &src, &[], first, &mut Sent::default());
+            std::fs::rename(src.join("Songs"), src.join("songs")).unwrap();
+            let copy = |stamp, at| {
+                through_rclone_as(a_share_moving_folders(), &src, &root, stamp, ends, at)
+            };
+            let reached = copy("2030-01-03/030405", at);
+            let cur = root.join("site/job/box/current");
+            let named = || {
+                let all = std::fs::read_dir(&cur).unwrap();
+                let all = all.map(|e| e.unwrap().file_name().into_string().unwrap());
+                all.collect::<Vec<_>>()
+            };
+            let now = named();
+            assert_eq!(now.len(), 1, "call {at}: {now:?}");
+            for (file, body) in [("1", "one"), ("2", "two")] {
+                let there = read(&cur, &format!("{}/{file}", now[0]));
+                assert_eq!(there.as_deref(), Some(body), "call {at}");
+            }
+            between += usize::from(now[0].ends_with(".partial"));
+            copy("2030-01-04/030405", usize::MAX);
+            assert_eq!(named(), ["songs"], "call {at}");
+            assert!(!root.join("site/job/box/removed").exists(), "call {at}");
+            if !reached {
+                break;
+            }
+        }
+    }
+    assert!(between > 0, "no run ended between the two moves");
+}
+
+/// How a [`Share`]'s call that is to go wrong does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wrong {
+    /// It fails, and the next ones work.
+    Once,
+    /// No call is answered from it on.
+    Lost,
+    /// It is made, its answer lost, and no call is answered after it.
+    Unanswered,
+    /// The copy is cut there: calls still work.
+    Cut,
+}
+
+/// A share in memory that takes names in another case for one, as a real one does: a file put
+/// where one is keeps that one's name, one put into a folder lies in it however it is named
+/// there, and a move between two such names does nothing. Its call number `at` goes wrong.
+struct Share {
+    files: Mutex<BTreeMap<String, (String, u64)>>,
+    /// It moves whole folders in one step; else file by file.
+    folders: bool,
+    /// It gives folders other names at all.
+    renames: bool,
+    calls: AtomicUsize,
+    at: usize,
+    wrong: Wrong,
+}
+
+impl Share {
+    fn new(folders: bool) -> Share {
+        Share {
+            files: Mutex::default(),
+            folders,
+            renames: true,
+            calls: AtomicUsize::new(0),
+            at: usize::MAX,
+            wrong: Wrong::Once,
+        }
+    }
+
+    /// It with its calls counted anew, and the one numbered `at` going wrong.
+    fn going_wrong(mut self, wrong: Wrong, at: usize) -> Share {
+        (self.wrong, self.at, self.calls) = (wrong, at, AtomicUsize::new(0));
+        self
+    }
+
+    /// Whether a copy to it is cut now.
+    fn cut(&self) -> bool {
+        self.wrong == Wrong::Cut && self.calls.load(Ordering::SeqCst) > self.at
+    }
+
+    /// `make` made on its files, unless the call goes wrong.
+    fn call<T>(
+        &self,
+        make: impl FnOnce(&mut BTreeMap<String, (String, u64)>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let lost = || io::Error::new(io::ErrorKind::ConnectionReset, "connection reset");
+        match self.wrong {
+            Wrong::Once if n == self.at => return Err(lost()),
+            Wrong::Lost if n >= self.at => return Err(lost()),
+            Wrong::Unanswered if n > self.at => return Err(lost()),
+            _ => {}
+        }
+        let made = make(&mut self.files.lock().unwrap());
+        if self.wrong == Wrong::Unanswered && n == self.at {
+            return Err(lost());
+        }
+        made
+    }
+
+    /// The name of the file there that is `path` to it, if one is.
+    fn named(files: &BTreeMap<String, (String, u64)>, path: &str) -> Option<String> {
+        let lower = path.to_lowercase();
+        files.keys().find(|p| p.to_lowercase() == lower).cloned()
+    }
+
+    /// The file `body` put at `path`.
+    fn lay(files: &mut BTreeMap<String, (String, u64)>, path: &str, body: (String, u64)) {
+        let at = Share::named(files, path)
+            .unwrap_or_else(|| case::Folders::of(files.keys()).placed(path));
+        files.insert(at, body);
+    }
+
+    /// Every file there, by its path from the copy's `current`, with what is in it.
+    fn current(&self) -> Vec<(String, String)> {
+        let files = self.files.lock().unwrap();
+        let each = files.iter().filter_map(|(p, (body, _))| {
+            let path = p.strip_prefix("site/job/box/current/")?;
+            Some((path.to_owned(), body.clone()))
+        });
+        each.collect()
+    }
+}
+
+impl Place for Share {
+    fn reach(&self, _: &str) -> io::Result<()> {
+        self.call(|_| Ok(()))
+    }
+
+    fn files(&self, dir: &str, each: &mut dyn FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
+        let under = format!("{dir}/").to_lowercase();
+        let all = self.call(|files| {
+            let all = files
+                .iter()
+                .filter(|(p, _)| p.to_lowercase().starts_with(&under));
+            let all = all.map(|(p, (body, modified))| Entry {
+                path: p[under.len()..].to_owned(),
+                size: body.len() as u64,
+                modified: *modified,
+            });
+            Ok(all.collect::<Vec<_>>())
+        })?;
+        all.into_iter().try_for_each(each)
+    }
+
+    fn folders(&self, dir: &str) -> io::Result<Vec<String>> {
+        let under = format!("{dir}/");
+        self.call(|files| {
+            let all = files.keys().filter_map(|p| p.strip_prefix(&under));
+            let all = all.filter_map(|p| Some(p.split_once('/')?.0.to_owned()));
+            Ok(all.collect::<BTreeSet<_>>().into_iter().collect())
+        })
+    }
+
+    fn size(&self, path: &str) -> io::Result<Option<u64>> {
+        self.call(|files| {
+            let named = Share::named(files, path);
+            Ok(named.map(|p| files[&p].0.len() as u64))
+        })
+    }
+
+    fn put(
+        &self,
+        path: &str,
+        from: &Path,
+        with: PutAs<'_>,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        let body = std::fs::read_to_string(from)?;
+        moved(body.len() as u64, body.len() as u64);
+        self.call(|files| {
+            Share::lay(files, path, (body, with.modified.unwrap_or(0)));
+            Ok(())
+        })
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.call(|files| {
+            let named = Share::named(files, from);
+            let named = named.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            if from.to_lowercase() != to.to_lowercase() {
+                let body = files.remove(&named).unwrap();
+                Share::lay(files, to, body);
+            }
+            Ok(())
+        })
+    }
+
+    fn rename_folder(
+        &self,
+        from: &str,
+        to: &str,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> io::Result<()> {
+        let within = |p: &str, dir: &str| is_in(&p.to_lowercase(), &dir.to_lowercase());
+        let taken = self.files.lock().unwrap().keys().any(|p| within(p, to));
+        if !self.folders || taken {
+            return idn_rclone::place::folder_by_files(self, from, to, stop);
+        }
+        self.call(|files| {
+            let all = std::mem::take(files).into_iter();
+            files.extend(all.map(|(p, body)| {
+                if within(&p, from) {
+                    (format!("{to}{}", &p[from.len()..]), body)
+                } else {
+                    (p, body)
+                }
+            }));
+            Ok(())
+        })
+    }
+
+    fn renames_folders(&self) -> bool {
+        self.renames
+    }
+
+    fn ignores_case(&self) -> bool {
+        true
+    }
+
+    fn remove(&self, path: &str) -> io::Result<()> {
+        self.call(|files| {
+            if let Some(p) = Share::named(files, path) {
+                files.remove(&p);
+            }
+            Ok(())
+        })
+    }
+
+    fn remove_all(&self, _: &str) -> io::Result<()> {
+        panic!("a copy removes no folder with files")
+    }
+
+    fn read(&self, _: &str, _: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<Option<u64>> {
+        panic!("a copy reads nothing back")
+    }
+
+    fn keeps_times(&self) -> bool {
+        true
+    }
+}
+
+/// On a share that takes both names for one, a folder's new name given in one step or file by
+/// file, each call in turn going wrong in each way: every file is there after it exactly once,
+/// and the next run leaves all under their new names, nothing sent again or moved away.
+#[test]
+fn a_folder_named_anew_going_wrong_anywhere_loses_no_file() {
+    let d = idn_common::testing::TempDir::new("idn-own-case-share");
+    let (old, new) = (d.join("old"), d.join("new"));
+    for name in ["Songs/Live/1", "Songs/Live/2", "Songs/3", "4"] {
+        write(&old, name, name, 1_000);
+        // (`songs/live/1`: with what it had in it before.)
+        write(&new, &name.to_lowercase(), name, 1_000);
+    }
+    let want: Vec<String> = ["4", "songs/3", "songs/live/1", "songs/live/2"]
+        .map(str::to_owned)
+        .into();
+    let bodies = |all: &[(String, String)]| {
+        let mut all: Vec<String> = all.iter().map(|(_, body)| body.clone()).collect();
+        all.sort();
+        all
+    };
+    let mut between = 0;
+    for folders in [true, false] {
+        for wrong in [Wrong::Once, Wrong::Lost, Wrong::Unanswered, Wrong::Cut] {
+            for at in 0.. {
+                assert!(at < 500, "the copy never ends");
+                let share = Share::new(folders);
+                let first = "2030-01-02/030405";
+                run(&share, &old, &[], first, &mut Sent::default());
+                let before = bodies(&share.current());
+                let share = share.going_wrong(wrong, at);
+                let done = sync(
+                    &share,
+                    &Limiter::default(),
+                    &new,
+                    &Filter::default(),
+                    "site/job/box",
+                    "2030-01-03/030405",
+                    50,
+                    &mut Sent::default(),
+                    &mut |_| share.cut(),
+                );
+                let about = format!("folders {folders}, {wrong:?} at {at}: {done:?}");
+                let reached = share.calls.load(Ordering::SeqCst) > at;
+                assert!(reached || done.is_ok(), "{about}");
+                let now = share.current();
+                assert_eq!(bodies(&now), before, "{about}");
+                between += usize::from(now.iter().any(|(p, _)| p.contains(".partial/")));
+                let share = share.going_wrong(Wrong::Once, usize::MAX);
+                let done = run(&share, &new, &[], "2030-01-04/030405", &mut Sent::default());
+                assert_eq!((done.files, done.old_folders.len()), (0, 0), "{about}");
+                let now = share.current();
+                let names: Vec<String> = now.iter().map(|(p, _)| p.clone()).collect();
+                assert_eq!((names, bodies(&now)), (want.clone(), before), "{about}");
+                assert_eq!(share.files.lock().unwrap().len(), 4, "{about}");
+                if !reached {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(between > 0, "no run ended between the two names");
+}
+
+/// A share that can't give a folder another name keeps the old one, and the run says so; a
+/// new file goes into the folder as it is named there.
+#[test]
+fn a_folder_that_cant_be_named_anew_keeps_its_name_and_is_told() {
+    let d = idn_common::testing::TempDir::new("idn-own-case-kept");
+    let src = d.join("src");
+    write(&src, "Songs/1", "one", 1_000);
+    let mut share = Share::new(false);
+    share.renames = false;
+    let mut sent = Sent::default();
+    run(&share, &src, &[], "2030-01-02/030405", &mut sent);
+    std::fs::rename(src.join("Songs"), src.join("songs")).unwrap();
+    write(&src, "songs/2", "two", 1_000);
+    for (stamp, files) in [("2030-01-03/030405", 1), ("2030-01-04/030405", 0)] {
+        let done = run(&share, &src, &[], stamp, &mut sent);
+        assert_eq!(done.files, files);
+        assert_eq!(done.old_folders, ["Songs/"]);
+    }
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    assert_eq!(
+        share.current(),
+        [pair("Songs/1", "one"), pair("Songs/2", "two")]
+    );
+}
+
+/// What a run cut short left of a folder between two names: it gets its name, and a file
+/// that one has already goes to `removed`. A folder here named so is one like any other.
+#[test]
+fn a_folder_left_between_two_names_gets_its_name() {
+    let d = idn_common::testing::TempDir::new("idn-own-between-folder");
+    let (src, dest) = (d.join("src"), d.join("dest"));
+    for name in ["songs/1", "songs/2", "own.0123abcd.new.partial/3"] {
+        write(&src, name, name, 1_000);
+    }
+    let base = dest.join("site/job/box");
+    let cur = base.join("current");
+    write(&cur, "songs/1", "songs/1", 1_000);
+    write(&cur, "songs.0123abcd.new.partial/1", "other", 1_000);
+    write(&cur, "songs.0123abcd.new.partial/2", "songs/2", 1_000);
+    let place = folder(&dest);
+    let done = run(&place, &src, &[], "2030-01-02/030405", &mut Sent::default());
+    assert_eq!(done.files, 1, "its own alone");
+    assert_eq!(std::fs::read_dir(&cur).unwrap().count(), 2);
+    assert_eq!(read(&cur, "songs/1").as_deref(), Some("songs/1"));
+    assert_eq!(read(&cur, "songs/2").as_deref(), Some("songs/2"));
+    let kept = base.join("removed/2030-01-02/030405");
+    assert_eq!(read(&kept, "songs/1").as_deref(), Some("other"));
+    let done = run(&place, &src, &[], "2030-01-03/030405", &mut Sent::default());
+    assert_eq!(done.files, 0);
+}
+
+/// Two names here that differ only in their letters' case, on a share that takes them for
+/// one: the first is copied, the other named, and nothing is sent again.
+#[cfg(target_os = "linux")]
+#[test]
+fn of_two_names_that_differ_in_case_one_is_copied_and_the_other_told() {
+    let d = idn_common::testing::TempDir::new("idn-own-case-clash");
+    let src = d.join("src");
+    for name in ["A.txt", "a.txt", "Songs/x", "songs/y", "songs/z"] {
+        write(&src, name, name, 1_000);
+    }
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    let share = Share::new(true);
+    let mut sent = Sent::default();
+    for (stamp, files) in [("2030-01-02/030405", 2), ("2030-01-03/030405", 0)] {
+        let done = run(&share, &src, &[], stamp, &mut sent);
+        assert_eq!(done.files, files);
+        assert_eq!(
+            done.clashes,
+            [pair("a.txt", "A.txt"), pair("songs/", "Songs/")]
+        );
+        assert!(done.old_folders.is_empty());
+        assert_eq!(
+            share.current(),
+            [pair("A.txt", "A.txt"), pair("Songs/x", "Songs/x")]
+        );
+    }
+    // The first gone: the other takes its place, under its own name.
+    std::fs::remove_file(src.join("A.txt")).unwrap();
+    write(&src, "a.txt", "newer", 5_000);
+    let done = run(&share, &src, &[], "2030-01-04/030405", &mut sent);
+    assert_eq!((done.files, done.clashes.len()), (1, 1));
+    assert!(share.current().contains(&pair("a.txt", "newer")));
+    // Where both can be, both are copied.
+    let dest = d.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    write(&src, "A.txt", "again", 6_000);
+    let done = run(&folder(&dest), &src, &[], "2030-01-05/030405", &mut sent);
+    assert_eq!((done.files, done.clashes.len()), (5, 0));
 }
 
 /// Old `removed` days are tidied away through rclone as in a folder.

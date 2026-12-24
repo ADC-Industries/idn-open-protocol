@@ -1218,3 +1218,293 @@ fn late_seconds(rise_after: u32) -> (f64, f64, u64) {
         shared.underruns.load(Ordering::Relaxed),
     )
 }
+
+/// A target moved in gradually: a step of 1 ms at the slew asked for, the whole of it and no
+/// more, one after the other without a stop; a rise, a larger fall and a lane not playing
+/// at once.
+#[test]
+fn a_small_step_down_is_ramped() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let mut r = Ramp::default();
+    assert_eq!(r.step(20.0, 200.0, true, at(0)), 20.0);
+    let mut was = 20.0;
+    for ms in (10..=10_000u64).step_by(10) {
+        let goal = if ms < 5010 { 19.0 } else { 18.0 };
+        let now = r.step(goal, 200.0, true, at(ms));
+        assert!(
+            now <= was && was - now <= 0.002 + 1e-9,
+            "{ms} ms: {was} to {now}"
+        );
+        assert!(now >= goal);
+        was = now;
+    }
+    assert!((r.at_ms() - 18.0).abs() < 0.01, "{}", r.at_ms());
+    r.step(18.0, 200.0, true, at(10_100));
+    assert!(!r.sliding() && r.at_ms() == 18.0);
+    assert!((r.slid - 2.0).abs() < 1e-6);
+    assert_eq!(r.step(20.0, 200.0, true, at(10_110)), 20.0, "a rise");
+    assert_eq!(r.step(15.0, 200.0, true, at(10_120)), 15.0, "a larger fall");
+    assert_eq!(r.step(14.0, 200.0, false, at(10_130)), 14.0, "not playing");
+    assert_eq!(r.step(13.0, 0.0, true, at(10_140)), 13.0, "no slew");
+    // Found 2 ms over: from there down, in the 10 s that takes.
+    assert!(!r.glide_from_above(2.0), "no slew");
+    r.step(13.0, 200.0, true, at(10_150));
+    assert!(r.glide_from_above(2.0) && r.sliding());
+    assert!((r.step(13.0, 200.0, true, at(15_150)) - 14.0).abs() < 1e-6);
+    assert_eq!(r.step(13.0, 200.0, true, at(20_160)), 13.0);
+}
+
+/// A lane by time with 40 ppm of drift, its target walking down 5 ms: the correction stays
+/// about the slew all the way (it swung to −700 ppm at each step), the drift learned is
+/// the clocks' alone, and the lane ends 5 ms lower.
+#[test]
+fn a_walking_target_is_a_steady_correction() {
+    let (shared, mut inner, cfg, stats) = rig(20);
+    inner.rate = Some((48000, 0, Rate::new(48000, 48000, 2, 96, 0.003).unwrap()));
+    inner.timed = true;
+    shared.ready.store(true, Ordering::Relaxed);
+    let cfg = PushCfg::of(&cfg);
+    let t0 = Instant::now();
+    // How long after its time the sound plays, ms: moved by the drift and the correction.
+    let mut delay = 20.0;
+    let (mut lowest, mut highest) = (f64::MAX, f64::MIN);
+    // A push every 10 ms; from 40.5 s on (between two of the servo's looks) 1 ms down
+    // every 5 s, five times.
+    for n in 0..10_000u64 {
+        let now = t0 + Duration::from_millis(n * 10);
+        let steps = if n < 4050 {
+            0
+        } else {
+            ((n - 4050) / 500 + 1).min(5)
+        };
+        let target = inner
+            .ramp
+            .step(20.0 - steps as f64, cfg.slew_ppm, true, now);
+        delay += (inner.applied_ppm - 40.0) * 0.01 / 1000.0;
+        inner.late_sum += (delay - target) * 1e6;
+        inner.late_n += 1;
+        shared.fill_n.store(1, Ordering::Relaxed);
+        servo_second(
+            &shared,
+            &mut inner,
+            &cfg,
+            &stats,
+            Measured {
+                now,
+                per_ms: 48.0,
+                rw: 2,
+                fade: 240,
+                hold: target,
+                in_ring_ms: target,
+                in_block_ms: 10.0,
+                dropped: 0.0,
+                recovering: false,
+            },
+        );
+        if n >= 4000 {
+            lowest = lowest.min(inner.applied_ppm);
+            highest = highest.max(inner.applied_ppm);
+            assert!(
+                (inner.drift_ppm - 40.0).abs() < 15.0,
+                "second {}: {} ppm learned as drift",
+                n / 100,
+                inner.drift_ppm
+            );
+        }
+    }
+    // The slew's 200 ppm beside the drift's 40, and what sets the servo's second right.
+    assert!(lowest > -185.0, "down to {lowest} ppm");
+    assert!(lowest < -150.0, "the walk took {lowest} ppm");
+    assert!(highest < 65.0, "up to {highest} ppm");
+    assert!((delay - 15.0).abs() < 0.1, "ended at {delay} ms");
+    assert_eq!(stats.lock_ok().jumps, 0);
+}
+
+/// While its target moves down gradually a lane filters, trusted or not and however
+/// steady; it passes through once the target has stood still for 15 s. The move is
+/// not measured as drift.
+#[test]
+fn a_lane_filters_while_its_target_moves() {
+    let t0 = Instant::now();
+    let s = |secs: u64| t0 + Duration::from_secs(secs);
+    for trusted in [true, false] {
+        let mut rate = Rate::new(48000, 48000, 2, 96, 0.003).unwrap();
+        rate.allow_through(true);
+        let mut w = Watch::new();
+        let mut level = 60.0;
+        w.level(level);
+        let mut through_at = None;
+        for n in 0..60u64 {
+            // 4 ms at 0.2 ms a second, the correction taking the sound along.
+            let moving = n < 20;
+            if moving {
+                level -= 0.2;
+            }
+            w.level(level);
+            w.slide(moving);
+            let ppm = if moving { -200.0 } else { 0.0 };
+            if let Some(d) = w.watch(&mut rate, true, ppm, 0.0, s(n), true, trusted)
+                && (4..19).contains(&n)
+            {
+                assert!(d.abs() < 1.0, "second {n}: {d} ppm read as drift");
+            }
+            if rate.is_through() {
+                through_at = Some(n);
+                break;
+            }
+        }
+        let at = through_at.expect("through once the target stood still");
+        assert!((34..=40).contains(&at), "trusted {trusted}: at second {at}");
+    }
+}
+
+/// Passing through, a gradual step explains the offset it makes: set right as the level's
+/// own once it has come to a millisecond, no fix against the clocks, also where the
+/// lane was a little off already.
+#[test]
+fn a_gradual_step_is_the_levels_own() {
+    let t0 = Instant::now();
+    for before in [0.0, 1.2] {
+        let mut rate = Rate::new(48000, 48000, 2, 96, 0.003).unwrap();
+        rate.allow_through(true);
+        rate.set_through(true);
+        let mut w = Watch::new();
+        w.level(60.0);
+        let mut relevel: Relevel = None;
+        for n in 1..=6u64 {
+            let down = 0.2 * n.min(5) as f64;
+            w.level(60.0 - down);
+            w.slide(n < 6);
+            w.hold(
+                &mut rate,
+                before + down,
+                t0 + Duration::from_secs(n),
+                &mut relevel,
+            );
+            if relevel.is_some() {
+                break;
+            }
+        }
+        let (off, _) = relevel.expect("asked for");
+        assert!((off - 1.0).abs() < 0.01, "{off} ms");
+        assert!(w.own.is_some() && w.fix.is_none() && w.fixes == 0);
+        assert!(rate.is_through());
+    }
+}
+
+/// A lane passing through that ran dry, its underrun raising the target from 20 to 22 ms:
+/// it starts again where it should be, so the raise is no offset still to come, and the
+/// step down to 21 ms after it is the level's own. (Kept, the raise hid the step: the 1 ms
+/// was a fix against the clocks, made as a cut in steady sound.)
+#[test]
+fn a_step_down_after_an_underrun_is_the_levels_own() {
+    let (shared, mut inner, _, _) = rig(20);
+    let t0 = Instant::now();
+    let s = |secs: u64| t0 + Duration::from_secs(secs);
+    let mut rate = Rate::new(48000, 48000, 2, 96, 0.003).unwrap();
+    rate.allow_through(true);
+    rate.set_through(true);
+    inner.watch.level(20.0);
+    // (A step not set right yet when it ran dry: called off.)
+    inner.watch.level(19.0);
+    inner.watch.level(19.0);
+    inner.watch.hold(&mut rate, 1.02, s(1), &mut inner.relevel);
+    assert!(inner.relevel.is_some());
+    mark_ready(&shared, &mut inner, s(2), 22.0);
+    assert!(inner.relevel.is_none());
+    let w = &mut inner.watch;
+    w.level(22.0);
+    assert!(!w.changed && w.moved == 0.0);
+    w.level(21.0);
+    w.level(21.0);
+    w.hold(&mut rate, 1.04, s(40), &mut inner.relevel);
+    let (off, since) = inner
+        .relevel
+        .expect("asked for at once, as the level's own");
+    assert!(w.own == Some(since) && w.fix.is_none() && w.fixes == 0);
+    assert!(w.filter_own(&mut rate, off, since, s(45)), "not cut");
+}
+
+/// A fall of the target the lanes hold together moves in gradually too, faster the further
+/// there is to go, and slows down again at its end; the lane's own large fall is at once.
+#[test]
+fn a_target_far_behind_moves_faster() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let mut r = Ramp::default();
+    r.fastest = 800.0;
+    r.others = true;
+    r.step(30.0, 200.0, true, at(0));
+    assert_eq!(r.step(22.0, 200.0, true, at(10)), 30.0);
+    assert_eq!(r.ppm, 800.0);
+    for ms in (20..=40_000u64).step_by(10) {
+        let was = r.at_ms();
+        let now = r.step(22.0, 200.0, true, at(ms));
+        assert!(now <= was && was - now <= 0.008 + 1e-9);
+    }
+    assert!(!r.sliding() && r.ppm == 200.0);
+    r.others = false;
+    assert_eq!(r.step(14.0, 200.0, true, at(40_010)), 14.0);
+}
+
+/// A lane by time passing through, its target coming down 40 ms at 1 ms every 1.25 s: it
+/// filters from the start of the way, follows at a steady 800 ppm, and nothing is cut.
+#[test]
+fn a_fast_way_down_is_filtered_without_a_cut() {
+    let (shared, mut inner, cfg, stats) = rig(60);
+    let mut rate = Rate::new(48000, 48000, 2, 96, 0.003).unwrap();
+    rate.allow_through(true);
+    rate.set_through(true);
+    inner.rate = Some((48000, 0, rate));
+    inner.timed = true;
+    inner.watch.timed = true;
+    inner.ramp.fastest = 800.0;
+    shared.ready.store(true, Ordering::Relaxed);
+    let cfg = PushCfg::of(&cfg);
+    let t0 = Instant::now();
+    let mut delay = 60.0;
+    let mut worst = 0f64;
+    // A push every 10 ms; from 10.5 s on the target comes down.
+    for n in 0..12_000u64 {
+        let now = t0 + Duration::from_millis(n * 10);
+        let steps = if n < 1050 {
+            0
+        } else {
+            ((n - 1050) / 125 + 1).min(40)
+        };
+        let target = inner
+            .ramp
+            .step(60.0 - steps as f64, cfg.slew_ppm, true, now);
+        delay += inner.applied_ppm * 0.01 / 1000.0;
+        worst = worst.max((delay - target).abs());
+        inner.late_sum += (delay - target) * 1e6;
+        inner.late_n += 1;
+        shared.fill_n.store(1, Ordering::Relaxed);
+        servo_second(
+            &shared,
+            &mut inner,
+            &cfg,
+            &stats,
+            Measured {
+                now,
+                per_ms: 48.0,
+                rw: 2,
+                fade: 240,
+                hold: target,
+                in_ring_ms: target,
+                in_block_ms: 10.0,
+                dropped: 0.0,
+                recovering: false,
+            },
+        );
+        if n == 5000 {
+            assert!(inner.ramp.ppm > 700.0, "{} ppm", inner.ramp.ppm);
+        }
+    }
+    let st = stats.lock_ok();
+    assert_eq!(st.through_ended, "level");
+    assert!(worst < 3.0, "{worst} ms off on the way");
+    assert!((delay - 20.0).abs() < 0.3, "ended at {delay} ms");
+    assert_eq!((st.jumps, st.dropped_ms), (0, 0.0));
+}

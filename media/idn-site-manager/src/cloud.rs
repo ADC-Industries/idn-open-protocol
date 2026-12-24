@@ -1,7 +1,8 @@
 //! Backup to the cloud (idn-site-manager.md §SM.8.2): set up once here for the whole site,
 //! each machine doing its part through rclone (`idn_cloud`): this Site Manager copies what
 //! it holds itself ([`here`]: its scheduled site backups' folder (§N.42), the library its
-//! hosting program serves here, Voice's recordings) by the same runner a machine's Node
+//! hosting program serves here, Voice's recordings, the folders of this machine's programs,
+//! which its Node hands over) by the same runner a machine's Node
 //! has ([`idn_cloud::Runner`]: the copy, a restore or a check, one of those at a time);
 //! each machine that holds files the settings copy is sent the plan
 //! ([`idn_cloud::LINK_CLOUD`]) and copies those ([`machines`]: what it holds is in its

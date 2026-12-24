@@ -232,6 +232,7 @@ fn first_picture<T>(
 ) -> io::Result<T> {
     let path = path.as_ref().to_string_lossy().into_owned();
     let mut demux = Demuxer::open(&path)?;
+    demux.set_read_timeout(Some(address_wait()));
     let v = demux
         .streams
         .iter()

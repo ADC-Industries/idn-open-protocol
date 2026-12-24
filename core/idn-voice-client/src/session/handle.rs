@@ -315,6 +315,10 @@ impl Shared {
             st.driver = driver.clone();
             changed.then_some(driver)
         };
+        // (A fresh session: a replay the old one was in is over, unsaid.)
+        if first && !resumed {
+            self.speaker.lock_ok().replay_ended();
+        }
         if again {
             self.rejoin(&v, !resumed);
         }

@@ -5,10 +5,14 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 
+/** An option not named here is refused (`bad_request`), as one of the wrong kind is. */
 export interface EndpointOptions {
   /** The state folder: one per endpoint, on a volume the application backs up. */
   dataDir: string;
-  /** The addresses tokens give machines: `wss://tenant.example.com/idn/link`. */
+  /**
+   * The addresses tokens give machines: `wss://tenant.example.com/idn/link` (or `ws://`, on
+   * a local network), and `idn://HOST:PORT` for QUIC. Any other is refused.
+   */
   publicUrls: string[];
   /** Where the link is served for the application to forward `/idn/link` to: a loopback `ip:port` only (default `127.0.0.1:0`). */
   link?: string;
@@ -82,7 +86,13 @@ export interface EndpointOptions {
    * Where Voice's recordings are kept. Left out: `{ store: 'database' }`. Checked whole by
    * the constructor (a store it doesn't know, a key it doesn't know, no location named:
    * refused, naming it, `voiceRecordings.location: …`). Changed later, the
-   * recordings made before stay where they were put and are still played from there.
+   * recordings made before stay where they were put and are still played, and removed, there:
+   * each notes its location and folder (`place` in Voice's `GET /api/recordings`; keep the
+   * location in the list). With `store` set and a change from `database`, the store keeps its
+   * copy of the recordings made until then: they still play after a start on an empty state
+   * folder. Recordings of a version that noted no
+   * place (`object` there, `place` null) are looked for in the store in use at each start and
+   * noted once found: start once with each location and folder they were made in.
    */
   voiceRecordings?: VoiceRecordingsOptions;
   /**
@@ -131,7 +141,8 @@ export interface VoiceRecordingsOptions {
   /**
    * Tries of one recording's removal, 1 to 100 (default 3): a store with versioning or an
    * object lock may refuse it; after the last the file is left there for good
-   * (`Health.voice_recordings.delete_failed`). The recording's entry goes at once either way.
+   * (`Health.voice_recordings.delete_failed`). A location out of reach, or one that
+   * refuses the sign-in, counts as no try: the removal is owed until it is done (`delete_waiting`). The recording's entry goes at once either way.
    */
   deleteTries?: number;
   /**
@@ -177,9 +188,10 @@ export type StorageRemote =
       /**
        * The mounted share the folder is on (an NFS or other mount; `path` is inside it).
        * Given, nothing is written or read while that share isn't mounted, instead of files
-       * landing on the disk under the mount.
+       * landing on the disk under the mount. In a change: `null` clears it; left out, it stays
+       * while `path` is inside it.
        */
-      mount?: string;
+      mount?: string | null;
       /**
        * `true`: the folder is made when it isn't there, at the first file sent (and only once
        * `mount`, if given, is mounted). Default `false`: a folder that isn't there is an
@@ -252,6 +264,43 @@ export type StorageRemote =
       fs: string;
     };
 
+/**
+ * What a change of a storage location gives of its `remote` (`changeStorageLocation`): only the
+ * settings to change, `null` to clear an optional one; for another `kind`, all of them.
+ */
+export interface StorageRemoteChange {
+  kind?: StorageRemote['kind'];
+  /** `folder`: its path. Others: the folder in the bucket or share; `null`: its top. */
+  path?: string | null;
+  mount?: string | null;
+  create?: boolean | null;
+  endpoint?: string | null;
+  region?: string | null;
+  bucket?: string;
+  path_style?: boolean | null;
+  ca?: string | null;
+  provider?: string | null;
+  host?: string;
+  port?: number | null;
+  user?: string;
+  domain?: string | null;
+  share?: string;
+  /** `null`: the Drive's `IDN`. */
+  folder?: string | null;
+  shared_drive?: string | null;
+  client_id?: string | null;
+  fs?: string;
+  /** The secrets: `null` is the same as left out. */
+  pass?: string | null;
+  access_key?: string | null;
+  secret_key?: string | null;
+  token?: string | null;
+  service_account?: string | null;
+  client_secret?: string | null;
+  /** As a location is shown (`StorageLocation.remote`): not read. */
+  [setting: string]: unknown;
+}
+
 /** A storage location as it is given (`addStorageLocation`). */
 export interface StorageLocationSettings {
   /** For people; one of its own. */
@@ -277,7 +326,7 @@ export interface StorageLocation {
 
 /** How a storage location does on this machine, whatever uses it. */
 export interface StorageHealth {
-  state: 'ok' | 'never_used' | 'failing' | 'not_mounted' | 'not_there' | 'refused' | (string & {});
+  state: 'ok' | 'never_used' | 'no_location' | 'failing' | 'not_mounted' | 'not_there' | 'refused' | (string & {});
   /** Who uses it (`voice recordings`). */
   used_by: string[];
   [field: string]: unknown;
@@ -877,7 +926,10 @@ export interface VoiceRecordingsHealth {
   store: string;
   /** The storage location's id; null for `database`. */
   location: string | null;
-  /** How the location does, whatever uses it (`StorageHealth.state`); null for `database`. */
+  /**
+   * How the location does, whatever uses it (`StorageHealth.state`); `no_location`: none has that
+   * id (yet), and recordings wait until one is added; null for `database`.
+   */
   state: string | null;
   /** Recordings in the state folder waiting to be sent to the location (those being sent too). */
   waiting: number;
@@ -888,10 +940,15 @@ export interface VoiceRecordingsHealth {
   /** Recordings sent to the location since the start. */
   uploaded: number;
   /**
-   * Files a removal couldn't take out of the location (refused, as by an object lock or
-   * versioning, or failing at every try), left there, since the start.
+   * Files a removal couldn't take out of the location (refused at every try, as by an object
+   * lock or versioning), left there, since the start.
    */
   delete_failed: number;
+  /**
+   * Files of removed recordings still to be taken out of the location they were put in: tried
+   * again until it can be reached, over a restart too.
+   */
+  delete_waiting: number;
 }
 
 /**
@@ -906,7 +963,11 @@ export interface VoiceHealth {
    */
   settings_unread: boolean;
   set_aside: VoiceSetAside;
-  /** Recordings whose file the disk didn't take whole, since the start. */
+  /**
+   * Recordings whose sound ends before their talk did, since the start: the disk didn't take
+   * the file whole, or the program was killed during the talk and the recording was listed
+   * at this start (`cut_short` in Voice's list).
+   */
   recordings_cut_short: number;
   /** What is wrong now, of the above; empty: nothing. */
   problems: VoiceProblem[];
@@ -1127,17 +1188,25 @@ export declare class Endpoint {
    */
   addStorageLocation(location: StorageLocationSettings): Promise<{ ok: true; id: string; location: StorageLocation }>;
   /**
-   * Changes the fields given; a sign-in left out stays. What uses it follows at once. While
+   * Changes the fields given. In `remote`, a setting left out stays and `null` clears one that
+   * is optional (`mount`, `domain`, `region`, …). A sign-in left out (or `null`) stays for the
+   * same user on the same server; another server or user needs it given again, and the SMB user
+   * `guest` drops the password kept (as `pass: ''` does). What uses it follows at once. While
    * something uses it, a `remote` that is another place (another folder, bucket, share or host)
    * is refused unless `moved` is `true`: the files were moved there, or may be left behind.
    * The application's own call, as `addStorageLocation`.
    */
   changeStorageLocation(
     id: string,
-    change: { name?: string; remote?: Record<string, unknown>; limit?: string; moved?: boolean },
+    change: { name?: string; remote?: StorageRemoteChange | Record<string, unknown>; limit?: string; moved?: boolean },
   ): Promise<{ ok: true; id: string; location: StorageLocation }>;
-  /** Removes it from the list (refused while something uses it); nothing in the place itself is touched. */
-  removeStorageLocation(id: string): Promise<{ ok: true }>;
+  /**
+   * Removes it from the list; nothing in the place itself is touched. Refused while something
+   * uses it. `force: true` removes it all the same, unless a transfer to or from it is under way
+   * (`busy`), and resolves with who still names it (`used_by`): recordings wait in the state
+   * folder until a location with the same `id` is added or `voiceRecordings` names another.
+   */
+  removeStorageLocation(id: string, opts?: { force?: boolean }): Promise<{ ok: true; used_by?: string[] }>;
   /** Writes a small file there, reads it back and removes it; `ok`: that worked. A minute or so at most. */
   testStorageLocation(id: string): Promise<{ ok: boolean; health: StorageHealth }>;
 
@@ -1221,15 +1290,20 @@ export declare class Endpoint {
   handleRequest(req: IncomingMessage, res: ServerResponse): void;
 
   /**
-   * Stops cleanly within 10 s; `closed`: whether every database the endpoint opened in its
-   * data dir (its store, its broker's, Voice's) was closed by then. With `closed: true` an
-   * endpoint can be opened on the same data dir at once. `late` is there only when
+   * Stops cleanly within 10 s. The endpoint is closed and of no more use whatever this
+   * resolves to: every later call rejects with `not_running`; make another. `closed` is
+   * about its databases (its store, its broker's, Voice's; files in the data dir or
+   * Postgres): `true` once it holds none of them, so an endpoint can be opened on the same
+   * data dir (or schema) at once; `false` when something still held one at the end of the
+   * time: wait a moment before opening it again. It doesn't say that everything was
+   * written, `late` does: with a Postgres that is stopped or doesn't answer it resolves to
+   * `{ closed: true, late: ['files'] }`. `late` is there only when
    * something ran past its 4 s and was cut (each said in the log too): `engine` (its own
    * stop: work in progress may not have been finished), `server` (the connections of the
    * loopback server); or when, with `store`, the state folder's last changes didn't all
    * reach it (`files`: the database failed or took too long): the folder has them, but an
-   * endpoint opened on an empty folder over that store would not. A start() in progress finishes first (and rejects); a second close()
-   * resolves as the first.
+   * endpoint opened on an empty folder over that store would not. A start() in progress
+   * finishes first (and rejects); a second close() resolves as the first.
    *
    * The sockets handed over with handleUpgrade() are closed by the time it resolves:
    * each is ended, what was still buffered for its client is written (1 s at most), and

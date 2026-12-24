@@ -299,6 +299,7 @@ async fn server_with_bucket(bucket: Arc<idn_voice::MemoryClips>) -> (SocketAddr,
     let mut cfg = VoiceConfig::new(dir.to_path_buf());
     cfg.recordings = idn_voice::Recordings::Bucket(idn_voice::ClipsConfig {
         store: bucket,
+        place: None,
         settings: idn_voice::ClipSettings {
             prefix: "voice".into(),
             site: "site1".into(),

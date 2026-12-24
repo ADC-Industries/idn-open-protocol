@@ -251,6 +251,7 @@ fn node(state: std::path::PathBuf, rest: Vec<String>) -> ExitCode {
                 let code: String = line.split_whitespace().skip(1).collect();
                 n.join_with_code(&code)
                     .map(|()| "code sent: see `status`".into())
+                    .map_err(|e| e.to_string())
             }
             ("enrol", Some(t)) => match n.link() {
                 Some(l) => l

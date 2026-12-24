@@ -265,11 +265,7 @@ pub(crate) fn line_moved(name: &str, to: Way, hw: Option<&str>) -> String {
     }
 }
 
-/// The GPU's decoder doesn't take the video (a profile it lacks; `why`: its error, or what
-/// the video is): software for good.
-pub(crate) fn line_refused(name: &str, why: &dyn std::fmt::Display) -> String {
-    format!("{name} decoder: the GPU can't decode this video ({why}); software from here on")
-}
+pub(crate) use idn_open_protocol::codec::line_refused;
 
 pub(super) struct FfDecoder {
     pub(super) dec: ffi::Decoder,
@@ -285,8 +281,8 @@ pub(super) struct FfDecoder {
     /// start).
     pub(super) want: Option<Way>,
     /// The keyframes the GPU's decoder failed in a row, for a caller that keeps the decoder
-    /// after an error (the site link). An input opens a new one: it counts them itself and
-    /// asks for [`DecoderFactory::open_software`].
+    /// after an error. An input and the site link open a new one: they count them themselves
+    /// and ask for [`DecoderFactory::open_software`].
     keyframes_failed: KeyframesFailed,
     /// The GPU can't decode this video: software for good
     /// ([`VideoDecoder::gpu_refused`]).

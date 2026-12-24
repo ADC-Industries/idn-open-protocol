@@ -248,7 +248,8 @@ impl Index {
             // (One kept aside with its id: this one.)
             self.gone.retain(|(g, ..)| g.id != e.id);
             e.path = place;
-            e.unsettled = false;
+            // (Read by the library the copy is of, not here.)
+            (e.unsettled, e.sha_here) = (false, false);
             let id = e.id.clone();
             self.put(e);
             self.note("added", &id);
@@ -490,6 +491,8 @@ impl Index {
         to.clone_into(&mut e.path);
         // (Known by its place: not another item by its bytes.)
         e.unsettled &= e.sha256.is_some();
+        // (Read by the library the copy is of, not here.)
+        e.sha_here = false;
         if let Some(a) = &mut e.archived {
             a.from_copy = true;
         }

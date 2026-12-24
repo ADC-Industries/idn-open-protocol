@@ -30,9 +30,11 @@ mod web;
 pub mod ws;
 
 pub use clips::{
-    ClipFuture, ClipSettings, ClipStatus, ClipStore, ClipsConfig, MemoryClips, Recordings,
+    ClipFuture, ClipPlaces, ClipSettings, ClipStatus, ClipStore, ClipsConfig, MemoryClips,
+    Recordings,
 };
 pub use link::{LinkName, LinkOffer, VoiceLink};
+pub use store::ClipPlace;
 pub use transcripts::{
     OpenPcm, Pcm, TranscribeJob, Transcriber, TranscriberModel, Transcript, TranscriptSegment,
 };
@@ -193,6 +195,10 @@ pub struct VoiceConfig {
     /// Where recorded sound is kept: in its folder's `rec/` (the default), or sent to a
     /// bucket once each talk has ended.
     pub recordings: Recordings,
+    /// How the places earlier recordings were put in are opened, with any
+    /// [`recordings`](Self::recordings): each is read and removed where it lies. `None`:
+    /// only the bucket in use is known.
+    pub places: Option<ClipPlaces>,
     /// The longest time range one export of recordings may cover ([`EXPORT_MAX_RANGE`]).
     pub export_max_range: Duration,
     /// The longest sound one export may make ([`EXPORT_MAX_SOUND`]): in `real` mode the
@@ -235,6 +241,7 @@ impl VoiceConfig {
             urls: urls_setting(switches::value("IDN_VOICE_URLS").as_deref()),
             log_name: None,
             recordings: Recordings::Database,
+            places: None,
             export_max_range: EXPORT_MAX_RANGE,
             export_max_sound: EXPORT_MAX_SOUND,
             export_max_ids: EXPORT_MAX_IDS,
@@ -420,6 +427,7 @@ impl Voice {
             host,
             cfg.log_name.clone(),
             cfg.recordings.clone(),
+            cfg.places.clone(),
         )?;
         let cfg = Arc::new(cfg);
         let v = Voice {
@@ -595,13 +603,13 @@ fn prune(h: &hub::Hub) {
 }
 
 /// Forgets the messages and recordings that ended before `before_ms`: the recordings'
-/// files, and their objects in the bucket (marked in the store, removed by the sender).
+/// files, and their objects where each was put (marked in the store, removed by the sender).
 pub(crate) fn prune_before(h: &hub::Hub, before_ms: i64) {
     if let Ok(gone) = h.store.prune(before_ms) {
         for (id, object) in gone {
             record::remove(&h.dir, id);
-            if let (Some(key), Some(c)) = (object, h.clips()) {
-                c.delete(key);
+            if let (Some(at), Some(c)) = (object, h.clips()) {
+                c.delete(at);
             }
         }
     }

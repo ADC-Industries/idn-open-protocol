@@ -12,6 +12,9 @@
 //!   older version's index marks as not on that machine) must be there, of its size, and
 //!   of its SHA-256 where the index knows it. An index that can't be fetched or read fails
 //!   the copy;
+//! - of two items whose names differ only in their letters' case, in a place that takes the
+//!   two for one, the copy holds one: the other is told as not copied, not as missing, and
+//!   doesn't fail the copy (its run warned of it);
 //! - every file is read back whole (its hash worked out from its bytes): one that can't
 //!   be read is `unreadable`. Without an index, the hash read is the one the remote keeps
 //!   for its files where it keeps one cheaply ([`Place::kept_sums`]), and compared with it.
@@ -24,7 +27,7 @@
 //! within a tenth of a second.
 
 use crate::backup::READABLE_INDEX;
-use crate::own::Limiter;
+use crate::own::{Limiter, case};
 use crate::restore::with_place;
 use crate::{Location, Storage};
 use idn_rclone::path::join;
@@ -81,6 +84,10 @@ pub struct CopyCheck {
     pub mismatched: Vec<String>,
     /// Files there that couldn't be read back.
     pub unreadable: Vec<String>,
+    /// Files the index lists that aren't copied, as their name differs only in its letters'
+    /// case from another's the place takes for the same: each with that other (a folder's
+    /// ends in `/`). Not counted in `listed`.
+    pub not_copied: Vec<(String, String)>,
     /// Why the copy couldn't be checked whole ("" it could): its listing refused, its
     /// index unreadable, the read-back failing.
     pub error: String,
@@ -97,8 +104,17 @@ impl CopyCheck {
 
     /// `{"job", "machine", "folder", "ok", "index", "files", "listed", "checked", "bytes",
     /// "missing", "mismatched", "unreadable", "missing_paths", "mismatched_paths",
-    /// "unreadable_paths", "error"}`: the counts whole, at most [`NAMED_MOST`] paths each.
+    /// "unreadable_paths", "not_copied", "not_copied_files": [{"path", "reason"}], "error"}`:
+    /// the counts whole, at most [`NAMED_MOST`] paths each.
     pub fn to_json(&self) -> Value {
+        let not_copied = self
+            .not_copied
+            .iter()
+            .take(NAMED_MOST)
+            .map(|(path, other)| {
+                json!({"path": path, "reason":
+                format!("not copied: its name differs only in case from {other}")})
+            });
         let named = |l: &[String]| l.iter().take(NAMED_MOST).cloned().collect::<Vec<_>>();
         json!({"job": self.job, "machine": self.machine, "folder": self.folder,
             "ok": self.ok(), "index": self.index, "files": self.files, "listed": self.listed,
@@ -108,6 +124,8 @@ impl CopyCheck {
             "missing_paths": named(&self.missing),
             "mismatched_paths": named(&self.mismatched),
             "unreadable_paths": named(&self.unreadable),
+            "not_copied": self.not_copied.len(),
+            "not_copied_files": not_copied.collect::<Vec<_>>(),
             "error": self.error})
     }
 }
@@ -136,8 +154,8 @@ impl Report {
     }
 
     /// `{"ok", "started", "took_ms", "stopped", "error", "copies", "failed", "files",
-    /// "checked", "bytes", "missing", "mismatched", "unreadable", "results": [each copy's
-    /// CopyCheck::to_json]}`.
+    /// "checked", "bytes", "missing", "mismatched", "unreadable", "not_copied", "results":
+    /// [each copy's CopyCheck::to_json]}`.
     pub fn to_json(&self) -> Value {
         let sum = |f: &dyn Fn(&CopyCheck) -> u64| self.copies.iter().map(f).sum::<u64>();
         json!({"ok": self.ok(), "started": self.started, "took_ms": self.took_ms,
@@ -149,6 +167,7 @@ impl Report {
             "missing": sum(&|c| c.missing.len() as u64),
             "mismatched": sum(&|c| c.mismatched.len() as u64),
             "unreadable": sum(&|c| c.unreadable.len() as u64),
+            "not_copied": sum(&|c| c.not_copied.len() as u64),
             "results": self.copies.iter().map(CopyCheck::to_json).collect::<Vec<_>>()})
     }
 }
@@ -352,7 +371,7 @@ fn check_copy(
         && items.iter().any(|i| !listed.contains_key(&i.path))
         && place.ignores_case()
     {
-        as_named_there(items, &listed);
+        cc.not_copied = as_named_there(items, &listed);
     }
     let kept = kept.filter(|_| same_kind).map(|(_, s)| s);
     compare(&mut cc, &listed, index.as_deref(), &sums, kept.as_ref());
@@ -439,19 +458,44 @@ fn index_items(bytes: &[u8]) -> io::Result<Vec<Indexed>> {
 }
 
 /// Each of `items` that `listed` has only in a folder named in another case taken for that
-/// one, in a place that takes both names for one: a folder there keeps the name it was made
-/// with. The file's own name has to be the same.
-fn as_named_there(items: &mut [Indexed], listed: &BTreeMap<String, u64>) {
+/// one, in a place that takes both names for one: a folder there may keep the name it was
+/// made with. The file's own name has to be the same. The items the copy leaves out for
+/// another's sake ([`case::clashes`]) are taken from `items` and returned, each with that
+/// other.
+fn as_named_there(
+    items: &mut Vec<Indexed>,
+    listed: &BTreeMap<String, u64>,
+) -> Vec<(String, String)> {
     let name = |p: &str| p.rsplit('/').next().map(str::to_owned);
     let folded: BTreeMap<String, &String> = listed.keys().map(|p| (p.to_lowercase(), p)).collect();
-    for it in items {
-        if !listed.contains_key(&it.path)
-            && let Some(there) = folded.get(&it.path.to_lowercase())
-            && name(there) == name(&it.path)
-        {
-            it.path.clone_from(there);
+    let paths: BTreeSet<String> = items.iter().map(|i| i.path.clone()).collect();
+    let clashes = case::clashes(paths.iter().map(String::as_str));
+    // The files there that are an item's, by their paths: that item's.
+    let exact = paths.iter().filter(|p| listed.contains_key(*p));
+    let mut held: BTreeMap<&str, &str> = exact.map(|p| (p.as_str(), p.as_str())).collect();
+    // What each item is there, or the one it gives way to (in byte order, as a copy does).
+    let mut there: BTreeMap<&str, &String> = BTreeMap::new();
+    let mut left_out: BTreeMap<&str, String> = BTreeMap::new();
+    for path in paths.iter().filter(|p| !listed.contains_key(*p)) {
+        let at = folded.get(&path.to_lowercase()).copied();
+        if let Some(at) = at.filter(|a| held.contains_key(a.as_str())) {
+            left_out.insert(path, held[at.as_str()].to_owned());
+        } else if let Some(at) = at.filter(|a| name(a) == name(path)) {
+            held.insert(at, path);
+            there.insert(path, at);
+        } else if let Some((part, other)) = clashes.get(path.as_str()) {
+            let end = if part.len() < path.len() { "/" } else { "" };
+            left_out.insert(path, format!("{other}{end}"));
         }
     }
+    items.retain(|i| !left_out.contains_key(i.path.as_str()));
+    for it in items {
+        if let Some(at) = there.get(it.path.as_str()) {
+            it.path = (*at).clone();
+        }
+    }
+    let out = left_out.into_iter();
+    out.map(|(path, other)| (path.to_owned(), other)).collect()
 }
 
 /// A copy's files (`listed`, each with its size) against what was read back (`sums`) and its

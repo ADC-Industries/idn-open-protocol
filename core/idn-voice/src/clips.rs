@@ -6,9 +6,14 @@
 //! store, in the write that indexes it, until its upload is confirmed). One the bucket
 //! refuses waits by itself and holds up none of the others. Removing a
 //! recording (the API, the retention) removes its object too: a bucket with versioning or
-//! an object lock may refuse that, so a removal that fails is tried a few times
+//! an object lock may refuse that, so a removal refused is tried a few times
 //! ([`ClipSettings::delete_tries`]) and then left in the bucket for good (counted and
-//! logged), never holding up the entry's removal.
+//! logged), never holding up the entry's removal. While the bucket can't be reached a
+//! removal is owed: marked in the store, tried until it is done.
+//!
+//! Each entry notes where its object was put ([`ClipPlace`]), and it is read and removed
+//! there, whatever the setting says now ([`ClipPlaces`]). An entry of a version that didn't
+//! note it is looked for in the store in use at each start, and its place noted once found.
 //!
 //! The bucket is the host program's to give ([`ClipStore`]): Voice holds no S3 client of
 //! its own. All of this runs on a thread of its own with a small runtime of its own, fed
@@ -16,7 +21,8 @@
 //! bucket, or for a file being made into a clip.
 
 use crate::hub::Hub;
-use crate::store::Transmission;
+use crate::store::{ClipAt, ClipPlace, PutTo, Transmission};
+use idn_common::code::{Code, Refusal, code_of};
 use idn_common::sync::LockOk as _;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,14 +42,77 @@ pub type ClipFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send +
 /// A bucket recordings are kept in (an S3-compatible service), as the host program gives
 /// it. Each call is one request; Voice tries again itself (after a back-off) and bounds
 /// each call's time ([`ClipSettings::timeout`]). Its errors are shown in the health and
-/// the log: they must never carry a credential.
+/// the log: they must never carry a credential. One of kind `PermissionDenied`,
+/// `InvalidInput` or `InvalidData` is the bucket's refusal; any other, the bucket out of
+/// reach for now (as a sign-in it refuses is best told: what is owed is then tried until the
+/// right one is set).
 pub trait ClipStore: Send + Sync + 'static {
     /// Puts `body` at `key`, replacing what is there, as `content_type`.
     fn put(&self, key: &str, body: Vec<u8>, content_type: &str) -> ClipFuture<'_, ()>;
     /// The object at `key`; `None` when there is none.
     fn get(&self, key: &str) -> ClipFuture<'_, Option<Vec<u8>>>;
+    /// Whether there is an object at `key` (asked, not fetched).
+    fn has(&self, key: &str) -> ClipFuture<'_, bool>;
     /// Removes the object at `key`; one already gone is no error.
     fn delete(&self, key: &str) -> ClipFuture<'_, ()>;
+}
+
+/// Opens the store of one place.
+type OpenPlace = dyn Fn(&ClipPlace) -> Arc<dyn ClipStore> + Send + Sync;
+
+/// How the host opens the place an earlier recording was put in ([`ClipPlace`]). One not in
+/// its list any more fails each call with [`no_location`]'s error.
+#[derive(Clone)]
+pub struct ClipPlaces(Arc<OpenPlace>);
+
+impl ClipPlaces {
+    pub fn new(open: impl Fn(&ClipPlace) -> Arc<dyn ClipStore> + Send + Sync + 'static) -> Self {
+        ClipPlaces(Arc::new(open))
+    }
+
+    /// The bucket `place` is. (Nothing is asked of it yet.)
+    pub fn open(&self, place: &ClipPlace) -> Arc<dyn ClipStore> {
+        (self.0)(place)
+    }
+}
+
+impl std::fmt::Debug for ClipPlaces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClipPlaces")
+    }
+}
+
+/// The error of a [`ClipStore`] whose storage location isn't in the host's list (now): out
+/// of reach, with the code `not_found`.
+pub fn no_location(why: impl std::fmt::Display) -> io::Error {
+    Code::NotFound.io_as(io::ErrorKind::NotConnected, why)
+}
+
+/// Whether `e` says that a recording's sound isn't to be had (gone, its place not listed or
+/// never noted), rather than that reading it failed.
+pub(crate) fn not_found(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<Refusal>()) && code_of(e) == Code::NotFound
+}
+
+/// Why the object `at` can't be read: nothing opens its place, or that was never noted.
+pub(crate) fn not_open(at: &ClipAt) -> io::Error {
+    match &at.place {
+        Some(p) => no_location(format!("its sound is in {p}, which can't be opened here")),
+        None => Code::NotFound.io(
+            "where its sound was put was never noted (an older version made it), and it isn't \
+             in the store in use: set the recordings' store to the location and folder it was \
+             made in once, and its place is noted then",
+        ),
+    }
+}
+
+/// Whether `e` is the bucket's refusal ([`ClipStore`]), not the bucket out of reach.
+fn refused(e: &io::Error) -> bool {
+    use io::ErrorKind as K;
+    matches!(
+        e.kind(),
+        K::PermissionDenied | K::InvalidInput | K::InvalidData
+    )
 }
 
 /// What each object is sent as.
@@ -115,6 +184,14 @@ impl ClipStore for MemoryClips {
         })
     }
 
+    fn has(&self, key: &str) -> ClipFuture<'_, bool> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            self.reached()?;
+            Ok(self.objects.lock_ok().contains_key(&key))
+        })
+    }
+
     fn delete(&self, key: &str) -> ClipFuture<'_, ()> {
         let key = key.to_owned();
         Box::pin(async move {
@@ -150,9 +227,10 @@ pub struct ClipSettings {
     pub queue: usize,
     /// The longest one call to the bucket may take (60 s): one that hangs is a failure.
     pub timeout: Duration,
-    /// Tries of one object's removal (3, at least 1), each after the back-off; after the
-    /// last the object is left in the bucket for good (counted in
-    /// [`ClipStatus::delete_failed`], logged).
+    /// Tries of one object's removal the bucket refuses (3, at least 1), each after the
+    /// back-off; after the last the object is left in the bucket for good (counted in
+    /// [`ClipStatus::delete_failed`], logged). A bucket out of reach counts as none: the
+    /// removal is owed until it is done.
     pub delete_tries: u32,
     /// What the host calls this store, as the status says it ([`ClipStatus::store`]):
     /// `s3` unless set.
@@ -179,12 +257,16 @@ impl Default for ClipSettings {
 #[derive(Clone)]
 pub struct ClipsConfig {
     pub store: Arc<dyn ClipStore>,
+    /// The place `store` is, noted with each recording put there; `None`: not noted (a host
+    /// with one bucket).
+    pub place: Option<ClipPlace>,
     pub settings: ClipSettings,
 }
 
 impl std::fmt::Debug for ClipsConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClipsConfig")
+            .field("place", &self.place)
             .field("settings", &self.settings)
             .finish_non_exhaustive()
     }
@@ -230,9 +312,12 @@ pub struct ClipStatus {
     pub last_error: Option<String>,
     /// Recordings sent since the start.
     pub uploaded: u64,
-    /// Objects a removal couldn't take out of the bucket (refused or failing at every
-    /// try), left there, since the start.
+    /// Objects a removal couldn't take out of the bucket (refused at every try), left
+    /// there, since the start.
     pub delete_failed: u64,
+    /// Objects of removed recordings still to be taken out of where they were put: tried
+    /// again until that place can be reached.
+    pub delete_waiting: u64,
 }
 
 /// One part of an object's key made safe: lower-case ASCII letters, digits, `-`, `_` and
@@ -298,14 +383,20 @@ enum Job {
     /// Send this recording (its entry just written).
     Upload(u64),
     /// Remove this object.
-    Delete(String),
+    Delete(ClipAt),
     /// Read the store's marks again (at the start, after a nudge the queue had no room for).
     Marks,
 }
 
 /// What the sender and its tasks share.
 struct Shared {
-    store: Arc<dyn ClipStore>,
+    /// The bucket recordings are sent to; none: they are kept on this machine.
+    store: Option<Arc<dyn ClipStore>>,
+    /// The place that is.
+    place: Option<ClipPlace>,
+    /// How any other place is opened, and those opened so far.
+    places: Option<ClipPlaces>,
+    opened: Mutex<BTreeMap<ClipPlace, Arc<dyn ClipStore>>>,
     settings: ClipSettings,
     /// Voice's folder (`rec/` in it).
     dir: PathBuf,
@@ -317,6 +408,7 @@ struct Shared {
     waiting_bytes: AtomicU64,
     uploaded: AtomicU64,
     delete_failed: AtomicU64,
+    delete_waiting: AtomicU64,
     last_error: Mutex<Option<String>>,
     /// A nudge the queue had no room for: the marks are read again.
     missed: AtomicBool,
@@ -325,6 +417,21 @@ struct Shared {
 impl Shared {
     fn hub(&self) -> Option<Arc<Hub>> {
         self.hub.get()?.upgrade()
+    }
+
+    /// The store the object `at` was put in: its place's, else (none noted) the one in use.
+    fn store_of(&self, at: &ClipAt) -> io::Result<Arc<dyn ClipStore>> {
+        let of_place = match &at.place {
+            Some(p) if self.place.as_ref() != Some(p) => self.places.as_ref().map(|places| {
+                let mut opened = self.opened.lock_ok();
+                opened
+                    .entry(p.clone())
+                    .or_insert_with(|| places.open(p))
+                    .clone()
+            }),
+            _ => self.store.clone(),
+        };
+        of_place.ok_or_else(|| not_open(at))
     }
 
     fn log(&self, msg: &str) {
@@ -345,10 +452,13 @@ pub(crate) struct Clips {
 }
 
 impl Clips {
-    /// The sender of recordings in `dir`'s `rec/` to `cfg`'s bucket; it does nothing until
-    /// [`attach`](Self::attach)ed to its hub.
+    /// The sender of recordings in `dir`'s `rec/` to the bucket `into` (and the place it is;
+    /// none: nothing is sent), reading and removing those put elsewhere through `places`;
+    /// it does nothing until [`attach`](Self::attach)ed to its hub.
     pub(crate) fn start(
-        cfg: ClipsConfig,
+        into: Option<(Arc<dyn ClipStore>, Option<ClipPlace>)>,
+        settings: ClipSettings,
+        places: Option<ClipPlaces>,
         dir: PathBuf,
         log_name: Option<String>,
     ) -> io::Result<Clips> {
@@ -357,10 +467,14 @@ impl Clips {
             .thread_name("idn-voice-clips")
             .build()?;
         let handle = rt.handle().clone();
-        let (tx, rx) = mpsc::channel(cfg.settings.queue.max(1));
+        let (tx, rx) = mpsc::channel(settings.queue.max(1));
+        let (store, place) = into.map_or((None, None), |(s, p)| (Some(s), p));
         let sh = Arc::new(Shared {
-            store: cfg.store,
-            settings: cfg.settings,
+            store,
+            place,
+            places,
+            opened: Mutex::default(),
+            settings,
             dir,
             log_name,
             hub: OnceLock::new(),
@@ -368,6 +482,7 @@ impl Clips {
             waiting_bytes: AtomicU64::new(0),
             uploaded: AtomicU64::new(0),
             delete_failed: AtomicU64::new(0),
+            delete_waiting: AtomicU64::new(0),
             last_error: Mutex::new(None),
             missed: AtomicBool::new(false),
         });
@@ -395,9 +510,9 @@ impl Clips {
         move |id| nudge(&tx, &sh, Job::Upload(id))
     }
 
-    /// The object at `key` to be removed (its mark is in the store already).
-    pub(crate) fn delete(&self, key: String) {
-        self.send(Job::Delete(key));
+    /// The object `at` to be removed (its mark is in the store already).
+    pub(crate) fn delete(&self, at: ClipAt) {
+        self.send(Job::Delete(at));
     }
 
     pub(crate) fn status(&self) -> ClipStatus {
@@ -408,37 +523,146 @@ impl Clips {
             last_error: self.sh.last_error.lock_ok().clone(),
             uploaded: self.sh.uploaded.load(Ordering::Relaxed),
             delete_failed: self.sh.delete_failed.load(Ordering::Relaxed),
+            delete_waiting: self.sh.delete_waiting.load(Ordering::Relaxed),
         }
     }
 
-    /// The object at `key`, read on the sender's runtime.
-    pub(crate) async fn fetch(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let (store, key, limit) = (
-            self.sh.store.clone(),
-            key.to_owned(),
-            self.sh.settings.timeout,
-        );
+    /// Recording `id`'s object `at`, read where it was put, on the sender's runtime. The
+    /// error: [`not_found`], or why it can't be read now.
+    pub(crate) async fn fetch(&self, id: u64, at: &ClipAt) -> io::Result<Vec<u8>> {
         self.rt
-            .spawn(async move { bounded(limit, store.get(&key)).await })
+            .spawn(read(self.sh.clone(), id, at.clone()))
             .await
             .map_err(|_| io::Error::other("the bucket's reader stopped"))?
     }
 
     /// [`fetch`](Self::fetch) for a thread that may wait (never one of a runtime's
     /// workers).
-    pub(crate) fn fetch_blocking(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let (store, key, limit) = (
-            self.sh.store.clone(),
-            key.to_owned(),
-            self.sh.settings.timeout,
-        );
+    pub(crate) fn fetch_blocking(&self, id: u64, at: &ClipAt) -> io::Result<Vec<u8>> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let work = read(self.sh.clone(), id, at.clone());
         drop(self.rt.spawn(async move {
-            let _ = tx.send(bounded(limit, store.get(&key)).await);
+            let _ = tx.send(work.await);
         }));
         rx.recv()
             .unwrap_or_else(|_| Err(io::Error::other("the bucket's reader stopped")))
     }
+}
+
+/// Recording `id`'s object `at`, read where it was put ([`Clips::fetch`]); found in the store
+/// in use with no place noted, that place is noted.
+async fn read(sh: Arc<Shared>, id: u64, at: ClipAt) -> io::Result<Vec<u8>> {
+    let store = sh.store_of(&at)?;
+    let from = at.place.as_ref().or(sh.place.as_ref());
+    let from = from.map_or_else(|| "the site's bucket".to_owned(), ToString::to_string);
+    let got = bounded(sh.settings.timeout, store.get(&at.key)).await;
+    match got {
+        Ok(Some(file)) => {
+            if at.place.is_none()
+                && let Some(place) = sh.place.clone()
+            {
+                drop(tokio::task::spawn_blocking(move || {
+                    if let Some(hub) = sh.hub() {
+                        // (Not noted now: at the next read, or the next start.)
+                        let _ = hub.store.note_place(&[(id, at.key)], &place);
+                    }
+                }));
+            }
+            Ok(file)
+        }
+        // (No place known to the host at all: one bucket, never another.)
+        Ok(None) if at.place.is_none() && sh.place.is_some() => Err(not_open(&at)),
+        Ok(None) => Err(Code::NotFound.io(format!("its sound is gone from {from}"))),
+        Err(e) if not_found(&e) => Err(no_location(format!(
+            "its sound was put in {from}, and that isn't in the list now ({e}): add it again \
+             under the same id"
+        ))),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{from}: {e}"))),
+    }
+}
+
+/// Recordings with no place noted looked at in one go.
+const UNPLACED_AT_ONCE: usize = 100;
+
+/// Looks for the recordings with no place noted in the store in use (asked, not fetched),
+/// and notes that place in the entries of those found there. Once a start, beside the
+/// sending; waits while the store can't be reached. Nothing without such recordings.
+async fn note_places(sh: Arc<Shared>) {
+    let (Some(store), Some(place)) = (sh.store.clone(), sh.place.clone()) else {
+        return;
+    };
+    let at_once = sh.settings.uploads.max(1);
+    let mut wait =
+        idn_common::backoff::Backoff::new(sh.settings.retry_first, sh.settings.retry_max);
+    let (mut after, mut noted, mut left) = (0u64, 0usize, 0usize);
+    loop {
+        // (The hub gone: the next start goes on.)
+        let next = with_hub(&sh, move |h| h.store.unplaced(after, UNPLACED_AT_ONCE)).await;
+        let mut rest = match next {
+            Some(Ok(l)) => l,
+            Some(Err(e)) => return sh.log(&format!("those with no place noted: {e}")),
+            None => return,
+        };
+        let Some(last) = rest.last().map(|r| r.0) else {
+            break;
+        };
+        let mut here: Vec<(u64, String)> = Vec::new();
+        while !rest.is_empty() {
+            let n = at_once.min(rest.len());
+            let mut asked = tokio::task::JoinSet::new();
+            for (id, key) in rest.drain(..n) {
+                let (store, limit) = (store.clone(), sh.settings.timeout);
+                asked.spawn(async move {
+                    let r = bounded(limit, store.has(&key)).await;
+                    (id, key, r)
+                });
+            }
+            let mut away = false;
+            while let Some(r) = asked.join_next().await {
+                match r {
+                    Ok((id, key, Ok(true))) => here.push((id, key)),
+                    Ok((id, key, Err(e))) if !refused(&e) => {
+                        rest.push((id, key));
+                        away = true;
+                    }
+                    _ => left += 1,
+                }
+            }
+            if away {
+                if sh.hub().is_none() {
+                    return;
+                }
+                tokio::time::sleep(wait.next()).await;
+            } else {
+                wait.reset();
+            }
+        }
+        let at = place.clone();
+        match with_hub(&sh, move |h| h.store.note_place(&here, &at)).await {
+            Some(Ok(n)) => noted += n,
+            Some(Err(e)) => return sh.log(&format!("their places not noted: {e}")),
+            None => return,
+        }
+        after = last;
+    }
+    if noted + left > 0 {
+        sh.log(&format!(
+            "of those with no place noted, {noted} found in {place} and noted, {left} still \
+             without one"
+        ));
+    }
+}
+
+/// `f` with the hub, on a thread that may wait; `None`: Voice is stopping.
+async fn with_hub<T: Send + 'static>(
+    sh: &Arc<Shared>,
+    f: impl FnOnce(&Hub) -> T + Send + 'static,
+) -> Option<T> {
+    let sh = sh.clone();
+    tokio::task::spawn_blocking(move || sh.hub().map(|h| f(&h)))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// `j` into the sender's queue, never waiting: with no room, the marks are read again
@@ -454,7 +678,7 @@ enum Done {
     /// Sent, and its entry says where.
     Uploaded(u64),
     /// Sent, but the recording was removed meanwhile: its object to remove.
-    UploadedGone(u64, String),
+    UploadedGone(u64, ClipAt),
     /// Nothing to send (gone, sent already, no file).
     Nothing(u64),
     /// Not sent now (the bucket, the store): tried again after the back-off.
@@ -462,11 +686,14 @@ enum Done {
     /// Can't be made into a clip: left on disk as it is (said), tried again at the next
     /// start.
     Held(u64, String),
-    Deleted(String),
+    Deleted(ClipAt),
     /// Not removed now: tried again after the back-off.
-    DeleteLater(String, String),
+    DeleteLater(ClipAt, io::Error),
+    /// To remove, but where it was put was never noted, and it isn't in the store in use, or
+    /// that refuses to say (why): its mark stays, for a start with the store it was made in.
+    DeleteElsewhere(ClipAt, String),
     /// The store's marks: recordings to send, objects to remove.
-    Marks(Vec<u64>, Vec<String>),
+    Marks(Vec<u64>, Vec<ClipAt>),
 }
 
 /// The recordings waiting to be sent, with their files' sizes (read once, when each is
@@ -548,6 +775,11 @@ impl<K: Ord + Clone> Retries<K> {
         out
     }
 
+    /// How many wait for their next try.
+    fn waiting(&self) -> usize {
+        self.of.values().filter(|(_, due)| due.is_some()).count()
+    }
+
     /// When the next one's wait is over.
     fn next_due(&self) -> Option<tokio::time::Instant> {
         self.of.values().filter_map(|(_, due)| *due).min()
@@ -558,7 +790,8 @@ impl<K: Ord + Clone> Retries<K> {
 /// a recording's first try failed everything waits the back-off (the bucket may be out of
 /// reach); after that it waits by itself, tried again behind the recordings not tried yet
 /// and the removals, so one the bucket refuses holds up none of them. A removal that
-/// failed is tried again alone too, [`ClipSettings::delete_tries`] times at most. Ends
+/// was refused is tried again alone too, [`ClipSettings::delete_tries`] times at most; one
+/// whose place is out of reach waits with all the others of that place, however long. Ends
 /// once its queue's senders are gone (the hub dropped) and what runs is done; what is left
 /// is marked in the store for the next start.
 async fn run(sh: Arc<Shared>, mut rx: mpsc::Receiver<Job>) {
@@ -566,13 +799,18 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::Receiver<Job>) {
     // Recordings not tried yet, and those whose upload failed and is due again.
     let mut uploads: BTreeSet<u64> = BTreeSet::new();
     let mut again: BTreeSet<u64> = BTreeSet::new();
-    let mut deletes: BTreeSet<String> = BTreeSet::new();
+    let mut deletes: BTreeSet<ClipAt> = BTreeSet::new();
     let mut sending: BTreeSet<u64> = BTreeSet::new();
-    let mut removing: BTreeSet<String> = BTreeSet::new();
+    let mut removing: BTreeSet<ClipAt> = BTreeSet::new();
+    // Removals with no place noted that aren't in the store in use; and the places out of
+    // reach, with the tries that failed in a row at each.
+    let mut elsewhere: BTreeSet<ClipAt> = BTreeSet::new();
+    let mut away: BTreeMap<Option<ClipPlace>, u32> = BTreeMap::new();
+    let mut looked = false;
     let mut waiting = Waiting::default();
     // Uploads and removals that failed.
     let mut unsent: Retries<u64> = Retries::new();
-    let mut tries: Retries<String> = Retries::new();
+    let mut tries: Retries<ClipAt> = Retries::new();
     let mut work: tokio::task::JoinSet<Done> = tokio::task::JoinSet::new();
     let mut backoff =
         idn_common::backoff::Backoff::new(sh.settings.retry_first, sh.settings.retry_max);
@@ -584,6 +822,10 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::Receiver<Job>) {
         let now = Instant::now();
         if open && sh.missed.swap(false, Ordering::Relaxed) {
             work.spawn(load_marks(sh.clone()));
+        }
+        if !looked && sh.hub().is_some() {
+            looked = true;
+            drop(tokio::spawn(note_places(sh.clone())));
         }
         if paused.is_some_and(|p| p <= now) {
             paused = None;
@@ -615,6 +857,8 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::Receiver<Job>) {
         sh.waiting
             .store(waiting.sizes.len() as u64, Ordering::Relaxed);
         sh.waiting_bytes.store(waiting.bytes, Ordering::Relaxed);
+        let owed = deletes.len() + removing.len() + tries.waiting() + elsewhere.len();
+        sh.delete_waiting.store(owed as u64, Ordering::Relaxed);
         if !open && work.is_empty() {
             return;
         }
@@ -695,28 +939,46 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::Receiver<Job>) {
                     Done::Deleted(key) => {
                         removing.remove(&key);
                         tries.remove(&key);
+                        away.remove(&key.place);
                         *sh.last_error.lock_ok() = None;
+                    }
+                    Done::DeleteElsewhere(key, why) => {
+                        removing.remove(&key);
+                        tries.remove(&key);
+                        sh.log(&format!("{} is still to be removed: {why}", key.key));
+                        // (Owed with nothing said of why: the status showed no error.)
+                        *sh.last_error.lock_ok() = Some(why.to_string());
+                        elsewhere.insert(key);
                     }
                     Done::DeleteLater(key, e) => {
                         removing.remove(&key);
                         let n = tries.failed(&key) + 1;
-                        *sh.last_error.lock_ok() = Some(e.clone());
-                        if n >= most_tries {
+                        *sh.last_error.lock_ok() = Some(match &key.place {
+                            Some(p) if sh.place.as_ref() != Some(p) => format!("{p}: {e}"),
+                            _ => e.to_string(),
+                        });
+                        if !refused(&e) {
+                            // Out of reach: owed, with all of that place, until it is back.
+                            let failed = away.entry(key.place.clone()).or_insert(0);
+                            *failed = failed.saturating_add(1);
+                            let due = Instant::now() + retry_wait(&sh.settings, *failed);
+                            let (same, others): (BTreeSet<ClipAt>, BTreeSet<ClipAt>) =
+                                deletes.into_iter().partition(|k| k.place == key.place);
+                            deletes = others;
+                            for k in same.into_iter().chain([key]) {
+                                let n = tries.failed(&k);
+                                tries.wait(k, n, due);
+                            }
+                        } else if n >= most_tries {
                             // Left in the bucket for good (a lock or versioning may keep
                             // it): counted, said once, its mark taken off.
                             tries.remove(&key);
                             sh.delete_failed.fetch_add(1, Ordering::Relaxed);
                             sh.log(&format!(
-                                "{key} left in the bucket: removing it failed {n} times ({e})"
+                                "{} left in the bucket: removing it failed {n} times ({e})",
+                                key.key
                             ));
-                            let sh = sh.clone();
-                            drop(tokio::task::spawn_blocking(move || {
-                                if let Some(hub) = sh.hub()
-                                    && let Err(e) = hub.store.clip_delete_done(&key)
-                                {
-                                    sh.log(&format!("{key}: its mark not taken off: {e}"));
-                                }
-                            }));
+                            drop(tokio::spawn(unmark(sh.clone(), key)));
                         } else {
                             let due = Instant::now() + retry_wait(&sh.settings, n);
                             tries.wait(key, n, due);
@@ -731,7 +993,8 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::Receiver<Job>) {
                         }
                         deletes.extend(
                             keys.into_iter()
-                                .filter(|k| !removing.contains(k) && !tries.contains(k)),
+                                .filter(|k| !removing.contains(k) && !tries.contains(k))
+                                .filter(|k| !elsewhere.contains(k)),
                         );
                     }
                 }
@@ -748,10 +1011,16 @@ async fn load_marks(sh: Arc<Shared>) -> Done {
         let Some(hub) = sh.hub() else {
             return Done::Marks(Vec::new(), Vec::new());
         };
-        let ids = hub.store.clip_uploads().unwrap_or_else(|e| {
-            sh.log(&format!("reading those to send: {e}"));
+        // (Kept on this machine now: those marked before play from their files, and are
+        // sent once there is a bucket again.)
+        let ids = if sh.store.is_some() {
+            hub.store.clip_uploads().unwrap_or_else(|e| {
+                sh.log(&format!("reading those to send: {e}"));
+                Vec::new()
+            })
+        } else {
             Vec::new()
-        });
+        };
         let keys = hub.store.clip_deletes().unwrap_or_else(|e| {
             sh.log(&format!("reading those to remove: {e}"));
             Vec::new()
@@ -781,6 +1050,8 @@ fn prepare(sh: &Shared, id: u64) -> Prepared {
         // Removed meanwhile, with its file.
         Ok(None) => {
             let _ = hub.store.clip_upload_done(id);
+            // (What an earlier try may have put is marked to be removed since then.)
+            sh.missed.store(true, Ordering::Relaxed);
             return Prepared::Done(Done::Nothing(id));
         }
         Err(e) => return Prepared::Done(Done::Later(id, format!("the store: {e}"))),
@@ -831,6 +1102,9 @@ fn prepare(sh: &Shared, id: u64) -> Prepared {
 /// Sends recording `id`: its entry marked with its object once the bucket confirmed it,
 /// and only then its file removed.
 async fn upload(sh: Arc<Shared>, id: u64) -> Done {
+    let Some(store) = sh.store.clone() else {
+        return Done::Nothing(id);
+    };
     let made = {
         let sh = sh.clone();
         tokio::task::spawn_blocking(move || prepare(&sh, id)).await
@@ -841,7 +1115,20 @@ async fn upload(sh: Arc<Shared>, id: u64) -> Done {
         Err(e) => return Done::Held(id, format!("making its clip: {e}")),
     };
     let bytes = body.len() as u64;
-    if let Err(e) = bounded(sh.settings.timeout, sh.store.put(&key, body, CONTENT_TYPE)).await {
+    let place = sh.place.clone();
+    let at = ClipAt { key, place };
+    let to = at.clone();
+    match with_hub(&sh, move |h| h.store.clip_upload_to(id, &to)).await {
+        Some(Ok(PutTo::Go)) => {}
+        Some(Ok(PutTo::Moved)) => sh.missed.store(true, Ordering::Relaxed),
+        Some(Ok(PutTo::Wait)) => {
+            return Done::Later(id, "an earlier one at its place is removed first".into());
+        }
+        Some(Err(e)) => return Done::Later(id, format!("the store: {e}")),
+        // (Voice is stopping: its mark stays for the next start.)
+        None => return Done::Nothing(id),
+    }
+    if let Err(e) = bounded(sh.settings.timeout, store.put(&at.key, body, CONTENT_TYPE)).await {
         return Done::Later(id, e.to_string());
     }
     let confirmed = {
@@ -851,12 +1138,12 @@ async fn upload(sh: Arc<Shared>, id: u64) -> Done {
                 // (Marked still: sent again, to the same key, at the next start.)
                 return Done::Nothing(id);
             };
-            match hub.store.set_object(id, &key, bytes) {
+            match hub.store.set_object(id, &at, bytes) {
                 Ok(true) => {
                     crate::record::remove(&sh.dir, id);
                     Done::Uploaded(id)
                 }
-                Ok(false) => Done::UploadedGone(id, key),
+                Ok(false) => Done::UploadedGone(id, at),
                 Err(e) => Done::Later(id, format!("the store: {e}")),
             }
         })
@@ -865,25 +1152,90 @@ async fn upload(sh: Arc<Shared>, id: u64) -> Done {
     confirmed.unwrap_or_else(|e| Done::Later(id, e.to_string()))
 }
 
-/// Removes the object at `key`; its mark taken off once the bucket confirmed it.
-async fn delete(sh: Arc<Shared>, key: String) -> Done {
-    if let Err(e) = bounded(sh.settings.timeout, sh.store.delete(&key)).await {
-        return Done::DeleteLater(key, e.to_string());
+/// `at` as its mark has it once it was found in the store in use with no place noted.
+fn found_here(sh: &Shared, at: &ClipAt) -> Option<ClipAt> {
+    let place = sh.place.clone().filter(|_| at.place.is_none())?;
+    Some(ClipAt {
+        key: at.key.clone(),
+        place: Some(place),
+    })
+}
+
+/// The mark of the removal `at` taken off, with its place noted since or not.
+async fn unmark(sh: Arc<Shared>, at: ClipAt) {
+    let marks = [found_here(&sh, &at), Some(at)];
+    let done = with_hub(&sh, move |h| {
+        marks
+            .iter()
+            .flatten()
+            .try_for_each(|m| h.store.clip_delete_done(m))
+    });
+    if let Some(Err(e)) = done.await {
+        // (Removed again later, which does no harm.)
+        sh.log(&format!("a removal's mark not taken off: {e}"));
     }
-    let done = {
-        let (sh, key) = (sh.clone(), key.clone());
-        tokio::task::spawn_blocking(move || {
-            if let Some(hub) = sh.hub()
-                && let Err(e) = hub.store.clip_delete_done(&key)
-            {
-                // (Its mark left: removed again later, which does no harm.)
-                sh.log(&format!("{key} removed, its mark not: {e}"));
-            }
-        })
-        .await
+}
+
+/// Removes the object `at` where it was put; its mark taken off once that place confirmed
+/// it. With no place noted it must be in the store in use: a removal says the same of one
+/// that isn't there, and its sound would stay where it is. A store that refuses to say (an
+/// S3 one does for a missing object when the key may not list) hasn't refused the removal,
+/// which stays owed. (It counted as a try, and after the last the removal was given up.)
+async fn delete(sh: Arc<Shared>, at: ClipAt) -> Done {
+    let limit = sh.settings.timeout;
+    let store = match sh.store_of(&at) {
+        Ok(s) => s,
+        Err(e) if at.place.is_none() => return Done::DeleteElsewhere(at, e.to_string()),
+        Err(e) => return Done::DeleteLater(at, e),
     };
-    let _ = done;
-    Done::Deleted(key)
+    let here = found_here(&sh, &at);
+    // Whether it is still marked, and whether as found here before. (One done meanwhile isn't
+    // removed twice: a recording may have been put there since.)
+    let marks = (at.clone(), here.clone());
+    let marked = with_hub(&sh, move |h| {
+        let noted = match &marks.1 {
+            Some(m) => h.store.clip_delete_owed(m)?,
+            None => false,
+        };
+        io::Result::Ok((noted, noted || h.store.clip_delete_owed(&marks.0)?))
+    });
+    let noted = match marked.await {
+        Some(Ok((noted, true))) => noted,
+        Some(Ok((_, false))) => return Done::Deleted(at),
+        Some(Err(e)) => return Done::DeleteLater(at, not_marked(&e)),
+        None => return Done::DeleteLater(at, io::Error::other("Voice is stopping")),
+    };
+    if let Some(here) = here.filter(|_| !noted) {
+        match bounded(limit, store.has(&at.key)).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let why = not_open(&at).to_string();
+                return Done::DeleteElsewhere(at, why);
+            }
+            Err(e) if refused(&e) => {
+                let why = format!(
+                    "where it was put was never noted, and the store in use refuses to say \
+                     whether it is there ({e})"
+                );
+                return Done::DeleteElsewhere(at, why);
+            }
+            Err(e) => return Done::DeleteLater(at, e),
+        }
+        if let Some(Err(e)) = with_hub(&sh, move |h| h.store.clip_delete_in(&here)).await {
+            return Done::DeleteLater(at, not_marked(&e));
+        }
+    }
+    if let Err(e) = bounded(limit, store.delete(&at.key)).await {
+        return Done::DeleteLater(at, e);
+    }
+    unmark(sh, at.clone()).await;
+    Done::Deleted(at)
+}
+
+/// The store's own failure `e` over a removal's mark: no refusal of the bucket's, whatever
+/// its kind.
+fn not_marked(e: &io::Error) -> io::Error {
+    io::Error::other(format!("the store: {e}"))
 }
 
 #[cfg(test)]
@@ -965,8 +1317,10 @@ mod tests {
             None,
             Recordings::Bucket(ClipsConfig {
                 store: mem.clone(),
+                place: None,
                 settings: quick(),
             }),
+            None,
         )
         .unwrap()
     }
@@ -1089,14 +1443,14 @@ mod tests {
             ..t.clone()
         };
         match hub.sound_of(&before).unwrap() {
-            crate::hub::Sound::Bucket(key) => assert_eq!(key, keys[0]),
+            crate::hub::Sound::Bucket(at) => assert_eq!(at.key, keys[0]),
             crate::hub::Sound::Disk(_) => panic!("its file is gone"),
         }
         let nowhere = transmission(id + 1000, None, "ann");
         let e = hub.sound_of(&nowhere).err().unwrap();
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         // Read back from the bucket: the packets, timed 20 ms apart.
-        let frames = hub.bucket_frames(&keys[0]).unwrap();
+        let frames = hub.bucket_frames(id, &t.clip().unwrap()).unwrap();
         let packets: Vec<&[u8]> = frames.iter().map(|f| f.1.as_slice()).collect();
         assert_eq!(packets, PACKETS);
         assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), [0, 20, 40]);
@@ -1151,6 +1505,9 @@ mod tests {
         fn get(&self, key: &str) -> ClipFuture<'_, Option<Vec<u8>>> {
             self.bucket.get(key)
         }
+        fn has(&self, key: &str) -> ClipFuture<'_, bool> {
+            self.bucket.has(key)
+        }
         fn delete(&self, key: &str) -> ClipFuture<'_, ()> {
             self.bucket.delete(key)
         }
@@ -1173,8 +1530,10 @@ mod tests {
             None,
             Recordings::Bucket(ClipsConfig {
                 store: store.clone(),
+                place: None,
                 settings: quick(),
             }),
+            None,
         )
         .unwrap();
         assert_eq!(quick().uploads, 2);
@@ -1230,22 +1589,25 @@ mod tests {
             None,
             Recordings::Bucket(ClipsConfig {
                 store: mem.clone(),
+                place: None,
                 settings: ClipSettings {
                     delete_tries: tries,
                     ..quick()
                 },
             }),
+            None,
         )
         .unwrap()
     }
 
     /// Removing a recording, or the retention forgetting it, removes its object; a removal
-    /// that failed is tried again (here, enough times for the bucket to come back).
+    /// that failed as the bucket is out of reach is owed until it is back.
     #[test]
     fn removal_and_retention_remove_the_object() {
         let d = idn_common::testing::TempDir::new("voice-clips-remove");
         let mem = MemoryClips::new();
-        let hub = hub_tries(&d, &mem, 1000);
+        // (One try alone: a bucket out of reach counts as none.)
+        let hub = hub_tries(&d, &mem, 1);
         let a = record(&hub, None, "ann");
         let b = record(&hub, None, "bob");
         wait_until("both sent", || hub.recordings_status().uploaded == 2);
@@ -1254,12 +1616,10 @@ mod tests {
         // once the bucket is back.
         mem.set_down(true);
         let gone = hub.store.remove_transmission(a).unwrap().unwrap();
-        let key = gone.object.unwrap();
-        assert_eq!(
-            hub.store.clip_deletes().unwrap(),
-            std::slice::from_ref(&key)
-        );
-        hub.clips().unwrap().delete(key.clone());
+        let at = gone.clip().unwrap();
+        assert_eq!(hub.store.clip_deletes().unwrap(), std::slice::from_ref(&at));
+        let key = at.key.clone();
+        hub.clips().unwrap().delete(at);
         assert!(hub.store.transmission(a).unwrap().is_none());
         wait_until("the failure shown", || {
             hub.recordings_status().last_error.is_some()
@@ -1294,14 +1654,10 @@ mod tests {
         let a = record(&hub, None, "ann");
         wait_until("sent", || hub.recordings_status().uploaded == 1);
         mem.set_locked(true);
-        let key = hub
-            .store
-            .remove_transmission(a)
-            .unwrap()
-            .unwrap()
-            .object
-            .unwrap();
-        hub.clips().unwrap().delete(key.clone());
+        let gone = hub.store.remove_transmission(a).unwrap().unwrap();
+        let at = gone.clip().unwrap();
+        let key = at.key.clone();
+        hub.clips().unwrap().delete(at);
         assert!(
             hub.store.transmission(a).unwrap().is_none(),
             "the entry at once"
@@ -1319,6 +1675,419 @@ mod tests {
         assert_eq!(hub.recordings_status().delete_failed, 1);
     }
 
+    /// Two storage locations a host has, by their ids; a folder in one is the first part of
+    /// its objects' keys. One taken off the list can't be opened.
+    #[derive(Clone)]
+    struct Sites {
+        locations: Arc<Mutex<BTreeMap<String, Arc<MemoryClips>>>>,
+    }
+
+    /// A folder of a location of [`Sites`], looked up at each call.
+    struct Folder(Sites, ClipPlace);
+
+    impl Folder {
+        fn call<T: Send + 'static>(
+            &self,
+            key: &str,
+            f: impl FnOnce(Arc<MemoryClips>, String) -> ClipFuture<'static, T> + Send + 'static,
+        ) -> ClipFuture<'_, T> {
+            let there = self.0.locations.lock_ok().get(&self.1.location).cloned();
+            let key = format!("{}/{key}", self.1.folder);
+            let id = self.1.location.clone();
+            Box::pin(async move {
+                match there {
+                    Some(m) => f(m, key).await,
+                    None => Err(no_location(format!("no storage location {id:?}"))),
+                }
+            })
+        }
+    }
+
+    impl ClipStore for Folder {
+        fn put(&self, key: &str, body: Vec<u8>, content_type: &str) -> ClipFuture<'_, ()> {
+            let ctype = content_type.to_owned();
+            self.call(key, move |m, k| {
+                Box::pin(async move { m.put(&k, body, &ctype).await })
+            })
+        }
+        fn get(&self, key: &str) -> ClipFuture<'_, Option<Vec<u8>>> {
+            self.call(key, |m, k| Box::pin(async move { m.get(&k).await }))
+        }
+        fn has(&self, key: &str) -> ClipFuture<'_, bool> {
+            self.call(key, |m, k| Box::pin(async move { m.has(&k).await }))
+        }
+        fn delete(&self, key: &str) -> ClipFuture<'_, ()> {
+            self.call(key, |m, k| Box::pin(async move { m.delete(&k).await }))
+        }
+    }
+
+    impl Sites {
+        fn new() -> (Sites, Arc<MemoryClips>, Arc<MemoryClips>) {
+            let (a, b) = (MemoryClips::new(), MemoryClips::new());
+            let both = [
+                ("loc-a".to_owned(), a.clone()),
+                ("loc-b".to_owned(), b.clone()),
+            ];
+            let locations = Arc::new(Mutex::new(BTreeMap::from(both)));
+            (Sites { locations }, a, b)
+        }
+
+        fn list(&self, id: &str, there: Option<&Arc<MemoryClips>>) {
+            let mut l = self.locations.lock_ok();
+            match there {
+                Some(m) => l.insert(id.to_owned(), m.clone()),
+                None => l.remove(id),
+            };
+        }
+
+        /// A hub on `d` started with the recordings' store `to` (a location and a folder;
+        /// none: this machine).
+        fn start(&self, d: &std::path::Path, to: Option<(&str, &str)>) -> Arc<Hub> {
+            let recordings = match to {
+                None => Recordings::Database,
+                Some((location, folder)) => {
+                    let place = place(location, folder);
+                    Recordings::Bucket(ClipsConfig {
+                        store: Arc::new(Folder(self.clone(), place.clone())),
+                        place: Some(place),
+                        settings: quick(),
+                    })
+                }
+            };
+            let me = self.clone();
+            let places = ClipPlaces::new(move |p| Arc::new(Folder(me.clone(), p.clone())));
+            let (store, host) = (store_in(d), Arc::new(NoHost));
+            Hub::with_recordings(store, d.to_path_buf(), host, None, recordings, Some(places))
+                .unwrap()
+        }
+    }
+
+    fn place(location: &str, folder: &str) -> ClipPlace {
+        ClipPlace {
+            location: location.into(),
+            folder: folder.into(),
+        }
+    }
+
+    /// Recording `id`'s packets as a replay, an export or a transcript reads them.
+    fn heard(hub: &Hub, id: u64) -> io::Result<Vec<Vec<u8>>> {
+        let t = hub.store.transmission(id)?.unwrap();
+        let frames = match hub.sound_of(&t)? {
+            crate::hub::Sound::Bucket(at) => hub.bucket_frames(id, &at)?,
+            crate::hub::Sound::Disk(f) => f.collect::<io::Result<Vec<_>>>()?,
+        };
+        Ok(frames.into_iter().map(|f| f.1).collect())
+    }
+
+    /// `id`'s entry as a version that noted no place left it.
+    fn forget_place(hub: &Hub, id: u64) {
+        let t = hub.store.transmission(id).unwrap().unwrap();
+        let old = Transmission { place: None, ..t };
+        hub.store.put_transmission(&old).unwrap();
+        hub.store.flush().unwrap();
+    }
+
+    fn sent(hub: &Hub, n: u64) {
+        wait_until("sent", || hub.recordings_status().uploaded == n);
+    }
+
+    /// Every recording plays from where it was put, whatever the store is now: one in a
+    /// location, one in another, one kept on this machine; with the store either location,
+    /// this machine, or another folder. A location taken off the list is said to be.
+    #[test]
+    fn a_recording_plays_from_where_it_was_put() {
+        let d = idn_common::testing::TempDir::new("voice-clips-places");
+        let (sites, a, b) = Sites::new();
+        let hub = sites.start(&d, None);
+        let here = record(&hub, None, "ann");
+        drop(hub);
+        let hub = sites.start(&d, Some(("loc-a", "vit")));
+        let first = record(&hub, None, "ann");
+        sent(&hub, 1);
+        drop(hub);
+        let hub = sites.start(&d, Some(("loc-b", "vit")));
+        let second = record(&hub, None, "bob");
+        sent(&hub, 1);
+        drop(hub);
+        assert_eq!((a.keys().len(), b.keys().len()), (1, 1));
+        for to in [
+            Some(("loc-b", "vit")),
+            None,
+            Some(("loc-a", "vit")),
+            Some(("loc-a", "other")),
+        ] {
+            let hub = sites.start(&d, to);
+            for id in [here, first, second] {
+                assert_eq!(heard(&hub, id).unwrap(), PACKETS, "{id} with {to:?}");
+            }
+            let t = hub.store.transmission(first).unwrap().unwrap();
+            assert_eq!(t.place, Some(place("loc-a", "vit")));
+            assert_eq!(hub.store.transmission(here).unwrap().unwrap().place, None);
+        }
+        let hub = sites.start(&d, None);
+        sites.list("loc-a", None);
+        let e = heard(&hub, first).unwrap_err();
+        assert!(not_found(&e), "{e}");
+        assert!(e.to_string().contains("isn't in the list"), "{e}");
+        assert_eq!(heard(&hub, second).unwrap(), PACKETS);
+        // Out of reach is another thing, and gone is another again.
+        b.set_down(true);
+        assert!(!not_found(&heard(&hub, second).unwrap_err()));
+        b.set_down(false);
+        b.objects.lock_ok().clear();
+        let e = heard(&hub, second).unwrap_err();
+        assert!(not_found(&e) && e.to_string().contains("gone from"), "{e}");
+    }
+
+    /// A removal and the retention take the object out of the place it was put in, with
+    /// another store in use or none; while that place isn't in the list the removal is
+    /// owed, over a restart too.
+    #[test]
+    fn a_removal_is_made_where_the_recording_was_put() {
+        let d = idn_common::testing::TempDir::new("voice-clips-places-remove");
+        let (sites, a, b) = Sites::new();
+        let hub = sites.start(&d, Some(("loc-a", "vit")));
+        let ids = [
+            record(&hub, None, "ann"),
+            record(&hub, None, "bob"),
+            record(&hub, None, "cy"),
+        ];
+        sent(&hub, 3);
+        drop(hub);
+        // Another location in use: removed by hand.
+        let hub = sites.start(&d, Some(("loc-b", "vit")));
+        let gone = hub.store.remove_transmission(ids[0]).unwrap().unwrap();
+        hub.clips().unwrap().delete(gone.clip().unwrap());
+        wait_until("removed there", || a.keys().len() == 2);
+        // Its location off the list: owed, however often it is tried.
+        sites.list("loc-a", None);
+        let gone = hub.store.remove_transmission(ids[1]).unwrap().unwrap();
+        hub.clips().unwrap().delete(gone.clip().unwrap());
+        wait_until("owed", || {
+            let s = hub.recordings_status();
+            s.delete_waiting == 1 && s.last_error.is_some()
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(hub.recordings_status().delete_failed, 0);
+        assert_eq!(hub.store.clip_deletes().unwrap().len(), 1);
+        drop(hub);
+        // None in use now, the location back: what is owed goes, and so does what the
+        // retention forgets.
+        sites.list("loc-a", Some(&a));
+        let hub = sites.start(&d, None);
+        wait_until("the owed one removed", || a.keys().len() == 1);
+        crate::prune_before(&hub, i64::MAX);
+        wait_until("the retention's", || a.keys().is_empty());
+        wait_until("nothing owed", || {
+            hub.store.clip_deletes().unwrap().is_empty()
+                && hub.recordings_status().delete_waiting == 0
+        });
+        assert!(b.keys().is_empty());
+    }
+
+    /// Recordings of a version that noted no place, in two locations: a start with each
+    /// notes those it finds there, and all play from then on. One not noted yet says so,
+    /// and its removal waits for a start with its location.
+    #[test]
+    fn places_never_noted_are_noted_once_their_store_is_in_use() {
+        let d = idn_common::testing::TempDir::new("voice-clips-unplaced");
+        let (sites, a, b) = Sites::new();
+        let hub = sites.start(&d, Some(("loc-a", "vit")));
+        let (first, removed) = (record(&hub, None, "ann"), record(&hub, None, "ann"));
+        sent(&hub, 2);
+        drop(hub);
+        let hub = sites.start(&d, Some(("loc-b", "vit")));
+        let second = record(&hub, None, "bob");
+        sent(&hub, 1);
+        for id in [first, removed, second] {
+            forget_place(&hub, id);
+        }
+        drop(hub);
+
+        let noted = |hub: &Hub, id: u64| hub.store.transmission(id).unwrap().unwrap().place;
+        let hub = sites.start(&d, Some(("loc-b", "vit")));
+        wait_until("the second noted", || {
+            noted(&hub, second) == Some(place("loc-b", "vit"))
+        });
+        let e = heard(&hub, first).unwrap_err();
+        assert!(
+            not_found(&e) && e.to_string().contains("never noted"),
+            "{e}"
+        );
+        assert_eq!(noted(&hub, first), None);
+        // Removed: its object isn't here, so the removal is still owed.
+        let gone = hub.store.remove_transmission(removed).unwrap().unwrap();
+        hub.clips().unwrap().delete(gone.clip().unwrap());
+        wait_until("owed", || hub.recordings_status().delete_waiting == 1);
+        drop(hub);
+        assert_eq!(a.keys().len(), 2);
+
+        let hub = sites.start(&d, Some(("loc-a", "vit")));
+        wait_until("the first noted", || {
+            noted(&hub, first) == Some(place("loc-a", "vit"))
+        });
+        wait_until("the owed removal made", || a.keys().len() == 1);
+        drop(hub);
+        let hub = sites.start(&d, None);
+        for id in [first, second] {
+            assert_eq!(heard(&hub, id).unwrap(), PACKETS);
+        }
+        assert_eq!(b.keys().len(), 1);
+    }
+
+    /// The program ended after an unplaced removal's object was removed, before its mark was
+    /// taken off: the mark says where it was, so the next start ends it, whatever the store.
+    #[test]
+    fn a_removal_found_somewhere_ends_after_a_stop() {
+        let d = idn_common::testing::TempDir::new("voice-clips-found");
+        let (sites, a, _b) = Sites::new();
+        let hub = sites.start(&d, Some(("loc-a", "vit")));
+        let id = record(&hub, None, "ann");
+        sent(&hub, 1);
+        forget_place(&hub, id);
+        let gone = hub.store.remove_transmission(id).unwrap().unwrap();
+        let here = ClipAt {
+            place: Some(place("loc-a", "vit")),
+            ..gone.clip().unwrap()
+        };
+        // (As the removal does it, up to the stop.)
+        hub.store.clip_delete_in(&here).unwrap();
+        a.objects.lock_ok().clear();
+        assert_eq!(hub.store.clip_deletes().unwrap(), [here]);
+        drop(hub);
+        let hub = sites.start(&d, Some(("loc-b", "vit")));
+        wait_until("nothing owed", || {
+            hub.store.clip_deletes().unwrap().is_empty()
+                && hub.recordings_status().delete_waiting == 0
+        });
+        assert_eq!(hub.recordings_status().delete_failed, 0);
+    }
+
+    /// The object an upload left, its end not noted before a stop, is removed once the
+    /// recording went elsewhere, or was removed before it was sent again.
+    #[test]
+    fn an_upload_cut_off_leaves_no_object_behind() {
+        let d = idn_common::testing::TempDir::new("voice-clips-cut-off");
+        let (sites, a, b) = Sites::new();
+        a.set_down(true);
+        // A recording tried in the first location, and its object there after all.
+        let tried = |hub: &Hub| {
+            let id = record(hub, None, "ann");
+            wait_until("tried", || hub.recordings_status().last_error.is_some());
+            let t = transmission(id, None, "ann");
+            let key = object_key(&quick().prefix, &quick().site, &t, None);
+            let object = (b"sound".to_vec(), CONTENT_TYPE.to_owned());
+            a.objects.lock_ok().insert(format!("vit/{key}"), object);
+            id
+        };
+        let hub = sites.start(&d, Some(("loc-a", "vit")));
+        tried(&hub);
+        drop(hub);
+        a.set_down(false);
+        let hub = sites.start(&d, Some(("loc-b", "vit")));
+        sent(&hub, 1);
+        wait_until("the first one removed", || a.keys().is_empty());
+        assert_eq!(b.keys().len(), 1);
+        drop(hub);
+        // Removed before it was sent again.
+        a.set_down(true);
+        let hub = sites.start(&d, Some(("loc-a", "vit")));
+        let id = tried(&hub);
+        hub.store.remove_transmission(id).unwrap().unwrap();
+        assert_eq!(hub.store.clip_deletes().unwrap().len(), 1);
+        a.set_down(false);
+        wait_until("its object removed", || a.keys().is_empty());
+        wait_until("nothing owed", || {
+            hub.store.clip_deletes().unwrap().is_empty()
+        });
+        assert_eq!(b.keys().len(), 1);
+    }
+
+    /// A bucket whose key may not list: asked about an object that isn't there, it refuses.
+    struct NoList(Arc<MemoryClips>);
+
+    impl ClipStore for NoList {
+        fn put(&self, key: &str, body: Vec<u8>, content_type: &str) -> ClipFuture<'_, ()> {
+            self.0.put(key, body, content_type)
+        }
+        fn get(&self, key: &str) -> ClipFuture<'_, Option<Vec<u8>>> {
+            self.0.get(key)
+        }
+        fn has(&self, key: &str) -> ClipFuture<'_, bool> {
+            if self.0.object(key).is_some() {
+                return Box::pin(async { Ok(true) });
+            }
+            Box::pin(async { Err(io::Error::new(io::ErrorKind::PermissionDenied, "403")) })
+        }
+        fn delete(&self, key: &str) -> ClipFuture<'_, ()> {
+            self.0.delete(key)
+        }
+    }
+
+    /// A removal with no place noted stays owed when the store in use refuses to say whether
+    /// the object is there; only the removal itself refused counts as a try.
+    #[test]
+    fn a_refused_question_is_no_refused_removal() {
+        let d = idn_common::testing::TempDir::new("voice-clips-no-list");
+        let mem = MemoryClips::new();
+        let start = || {
+            Hub::with_recordings(
+                store_in(&d),
+                d.to_path_buf(),
+                Arc::new(NoHost),
+                None,
+                Recordings::Bucket(ClipsConfig {
+                    store: Arc::new(NoList(mem.clone())),
+                    place: Some(place("loc-b", "vit")),
+                    settings: quick(),
+                }),
+                None,
+            )
+            .unwrap()
+        };
+        let hub = start();
+        let id = record(&hub, None, "ann");
+        sent(&hub, 1);
+        forget_place(&hub, id);
+        // (As if it had been put in another bucket.)
+        let away = std::mem::take(&mut *mem.objects.lock_ok());
+        assert_eq!(away.len(), 1);
+        let gone = hub.store.remove_transmission(id).unwrap().unwrap();
+        hub.clips().unwrap().delete(gone.clip().unwrap());
+        wait_until("owed", || hub.recordings_status().delete_waiting == 1);
+        std::thread::sleep(Duration::from_millis(500));
+        let s = hub.recordings_status();
+        assert_eq!((s.delete_waiting, s.delete_failed), (1, 0));
+        assert_eq!(hub.store.clip_deletes().unwrap().len(), 1);
+        drop(hub);
+        // In the store in use, but locked: that is a removal refused, given up in the end.
+        *mem.objects.lock_ok() = away;
+        mem.set_locked(true);
+        let hub = start();
+        wait_until("given up", || hub.recordings_status().delete_failed == 1);
+        wait_until("its mark taken off", || {
+            hub.store.clip_deletes().unwrap().is_empty()
+        });
+        assert_eq!(mem.keys().len(), 1);
+    }
+
+    /// One read before the look at the start came to it has its place noted by the read.
+    #[test]
+    fn a_read_notes_the_place() {
+        let d = idn_common::testing::TempDir::new("voice-clips-read-notes");
+        let (sites, _a, _b) = Sites::new();
+        let hub = sites.start(&d, Some(("loc-a", "vit")));
+        let id = record(&hub, None, "ann");
+        sent(&hub, 1);
+        // (The start's look is over by then: there was nothing to look for.)
+        forget_place(&hub, id);
+        assert_eq!(heard(&hub, id).unwrap(), PACKETS);
+        wait_until("noted", || {
+            let t = hub.store.transmission(id).unwrap().unwrap();
+            t.place == Some(place("loc-a", "vit"))
+        });
+    }
+
     /// With the recordings kept on this machine, nothing is sent and the status says so.
     #[test]
     fn the_status_names_the_store() {
@@ -1333,6 +2102,7 @@ mod tests {
                 last_error: None,
                 uploaded: 0,
                 delete_failed: 0,
+                delete_waiting: 0,
             }
         );
         assert!(hub.clips().is_none());

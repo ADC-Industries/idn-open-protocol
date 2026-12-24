@@ -235,11 +235,11 @@ impl State {
     pub(crate) fn restore_first(&self, v: &Value) -> Result<Value, SiteError> {
         let items = idn_cloud::asked::items(v)?;
         let machine = text(v, "machine");
-        if machine.is_empty() {
+        let s = self.cloud_settings();
+        if machine.is_empty() || self.is_this_machine(&s, &machine) {
             self.cloud.runner.restore_first(&items)?;
             return Ok(json!({"ok": true, "restore": self.cloud.runner.restore_state()}));
         }
-        let s = self.cloud_settings();
         let (fp, folder) = match restore::machine_of(&s.machines, &machine) {
             Some(m) => m,
             None => self.member_named(&machine)?,

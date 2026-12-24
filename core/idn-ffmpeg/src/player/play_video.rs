@@ -1,6 +1,7 @@
 //! A file's pictures: packets decoded (or passed through), the decoder switched,
 //! pictures judged on time or late, decoded ahead, handed over (on the GPU too).
 
+use super::errors::Do;
 use super::*;
 use idn_open_protocol::api::AudioOptions;
 
@@ -120,9 +121,13 @@ impl Play {
         // (a 4:4:4 JPEG cover, a profile it lacks): software from here, the packet again
         // when it is a keyframe (a cover is one picture: it was lost for the whole song).
         let mut retried = false;
+        if p.keyframe {
+            self.errors.keyframe();
+        }
         'decode: loop {
             let Some(d) = self.vdec.as_mut() else { return };
-            let hw_fresh = d.uses_device() && self.decoded == 0;
+            let on_gpu = d.uses_device();
+            let hw_fresh = on_gpu && self.decoded == 0;
             let t_dec = Instant::now();
             let mut failed: Option<io::Error> = d.send(p).err();
             loop {
@@ -173,6 +178,7 @@ impl Play {
                     ));
                     self.pick.gpu_failed();
                     self.want = None;
+                    self.errors.stay_in_software();
                 }
                 self.take_picture(frame, gpu, t);
                 let mut st = self.ctl.status.lock_ok();
@@ -215,14 +221,30 @@ impl Play {
             if let Some(e) = failed {
                 if hw_fresh && !retried && self.software_now(&e) {
                     retried = true;
+                    self.ctl.status.lock_ok().video_errors += 1;
                     if p.keyframe {
                         continue 'decode;
                     }
                 } else {
-                    idn_open_protocol::log::log(&format!("player: {e}"));
+                    self.video_failed(&e, on_gpu);
                 }
             }
             break;
+        }
+    }
+
+    /// A picture couldn't be decoded or converted, `on_gpu` or in software: counted, and
+    /// said as [`Errors`] has it. The GPU left for good after three keyframes in a row.
+    pub(super) fn video_failed(&mut self, e: &io::Error, on_gpu: bool) {
+        self.ctl.status.lock_ok().video_errors += 1;
+        match self.errors.failed(&self.vname, e, on_gpu) {
+            Do::Count => {}
+            Do::Say(line) => idn_open_protocol::log::log(&line),
+            Do::LeaveGpu if self.software_now(e) => {
+                // The new decoder starts at a keyframe.
+                self.catch_up = Catch::Resting;
+            }
+            Do::LeaveGpu => idn_open_protocol::log::log(&format!("player: {e}")),
         }
     }
 
@@ -317,6 +339,7 @@ impl Play {
                 audio: None,
                 coded,
             };
+            self.errors.picture_out();
             self.pass_pictures += 1;
             self.queue.insert((t, 0), Item::VideoGpu(pf, pic));
             return;
@@ -336,8 +359,11 @@ impl Play {
             return;
         }
         match frame.downloaded(&self.sw).and_then(|f| self.picture(f, t)) {
-            Ok(pf) => self.queue_video(t, pf),
-            Err(e) => idn_open_protocol::log::log(&format!("player: {e}")),
+            Ok(pf) => {
+                self.errors.picture_out();
+                self.queue_video(t, pf);
+            }
+            Err(e) => self.video_failed(&e, gpu),
         }
     }
 
@@ -476,9 +502,8 @@ impl Play {
         }
     }
 
-    /// The hardware decoder failed before its first picture: a software one instead, for
-    /// the rest of the file (as a network decoder whose GPU refuses a keyframe). `false`
-    /// if none opens.
+    /// The hardware decoder failed before its first picture, or at three keyframes in a row:
+    /// a software one instead, for the rest of the file. `false` if none opens.
     pub(super) fn software_now(&mut self, e: &io::Error) -> bool {
         let Some(stream) = self.vstream.as_ref() else {
             return false;
@@ -493,6 +518,7 @@ impl Play {
                 self.retiring = None;
                 self.parked_hw = None;
                 self.pick.gpu_failed();
+                self.errors.stay_in_software();
                 self.want = None;
                 self.ctl.status.lock_ok().decoder = None;
                 true
@@ -629,7 +655,8 @@ impl Play {
         let cpu = now.saturating_sub(self.cpu_mark);
         self.cpu_mark = now;
         let idle = self.cfg.idle != IdleDecode::Always && self.pass.is_some() && !self.needs.0;
-        if self.played < 45 || idle {
+        // (Nor what the GPU's decoder still gives once it is given up.)
+        if self.played < 45 || idle || (hardware && self.errors.software()) {
             return;
         }
         let Some(s) = self.vstream.as_ref() else {
@@ -709,8 +736,14 @@ impl Play {
                 st.decode_ms = st.decode_ms * 0.9 + d.timing.total() * 100.0;
             }
             match d.result {
-                Ok(pf) => self.queue_video(d.key, pf),
-                Err(e) => idn_open_protocol::log::log(&format!("player: {e}")),
+                Ok(pf) => {
+                    // (Late ones of the GPU's say nothing of the software decoder after it.)
+                    if !self.errors.software() {
+                        self.errors.picture_out();
+                    }
+                    self.queue_video(d.key, pf);
+                }
+                Err(e) => self.video_failed(&e, true),
             }
         }
     }

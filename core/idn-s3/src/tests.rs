@@ -88,7 +88,8 @@ fn a_refusal_says_the_status_and_the_stores_code() {
         refusal(&e),
         Some(&Refusal {
             status: 403,
-            code: Some("SignatureDoesNotMatch".into())
+            code: Some("SignatureDoesNotMatch".into()),
+            key_refused: false,
         })
     );
     assert_eq!(

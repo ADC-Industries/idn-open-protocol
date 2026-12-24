@@ -57,7 +57,7 @@ impl ScreenTickets {
 
 /// `GET /api/users` (admins): [`crate::site_api::users`].
 pub(super) async fn users(State(app): State<App>, h: HeaderMap) -> Response {
-    if let Err(e) = require(&app, &h, Role::Admin) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "users")) {
         return e;
     }
     match crate::site_api::users(app.sm.site_users()) {
@@ -83,7 +83,7 @@ pub(super) async fn user_set(
     c: Caller,
     Json(b): Json<UserSetBody>,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Admin) {
+    if let Err(e) = c.need(&app, link_needs("POST", "user")) {
         return e;
     }
     let r = crate::site_api::role_of(Some(&b.role))
@@ -108,7 +108,7 @@ pub(super) async fn user_remove(
     h: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let c = match require(&app, &h, Role::Admin) {
+    let c = match require(&app, &h, link_needs("DELETE", "user")) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -139,7 +139,7 @@ pub(super) async fn audit(
     h: HeaderMap,
     Query(q): Query<AuditQuery>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Viewer) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "audit")) {
         return e;
     }
     let sm = app.sm.clone();
@@ -159,7 +159,7 @@ pub(super) async fn machine_monitors(
     h: HeaderMap,
     Path(fp): Path<String>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Viewer) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "monitors")) {
         return e;
     }
     match crate::site_api::support::monitors(&app.sm, &fp).await {
@@ -170,7 +170,7 @@ pub(super) async fn machine_monitors(
 
 /// `GET /api/screens` (viewers): [`crate::site_api::support::screens`].
 pub(super) async fn screens(State(app): State<App>, h: HeaderMap) -> Response {
-    if let Err(e) = require(&app, &h, Role::Viewer) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "screens")) {
         return e;
     }
     Json(crate::site_api::support::screens(&app.sm)).into_response()
@@ -244,7 +244,7 @@ pub(super) async fn screen_stop(
     h: HeaderMap,
     Path(session): Path<String>,
 ) -> Response {
-    let (role, user) = match require(&app, &h, Role::Viewer) {
+    let (role, user) = match require(&app, &h, link_needs("POST", "screen_stop")) {
         Ok(c) => (c.role, c.name),
         Err(e) => return e,
     };
@@ -269,7 +269,7 @@ pub(super) async fn chat_send(
     Path(fp): Path<String>,
     Json(b): Json<ChatBody>,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Operator) {
+    if let Err(e) = c.need(&app, link_needs("POST", "chat")) {
         return e;
     }
     match crate::site_api::support::chat_send(&app.sm, &fp, &c.name, &b.text).await {

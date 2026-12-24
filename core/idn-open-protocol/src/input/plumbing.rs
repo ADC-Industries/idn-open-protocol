@@ -195,7 +195,6 @@ impl Ahead {
             results: mpsc::channel(),
             in_flight: VecDeque::new(),
             done: Default::default(),
-            next: None,
             seq: 0,
         }
     }

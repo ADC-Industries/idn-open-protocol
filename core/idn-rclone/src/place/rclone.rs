@@ -372,6 +372,31 @@ impl<'a> RclonePlace<'a> {
         can["Move"] != false || can["Copy"] != false
     }
 
+    /// Whether the folder `path` is there, under that name or one the remote takes for it;
+    /// asked after a stop too.
+    fn has_folder(&self, path: &str) -> io::Result<bool> {
+        let (dir, name) = split(path);
+        let params = json!({"fs": self.remote.fs(dir), "remote": "", "opt": folders_only()});
+        let found = match self.job_through("operations/list", params, &mut None) {
+            Ok(v) => v,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let ignores_case = self.ignores_case();
+        Ok(found["list"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|x| x["IsDir"] == true)
+            .filter_map(|x| x["Name"].as_str())
+            .any(|n| n == name || (ignores_case && n.to_lowercase() == name.to_lowercase())))
+    }
+
+    /// Whether the remote moves a whole folder by itself, in one step.
+    fn moves_whole_folders(&self) -> bool {
+        self.info("")["Features"]["DirMove"] == true
+    }
+
     /// What a job that failed or was stopped (`begun`, when it got that far) left of a file at
     /// `path`, where none was before it, removed: a short file under a real name would be
     /// taken for the whole one. After a stop too. One that can't be removed is logged, and is
@@ -815,6 +840,31 @@ impl Place for RclonePlace<'_> {
             return Err(stopped());
         }
         self.rename(from, to)
+    }
+
+    /// (Asked before it begins, and between files. One step let end as [`Place::rename`]'s
+    /// is. rclone would move the files into a folder that is at `to`, over those there: never
+    /// asked then.)
+    fn rename_folder(
+        &self,
+        from: &str,
+        to: &str,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> io::Result<()> {
+        let (from, to) = (file(from)?, file(to)?);
+        if stop() {
+            return Err(stopped());
+        }
+        if !self.moves_whole_folders() || !self.has_folder(from)? || self.has_folder(to)? {
+            return super::folder_by_files(self, from, to, stop);
+        }
+        let params = json!({"srcFs": self.remote.fs(from), "dstFs": self.remote.fs(to),
+            "createEmptySrcDirs": true, "deleteEmptySrcDirs": true});
+        self.job_through("sync/move", params, &mut None).map(drop)
+    }
+
+    fn renames_folders(&self) -> bool {
+        self.moves_whole_folders() || self.moves()
     }
 
     fn remove(&self, path: &str) -> io::Result<()> {
@@ -1500,6 +1550,7 @@ mod tests {
         };
         let p = RclonePlace::new(&r, &remote(&root), &d.join("tmp"), &stop);
         assert!(!p.keeps_times() && p.ignores_case());
+        assert!(!p.renames_folders());
         // No moves: a new file goes to its own name at once.
         let mut go_on = |_: u64, _: u64| true;
         p.put("a", &d.join("src/a"), PutAs::default(), &mut go_on)
@@ -1512,6 +1563,7 @@ mod tests {
         };
         let p = RclonePlace::new(&r, &remote(&root), &d.join("tmp"), &stop);
         assert!(p.keeps_times() && !p.ignores_case() && p.moves());
+        assert!(p.renames_folders() && !p.moves_whole_folders());
     }
 
     /// A remote that neither moves nor copies a file by itself: one cut short under its real

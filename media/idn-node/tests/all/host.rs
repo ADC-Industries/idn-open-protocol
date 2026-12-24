@@ -5,6 +5,7 @@
 use crate::common;
 use common::free_port;
 
+use idn_common::code::Code;
 use idn_node::host::{Config, Place, start};
 use idn_open_protocol::node::Node;
 use std::time::Duration;
@@ -149,6 +150,30 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
     assert_eq!(code, 200, "{b}");
     assert!(b.contains(r#""skipped":true"#), "{b}");
     assert!(!post("6").1.contains("skipped"));
+    // A route or a latency for another machine is refused, not kept as this one's; one for
+    // a receiver no program offers yet is kept.
+    let ask = |cmd: &str, body: serde_json::Value| {
+        http_post(
+            node.panel_port(),
+            &format!("/api/v1/{cmd}"),
+            &[("X-IDN-Session", sid.as_str()), ("X-IDN-Node", "1")],
+            &body.to_string(),
+        )
+    };
+    let route = serde_json::json!({
+        "receiver": "Not yet",
+        "changes": [{"ch": 0, "tx": "127.0.0.1:5999", "tx_ch": 0}],
+    });
+    let latency = serde_json::json!({"receiver": "Not yet", "ms": 40});
+    for (cmd, mut body) in [("route", route), ("receiver_latency", latency)] {
+        let (code, a) = ask(cmd, body.clone());
+        assert_eq!(code, 200, "{cmd}: {a}");
+        body["fingerprint"] = "ab".repeat(32).into();
+        let (code, a) = ask(cmd, body);
+        assert_eq!(code, 404, "{cmd}: {a}");
+        let a: serde_json::Value = serde_json::from_str(&a).unwrap();
+        assert_eq!(a["code"], "not_found", "{a}");
+    }
     // A push channel left open, as a host's UI might: the stop ends it.
     let (mut open_ws, _) = tungstenite::connect(&ws_url).expect("it upgrades");
     // The session agent (what the tray did besides its icon; a host's tray item can embed
@@ -361,7 +386,8 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
     let e = again
         .set_document(&serde_json::json!({ "streams": [] }))
         .unwrap_err();
-    assert!(e.contains("streams"), "{e}");
+    assert_eq!(e.code, Code::BadRequest);
+    assert!(e.text.contains("streams"), "{e}");
     // Nothing of a stopped Node stays in memory: its core and its link client are freed
     // some moments after the stop (parts of it held each other for the life of the
     // process, a leak in a program that stops and starts its Node).
@@ -476,7 +502,8 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
         "the certificate taken in"
     );
     let e = own.leave_site().unwrap_err();
-    assert!(e.contains("Site Manager"), "{e}");
+    assert_eq!(e.code, Code::Conflict);
+    assert!(e.text.contains("Site Manager"), "{e}");
     assert_eq!(own.core().settings().site, s.site);
     own.stop().expect("it stops");
 }

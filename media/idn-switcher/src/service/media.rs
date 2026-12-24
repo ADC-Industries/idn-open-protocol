@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl Media {
+impl MediaFiles {
     /// The site's library and its catalog, as found in the last 30 s, else again.
     pub(super) fn library(
         &self,
@@ -31,7 +31,7 @@ impl Media {
 
     /// Where a file input's name points (§S.18): an address (`https://…`, `rtsp://…`: a
     /// network address, as it is); a full path only inside the allowed folders
-    /// ([`Media::roots`]); a name without a folder of its own in the machine's media
+    /// ([`MediaFiles::roots`]); a name without a folder of its own in the machine's media
     /// folder (the Node's; without one, the switcher's own folder), so a saved show works
     /// on any machine with the file there; `library:FOLDER/FILE` the site's media
     /// library's item, fetched into the media folder at the same place the first time (or
@@ -61,6 +61,39 @@ impl Media {
             return self.confined(name, &local);
         }
         Ok(at)
+    }
+
+    /// Does the waiting there may be in making the saved input `x`: fetches what it is made
+    /// from out of the site's library (its file, a list's items, a slideshow's pictures)
+    /// and isn't on this machine yet, and tries its file's address (one that doesn't answer
+    /// can take minutes to say so). `gone` is asked before each of them: once it says so,
+    /// the rest isn't waited for.
+    pub(super) fn make_ready(&self, x: &Value, gone: &dyn Fn() -> bool) -> Result<(), String> {
+        let go_on = || match gone() {
+            true => Err("no longer waited for".to_owned()),
+            false => Ok(()),
+        };
+        let items = x["list"]["items"].as_array().into_iter().flatten();
+        let pictures = x["slideshow"]["pictures"].as_array().into_iter().flatten();
+        let names: Vec<&str> = std::iter::once(&x["file"])
+            .chain(items.map(|i| &i["path"]))
+            .chain(pictures)
+            .filter_map(|n| n.as_str())
+            .filter(|n| n.starts_with("library:"))
+            .collect();
+        // (Twice: after a long fetch the catalog kept is an old one, and is asked for again
+        // here, not as the input is made.)
+        for name in names.iter().chain(&names) {
+            go_on()?;
+            self.resolve(name)?;
+        }
+        #[cfg(feature = "ffmpeg")]
+        if let Some(url) = x["file"].as_str().filter(|f| f.contains("://")) {
+            go_on()?;
+            let url = self.resolve(url)?;
+            idn_ffmpeg::media::probe(&url, &self.ff).map_err(|e| format!("{url}: {e}"))?;
+        }
+        Ok(())
     }
 
     /// The file on this machine that `name` (not an address) stands for, not checked
@@ -122,6 +155,25 @@ impl Media {
         crate::FileStamp::of(std::path::Path::new(&at))
     }
 
+    /// `path` (absolute) as [`within`] the allowed folders, or the refusal naming `name`.
+    fn confined(&self, name: &str, path: &std::path::Path) -> Result<String, String> {
+        within(&self.roots(), path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .ok_or_else(|| not_allowed(name))
+    }
+}
+
+impl Media {
+    /// Where a file input's name points ([`MediaFiles::resolve`]).
+    pub(super) fn resolve(&self, name: &str) -> Result<String, String> {
+        self.files.resolve(name)
+    }
+
+    /// When the file `name` is read from was last changed ([`MediaFiles::stamp`]).
+    pub(super) fn stamp(&self, name: &str) -> Option<crate::FileStamp> {
+        self.files.stamp(name)
+    }
+
     /// The outputs' maker for a file or list opened now.
     #[cfg(feature = "ffmpeg")]
     fn publisher(&self) -> Arc<idn_open_protocol::api::Publisher> {
@@ -129,18 +181,11 @@ impl Media {
         all.last().expect("one from the start").clone()
     }
 
-    /// `path` (absolute) as [`within`] the allowed folders, or the refusal naming `name`.
-    fn confined(&self, name: &str, path: &std::path::Path) -> Result<String, String> {
-        within(&self.roots(), path)
-            .map(|p| p.to_string_lossy().into_owned())
-            .ok_or_else(|| not_allowed(name))
-    }
-
     /// A folder's entries (a list's or a slideshow's `folder`, §S.18): the folder named as
     /// [`Media::resolve`] reads it, inside the allowed folders, and only its entries that
     /// are files inside them too (a link out of them left out).
     pub(super) fn listing(&self, folder: &str) -> Result<Vec<std::fs::DirEntry>, String> {
-        let roots = self.roots();
+        let roots = self.files.roots();
         let dir = self.resolve(folder)?;
         let dir = idn_common::fsutil::dir_inside(&roots, std::path::Path::new(&dir), None)
             .ok_or_else(|| format!("folder {folder}: not a folder in the switcher's media, recordings or files folder"))?;
@@ -324,7 +369,8 @@ impl Media {
                            // How its decoding keeps up (sound gaps under load).
                            "decoder": st.decoder, "decode_ms": (st.decode_ms * 10.0).round() / 10.0,
                            "shifted_ms": st.shifted.as_millis() as u64,
-                           "late_pictures": st.late_pictures, "caught_up": st.caught_up});
+                           "late_pictures": st.late_pictures, "caught_up": st.caught_up,
+                           "video_errors": st.video_errors});
                 hide_addresses(&mut entry);
                 m.insert(id.to_string(), entry);
             }

@@ -4,8 +4,9 @@
 //! are asked again [`ASK_AFTER_NOW`] after a "now", then every [`ASK_WHILE_RUNNING`] while
 //! one says a copy runs, and every [`ASK_IN_HOURS`] in the plan's hours (a copy may start
 //! there without a "now"), and once [`ASK_AFTER_HOURS`] after they end (the copies stopped
-//! there). The asking has a thread of its own and asks several at once: a slow machine
-//! holds up nothing else.
+//! there). A machine also tells by itself how its copies do as a try begins or ends
+//! ([`idn_cloud::LINK_CLOUD_TOLD`], [`State::cloud_told`]). The asking has a thread of its own
+//! and asks several at once: a slow machine holds up nothing else.
 
 use super::*;
 use std::collections::BTreeSet;
@@ -57,6 +58,9 @@ pub(super) struct Machine {
     pub(super) sent: String,
     pub(super) at: u64,
     pub(super) answer: Value,
+    /// When it last told by itself how its copies do (Unix seconds; 0 not): the `backup` of
+    /// its answer is of then, if that is later.
+    pub(super) told_at: u64,
     /// The "now" it was last sent ([`Running::now_at`]).
     pub(super) now: u64,
     /// What it holds that the plan copies, as it last said (`null`: not known).
@@ -101,6 +105,21 @@ impl Running {
             self.ask_in(now, ASK_AFTER_HOURS);
         }
         self.in_hours = in_hours;
+    }
+}
+
+impl Machine {
+    /// Its `answer` to what it was asked at `asked` (Unix seconds). What it told by itself
+    /// since is not older: a change after that it tells too.
+    fn answered(&mut self, mut answer: Value, asked: u64) {
+        self.at = idn_common::epoch::secs();
+        if self.told_at >= asked
+            && answer["backup"].is_object()
+            && self.answer["backup"].is_object()
+        {
+            answer["backup"] = self.answer["backup"].take();
+        }
+        self.answer = answer;
     }
 }
 
@@ -187,6 +206,15 @@ impl State {
             .map(|(fp, _)| fp.clone())
             .collect();
         (s.location, to)
+    }
+
+    /// The machine `fp` tells by itself how its copies do ([`idn_cloud::LINK_CLOUD_TOLD`]'s
+    /// `v`): shown from now on; what is to be said of it is at the next look.
+    pub(crate) fn cloud_told(&self, fp: &str, v: &Value) {
+        let now = idn_common::epoch::secs();
+        self.cloud.running.lock_ok().told(fp, &v["backup"], now);
+        let location = v["backup"]["location"].as_str().unwrap_or("");
+        self.storage.told(fp, location, &v["health"]);
     }
 
     /// Every few seconds: what the copies said is looked at, and the machines due (a
@@ -281,6 +309,7 @@ impl State {
         // (The "now" counts as sent once the machine answered, or may have had it: no
         // answer in time. Not when it never reached the machine: sent again while the
         // "now" lasts.)
+        let asked = idn_common::epoch::secs();
         let (answer, reached) =
             match link.request(&fp, idn_cloud::LINK_CLOUD, body.into_bytes(), MACHINE_WAIT) {
                 Ok((st, body)) if st == idn_link::wire::ST_OK => {
@@ -294,12 +323,11 @@ impl State {
             let since = c.since;
             let m = c.machines.entry(fp.clone()).or_default();
             m.sent = item;
-            m.at = idn_common::epoch::secs();
             // (An answer without it, an error, leaves what was known.)
             if answer["has"].is_object() {
                 m.has = answer["has"].clone();
             }
-            m.answer = answer;
+            m.answered(answer, asked);
             if let Some(n) = now_for
                 && reached
             {
@@ -319,6 +347,26 @@ fn failed(no: &SiteError) -> Value {
 }
 
 impl Running {
+    /// The machine `fp` says at `now`, unasked, that its copies do as in `backup`
+    /// (`idn_cloud::Runner::status`).
+    fn told(&mut self, fp: &str, backup: &Value, now: u64) {
+        // (One not asked yet is at the next look.)
+        let Some(m) = self.machines.get_mut(fp).filter(|_| backup.is_object()) else {
+            return;
+        };
+        if m.answer["backup"].is_object() {
+            m.answer["backup"] = backup.clone();
+            m.told_at = now;
+        } else {
+            // (Its last answer had no copy, or was a refusal: the whole of it asked for anew.)
+            m.sent.clear();
+        }
+        // (How far it is isn't told.)
+        if copy_running(&json!({ "backup": backup })) {
+            self.ask_in(now, ASK_WHILE_RUNNING);
+        }
+    }
+
     /// What each machine of `online` is due at `now` (`theirs`: whether a machine has the
     /// storage location copies go to).
     fn due(
@@ -526,6 +574,47 @@ mod tests {
         ));
         assert!(!copy_running(&json!({"backup": null})));
         assert!(!copy_running(&json!({"error": "no answer"})));
+    }
+
+    #[test]
+    fn what_a_machine_tells_by_itself_is_kept_beside_its_answer() {
+        let job = |running: bool, retry_at: u64| {
+            json!({"location": "loc-a", "jobs": [{"name": "library", "running": running,
+                "retry_at": retry_at}]})
+        };
+        let mut c = Running::default();
+        // One never asked: left to the first asking.
+        c.told("aa", &job(true, 0), 100);
+        assert!(c.machines.is_empty() && c.ask_at == 0);
+        let m = Machine {
+            sent: "item".into(),
+            at: 90,
+            answer: json!({"backup": job(false, 95), "has": {"library": true}}),
+            ..Default::default()
+        };
+        c.machines.insert("aa".into(), m);
+        c.told("aa", &job(true, 0), 100);
+        let m = &c.machines["aa"];
+        assert_eq!(m.answer["backup"], job(true, 0));
+        assert_eq!(m.answer["has"]["library"], true);
+        assert_eq!((m.at, m.told_at), (90, 100));
+        assert_eq!(c.ask_at, 100 + ASK_WHILE_RUNNING);
+        // An answer asked for before that doesn't bring the older word back; a later one is
+        // taken whole.
+        let m = c.machines.get_mut("aa").unwrap();
+        let answer = json!({"backup": job(false, 95), "has": {"library": false}});
+        m.answered(answer.clone(), 99);
+        assert_eq!(m.answer["backup"], job(true, 0));
+        assert_eq!(m.answer["has"]["library"], false);
+        m.answered(answer.clone(), 101);
+        assert_eq!(m.answer, answer);
+        // After a refusal, or with nothing in place of a status: asked anew, or left.
+        m.answered(json!({"error": "no", "code": "offline"}), 102);
+        c.told("aa", &Value::Null, 103);
+        assert_eq!(c.machines["aa"].sent, "item");
+        c.told("aa", &job(false, 0), 103);
+        let m = &c.machines["aa"];
+        assert_eq!((m.sent.as_str(), &m.answer["error"]), ("", &json!("no")));
     }
 
     /// A machine holding only its programs' settings has the plan once those are copied.

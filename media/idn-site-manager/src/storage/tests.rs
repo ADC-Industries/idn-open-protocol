@@ -795,3 +795,49 @@ fn a_program_without_storage_locations_uses_none() {
     assert!(!s.answered("a", String::new(), false, &Err("away".into())));
     assert!(!s.uses_none("a"));
 }
+
+/// What a machine said of a location's next try isn't shown once that time has come, and what
+/// it tells by itself is shown at once.
+#[test]
+fn a_next_try_on_a_machine_is_never_shown_once_it_has_passed() {
+    let d = TempDir::new("site-storage-next-retry");
+    let (site, link, fps) = site(&d, &["Stage PC"]);
+    let state = site.state_of_tests();
+    let fp = fps[0].as_str();
+    link.want(fp, &["loc-a"]);
+    state
+        .storage_command("storage.location_add", &s3("loc-a"))
+        .unwrap();
+    let shown = || state.storage_state()["locations"][0]["machines"][fp].clone();
+    until(&state, "the machine said how it does", || {
+        shown().is_object()
+    });
+    let all_answered = || !state.storage.running.lock_ok().asking;
+    until(&state, "all answered", all_answered);
+    let told = |works: &str, next_retry: Option<u64>| {
+        let health = json!({"state": works, "next_retry": next_retry, "error": ""});
+        state.storage.told(fp, "loc-a", &health);
+        let h = shown();
+        (h["state"].clone(), h["next_retry"].clone())
+    };
+    let now = idn_common::epoch::secs();
+    let failing = json!("failing");
+    // It waits for a later try; that time comes with nothing more said; it runs; it worked.
+    assert_eq!(
+        told("failing", Some(now + 600)),
+        (failing.clone(), json!(now + 600))
+    );
+    assert_eq!(
+        told("failing", Some(now - 1)),
+        (failing.clone(), Value::Null)
+    );
+    assert_eq!(told("failing", None), (failing, Value::Null));
+    assert_eq!(told("ok", None), (json!("ok"), Value::Null));
+    // A location the machine never spoke of, and no health at all: nothing changes.
+    let health = json!({"state": "failing"});
+    state.storage.told(fp, "loc-b", &health);
+    state.storage.told("no-machine", "loc-a", &health);
+    state.storage.told(fp, "loc-a", &Value::Null);
+    assert_eq!(shown()["state"], "ok");
+    site.stop();
+}

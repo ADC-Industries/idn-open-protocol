@@ -299,7 +299,7 @@ impl Index {
         };
         let mut n = e;
         (n.size, n.mtime, n.sha256) = (m.len(), index::mtime_of(&m), Some(sha));
-        n.unsettled = false;
+        (n.unsettled, n.sha_here) = (false, true);
         if n.kind == "font" {
             n.font = crate::filekinds::names_if_font(&n.kind, &to);
         }

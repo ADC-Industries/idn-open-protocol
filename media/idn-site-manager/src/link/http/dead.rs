@@ -14,7 +14,7 @@ pub(super) async fn dead_list(
     h: HeaderMap,
     Query(q): Query<DeadQuery>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Viewer) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "dead_letters")) {
         return e;
     }
     match crate::site_api::messages::dead_letters(&app.sm, q.all).await {
@@ -26,7 +26,7 @@ pub(super) async fn dead_list(
 /// `GET /api/dead-letters/{n}` (any role): [`crate::site_api::messages::dead_letter`], a
 /// viewer's without the item (an operator's to read, §SM.3.2).
 pub(super) async fn dead_one(State(app): State<App>, h: HeaderMap, Path(n): Path<u64>) -> Response {
-    let role = match require(&app, &h, Role::Viewer) {
+    let role = match require(&app, &h, link_needs("GET", "dead_letter")) {
         Ok(c) => c.role,
         Err(e) => return e,
     };
@@ -54,7 +54,7 @@ pub(super) async fn dead_refuse(
     Json(b): Json<RefuseBody>,
 ) -> Response {
     // The application (the API key) or an operator: not a viewer.
-    if let Err(e) = c.need(&app, Role::Operator) {
+    if let Err(e) = c.need(&app, link_needs("POST", "dead_letters")) {
         return e;
     }
     match crate::site_api::messages::dead_refuse(&app.sm, b.id, b.code, b.reason, c.name).await {
@@ -69,7 +69,7 @@ pub(super) async fn dead_retry(
     h: HeaderMap,
     Path(n): Path<u64>,
 ) -> Response {
-    let c = match require(&app, &h, Role::Operator) {
+    let c = match require(&app, &h, link_needs("POST", "dead_letter_retry")) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -95,7 +95,7 @@ pub(super) async fn dead_resolve(
     Path(n): Path<u64>,
     Json(b): Json<ResolveBody>,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Operator) {
+    if let Err(e) = c.need(&app, link_needs("POST", "dead_letter_resolve")) {
         return e;
     }
     match crate::site_api::messages::dead_resolve(&app.sm, n, c.name, b.note).await {
@@ -106,7 +106,7 @@ pub(super) async fn dead_resolve(
 
 /// `GET /api/commands` (any role): [`crate::site_api::messages::commands_held`].
 pub(super) async fn held_commands(State(app): State<App>, h: HeaderMap) -> Response {
-    if let Err(e) = require(&app, &h, Role::Viewer) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "commands")) {
         return e;
     }
     match crate::site_api::messages::commands_held(&app.sm).await {
@@ -122,7 +122,7 @@ pub(super) async fn held_cancel(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let c = match require(&app, &h, Role::Admin) {
+    let c = match require(&app, &h, link_needs("DELETE", "commands")) {
         Ok(c) => c,
         Err(e) => return e,
     };

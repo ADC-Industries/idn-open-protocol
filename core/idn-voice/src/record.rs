@@ -12,8 +12,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::time::{Duration, Instant};
 
 /// The file of transmission `id` in `dir`.
 pub fn path(dir: &Path, id: u64) -> PathBuf {
@@ -84,7 +84,7 @@ pub struct Written {
 #[derive(Clone)]
 pub struct Writer {
     tx: SyncSender<Msg>,
-    /// Recordings the disk didn't take whole, since the start.
+    /// Recordings whose sound ends before their talk did, since the start.
     cut_short: Arc<AtomicU64>,
 }
 
@@ -117,10 +117,16 @@ impl Writer {
         Ok(Writer { tx, cut_short })
     }
 
-    /// Recordings the disk didn't take whole since the start: cut short, or not kept at
-    /// all.
+    /// Recordings whose sound ends before their talk did, since the start: those the disk
+    /// didn't take whole (cut short, or not kept at all) and those listed cut short at the
+    /// start ([`Writer::found_cut_short`]).
     pub fn cut_short(&self) -> u64 {
         self.cut_short.load(Ordering::Relaxed)
+    }
+
+    /// `n` recordings the program's last end left cut short, listed at this start.
+    pub(crate) fn found_cut_short(&self, n: u64) {
+        self.cut_short.fetch_add(n, Ordering::Relaxed);
     }
 
     /// A talk's recordings begin: transmissions `talks` (as they are known now: kept as
@@ -256,8 +262,13 @@ impl Cut for File {
     }
 }
 
-/// Frames are given to a file once this many bytes of them wait.
+/// Frames are given to a file once this many bytes of them wait,
 const FILE_BUFFER: usize = 8 << 10;
+
+/// or once the first of them has waited this long: what a program killed during a talk
+/// loses of it. (With the bytes alone, about a second of speech was lost.) A plain write,
+/// not synced: a power cut still takes what the system hadn't put on the disk.
+const WRITE_EVERY: Duration = Duration::from_millis(200);
 
 /// A recording's file being written: whole frames only. The first write that fails ends
 /// it, at the last whole frame the disk took.
@@ -367,7 +378,8 @@ impl<F: Cut> Rec<F> {
 /// The writer's thread: every recording's file, until the queue's senders are all gone.
 /// A file still open then (a talk the hub never ended, the hub dropped) keeps what it was
 /// given: with no entry, it is listed from its note at the next start. A recording the disk
-/// doesn't take whole is said once and counted in `cut_short`.
+/// doesn't take whole is said once and counted in `cut_short`. Frames wait [`WRITE_EVERY`]
+/// at most.
 fn write_all<F: Cut>(
     dir: &Path,
     rx: Receiver<Msg>,
@@ -383,7 +395,27 @@ fn write_all<F: Cut>(
             &format!("voice: recording {id}: its file can't be written, it ends here: {e}"),
         );
     };
-    while let Ok(m) = rx.recv() {
+    // When what waits is given to the files; none: nothing waits.
+    let mut due: Option<Instant> = None;
+    loop {
+        let m = match due {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+        };
+        // (Looked at with each message too: a queue never empty has no timeout.)
+        if due.is_some_and(|at| Instant::now() >= at) {
+            due = None;
+            for (id, rec) in open.iter_mut().filter(|(_, r)| !r.buf.is_empty()) {
+                if let Err(e) = rec.flush() {
+                    failed(*id, e);
+                }
+            }
+        }
+        let m = match m {
+            Ok(m) => m,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         match m {
             Msg::Open(t) => {
                 let id = t.id;
@@ -409,6 +441,7 @@ fn write_all<F: Cut>(
                 let _ = done.send(());
             }
             Msg::Frame { ids, ms, data } => {
+                due.get_or_insert_with(|| Instant::now() + WRITE_EVERY);
                 for id in ids.iter() {
                     if let Some(rec) = open.get_mut(id)
                         && let Err(e) = rec.frame(ms, &data)
@@ -745,6 +778,28 @@ mod tests {
             assert_eq!((got.frames, got.cut_short), (1, false));
             assert_eq!(w.cut_short(), 1);
         }
+    }
+
+    /// A talk still going on: its few frames are in the file soon, long before they fill
+    /// the buffer, so a killed program keeps them.
+    #[test]
+    fn a_running_talks_frames_are_in_its_file_soon() {
+        let d = idn_common::testing::TempDir::new("voice-rec-soon");
+        let w = Writer::start(&d).unwrap();
+        let mut r = w.begin(&talks(&[1])).unwrap();
+        for n in 1..=2 {
+            // (Again after a pause: the wait starts anew.)
+            r.frame(&packet(&[0xF8, n]));
+            let end = Instant::now() + Duration::from_secs(10);
+            while read(&d, 1).map_or(0, |f| f.len()) < usize::from(n) {
+                assert!(Instant::now() < end, "frame {n} not in the file");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // As a kill leaves it: listed, cut short, with what was said.
+        let t = rebuilt(&d, 1).unwrap();
+        assert_eq!((t.frames, t.cut_short), (2, true));
+        assert_eq!(finish_all(r), [2]);
     }
 
     /// A recording whose entry was never written is made up again from its note and its

@@ -8,7 +8,7 @@ use crate::transcripts::Transcript;
 use idn_common::sync::LockOk as _;
 use idn_store::Table;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,10 +31,13 @@ const HANDSETS: Table<str, [u8]> = Table::new("handsets");
 const PEOPLE: Table<str, [u8]> = Table::new("people");
 /// Recordings still to be sent to the site's bucket, by transmission id: marked in the
 /// write that indexes each one while a bucket is set, taken off once its upload is
-/// confirmed (or the recording is gone). What is marked is sent again after a restart.
+/// confirmed (or the recording is gone). What is marked is sent again after a restart. Its
+/// value: where it is being put ([`Store::clip_upload_to`]; empty: not tried yet), as an
+/// object may be there though its entry doesn't say so.
 const CLIP_UPLOADS: Table<u64, [u8]> = Table::new("clip_uploads");
-/// Objects still to be removed from the site's bucket, by key: marked in the write that
-/// forgets their recording, taken off once the bucket confirms the removal.
+/// Objects still to be removed, by key and place ([`ClipAt::mark_key`]), each with where it
+/// was put ([`ClipPlace`] as JSON; empty: not noted): marked in the write that forgets their
+/// recording, taken off once that place confirms the removal.
 const CLIP_DELETES: Table<str, [u8]> = Table::new("clip_deletes");
 /// Who listened to which recording, by number ([`Listened`]): kept the site's
 /// `listened_keep_days`, also once the recording is gone.
@@ -122,6 +125,83 @@ pub struct Peaks {
     pub pairs: String,
 }
 
+/// Where a recording's sound was put: a folder in one of the host's storage locations.
+/// Noted with each recording, so a later change of the setting doesn't lose it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ClipPlace {
+    /// The location's id.
+    pub location: String,
+    /// The folder in it (empty: its top).
+    pub folder: String,
+}
+
+impl std::fmt::Display for ClipPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the storage location {:?} (folder {:?})",
+            self.location, self.folder
+        )
+    }
+}
+
+/// A recording's object: its key, and where it was put (none: never noted).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ClipAt {
+    pub key: String,
+    pub place: Option<ClipPlace>,
+}
+
+impl ClipAt {
+    /// Its mark's value in [`CLIP_DELETES`].
+    fn mark(&self) -> io::Result<Vec<u8>> {
+        match &self.place {
+            Some(p) => serde_json::to_vec(p).map_err(db_err),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Its mark's key: the object's, with the place after it (two places may hold an object
+    /// of the same key, each to be removed). A key has no line break ([`crate::clips::safe_part`]).
+    fn mark_key(&self) -> String {
+        match &self.place {
+            Some(p) => format!("{}\n{}\n{}", self.key, p.location, p.folder),
+            None => self.key.clone(),
+        }
+    }
+}
+
+/// `at` marked to be removed.
+fn owe_removal(w: &idn_store::Write<'_>, at: &ClipAt) -> io::Result<()> {
+    w.insert(CLIP_DELETES, at.mark_key().as_str(), at.mark()?.as_slice())
+}
+
+/// Where an upload's mark `v` says the recording was being put.
+fn put_at(v: &[u8]) -> Option<ClipAt> {
+    let (key, place) = serde_json::from_slice::<(String, Option<ClipPlace>)>(v).ok()?;
+    Some(ClipAt { key, place })
+}
+
+/// Recording `id`, forgotten, isn't to be sent any more; what a try may have put is marked to
+/// be removed. (An upload whose end the program didn't live to note stayed there for good.)
+fn forget_upload(w: &idn_store::Write<'_>, id: u64) -> io::Result<()> {
+    match w.remove(CLIP_UPLOADS, &id)?.and_then(|v| put_at(&v)) {
+        Some(at) => owe_removal(w, &at),
+        None => Ok(()),
+    }
+}
+
+/// What a recording about to be put in the bucket is told ([`Store::clip_upload_to`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PutTo {
+    /// Go on.
+    Go,
+    /// Go on; an earlier try's object elsewhere is marked to be removed.
+    Moved,
+    /// Not yet: an object there is still to be removed, which would take the new one.
+    Wait,
+}
+
 /// A recorded transmission (§V.7).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Transmission {
@@ -151,6 +231,10 @@ pub struct Transmission {
     /// That object's size, bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_bytes: Option<u64>,
+    /// Where that object was put, noted with it. None with an `object`: a recording of a
+    /// version that didn't note it, looked for in the store in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<ClipPlace>,
     /// The handset's id, when a handset talked (`handset` is its name as it was then).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handset_id: Option<String>,
@@ -176,8 +260,8 @@ pub struct Transmission {
     /// The languages of the transcripts kept of it, sorted (each in [`Store::transcript`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transcripts: Vec<String>,
-    /// Its file couldn't be written to the end (a full disk): it holds the talk up to its
-    /// last whole packet, where `end_ms` is.
+    /// Its file couldn't be written to the end (a full disk, the program ended during the
+    /// talk): it holds the talk up to its last whole packet, where `end_ms` is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut_short: bool,
     /// In a dispatch line (§V.4): the driver's key whose conversation it is in, and their
@@ -358,6 +442,14 @@ impl Transmission {
         self.from_id.as_deref().unwrap_or(&self.from)
     }
 
+    /// Its object, once it was sent.
+    pub fn clip(&self) -> Option<ClipAt> {
+        self.object.clone().map(|key| ClipAt {
+            key,
+            place: self.place.clone(),
+        })
+    }
+
     /// As a channel's members are given it: without its waveform (up to 200 kB each; a
     /// long list passed the 4 MiB a message may have), where it lies in the site's bucket
     /// and who protected it, which are the administrators'.
@@ -366,6 +458,7 @@ impl Transmission {
             peaks: None,
             object: None,
             object_bytes: None,
+            place: None,
             protected_by: None,
             ..self
         }
@@ -403,6 +496,36 @@ fn transcripts_of_key(id: u64) -> ([u8; 8], [u8; 8]) {
     (id.to_be_bytes(), id.saturating_add(1).to_be_bytes())
 }
 
+/// The recordings whose sound is a file on this machine (their entries name no object),
+/// as the entries say: read once at the start, then followed. For a host that copies
+/// Voice's folder, which asks which of its files are still needed. Cheap to clone; it stays
+/// as it was last once Voice stops.
+#[derive(Clone, Default)]
+pub struct SoundsHere(Arc<Mutex<Option<BTreeSet<u64>>>>);
+
+impl SoundsHere {
+    /// Whether recording `id`'s sound is here; `None`: the entries couldn't be read yet.
+    pub fn has(&self, id: u64) -> Option<bool> {
+        self.0.lock_ok().as_ref().map(|s| s.contains(&id))
+    }
+
+    /// `id`'s entry is made, its sound here. (Before the entries are read: they say.)
+    fn add(&self, id: u64) {
+        if let Some(s) = self.0.lock_ok().as_mut() {
+            s.insert(id);
+        }
+    }
+
+    /// Those of `ids` were removed, or are elsewhere now.
+    fn forget(&self, ids: impl IntoIterator<Item = u64>) {
+        if let Some(s) = self.0.lock_ok().as_mut() {
+            for id in ids {
+                s.remove(&id);
+            }
+        }
+    }
+}
+
 pub struct Store {
     kv: idn_store::Store,
     /// The next message and transmission numbers, given here at once; written down with
@@ -421,6 +544,8 @@ pub struct Store {
     recorded: Recorded,
     /// Told it too, whatever the store of the sound ([`Store::on_indexed`]).
     indexed: Recorded,
+    /// [`Store::sounds_here`].
+    here: SoundsHere,
     /// What waits to be written, and how the writing goes ([`Store::write_status`]).
     shared: Arc<Shared>,
     /// [`WriteSettings::waiting_max`].
@@ -505,6 +630,7 @@ impl Store {
             held,
         );
         let (recorded, indexed, shared) = (w.to_send.clone(), w.to_tell.clone(), w.shared.clone());
+        let here = w.here.clone();
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("idn-voice-store".into())
@@ -518,6 +644,7 @@ impl Store {
             thread: Mutex::new(Some(thread)),
             recorded,
             indexed,
+            here,
             shared,
             waiting_max,
             log_name,
@@ -876,8 +1003,11 @@ impl Store {
 
     /// Every transmission's number, and whether its sound is in the site's bucket: read in
     /// one scan, for the files on disk to be held against. (An entry that can't be read
-    /// counts, as one whose sound is on disk.)
+    /// counts, as one whose sound is on disk.) [`sounds_here`](Self::sounds_here) knows
+    /// from now on.
     pub(crate) fn transmission_ids(&self) -> io::Result<BTreeMap<u64, bool>> {
+        // (Held over the scan: what changes meanwhile is noted after it.)
+        let mut here = self.here.0.lock_ok();
         let mut out = BTreeMap::new();
         self.kv.read(|r| {
             r.scan(TRANSMISSIONS, .., false, |id, v| {
@@ -887,7 +1017,19 @@ impl Store {
                 Ok(true)
             })
         })?;
+        let on_disk = out.iter().filter(|(_, sent)| !**sent);
+        *here = Some(on_disk.map(|(id, _)| *id).collect());
         Ok(out)
+    }
+
+    /// The recordings whose sound is a file on this machine.
+    pub fn sounds_here(&self) -> SoundsHere {
+        self.here.clone()
+    }
+
+    /// No recording has a file on this machine at the start: nothing to read the entries for.
+    pub(crate) fn no_sounds_here(&self) {
+        *self.here.0.lock_ok() = Some(BTreeSet::new());
     }
 
     /// Transmissions that started at or after `since_ms` and match `keep`, oldest first, at
@@ -947,25 +1089,27 @@ impl Store {
     /// marked to be removed ([`Store::clip_deletes`]), in the same write.
     pub fn remove_transmission(&self, id: u64) -> io::Result<Option<Transmission>> {
         self.flush()?;
-        self.kv.write(|w| {
+        let gone = self.kv.write(|w| {
             let gone = w
                 .remove(TRANSMISSIONS, &id)?
                 .and_then(|v| serde_json::from_slice::<Transmission>(&v).ok());
-            w.remove(CLIP_UPLOADS, &id)?;
+            forget_upload(w, id)?;
             let (lo, hi) = transcripts_of_key(id);
             w.remove_range(TRANSCRIPTS, lo.as_slice()..hi.as_slice())?;
-            if let Some(key) = gone.as_ref().and_then(|t| t.object.as_deref()) {
-                w.insert(CLIP_DELETES, key, &[][..])?;
+            if let Some(at) = gone.as_ref().and_then(Transmission::clip) {
+                owe_removal(w, &at)?;
             }
             Ok(gone)
-        })
+        })?;
+        self.here.forget([id]);
+        Ok(gone)
     }
 
     /// Forgets transmission `id` as [`remove_transmission`](Self::remove_transmission)
     /// does, unless it is protected.
     pub fn remove_unprotected(&self, id: u64) -> io::Result<Removal> {
         self.flush()?;
-        self.kv.write(|w| {
+        let done = self.kv.write(|w| {
             let Some(t) = w
                 .get(TRANSMISSIONS, &id)?
                 .and_then(|v| serde_json::from_slice::<Transmission>(&v).ok())
@@ -976,14 +1120,18 @@ impl Store {
                 return Ok(Removal::Protected);
             }
             w.remove(TRANSMISSIONS, &id)?;
-            w.remove(CLIP_UPLOADS, &id)?;
+            forget_upload(w, id)?;
             let (lo, hi) = transcripts_of_key(id);
             w.remove_range(TRANSCRIPTS, lo.as_slice()..hi.as_slice())?;
-            if let Some(key) = t.object.as_deref() {
-                w.insert(CLIP_DELETES, key, &[][..])?;
+            if let Some(at) = t.clip() {
+                owe_removal(w, &at)?;
             }
             Ok(Removal::Gone(Box::new(t)))
-        })
+        })?;
+        if matches!(done, Removal::Gone(_)) {
+            self.here.forget([id]);
+        }
+        Ok(done)
     }
 
     /// Changes transmission `id`'s entry in one write: what it is now, or none when there
@@ -1046,12 +1194,12 @@ impl Store {
     }
 
     /// Forgets messages, transmissions (with their transcripts), SOS records and notes older
-    /// than `before_ms` (protected transmissions stay): the transmissions' ids and their objects in the
-    /// bucket (their files are the caller's to delete; their objects are marked to be
+    /// than `before_ms` (protected transmissions stay): the transmissions' ids and their objects
+    /// (their files are the caller's to delete; their objects are marked to be
     /// removed, [`Store::clip_deletes`], in the same write).
-    pub fn prune(&self, before_ms: i64) -> io::Result<Vec<(u64, Option<String>)>> {
+    pub fn prune(&self, before_ms: i64) -> io::Result<Vec<(u64, Option<ClipAt>)>> {
         self.flush()?;
-        self.kv.write(|w| {
+        let gone = self.kv.write(|w| {
             let mut gone = Vec::new();
             // A record that doesn't read as a transmission is kept (it names no file).
             w.retain(TRANSMISSIONS, |id, v| {
@@ -1060,18 +1208,18 @@ impl Store {
                     .filter(|x| x.end_ms < before_ms && !x.protected);
                 match old {
                     Some(x) => {
-                        gone.push((*id, x.object));
+                        gone.push((*id, x.clip()));
                         false
                     }
                     None => true,
                 }
             })?;
             for (id, object) in &gone {
-                w.remove(CLIP_UPLOADS, id)?;
+                forget_upload(w, *id)?;
                 let (lo, hi) = transcripts_of_key(*id);
                 w.remove_range(TRANSCRIPTS, lo.as_slice()..hi.as_slice())?;
-                if let Some(key) = object {
-                    w.insert(CLIP_DELETES, key.as_str(), &[][..])?;
+                if let Some(at) = object {
+                    owe_removal(w, at)?;
                 }
             }
             w.retain(MESSAGES, |_, v| {
@@ -1090,7 +1238,9 @@ impl Store {
                     .unwrap_or(false)
             })?;
             Ok(gone)
-        })
+        })?;
+        self.here.forget(gone.iter().map(|(id, _)| *id));
+        Ok(gone)
     }
 
     /// Messages sent from `since_ms` until before `until_ms`, oldest first: a channel's
@@ -1448,38 +1598,116 @@ impl Store {
         Ok(out)
     }
 
-    /// The objects marked to be removed from the bucket.
-    pub fn clip_deletes(&self) -> io::Result<Vec<String>> {
+    /// The objects marked to be removed, each with where it was put.
+    pub fn clip_deletes(&self) -> io::Result<Vec<ClipAt>> {
         let mut out = Vec::new();
         self.kv.read(|r| {
-            r.scan(CLIP_DELETES, .., false, |key, _| {
-                out.push(key);
+            r.scan(CLIP_DELETES, .., false, |mark, v| {
+                let key = mark.split('\n').next().unwrap_or_default().to_owned();
+                let place = serde_json::from_slice(&v).ok();
+                out.push(ClipAt { key, place });
                 Ok(true)
             })
         })?;
         Ok(out)
     }
 
-    /// Transmission `id`'s sound is in the bucket, at `key` (`bytes` long): its entry says
-    /// so and its mark to be sent is taken off, in one write. `false` when the entry is
+    /// Recording `id` is about to be put at `at`: noted with its mark to be sent, so its
+    /// object is known though the program ends before its entry says so. One an earlier try
+    /// was putting elsewhere (another setting, its channel's name since changed) is marked to
+    /// be removed, in the same write.
+    pub(crate) fn clip_upload_to(&self, id: u64, at: &ClipAt) -> io::Result<PutTo> {
+        self.kv.write(|w| {
+            if w.get(CLIP_DELETES, at.mark_key().as_str())?.is_some() {
+                return Ok(PutTo::Wait);
+            }
+            // (Removed meanwhile: it is no longer marked.)
+            let Some(before) = w.get(CLIP_UPLOADS, &id)? else {
+                return Ok(PutTo::Go);
+            };
+            let v = serde_json::to_vec(&(&at.key, &at.place)).map_err(db_err)?;
+            w.insert(CLIP_UPLOADS, &id, v.as_slice())?;
+            match put_at(&before) {
+                // (One with no place noted may be `at` itself, once there is a place.)
+                Some(b) if b != *at && (b.place.is_some() || at.place.is_none()) => {
+                    owe_removal(w, &b)?;
+                    Ok(PutTo::Moved)
+                }
+                _ => Ok(PutTo::Go),
+            }
+        })
+    }
+
+    /// Transmission `id`'s sound was put at `at` (`bytes` long): its entry says so, the
+    /// place too, and its mark to be sent is taken off, in one write. `false` when the entry is
     /// gone meanwhile (removed while it was sent): the object is marked to be removed
     /// then.
-    pub fn set_object(&self, id: u64, key: &str, bytes: u64) -> io::Result<bool> {
+    pub fn set_object(&self, id: u64, at: &ClipAt, bytes: u64) -> io::Result<bool> {
         self.flush()?;
-        self.kv.write(|w| {
+        let noted = self.kv.write(|w| {
             w.remove(CLIP_UPLOADS, &id)?;
             let found = w
                 .get(TRANSMISSIONS, &id)?
                 .and_then(|v| serde_json::from_slice::<Transmission>(&v).ok());
             let Some(mut t) = found else {
-                w.insert(CLIP_DELETES, key, &[][..])?;
+                owe_removal(w, at)?;
                 return Ok(false);
             };
-            t.object = Some(key.to_owned());
+            t.object = Some(at.key.clone());
             t.object_bytes = Some(bytes);
+            t.place = at.place.clone();
             let v = serde_json::to_vec(&t).map_err(db_err)?;
             w.insert(TRANSMISSIONS, &id, v.as_slice())?;
             Ok(true)
+        })?;
+        self.here.forget([id]);
+        Ok(noted)
+    }
+
+    /// At most `n` recordings numbered above `after` that were sent with no place noted:
+    /// their ids and keys, oldest first.
+    pub(crate) fn unplaced(&self, after: u64, n: usize) -> io::Result<Vec<(u64, String)>> {
+        use std::ops::Bound;
+        let mut out = Vec::new();
+        self.kv.read(|r| {
+            let above = (Bound::Excluded(&after), Bound::Unbounded);
+            r.scan(TRANSMISSIONS, above, false, |id, v| {
+                if let Ok(t) = serde_json::from_slice::<Transmission>(&v)
+                    && t.place.is_none()
+                    && let Some(key) = t.object
+                {
+                    out.push((id, key));
+                }
+                Ok(out.len() < n)
+            })
+        })?;
+        Ok(out)
+    }
+
+    /// The recordings `found` (their ids and keys) lie in `place`: noted in each entry that
+    /// has none. How many were.
+    pub(crate) fn note_place(
+        &self,
+        found: &[(u64, String)],
+        place: &ClipPlace,
+    ) -> io::Result<usize> {
+        self.kv.write(|w| {
+            let mut n = 0;
+            for (id, key) in found {
+                let entry = w
+                    .get(TRANSMISSIONS, id)?
+                    .and_then(|v| serde_json::from_slice::<Transmission>(&v).ok());
+                let Some(mut t) =
+                    entry.filter(|t| t.place.is_none() && t.object.as_ref() == Some(key))
+                else {
+                    continue;
+                };
+                t.place = Some(place.clone());
+                let v = serde_json::to_vec(&t).map_err(db_err)?;
+                w.insert(TRANSMISSIONS, id, v.as_slice())?;
+                n += 1;
+            }
+            Ok(n)
         })
     }
 
@@ -1489,9 +1717,29 @@ impl Store {
         self.kv.write(|w| w.remove(CLIP_UPLOADS, &id).map(|_| ()))
     }
 
-    /// The object at `key` is gone from the bucket: its mark taken off.
-    pub fn clip_delete_done(&self, key: &str) -> io::Result<()> {
-        self.kv.write(|w| w.remove(CLIP_DELETES, key).map(|_| ()))
+    /// The object `at` is gone from its place (or given up on): its mark taken off.
+    pub fn clip_delete_done(&self, at: &ClipAt) -> io::Result<()> {
+        self.kv
+            .write(|w| w.remove(CLIP_DELETES, at.mark_key().as_str()).map(|_| ()))
+    }
+
+    /// Whether the object `at` is still marked to be removed.
+    pub(crate) fn clip_delete_owed(&self, at: &ClipAt) -> io::Result<bool> {
+        let mark = self
+            .kv
+            .read(|r| r.get(CLIP_DELETES, at.mark_key().as_str()))?;
+        Ok(mark.is_some())
+    }
+
+    /// The object `at`, to be removed with no place noted, was found in the place it says now:
+    /// noted in its mark, before it is removed there. (With the program ended between the
+    /// removal and its mark taken off, it was looked for at every start and found nowhere.)
+    pub(crate) fn clip_delete_in(&self, at: &ClipAt) -> io::Result<()> {
+        self.kv
+            .write(|w| match w.remove(CLIP_DELETES, at.key.as_str())? {
+                Some(_) => owe_removal(w, at),
+                None => Ok(()),
+            })
     }
 }
 
@@ -1985,6 +2233,45 @@ mod tests {
         assert_eq!(s.clip_uploads().unwrap(), [2]);
         let open: Vec<u64> = s.open_sos(0).unwrap().0.iter().map(|r| r.key).collect();
         assert_eq!(open, [2]);
+    }
+
+    /// Where a recording is being put is noted before it is: put elsewhere the next time, or
+    /// removed before it was confirmed, what the first try may have left is to be removed.
+    #[test]
+    fn an_upload_not_confirmed_is_not_forgotten() {
+        let d = dir("put-to");
+        let s = Store::open_with(&d, None, quick()).unwrap();
+        s.on_recorded(|_| {});
+        s.put_transmission_when_recorded(|| Some(entry(1)));
+        s.flush().unwrap();
+        assert_eq!(s.clip_uploads().unwrap(), [1]);
+        let at = |key: &str, location: &str| ClipAt {
+            key: key.into(),
+            place: Some(ClipPlace {
+                location: location.into(),
+                folder: "voice".into(),
+            }),
+        };
+        let (one, renamed, other) = (at("gate/1", "a"), at("door/1", "a"), at("door/1", "b"));
+        assert_eq!(s.clip_upload_to(1, &one).unwrap(), PutTo::Go);
+        assert_eq!(s.clip_upload_to(1, &one).unwrap(), PutTo::Go);
+        assert!(s.clip_deletes().unwrap().is_empty());
+        // Its channel's name changed; then the setting.
+        assert_eq!(s.clip_upload_to(1, &renamed).unwrap(), PutTo::Moved);
+        assert_eq!(s.clip_deletes().unwrap(), std::slice::from_ref(&one));
+        assert_eq!(s.clip_upload_to(1, &other).unwrap(), PutTo::Moved);
+        assert_eq!(s.clip_uploads().unwrap(), [1]);
+        // Back to where an object is still to be removed: only once it is.
+        assert_eq!(s.clip_upload_to(1, &renamed).unwrap(), PutTo::Wait);
+        // Removed: one key in two places, each removed by itself.
+        s.remove_transmission(1).unwrap();
+        assert!(s.clip_uploads().unwrap().is_empty());
+        let mut owed = s.clip_deletes().unwrap();
+        owed.sort();
+        assert_eq!(owed, [renamed.clone(), other.clone(), one.clone()]);
+        s.clip_delete_done(&renamed).unwrap();
+        assert!(!s.clip_delete_owed(&renamed).unwrap());
+        assert!(s.clip_delete_owed(&other).unwrap() && s.clip_delete_owed(&one).unwrap());
     }
 
     /// Past what is kept waiting a message is refused, told to its sender; an SOS and a

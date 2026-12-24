@@ -14,8 +14,8 @@ enum RequestId {
 
 /// The waiting request `id` names in the body `b`: a number is one on the LAN, anything else
 /// an enrolment token's.
-fn request_id(b: &[u8]) -> Result<RequestId, SiteError> {
-    let id = field(b, "id").unwrap_or_default();
+fn request_id(b: &Value) -> Result<RequestId, SiteError> {
+    let id = text_in(b, "id").unwrap_or_default();
     let id = id.trim();
     match id.parse() {
         // (A token's id is 16 hex digits, now and then all of them 0 to 9.)
@@ -31,7 +31,7 @@ impl State {
     /// named too, once it is in).
     /// (`id` that of a waiting enrolment token: the machine that asked with it admitted, by
     /// the name its token or itself gave.)
-    pub(super) fn change_approve(&self, b: &[u8]) -> Result<(), SiteError> {
+    pub(super) fn change_approve(&self, b: &Value) -> Result<(), SiteError> {
         let a = &self.authority;
         let id = match request_id(b)? {
             RequestId::Lan(id) => id,
@@ -40,7 +40,7 @@ impl State {
         // Named as it is approved (a client's Site page): the name sent to the machine
         // once it is in.
         // (Cleaned as the certificate's: the Node gets the same name.)
-        let named = field(b, "name")
+        let named = text_in(b, "name")
             .map(|n| idn_authority::Authority::clean_name(&n))
             .filter(|n| !n.is_empty());
         let fp = a
@@ -100,7 +100,7 @@ impl State {
 
     /// `deny`: a waiting request denied, or the machine waiting on an enrolment token
     /// refused.
-    pub(super) fn change_deny(&self, b: &[u8]) -> Result<(), SiteError> {
+    pub(super) fn change_deny(&self, b: &Value) -> Result<(), SiteError> {
         match request_id(b)? {
             RequestId::Lan(id) => self.authority.deny(id)?,
             RequestId::Token(id) => return self.token_decided(&id, false),
@@ -120,13 +120,13 @@ impl State {
     }
 
     /// `node`: a machine's settings checked and sent to it.
-    pub(super) fn change_node(&self, b: &[u8]) -> Result<(), SiteError> {
+    pub(super) fn change_node(&self, b: &Value) -> Result<(), SiteError> {
         let a = &self.authority;
-        let s = |k: &str| field(b, k).unwrap_or_default();
+        let s = |k: &str| text_in(b, k).unwrap_or_default();
         let fp = s("fingerprint");
         // A key that is no setting of this command is refused (it was dropped,
         // and the answer said done).
-        if let Ok(serde_json::Value::Object(o)) = serde_json::from_slice(b)
+        if let Some(o) = b.as_object()
             && let Some(k) = o.keys().find(|k| !node_key(k))
         {
             return Err(
@@ -135,30 +135,30 @@ impl State {
         }
         let mut attrs: Vec<(String, String)> = Vec::new();
         for k in ["name", "interface"] {
-            if let Some(v) = field(b, k) {
+            if let Some(v) = text_in(b, k) {
                 attrs.push((k.to_owned(), v.trim().to_owned()));
             }
         }
-        if let Some(v) = field_bool(b, "require") {
+        if let Some(v) = flag_in(b, "require") {
             attrs.push(("require".into(), v.to_string()));
         }
         // Locked to the site (N4, idn-site-manager.md §SM.3): settings and routes from here only.
-        if let Some(v) = field_bool(b, "site_lock") {
+        if let Some(v) = flag_in(b, "site_lock") {
             attrs.push(("site_lock".into(), v.to_string()));
         }
         // The machine's video settings (idn-node.md §N.13); "" unsets one.
         for k in idn_open_protocol::node::video::KEYS {
-            if let Some(v) = field(b, &format!("video_{k}")) {
+            if let Some(v) = text_in(b, &format!("video_{k}")) {
                 let mut check = idn_open_protocol::node::video::VideoSettings::default();
                 check.set(k, &v).map_err(|e| e.to_string())?;
                 attrs.push((format!("video.{k}"), v.trim().to_owned()));
             }
         }
         // The site clock (idn-clock.md §C.5): on/off, domain, priority1 ("" automatic).
-        if let Some(v) = field_bool(b, "clock") {
+        if let Some(v) = flag_in(b, "clock") {
             attrs.push(("clock".into(), if v { "on" } else { "off" }.into()));
         }
-        if let Some(v) = field(b, "clock_protocol") {
+        if let Some(v) = text_in(b, "clock_protocol") {
             let v = v.trim().to_owned();
             if !v.is_empty() && idn_open_protocol::ptp::Protocol::parse(&v).is_none() {
                 return Err("clock_protocol: auto, v2, v1 or both".into());
@@ -166,7 +166,7 @@ impl State {
             attrs.push(("clock_protocol".into(), v));
         }
         for k in ["clock_domain", "clock_priority"] {
-            if let Some(v) = field(b, k) {
+            if let Some(v) = text_in(b, k) {
                 let v = v.trim().to_owned();
                 if !v.is_empty() && v.parse::<u8>().is_err() {
                     return Err(format!("{k}: a number from 0 to 255").into());
@@ -175,7 +175,7 @@ impl State {
             }
         }
         // The machine's own sample rate (idn-node.md §N.40); empty: the site's.
-        if let Some(v) = field(b, "audio_rate") {
+        if let Some(v) = text_in(b, "audio_rate") {
             let v = v.trim().to_owned();
             if !v.is_empty() && idn_open_protocol::node::rate::parse(&v).is_none() {
                 return Err("audio_rate: 44100, 48000 or 96000 (empty: the site's)".into());
@@ -185,13 +185,13 @@ impl State {
         // The panels' simple-mode PIN (idn-node.md §N.20): set, wiped, the site's.
         // "none" is no PIN, as apply, copy and templates take it; empty
         // is unchanged.
-        let pin = field(b, "pin")
+        let pin = text_in(b, "pin")
             .map(|p| p.trim().to_owned())
             .filter(|p| !p.is_empty());
         let pin_none = pin
             .as_deref()
             .is_some_and(|p| p.eq_ignore_ascii_case("none"));
-        if field_bool(b, "pin_off") == Some(true) || pin_none {
+        if flag_in(b, "pin_off") == Some(true) || pin_none {
             attrs.push(("panel_pin".into(), String::new()));
         } else if let Some(p) = pin {
             if !(4..=32).contains(&p.chars().count()) {
@@ -202,12 +202,12 @@ impl State {
                 web::hash_password(&p).map_err(|e| e.to_string())?,
             ));
         }
-        if let Some(v) = field_bool(b, "pin_site_only") {
+        if let Some(v) = flag_in(b, "pin_site_only") {
             attrs.push(("panel_site_only".into(), v.to_string()));
         }
-        if field_bool(b, "lan_off") == Some(true) {
+        if flag_in(b, "lan_off") == Some(true) {
             attrs.push(("lan_password".into(), String::new()));
-        } else if let Some(p) = field(b, "lan_password").filter(|p| !p.is_empty()) {
+        } else if let Some(p) = text_in(b, "lan_password").filter(|p| !p.is_empty()) {
             // The one minimum for a new password.
             web::PasswordGate::check_password_rules(&p)?;
             attrs.push((
@@ -233,11 +233,10 @@ impl State {
     }
 
     /// `receiver_latency`: a receiver's latency on one machine, sent to it.
-    pub(super) fn change_receiver_latency(&self, b: &[u8]) -> Result<(), SiteError> {
+    pub(super) fn change_receiver_latency(&self, v: &Value) -> Result<(), SiteError> {
         let a = &self.authority;
-        let s = |k: &str| field(b, k).unwrap_or_default();
-        let v: serde_json::Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
-        let ms = latency_of(&v)?;
+        let s = |k: &str| text_in(v, k).unwrap_or_default();
+        let ms = latency_of(v)?;
         let (fp, receiver) = (s("fingerprint"), s("receiver"));
         match a.latency_node(&fp, &receiver, ms, Duration::from_secs(5)) {
             Ok(reply) if reply.attr("ok") == Some("true") => {
@@ -254,11 +253,10 @@ impl State {
     }
 
     /// `route`: audio route changes for one receiver, sent to its machine.
-    pub(super) fn change_route(&self, b: &[u8]) -> Result<(), SiteError> {
+    pub(super) fn change_route(&self, v: &Value) -> Result<(), SiteError> {
         let a = &self.authority;
-        let s = |k: &str| field(b, k).unwrap_or_default();
+        let s = |k: &str| text_in(v, k).unwrap_or_default();
         let fp = s("fingerprint");
-        let v: serde_json::Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
         let receiver = v
             .get("receiver")
             .and_then(|x| x.as_str())

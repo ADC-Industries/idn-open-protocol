@@ -62,9 +62,11 @@ pub(super) struct Watch {
     /// Passing through: the re-level (by its `since`) asked for a change of the level
     /// alone ([`filter_own`](Self::filter_own)).
     pub(super) own: Option<Instant>,
-    /// Filtering because such a change found no quiet moment: not passed through again
-    /// before the level has stood still ([`LEVEL_STILL`]).
+    /// Filtering because such a change found no quiet moment, or while the level moves
+    /// gradually: not passed through again before it has stood still ([`LEVEL_STILL`]).
     pub(super) slewed: bool,
+    /// The level is moving gradually ([`slide`](Self::slide)).
+    pub(super) sliding: bool,
     /// Looks at the level (one a second) since it last changed by half a millisecond or
     /// more.
     pub(super) level_still: u32,
@@ -73,8 +75,13 @@ pub(super) struct Watch {
 /// How long a cut or a pad waits for a quiet moment.
 pub(super) const QUIET_WAIT: Duration = Duration::from_secs(5);
 
-/// After [`Watch::filter_own`], the seconds the level must have stood still before the
-/// samples pass through again: three steps of a target coming down (1 ms every 5 s).
+/// Passing through, a level moving down gradually with more than this left to move, ms, is
+/// filtered at once ([`Watch::filter_far`]).
+const FAR_MS: f64 = 2.5;
+
+/// After [`Watch::filter_own`] or [`Watch::slide`], the seconds the level must have stood
+/// still before the samples pass through again: three steps of a target coming down (1 ms
+/// every 5 s).
 const LEVEL_STILL: u32 = 15;
 
 /// Passing through, an offset nothing explains is set right once it has stood still for
@@ -105,6 +112,7 @@ impl Watch {
             still_n: 0,
             own: None,
             slewed: false,
+            sliding: false,
             level_still: 0,
         }
     }
@@ -180,6 +188,37 @@ impl Watch {
         d.abs() > 5.0
     }
 
+    /// Each second after [`level`](Self::level): whether the level is moving gradually (a
+    /// small step down, 0.2 ms a second: too little a second to count as a change there).
+    /// It doesn't stand still while it does, so a lane that filters goes on filtering for
+    /// the whole of a target's way down, and passes through once it has stood still.
+    pub(super) fn slide(&mut self, on: bool) {
+        self.sliding = on;
+        if on {
+            self.level_still = 0;
+            self.slewed = true;
+        }
+    }
+
+    /// The lane starts playing (its first sound, or after it ran dry) at the level `hold`,
+    /// ms: whatever the level did before made no offset now, and a cut or a pad asked for a
+    /// change before it is called off. (A lane that ran dry passing through kept the step
+    /// its underrun raised the level by as an offset still to come. The next step down was
+    /// then not explained by the level's moves: taken for a fix against the clocks, it was
+    /// a cut in steady sound, and the third such ended with "the clocks drifted".)
+    pub(super) fn started(&mut self, hold: f64, relevel: &mut Relevel) {
+        self.held = Some(hold);
+        self.changed = false;
+        self.moved = 0.0;
+        self.stepped = 0.0;
+        self.thru = None;
+        self.still_n = 0;
+        let own = self.own.take();
+        if relevel.is_some_and(|(_, since)| own == Some(since)) {
+            *relevel = None;
+        }
+    }
+
     /// By time, `late` ms off in a second's mean, over the 5 ms a jump is: whether it is
     /// the level's own change (within 5 ms of it), which is then taken as set right.
     /// Asked once a clean second after the change has been measured.
@@ -235,6 +274,20 @@ impl Watch {
         true
     }
 
+    /// Passing through, the level moving down with `left` ms still to go: whether to filter
+    /// now, without waiting for a quiet moment. A target that comes down quickly moves the
+    /// offset by nearly a millisecond a second: waiting, it would reach a jump's 5 ms and be
+    /// cut. As [`filter_own`](Self::filter_own), it says nothing about the clocks.
+    pub(super) fn filter_far(&mut self, rate: &mut Rate, left: f64) -> bool {
+        if !rate.is_through() || left <= FAR_MS {
+            return false;
+        }
+        self.own = None;
+        self.slewed = true;
+        self.leave(rate, "level");
+        true
+    }
+
     /// Passing through, `off` ms from where it should be: at a millisecond, a cut or a pad
     /// in a quiet moment (`relevel`). The third such fix the same way, each within 5
     /// minutes of the last, ends it for drift: clocks that are not one go one way, and
@@ -265,14 +318,22 @@ impl Watch {
             return;
         }
         if self.moved != 0.0 {
-            let moved = std::mem::take(&mut self.moved);
+            // (Kept while the level still moves: taken a fifth of a millisecond at a
+            // time, a step would never be seen to explain the offset it made.)
+            let moved = if self.sliding {
+                self.moved
+            } else {
+                std::mem::take(&mut self.moved)
+            };
             self.still_n = 0;
             if (off - moved).abs() < 1.0 {
+                self.moved = 0.0;
                 *relevel = Some((off, now));
                 self.own = Some(now);
                 return;
             }
-            if moved.abs() >= 1.0 && moved.signum() == off.signum() && off.abs() > moved.abs() {
+            if moved.abs() >= 0.95 && moved.signum() == off.signum() && off.abs() > moved.abs() {
+                self.moved = 0.0;
                 *relevel = Some((moved, now));
                 self.own = Some(now);
                 return;
@@ -334,7 +395,7 @@ impl Watch {
         }
         let c = self.calm.get_or_insert_with(|| Calm::new(now));
         c.add(now, off, corr);
-        // (Filtering for the level's own steps: until those are over.)
+        // (Filtering for the level's own moves: until those are over.)
         let settled = !self.slewed || self.level_still >= LEVEL_STILL;
         if trusted && settled && !self.doubted && c.n >= TRUSTED_AFTER && off.abs() < 1.0 {
             // (Not at another rate: nothing passes through there, and the calm goes on

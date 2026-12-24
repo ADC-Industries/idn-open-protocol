@@ -343,7 +343,9 @@ pub enum SiteCommand {
     /// The scheduled site backups (idn-node.md §N.42): the fields given. `passphrase` (at
     /// least 8 characters) is needed before `on`. They are made in `backups` in the Site
     /// Manager's folder; with a storage `location` (its id; empty: none) each is sent into
-    /// its `folder` too (empty: its top), the newest `keep` kept in both.
+    /// its `folder` too (empty: its top), the newest `keep` kept in both. With nothing given
+    /// it changes nothing and answers the schedule and how it does: `{ok, backups}`, the
+    /// status's `backups`.
     BackupSchedule {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<bool>,

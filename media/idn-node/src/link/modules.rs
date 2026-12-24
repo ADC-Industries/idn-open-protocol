@@ -460,6 +460,7 @@ impl Supervisor {
         s.reload();
         // This machine's part of the site's backup to the cloud, as last sent.
         s.cloud.begin(service);
+        crate::link::copies::watch(s.node.clone(), s.cloud.clone(), s.ended.clone());
         // Updates over the link (idn-site-manager.md §SM.9): the new Node's check-in, and where an update is,
         // in the Node's own updates folder.
         crate::link::update::watch(s.node.clone(), s.state.clone(), s.ended.clone());

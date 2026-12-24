@@ -41,10 +41,9 @@
 //! a loopback host.
 
 use crate::link::client::{Command, LinkClient, Value};
-use axum::extract::{DefaultBodyLimit, Path, Query, State, WebSocketUpgrade};
+use axum::extract::{Path, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use idn_common::sync::LockOk as _;
 use idn_web as web;
@@ -57,10 +56,11 @@ use std::time::Duration;
 /// The one refusal (`{"ok": false, "error", "code"}`), and the shared layer for the
 /// framework's own (`idn_web::axum`).
 use crate::refused::{Code, axum as err};
+use crate::server::operations::{Join, LocalAccess, OPERATIONS};
 use idn_web::axum::json_errors;
 
 #[derive(Clone)]
-pub(super) struct Api {
+pub(crate) struct Api {
     sup: Option<Arc<crate::link::modules::Supervisor>>,
     pub(super) node: LinkClient,
     token: Arc<String>,
@@ -93,73 +93,19 @@ pub fn router_with(
         open: Arc::default(),
         commands: Arc::new(tokio::sync::Mutex::new(commands)),
     };
-    // Every route but the two with tokens of their own (below) takes the API token,
-    // checked before anything of the request is read ([`token_needed`]).
-    let with_token = Router::new()
-        .route("/status", get(status))
-        .route("/join", post(join))
-        .route("/leave", post(leave))
-        .route("/messages", post(message))
-        .route("/values", post(values))
-        // Files (idn-link.md §L.9.2): the body streamed to disk, up to `[files] max_gb`;
-        // the files the Site Manager sent, listed, read (with ranges) and deleted.
-        .route(
-            "/files",
-            post(crate::link::files_api::api_post)
-                .get(crate::link::files_api::api_list)
-                .layer(DefaultBodyLimit::disable()),
-        )
-        .route(
-            "/files/{id}",
-            get(crate::link::files_api::api_get).delete(crate::link::files_api::api_delete),
-        )
-        .route("/requests", post(request))
-        .route("/commands", get(next_command))
-        .route("/commands/{id}", post(answer))
-        // For a session helper (idn-site-manager.md §SM.10.5): the chat waiting for the operator, and the
-        // screen sessions now running.
-        .route("/remote/chat", get(remote_chat))
-        .route("/remote/sessions", get(remote_sessions))
-        // A live stream to a site service (idn-link.md §L.9.3), as a WebSocket.
-        .route("/streams/{service}", get(stream_ws))
-        // The settings (idn-node.md §N.45): the files as JSON, a backup and its restore, the
-        // secrets by name.
-        .route("/settings", get(settings_get))
-        .route(
-            "/settings/files/{name}",
-            put(settings_put).delete(settings_delete),
-        )
-        .route("/settings/files/{name}/enabled", put(settings_enabled))
-        .route("/settings/node", put(settings_node))
-        .route("/settings/backup", get(settings_backup))
-        .route("/settings/restore", post(settings_restore))
-        .route("/secrets/{name}", put(secret_put).delete(secret_delete))
-        // The storage locations (crate::storage).
-        .route("/storage/locations", get(storage_list).post(storage_add))
-        .route(
-            "/storage/locations/{id}",
-            put(storage_change).delete(storage_remove),
-        )
-        .route("/storage/locations/{id}/test", post(storage_test))
-        .route("/storage/recovery_export", post(storage_recovery))
-        .route("/storage/live", post(storage_live))
-        // The application carrying IDN here (idn-node.md §N.12.4), read only: its command
-        // runs as the Node's account, so it is registered by root / an administrator with
-        // `idn-node update carrier` (the file), never through this API.
-        .route("/update/carrier", get(carrier_get))
-        .route_layer(axum::middleware::from_fn_with_state(
-            api.clone(),
-            token_needed,
-        ));
-    // A webhook's own token, and the desktop worker's: each checks its own.
-    let own_tokens = Router::new()
-        .route(
-            "/webhooks/{name}",
-            post(webhook).layer(DefaultBodyLimit::max(idn_link::wire::MAX_PAYLOAD)),
-        )
-        // The desktop worker's channel (idn-node.md §N.48.2): it captures and injects on the
-        // interactive desktop, and the Node relays.
-        .route("/remote/worker", get(remote_worker));
+    // The table's routes. Every one but the two with tokens of their own takes the API
+    // token, checked before anything of the request is read ([`token_needed`]).
+    let routes = |access: LocalAccess| {
+        OPERATIONS
+            .iter()
+            .flat_map(|o| o.local)
+            .filter(|d| d.access == access)
+            .fold(Router::new(), |r, d| r.route(d.path, (d.route)(d.method)))
+    };
+    let with_token = routes(LocalAccess::ApiToken).route_layer(
+        axum::middleware::from_fn_with_state(api.clone(), token_needed),
+    );
+    let own_tokens = routes(LocalAccess::OwnToken);
     with_token
         .merge(own_tokens)
         .layer(axum::middleware::map_response(json_errors))
@@ -315,14 +261,14 @@ fn io_fail(e: std::io::Error) -> Response {
 }
 
 #[derive(Deserialize)]
-struct MessageBody {
+pub(crate) struct MessageBody {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
     payload: serde_json::Value,
 }
 
-async fn message(State(api): State<Api>, Json(b): Json<MessageBody>) -> Response {
+pub(crate) async fn message(State(api): State<Api>, Json(b): Json<MessageBody>) -> Response {
     // `audit.*` messages are the Node's own records (Modbus writes, actions, remote
     // support), which the Site Manager stores as the machine's audit: a program sending
     // one would forge them, as `/values` refuses `node/` names.
@@ -344,7 +290,7 @@ async fn message(State(api): State<Api>, Json(b): Json<MessageBody>) -> Response
     }
 }
 
-async fn values(State(api): State<Api>, Json(v): Json<Vec<Value>>) -> Response {
+pub(crate) async fn values(State(api): State<Api>, Json(v): Json<Vec<Value>>) -> Response {
     // The Node's own names (`node/…`: its update; `health/…`) are the Node's: a program
     // sending them stood in for it, and the Site Manager's pages trust them (a bug
     // round).
@@ -369,7 +315,7 @@ async fn values(State(api): State<Api>, Json(v): Json<Vec<Value>>) -> Response {
 }
 
 #[derive(Deserialize)]
-struct RequestBody {
+pub(crate) struct RequestBody {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
@@ -377,7 +323,7 @@ struct RequestBody {
     timeout_s: Option<f64>,
 }
 
-async fn request(State(api): State<Api>, Json(b): Json<RequestBody>) -> Response {
+pub(crate) async fn request(State(api): State<Api>, Json(b): Json<RequestBody>) -> Response {
     let node = api.node.clone();
     let t = Duration::from_secs_f64(b.timeout_s.unwrap_or(30.0).clamp(1.0, 300.0));
     let r = tokio::task::spawn_blocking(move || node.request(&b.kind, payload_bytes(b.payload), t))
@@ -393,7 +339,7 @@ async fn request(State(api): State<Api>, Json(b): Json<RequestBody>) -> Response
     }
 }
 
-async fn next_command(State(api): State<Api>) -> Response {
+pub(crate) async fn next_command(State(api): State<Api>) -> Response {
     // The receiver's lock taken within the 25 s too: a second program polling waits for
     // its turn inside its own 25 s, not for the first one's whole poll and then 25 s more.
     let got = tokio::time::timeout(Duration::from_secs(25), async {
@@ -424,13 +370,13 @@ async fn next_command(State(api): State<Api>) -> Response {
 }
 
 #[derive(Deserialize)]
-struct AnswerBody {
+pub(crate) struct AnswerBody {
     ok: bool,
     #[serde(default)]
     payload: serde_json::Value,
 }
 
-async fn answer(
+pub(crate) async fn answer(
     State(api): State<Api>,
     Path(id): Path<String>,
     Json(b): Json<AnswerBody>,
@@ -448,7 +394,7 @@ async fn answer(
 /// The one status (§N.46): the Node's as its panel gives it (`NodeStatus`, its `link`
 /// the link's), with the site's `tags` and the SQL module's queries (`sql`). A link with
 /// no Node's panel here: `node_version` and `link` only.
-async fn status(State(api): State<Api>) -> Response {
+pub(crate) async fn status(State(api): State<Api>) -> Response {
     let sites = api.node.sites();
     let node = tokio::task::spawn_blocking(move || sites.node_status())
         .await
@@ -468,7 +414,7 @@ async fn status(State(api): State<Api>) -> Response {
 }
 
 #[derive(Deserialize)]
-struct JoinBody {
+pub(crate) struct JoinBody {
     token: Option<String>,
     code: Option<String>,
 }
@@ -476,18 +422,10 @@ struct JoinBody {
 /// The one join (§N.46): by an `IDNJ1-…` token through the link (the site joined is kept
 /// as a remembered site and made the active one), or by a join code from the site's Site
 /// Manager through the Node. `{"ok": true, "link"}`.
-async fn join(State(api): State<Api>, Json(b): Json<JoinBody>) -> Response {
+pub(crate) async fn join(State(api): State<Api>, Json(b): Json<JoinBody>) -> Response {
     let node = api.node.clone();
     let r = tokio::task::spawn_blocking(move || {
-        let token = b.token.filter(|t| !t.trim().is_empty());
-        let code = b.code.filter(|c| !c.trim().is_empty());
-        let joined = match (token, code) {
-            (Some(t), _) => node.enrol(t.trim()).map(|_| ()),
-            (None, Some(c)) => node.sites().join_by_code(&c),
-            (None, None) => Err(idn_common::err::invalid_input(
-                "token (IDNJ1-…) or code: how to join",
-            )),
-        };
+        let joined = Join::as_named(b.token, b.code).and_then(|j| j.join(&node));
         joined.map(|()| node.status())
     })
     .await;
@@ -505,7 +443,7 @@ async fn join(State(api): State<Api>, Json(b): Json<JoinBody>) -> Response {
 
 /// Leaves the active site (§N.43.3): the Site Manager told first when the link is up, the
 /// site forgotten. Refused on a machine its site locked.
-async fn leave(State(api): State<Api>) -> Response {
+pub(crate) async fn leave(State(api): State<Api>) -> Response {
     let node = api.node.clone();
     match tokio::task::spawn_blocking(move || node.leave()).await {
         Ok(Ok(())) => Json(serde_json::json!({ "ok": true })).into_response(),
@@ -515,13 +453,13 @@ async fn leave(State(api): State<Api>) -> Response {
 }
 
 #[derive(Deserialize)]
-struct HookQuery {
+pub(crate) struct HookQuery {
     token: Option<String>,
 }
 
 /// A webhook (idn-node.md §N.47, `[[webhook]]`): the body becomes a message of the webhook's type.
 /// With its own token, that token (query or bearer); without, the API token.
-async fn webhook(
+pub(crate) async fn webhook(
     State(api): State<Api>,
     h: HeaderMap,
     Path(name): Path<String>,
@@ -571,7 +509,7 @@ async fn webhook(
 
 /// The chat waiting for the operator (and clears it), for a session helper to show at
 /// login (idn-site-manager.md §SM.10.5).
-async fn remote_chat(State(api): State<Api>) -> Response {
+pub(crate) async fn remote_chat(State(api): State<Api>) -> Response {
     let pending = api
         .sup
         .as_ref()
@@ -581,7 +519,7 @@ async fn remote_chat(State(api): State<Api>) -> Response {
 }
 
 /// The remote-support screen sessions running now (for a helper's banner).
-async fn remote_sessions(State(api): State<Api>) -> Response {
+pub(crate) async fn remote_sessions(State(api): State<Api>) -> Response {
     let s = api
         .sup
         .as_ref()
@@ -595,7 +533,7 @@ async fn remote_sessions(State(api): State<Api>) -> Response {
 /// which replaces a worker connected; from the session agent with the worker's token (off
 /// Windows) or a program with the API token only while no worker is connected. The
 /// helper captures and injects on the interactive desktop; the Node relays.
-async fn remote_worker(
+pub(crate) async fn remote_worker(
     State(api): State<Api>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
     h: HeaderMap,
@@ -715,7 +653,7 @@ fn settings_state(sup: &crate::link::modules::Supervisor) -> serde_json::Value {
     })
 }
 
-async fn settings_get(State(api): State<Api>) -> Response {
+pub(crate) async fn settings_get(State(api): State<Api>) -> Response {
     let sup = match settings_sup(&api) {
         Ok(s) => s,
         Err(r) => return r,
@@ -726,135 +664,116 @@ async fn settings_get(State(api): State<Api>) -> Response {
     Json(v).into_response()
 }
 
+/// One change of the settings, for every handler that makes one: `change` is given the
+/// state folder and the Node (its part of the settings document goes through it), then the
+/// modules read their settings again. Answered with [`settings_state`] and what `change`
+/// gives beside it, a field and its value. (Off the runtime: a change may wait for the Node
+/// saving its part, and a reload reads files and writes the outbox, a disk sync.)
+async fn settings_change(
+    api: Api,
+    change: impl FnOnce(
+        &std::path::Path,
+        &dyn crate::link::sites::SiteStore,
+    ) -> std::io::Result<Option<(&'static str, serde_json::Value)>>
+    + Send
+    + 'static,
+) -> Response {
+    let sup = match settings_sup(&api) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let (s2, sites) = (sup.clone(), api.node.sites());
+    let r = tokio::task::spawn_blocking(move || {
+        let beside = change(s2.state(), sites.as_ref())?;
+        s2.reload();
+        Ok::<_, std::io::Error>(beside)
+    })
+    .await
+    .unwrap_or_else(|e| Err(idn_common::err::other(e)));
+    match r {
+        Ok(beside) => {
+            let mut v = settings_state(&sup);
+            if let Some((field, value)) = beside {
+                v[field] = value;
+            }
+            Json(v).into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
 /// A file of the machine's own: JSON (`Content-Type: application/json`) written as TOML,
 /// or anything else taken as the file's TOML, written as given (`idn-node module set`).
-async fn settings_put(
+pub(crate) async fn settings_put(
     State(api): State<Api>,
     h: HeaderMap,
     Path(name): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    let sup = match settings_sup(&api) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
     let json = h
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("application/json"));
-    let s2 = sup.clone();
-    let sites = api.node.sites();
-    let r = tokio::task::spawn_blocking(move || {
-        let t = if json {
+    settings_change(api, move |state, node| {
+        let toml = if json {
             let v: serde_json::Value =
                 serde_json::from_slice(&body).map_err(idn_common::err::invalid_input)?;
-            crate::link::settings::write(s2.state(), &name, &v, Some(sites.as_ref()))?
+            crate::link::settings::write(state, &name, &v, Some(node))?
         } else {
             let text = String::from_utf8(body.to_vec())
                 .map_err(|_| idn_common::err::invalid_input("the file isn't UTF-8"))?;
-            crate::link::settings::write_text(s2.state(), &name, &text, Some(sites.as_ref()))?
+            crate::link::settings::write_text(state, &name, &text, Some(node))?
         };
-        s2.reload();
-        Ok::<_, std::io::Error>(t)
+        Ok(Some(("toml", toml.into())))
     })
     .await
-    .unwrap_or_else(|e| Err(idn_common::err::other(e)));
-    match r {
-        Ok(toml) => {
-            let mut v = settings_state(&sup);
-            v["toml"] = serde_json::Value::String(toml);
-            Json(v).into_response()
-        }
-        Err(e) => bad(e),
-    }
 }
 
 /// The Node's settings given (JSON: one table, a few keys, or all of them), through the
 /// Node; the rest of the settings document kept.
-async fn settings_node(State(api): State<Api>, Json(v): Json<serde_json::Value>) -> Response {
-    let sup = match settings_sup(&api) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let s2 = sup.clone();
-    let sites = api.node.sites();
-    let r = tokio::task::spawn_blocking(move || {
-        let t = crate::link::settings::set_node(s2.state(), &v, Some(sites.as_ref()))?;
-        s2.reload();
-        Ok::<_, std::io::Error>(t)
+pub(crate) async fn settings_node(
+    State(api): State<Api>,
+    Json(v): Json<serde_json::Value>,
+) -> Response {
+    settings_change(api, move |state, node| {
+        let toml = crate::link::settings::set_node(state, &v, Some(node))?;
+        Ok(Some(("toml", toml.into())))
     })
     .await
-    .unwrap_or_else(|e| Err(idn_common::err::other(e)));
-    match r {
-        Ok(toml) => {
-            let mut v = settings_state(&sup);
-            v["toml"] = serde_json::Value::String(toml);
-            Json(v).into_response()
-        }
-        Err(e) => bad(e),
-    }
 }
 
 #[derive(Deserialize)]
-struct EnabledBody {
+pub(crate) struct EnabledBody {
     enabled: bool,
 }
 
 /// A module file's modules on or off (`idn-node module on|off NAME`).
-async fn settings_enabled(
+pub(crate) async fn settings_enabled(
     State(api): State<Api>,
     Path(name): Path<String>,
     Json(b): Json<EnabledBody>,
 ) -> Response {
-    let sup = match settings_sup(&api) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let s2 = sup.clone();
-    let r = tokio::task::spawn_blocking(move || {
-        let n = crate::link::settings::set_enabled(s2.state(), &name, b.enabled)?;
-        s2.reload();
-        Ok::<_, std::io::Error>(n)
+    settings_change(api, move |state, _| {
+        let n = crate::link::settings::set_enabled(state, &name, b.enabled)?;
+        Ok(Some(("modules", n.into())))
     })
     .await
-    .unwrap_or_else(|e| Err(idn_common::err::other(e)));
-    match r {
-        Ok(n) => {
-            let mut v = settings_state(&sup);
-            v["modules"] = serde_json::json!(n);
-            Json(v).into_response()
-        }
-        Err(e) => bad(e),
-    }
 }
 
-async fn settings_delete(State(api): State<Api>, Path(name): Path<String>) -> Response {
-    let sup = match settings_sup(&api) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    // (Off the runtime, as `settings_put`: the settings document's removal waits for the
-    // Node saving its part, and a reload reads files and writes the outbox, a disk sync.)
-    let s2 = sup.clone();
-    let r = tokio::task::spawn_blocking(move || {
-        if !crate::link::settings::remove(s2.state(), &name)? {
+pub(crate) async fn settings_delete(State(api): State<Api>, Path(name): Path<String>) -> Response {
+    settings_change(api, move |state, _| {
+        if !crate::link::settings::remove(state, &name)? {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("no settings file {name} (nothing to remove)"),
             ));
         }
-        s2.reload();
-        Ok::<_, std::io::Error>(())
+        Ok(None)
     })
     .await
-    .unwrap_or_else(|e| Err(idn_common::err::other(e)));
-    match r {
-        Ok(()) => Json(settings_state(&sup)).into_response(),
-        Err(e) => bad(e),
-    }
 }
 
-async fn settings_backup(State(api): State<Api>) -> Response {
+pub(crate) async fn settings_backup(State(api): State<Api>) -> Response {
     let sup = match settings_sup(&api) {
         Ok(s) => s,
         Err(r) => return r,
@@ -879,77 +798,50 @@ async fn settings_backup(State(api): State<Api>) -> Response {
 }
 
 #[derive(Deserialize)]
-struct RestoreBody {
+pub(crate) struct RestoreBody {
     backup: serde_json::Value,
     #[serde(default)]
     replace: bool,
 }
 
-async fn settings_restore(State(api): State<Api>, Json(b): Json<RestoreBody>) -> Response {
-    let sup = match settings_sup(&api) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    // (Off the runtime, as `settings_put`: the Node takes its part, and a reload reads
-    // files and writes the outbox, a disk sync.)
-    let s2 = sup.clone();
-    let sites = api.node.sites();
-    let r = tokio::task::spawn_blocking(move || {
-        let missing =
-            crate::link::settings::restore(s2.state(), &b.backup, b.replace, Some(sites.as_ref()))?;
-        s2.reload();
-        Ok::<_, std::io::Error>(missing)
+pub(crate) async fn settings_restore(
+    State(api): State<Api>,
+    Json(b): Json<RestoreBody>,
+) -> Response {
+    settings_change(api, move |state, node| {
+        let missing = crate::link::settings::restore(state, &b.backup, b.replace, Some(node))?;
+        Ok(Some(("secrets_missing", serde_json::json!(missing))))
     })
     .await
-    .unwrap_or_else(|e| Err(idn_common::err::other(e)));
-    match r {
-        Ok(missing) => {
-            let mut v = settings_state(&sup);
-            v["secrets_missing"] = serde_json::json!(missing);
-            Json(v).into_response()
-        }
-        Err(e) => bad(e),
-    }
 }
 
 #[derive(Deserialize)]
-struct SecretBody {
+pub(crate) struct SecretBody {
     value: String,
 }
 
-async fn secret_put(
+pub(crate) async fn secret_put(
     State(api): State<Api>,
     Path(name): Path<String>,
     Json(b): Json<SecretBody>,
 ) -> Response {
-    let sup = match settings_sup(&api) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    match crate::link::settings::set_secret(sup.state(), &name, Some(&b.value)) {
-        Ok(()) => {
-            // The modules take the new value at once.
-            // (Off the runtime, as `settings_put`: a reload reads files and writes the
-            // outbox, a disk sync.)
-            let s2 = sup.clone();
-            let _ = tokio::task::spawn_blocking(move || s2.reload()).await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(e) => bad(e),
-    }
+    secret_change(api, &name, Some(&b.value)).await
 }
 
-async fn secret_delete(State(api): State<Api>, Path(name): Path<String>) -> Response {
+pub(crate) async fn secret_delete(State(api): State<Api>, Path(name): Path<String>) -> Response {
+    secret_change(api, &name, None).await
+}
+
+/// Secret `name` set, or deleted (`None`); the modules take the change at once.
+async fn secret_change(api: Api, name: &str, value: Option<&str>) -> Response {
     let sup = match settings_sup(&api) {
         Ok(s) => s,
         Err(r) => return r,
     };
-    match crate::link::settings::set_secret(sup.state(), &name, None) {
+    match crate::link::settings::set_secret(sup.state(), name, value) {
         Ok(()) => {
-            // (Off the runtime, as `settings_put`: a reload reads files and writes the
-            // outbox, a disk sync.)
-            let s2 = sup.clone();
-            let _ = tokio::task::spawn_blocking(move || s2.reload()).await;
+            // (Off the runtime: a reload reads files and writes the outbox, a disk sync.)
+            let _ = tokio::task::spawn_blocking(move || sup.reload()).await;
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => bad(e),
@@ -963,7 +855,7 @@ async fn secret_delete(State(api): State<Api>, Path(name): Path<String>) -> Resp
 /// then the WebSocket's binary messages are its bytes; a text message `{"class": ...}`
 /// sends the program's bytes after it in that class (the site's side keeps its own),
 /// answered `{"class", "at"}`; another text message is answered `{"error"}`.
-async fn stream_ws(
+pub(crate) async fn stream_ws(
     State(api): State<Api>,
     Path(service): Path<String>,
     Query(q): Query<std::collections::HashMap<String, String>>,
@@ -1003,15 +895,18 @@ async fn storage_do(
     }
 }
 
-async fn storage_list(State(api): State<Api>) -> Response {
+pub(crate) async fn storage_list(State(api): State<Api>) -> Response {
     storage_do(api, |s, _| Ok(s.locations().list_json())).await
 }
 
-async fn storage_add(State(api): State<Api>, Json(v): Json<serde_json::Value>) -> Response {
+pub(crate) async fn storage_add(
+    State(api): State<Api>,
+    Json(v): Json<serde_json::Value>,
+) -> Response {
     storage_do(api, move |s, in_site| s.add(&v, in_site)).await
 }
 
-async fn storage_change(
+pub(crate) async fn storage_change(
     State(api): State<Api>,
     Path(id): Path<String>,
     Json(v): Json<serde_json::Value>,
@@ -1019,26 +914,32 @@ async fn storage_change(
     storage_do(api, move |s, in_site| s.change(&id, &v, in_site)).await
 }
 
-async fn storage_remove(State(api): State<Api>, Path(id): Path<String>) -> Response {
+pub(crate) async fn storage_remove(State(api): State<Api>, Path(id): Path<String>) -> Response {
     storage_do(api, move |s, _| s.remove(&id)).await
 }
 
-async fn storage_test(State(api): State<Api>, Path(id): Path<String>) -> Response {
+pub(crate) async fn storage_test(State(api): State<Api>, Path(id): Path<String>) -> Response {
     storage_do(api, move |s, _| s.test(&id)).await
 }
 
-async fn storage_recovery(State(api): State<Api>, Json(v): Json<serde_json::Value>) -> Response {
+pub(crate) async fn storage_recovery(
+    State(api): State<Api>,
+    Json(v): Json<serde_json::Value>,
+) -> Response {
     storage_do(api, move |s, in_site| s.recovery_export(&v, in_site)).await
 }
 
-async fn storage_live(State(api): State<Api>, Json(v): Json<serde_json::Value>) -> Response {
+pub(crate) async fn storage_live(
+    State(api): State<Api>,
+    Json(v): Json<serde_json::Value>,
+) -> Response {
     storage_do(api, move |s, in_site| s.live(&v, in_site)).await
 }
 
 // ---- the carrier (idn-node.md §N.12)
 
 /// The carrier registered: `{product, key, run, version}`, or `{}` for none.
-async fn carrier_get(State(api): State<Api>) -> Response {
+pub(crate) async fn carrier_get(State(api): State<Api>) -> Response {
     let sup = match settings_sup(&api) {
         Ok(s) => s,
         Err(r) => return r,

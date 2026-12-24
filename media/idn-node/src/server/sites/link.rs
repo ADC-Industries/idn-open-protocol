@@ -305,26 +305,6 @@ impl NodeCore {
         f.map(|f| f()).unwrap_or_default()
     }
 
-    /// Joins the site an `IDNJ1-…` token names, through the link (the one join, §N.46:
-    /// a join code goes to [`NodeCore::join_code`]).
-    pub(crate) fn join_token(&self, token: &str) -> Result<(), Refusal> {
-        let f = self.token_join.lock_ok().clone();
-        match f.and_then(|f| f(token)) {
-            Some(r) => r.map_err(Refusal::from),
-            None => Err(Code::NoLink.why("the link isn't running: a token join needs it")),
-        }
-    }
-
-    /// Joins a site by a join code or an `IDNJ1-…` token, whichever `what` is.
-    pub(crate) fn join_any(&self, what: &str) -> Result<(), Refusal> {
-        let what = what.trim();
-        if what.starts_with("IDNJ1-") {
-            self.join_token(what)
-        } else {
-            self.join_code(what)
-        }
-    }
-
     /// Makes the status the panel gives the one the local API answers (the panel, as
     /// it starts).
     pub(crate) fn set_status_json(&self, f: StatusJson) {

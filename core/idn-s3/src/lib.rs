@@ -136,14 +136,22 @@ pub struct Upload {
 pub struct Refusal {
     pub status: u16,
     pub code: Option<String>,
+    /// The store refuses the key itself, though its code doesn't say so: found by whoever
+    /// asked, with a second call the same key must be allowed (a store that answers a key
+    /// it doesn't know and a removal it won't allow with one code).
+    pub key_refused: bool,
 }
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.code {
-            Some(c) => write!(f, "the object store answered {} ({c})", self.status),
-            None => write!(f, "the object store answered {}", self.status),
+            Some(c) => write!(f, "the object store answered {} ({c})", self.status)?,
+            None => write!(f, "the object store answered {}", self.status)?,
         }
+        if self.key_refused {
+            write!(f, ", and refuses this key for reading too")?;
+        }
+        Ok(())
     }
 }
 
@@ -407,6 +415,7 @@ impl Client {
             Refusal {
                 status: a.status,
                 code,
+                key_refused: false,
             },
         )
     }
@@ -1003,6 +1012,7 @@ impl Client {
             return Err(io::Error::other(Refusal {
                 status: a.status,
                 code: tag(&text, "Code").map(|c| c.chars().take(64).collect()),
+                key_refused: false,
             }));
         }
         Ok(())

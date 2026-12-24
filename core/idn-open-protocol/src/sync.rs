@@ -258,19 +258,66 @@ impl Ord for Held {
     }
 }
 
-/// One synced input's state: clock offset, delay, held frames.
-pub(crate) struct Receiver {
-    cfg: SyncConfig,
+/// What [`Receiver::moment`] works a moment out from.
+struct Timed<'a> {
+    /// The sender's (100 ns).
+    timestamp: i64,
+    /// The picture's or block's (its site clock's tag, if any).
+    metadata: Option<&'a str>,
+    frame_rate: Option<(u32, u32)>,
+    /// 1 or 2: a field on its own; 0 otherwise.
+    field_id: u32,
+    received: Instant,
+    /// Pictures: how late this one is counts in the need, with this much more (ms). `None`:
+    /// it doesn't count (sound).
+    lateness: Option<f64>,
+}
+
+/// When something is presented.
+#[derive(Debug, PartialEq)]
+struct Moment {
+    /// On this machine's monotonic clock (past, if it is late).
+    at: Instant,
+    /// The same on the clock frames are stamped with ([`wall_us`]).
+    wall: i64,
+    due: Due,
+}
+
+/// How [`Moment::at`] came about.
+#[derive(Debug, PartialEq)]
+enum Due {
+    /// By its timestamp, this many microseconds from now (0 or less: now or past).
+    In(i64),
+    /// The sender's clock stepped: now.
+    Step,
+    /// The delay from its arrival: the sender's clock isn't known.
+    FromArrival,
+}
+
+/// What a synced input keeps of the session it is in: a new session is a new one of these.
+#[derive(Default)]
+pub(crate) struct Peer {
     /// The source lists `sync/1`: its timestamps can be related to this clock.
-    peer_clocked: bool,
+    clocked: bool,
     /// Pings sent: (id, this machine's wall clock then).
     pings: VecDeque<(u64, i64)>,
     /// (round trip µs, offset µs), newest last.
     samples: VecDeque<(i64, i64)>,
     /// The group's delay as the sender announced it (auto).
     announced_ms: Option<f64>,
+    /// The last first field's timestamp, for the second field's half-frame offset.
+    field1_ts: Option<i64>,
+    /// The last frame was timed on the site clock ([`Receiver::frame_offset`]).
+    site: bool,
     /// How late frames were when ready, in ms, with when.
     lateness: VecDeque<(Instant, f64)>,
+}
+
+/// One synced input's state: clock offset, delay, held frames.
+pub(crate) struct Receiver {
+    cfg: SyncConfig,
+    peer: Peer,
+    /// (From session to session: the delay of sound that comes before the first picture.)
     frame_ms: f64,
     held: BinaryHeap<Held>,
     /// Held events let go ahead of one handed over at once, in order: at a clock step
@@ -280,40 +327,30 @@ pub(crate) struct Receiver {
     seq: u64,
     late: usize,
     last_report: Instant,
-    /// The last first field's timestamp, for the second field's half-frame offset.
-    field1_ts: Option<i64>,
-    /// The last frame was timed on the site clock ([`Receiver::frame_offset`]).
-    site: bool,
 }
 
 impl Receiver {
     pub(crate) fn new(cfg: SyncConfig) -> Self {
         Receiver {
             cfg,
-            peer_clocked: false,
-            pings: VecDeque::new(),
-            samples: VecDeque::new(),
-            announced_ms: None,
-            lateness: VecDeque::new(),
+            peer: Peer::default(),
             frame_ms: 1000.0 / 30.0,
             held: BinaryHeap::new(),
             flushed: Vec::new(),
             seq: 0,
             late: 0,
             last_report: Instant::now(),
-            field1_ts: None,
-            site: false,
         }
     }
 
-    /// A new session: the source (and its clock) may have changed.
-    pub(crate) fn new_session(&mut self) {
-        self.peer_clocked = false;
-        self.pings.clear();
-        self.samples.clear();
-        self.announced_ms = None;
-        self.field1_ts = None;
-        self.site = false;
+    /// Another session: the source (and its clock) may have changed, and nothing measured
+    /// of the last one says anything of it. `same_source`: it only moved to the link, and
+    /// how late its pictures are goes on. What is held is still shown, each at its moment.
+    pub(crate) fn new_session(&mut self, same_source: bool) {
+        let last = std::mem::take(&mut self.peer);
+        if same_source {
+            self.peer.lateness = last.lateness;
+        }
     }
 
     /// Another source follows, or this one after a break: how late the pictures were until
@@ -321,29 +358,29 @@ impl Receiver {
     /// group's delay for the good one after it). What is held is still shown, each at its
     /// moment.
     pub(crate) fn forget_lateness(&mut self) {
-        self.lateness.clear();
+        self.peer.lateness.clear();
     }
 
     /// The source's `ndi_version` said whether it does `sync/1`.
     pub(crate) fn set_peer(&mut self, clocked: bool) {
-        self.peer_clocked = clocked;
+        self.peer.clocked = clocked;
     }
 
     fn clocked(&self) -> bool {
-        self.peer_clocked
+        self.peer.clocked
     }
 
     pub(crate) fn ping_sent(&mut self, id: u64) {
-        self.pings.push_back((id, wall_us()));
-        while self.pings.len() > 32 {
-            self.pings.pop_front();
+        self.peer.pings.push_back((id, wall_us()));
+        while self.peer.pings.len() > 32 {
+            self.peer.pings.pop_front();
         }
     }
 
     /// An answer to ping `id` with round trip `rtt_us` and the responder's wall clock
     /// `rt_us` when it answered (§E.14.3).
     pub(crate) fn pong(&mut self, id: u64, rtt_us: i64, rt_us: i64) {
-        let Some(&(_, sent)) = self.pings.iter().find(|(i, _)| *i == id) else {
+        let Some(&(_, sent)) = self.peer.pings.iter().find(|(i, _)| *i == id) else {
             return;
         };
         // Numbers from the peer: one that overflows, or is hours off, is no sample
@@ -355,9 +392,9 @@ impl Receiver {
         else {
             return;
         };
-        self.samples.push_back((rtt_us, offset));
-        while self.samples.len() > 16 {
-            self.samples.pop_front();
+        self.peer.samples.push_back((rtt_us, offset));
+        while self.peer.samples.len() > 16 {
+            self.peer.samples.pop_front();
         }
     }
 
@@ -367,10 +404,10 @@ impl Receiver {
         if self.cfg.clock == SyncClock::System {
             return Some((0, 0));
         }
-        if self.samples.is_empty() {
+        if self.peer.samples.is_empty() {
             return None;
         }
-        let mut best: Vec<(i64, i64)> = self.samples.iter().copied().collect();
+        let mut best: Vec<(i64, i64)> = self.peer.samples.iter().copied().collect();
         best.sort_by_key(|(rtt, _)| *rtt);
         best.truncate(8);
         let mut offs: Vec<i64> = best.iter().map(|(_, o)| *o).collect();
@@ -388,8 +425,8 @@ impl Receiver {
         if !self.clocked() {
             return None;
         }
-        self.site = crate::node::clock::on_our_clock(metadata);
-        if self.site {
+        self.peer.site = crate::node::clock::on_our_clock(metadata);
+        if self.peer.site {
             return Some(0);
         }
         self.offset().map(|(o, _)| o)
@@ -398,16 +435,16 @@ impl Receiver {
     /// The group's announced delay (auto mode, §E.14.4).
     pub(crate) fn announced(&mut self, group: &str, delay_ms: f64) {
         if group == self.cfg.group && delay_ms.is_finite() && delay_ms >= 0.0 {
-            self.announced_ms = Some(delay_ms.min(MAX_DELAY_MS));
+            self.peer.announced_ms = Some(delay_ms.min(MAX_DELAY_MS));
         }
     }
 
     /// What this display needs: the 99th percentile of lateness, plus a frame period.
     fn need_ms(&self) -> Option<f64> {
-        if self.lateness.len() < 5 {
+        if self.peer.lateness.len() < 5 {
             return None;
         }
-        let mut v: Vec<f64> = self.lateness.iter().map(|(_, l)| *l).collect();
+        let mut v: Vec<f64> = self.peer.lateness.iter().map(|(_, l)| *l).collect();
         v.sort_by(f64::total_cmp);
         let p99 = v[((v.len() - 1) as f64 * 0.99).round() as usize];
         Some(p99.max(0.0) + self.frame_ms)
@@ -424,6 +461,7 @@ impl Receiver {
             // announcing the 10 s ceiling would otherwise have this display hold seconds
             // of pictures in memory.
             SyncDelay::Auto => self
+                .peer
                 .announced_ms
                 .map(|a| a.min(max_need_ms() + self.frame_ms))
                 .or_else(|| self.need_ms())
@@ -443,54 +481,90 @@ impl Receiver {
         frame_rate: Option<(u32, u32)>,
         received: Instant,
     ) -> (Instant, i64) {
-        if let Some((n, d)) = frame_rate.filter(|(n, d)| *n > 0 && *d > 0) {
+        // (Plus the time it takes to the screen: the need is the delay that leaves it that.)
+        let allowance = self.cfg.decode_allowance.as_secs_f64() * 1000.0;
+        let timed = Timed {
+            timestamp,
+            metadata,
+            frame_rate,
+            field_id: 0,
+            received,
+            lateness: Some(allowance),
+        };
+        let m = self.moment(&timed, Instant::now(), wall_us());
+        if matches!(m.due, Due::In(wait) if wait < 0) {
+            self.late += 1;
+        }
+        (m.at, m.wall)
+    }
+
+    /// The moment something is presented (§E.14.5): its timestamp on this machine's clock
+    /// (with the offset of the sender's) plus the group's delay; without an offset, the
+    /// delay from its arrival. The one place these rules are; what becomes of it (held,
+    /// handed over, dropped as late) is the caller's. `now` and `now_wall` (as
+    /// [`wall_us`]) are the same instant. At a clock step (§2.7) the measurements start
+    /// again.
+    fn moment(&mut self, t: &Timed, now: Instant, now_wall: i64) -> Moment {
+        if let Some((n, d)) = t.frame_rate.filter(|(n, d)| *n > 0 && *d > 0) {
             self.frame_ms = frame_period_ms(n, d);
         }
-        let now = Instant::now();
-        let now_wall = wall_us();
         let delay_us = (self.delay_ms() * 1000.0) as i64;
-        match self.frame_offset(metadata) {
-            Some(offset) => {
-                let local_ts = (timestamp / 10).saturating_sub(offset);
-                // (Plus the time it takes to the screen: the need is the delay that
-                // leaves it that.)
-                let allowance = self.cfg.decode_allowance.as_secs_f64() * 1000.0;
-                self.lateness.push_back((
-                    now,
-                    now_wall.saturating_sub(local_ts) as f64 / 1000.0 + allowance,
-                ));
-                while self
-                    .lateness
-                    .front()
-                    .is_some_and(|(t, _)| now.duration_since(*t) > NEED_WINDOW)
-                {
-                    self.lateness.pop_front();
-                }
-                let present_wall = local_ts.saturating_add(delay_us);
-                let wait = present_wall.saturating_sub(now_wall);
-                if wait.unsigned_abs() > (STEP_US + delay_us).unsigned_abs() {
-                    // A clock step: at once, and measure again.
-                    self.samples.clear();
-                    self.lateness.clear();
-                    return (now, now_wall);
-                }
-                let at = if wait >= 0 {
-                    now + Duration::from_micros(wait as u64)
-                } else {
-                    self.late += 1;
-                    now.checked_sub(Duration::from_micros(wait.unsigned_abs()))
-                        .unwrap_or(now)
-                };
-                (at, present_wall)
+        // Unclocked, or no offset measured yet: the delay from arrival.
+        let Some(offset) = self.frame_offset(t.metadata) else {
+            let at = t.received + Duration::from_micros(delay_us.max(0) as u64);
+            let wall = match at.checked_duration_since(now) {
+                Some(ahead) => now_wall.saturating_add(ahead.as_micros() as i64),
+                None => now_wall.saturating_sub(now.duration_since(at).as_micros() as i64),
+            };
+            return Moment {
+                at,
+                wall,
+                due: Due::FromArrival,
+            };
+        };
+        let mut local_ts = (t.timestamp / 10).saturating_sub(offset);
+        // The second field of a pair with one timestamp: half a frame later.
+        if t.field_id == 1 {
+            self.peer.field1_ts = Some(t.timestamp);
+        } else if t.field_id == 2 && self.peer.field1_ts == Some(t.timestamp) {
+            local_ts += (self.frame_ms * 500.0) as i64;
+        }
+        if let Some(more) = t.lateness {
+            self.peer.lateness.push_back((
+                now,
+                now_wall.saturating_sub(local_ts) as f64 / 1000.0 + more,
+            ));
+            while self
+                .peer
+                .lateness
+                .front()
+                .is_some_and(|(t, _)| now.duration_since(*t) > NEED_WINDOW)
+            {
+                self.peer.lateness.pop_front();
             }
-            None => {
-                let at = received + Duration::from_micros(delay_us.max(0) as u64);
-                let wall = match at.checked_duration_since(now) {
-                    Some(ahead) => now_wall.saturating_add(ahead.as_micros() as i64),
-                    None => now_wall.saturating_sub(now.duration_since(at).as_micros() as i64),
-                };
-                (at, wall)
-            }
+        }
+        let wall = local_ts.saturating_add(delay_us);
+        let wait = wall.saturating_sub(now_wall);
+        if wait.unsigned_abs() > (STEP_US + delay_us).unsigned_abs() {
+            // A clock step: at once, and measure again.
+            self.peer.samples.clear();
+            self.peer.lateness.clear();
+            return Moment {
+                at: now,
+                wall: now_wall,
+                due: Due::Step,
+            };
+        }
+        let away = Duration::from_micros(wait.unsigned_abs());
+        let at = if wait >= 0 {
+            now + away
+        } else {
+            now.checked_sub(away).unwrap_or(now)
+        };
+        Moment {
+            at,
+            wall,
+            due: Due::In(wait),
         }
     }
 
@@ -511,83 +585,48 @@ impl Receiver {
         field_id: u32,
         received: Instant,
     ) -> Option<InputEvent> {
-        if let Some((n, d)) = frame_rate.filter(|(n, d)| *n > 0 && *d > 0) {
-            self.frame_ms = frame_period_ms(n, d);
-        }
         let now = Instant::now();
-        let delay_us = (self.delay_ms() * 1000.0) as i64;
+        let now_wall = wall_us();
         let metadata = match &event {
             InputEvent::Video(v) => v.header.metadata.as_deref(),
             InputEvent::Audio(a) => a.header.metadata.as_deref(),
             _ => None,
         };
-        let at = match self.frame_offset(metadata) {
-            Some(offset) => {
-                let now_wall = wall_us();
-                let mut local_ts = (timestamp / 10).saturating_sub(offset);
-                // The second field of a pair with one timestamp: half a frame later.
-                if field_id == 1 {
-                    self.field1_ts = Some(timestamp);
-                } else if field_id == 2 && self.field1_ts == Some(timestamp) {
-                    local_ts += (self.frame_ms * 500.0) as i64;
-                }
-                if video {
-                    self.lateness
-                        .push_back((now, now_wall.saturating_sub(local_ts) as f64 / 1000.0));
-                    while self
-                        .lateness
-                        .front()
-                        .is_some_and(|(t, _)| now.duration_since(*t) > NEED_WINDOW)
-                    {
-                        self.lateness.pop_front();
-                    }
-                }
-                let present_wall = local_ts.saturating_add(delay_us);
-                let wait = present_wall.saturating_sub(now_wall);
-                if wait.unsigned_abs() > (STEP_US + delay_us).unsigned_abs() {
-                    // A clock step (§2.7): show it, and measure again; what was held goes
-                    // first, in order. All of it is due now: the instants worked out with
-                    // the old offset mean nothing any more.
-                    self.samples.clear();
-                    self.lateness.clear();
-                    while let Some(mut h) = self.held.pop() {
-                        stamp(&mut h.event, now, now_wall);
-                        self.flushed.push(h.event);
-                    }
-                    stamp(&mut event, now, now_wall);
-                    return Some(event);
-                }
-                if wait <= 0 {
-                    if video {
-                        // Late: dropped so this display stays in step (§E.14.5). Judged by
-                        // the presentation instant, not the earlier hand-over with a lead.
-                        self.late += 1;
-                        return None;
-                    }
-                    // Audio is never dropped (a gap is worse): handed over at once, with
-                    // the instant it was due.
-                    let due = now
-                        .checked_sub(Duration::from_micros(wait.unsigned_abs()))
-                        .unwrap_or(now);
-                    stamp(&mut event, due, present_wall);
-                    self.flush_due(now);
-                    return Some(event);
-                }
-                let at = now + Duration::from_micros(wait as u64);
-                stamp(&mut event, at, present_wall);
-                at
-            }
-            // Unclocked, or no offset measured yet: the delay from arrival.
-            None => {
-                let at = received + Duration::from_micros(delay_us.max(0) as u64);
-                let wall = match at.checked_duration_since(now) {
-                    Some(ahead) => wall_us().saturating_add(ahead.as_micros() as i64),
-                    None => wall_us().saturating_sub(now.duration_since(at).as_micros() as i64),
-                };
-                stamp(&mut event, at, wall);
-                at
-            }
+        let timed = Timed {
+            timestamp,
+            metadata,
+            frame_rate,
+            field_id,
+            received,
+            lateness: video.then_some(0.0),
         };
+        let Moment { at, wall, due } = self.moment(&timed, now, now_wall);
+        match due {
+            // What was held goes first, in order. All of it is due now: the instants worked
+            // out with the old offset mean nothing any more.
+            Due::Step => {
+                while let Some(mut h) = self.held.pop() {
+                    stamp(&mut h.event, at, wall);
+                    self.flushed.push(h.event);
+                }
+                stamp(&mut event, at, wall);
+                return Some(event);
+            }
+            // Late: dropped so this display stays in step (§E.14.5). Judged by the
+            // presentation instant, not the earlier hand-over with a lead.
+            Due::In(wait) if wait <= 0 && video => {
+                self.late += 1;
+                return None;
+            }
+            // Audio is never dropped (a gap is worse): handed over at once, with the instant
+            // it was due.
+            Due::In(wait) if wait <= 0 => {
+                stamp(&mut event, at, wall);
+                self.flush_due(now);
+                return Some(event);
+            }
+            Due::In(_) | Due::FromArrival => stamp(&mut event, at, wall),
+        }
         // A picture is handed over the lead before its presentation instant (a renderer
         // queues it for the right refresh), audio at it; at once if that is now or past,
         // after the held ones already due (with a lead, a picture
@@ -669,7 +708,7 @@ impl Receiver {
             delay_ms: self.delay_ms(),
             offset_us: offset.map(|o| o.0),
             offset_spread_us: offset.map(|o| o.1),
-            site_clock: self.clocked() && self.site,
+            site_clock: self.clocked() && self.peer.site,
             need_ms: self.need_ms(),
             late: self.late,
         }

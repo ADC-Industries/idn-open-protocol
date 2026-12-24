@@ -1219,3 +1219,79 @@ fn a_restore_is_held_to_the_download_limit() {
     assert_eq!(done.fetched, 1, "{:?}", done.failed);
     assert!(began.elapsed() < Duration::from_secs(50));
 }
+
+/// Many files of the copy's size in a store: each is told by its own SHA-256, whichever is
+/// answered first, and a look says what a restore then finds.
+#[test]
+fn from_a_store_many_files_are_compared_each_with_its_own() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-store-many");
+    let dest = d.join("dest");
+    let target = d.join("media");
+    let mut sums = BTreeMap::new();
+    for n in 0..60 {
+        let at = format!("IDN/media/box/current/{n:02}.txt");
+        let there = format!("copy {n:02}");
+        put(&dest, &at, &there, JAN2);
+        sums.insert(at, idn_open_protocol::hash::sha256_hex(there.as_bytes()));
+        // (Every third has other content here, of the same size.)
+        let here = if n % 3 == 0 {
+            format!("mine {n:02}")
+        } else {
+            there
+        };
+        put(&target, &format!("{n:02}.txt"), &here, JAN2 - 500);
+    }
+    let store = Store(place(&dest), sums);
+    let filter = Filter::default();
+    let t = todo(&store, "IDN/media/box", &target, &filter, None, &|| false).unwrap();
+    assert_eq!((t.preview.same, t.preview.differing), (40, 20));
+    for (n, (path, _)) in t.differing.iter().enumerate() {
+        assert_eq!(*path, format!("{:02}.txt", n * 3));
+    }
+    let p = look_through(&store, "IDN/media/box", &target, &filter, None, &|| false).unwrap();
+    assert_eq!(p, t.preview);
+    let e = look_through(&store, "IDN/media/box", &target, &filter, None, &|| true).unwrap_err();
+    assert_eq!(trouble(&e), Trouble::Stopped);
+}
+
+/// Things done several at once: each once, no more at a time than said; an error or a stop
+/// ends them all.
+#[test]
+fn several_at_once_are_each_done_once_and_end_together() {
+    let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let one = |n: usize, _: &dyn Fn() -> bool| -> io::Result<usize> {
+        most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1));
+        now.fetch_sub(1, Ordering::SeqCst);
+        Ok(n * 2)
+    };
+    let mut got = BTreeMap::new();
+    several(4, 50, &|| false, &one, &mut |n, v| {
+        assert!(got.insert(n, v).is_none());
+        Ok(())
+    })
+    .unwrap();
+    assert!(got.len() == 50 && got.iter().all(|(n, v)| *v == n * 2));
+    assert!(most.load(Ordering::SeqCst) <= 4);
+    several(4, 0, &|| false, &one, &mut |_, _| panic!("none to do")).unwrap();
+    // The first error is the one told; those waiting are given up.
+    let e = several(
+        2,
+        1000,
+        &|| false,
+        &|n, halted| {
+            if n == 0 {
+                return Err(io::Error::other("no"));
+            }
+            while !halted() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err::<(), _>(cut())
+        },
+        &mut |_, _| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(e.to_string(), "no");
+    let e = several(2, 1000, &|| true, &one, &mut |_, _| Ok(())).unwrap_err();
+    assert_eq!(trouble(&e), Trouble::Stopped);
+}

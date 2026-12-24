@@ -522,20 +522,30 @@ fn scan(text: &str) -> (String, Vec<String>) {
     (out, found)
 }
 
-/// Whether rclone's error says the remote refused the sign-in or the access (an S3 store's
-/// 403 and its codes, an expired or withdrawn Google sign-in).
+/// Whether rclone's error says the remote refused the sign-in ([`sign_in_refused`]) or the
+/// access (a 403).
 pub fn refused(why: &str) -> bool {
     const SAID: &[&str] = &[
         "status code: 403",
-        "status code: 401",
         "Error 403",
-        "Error 401",
         "HTTP 403",
-        "HTTP 401",
         "Forbidden",
-        "Unauthorized",
         "AccessDenied",
+    ];
+    sign_in_refused(why) || SAID.iter().any(|s| why.contains(s))
+}
+
+/// Whether rclone's error says the remote refused the sign-in itself (a 401, an expired or
+/// withdrawn Google sign-in, an S3 store's codes for a wrong key or clock), not what was
+/// asked for: the same call works once the sign-in is put right.
+pub fn sign_in_refused(why: &str) -> bool {
+    const SAID: &[&str] = &[
+        "status code: 401",
+        "Error 401",
+        "HTTP 401",
+        "Unauthorized",
         "SignatureDoesNotMatch",
+        "RequestTimeTooSkewed",
         "InvalidAccessKeyId",
         "InvalidToken",
         "ExpiredToken",
@@ -702,6 +712,20 @@ mod tests {
             "oauth2: \"invalid_grant\" \"Token has been expired or revoked.\""
         ));
         assert!(!refused("object not found"));
+        for (why, sign_in) in [
+            (
+                "oauth2: \"invalid_grant\" \"Token has been expired or revoked.\"",
+                true,
+            ),
+            ("googleapi: Error 401: Invalid Credentials, authError", true),
+            ("ExpiredToken: status code: 400", true),
+            ("SignatureDoesNotMatch: status code: 403", true),
+            ("googleapi: Error 403: insufficientFilePermissions", false),
+            ("AccessDenied: Access Denied. status code: 403", false),
+        ] {
+            assert!(refused(why), "{why}");
+            assert_eq!(sign_in_refused(why), sign_in, "{why}");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Recordings in the archive: a recording's sound files (its tracks, and any other sound
 //! in its folder) go to the bucket, each under the recording's key as
-//! `LIBRARY/PATH (ID)/FILE`, checked as an item's file is; what stays in its folder
+//! `LIBRARY/PATH (ID-RANDOM)/FILE`, checked as an item's file is; what stays in its folder
 //! (its manifest, markers, waveforms, edit lists, mix versions, thumbnail) keeps it listed
 //! and drawn, with its facts as they were when it was archived. Never one in use.
 
@@ -340,13 +340,22 @@ impl LibraryServer {
         self.saved(&ix);
         drop(ix);
         let _ = std::fs::remove_dir_all(&tmp_root);
-        // The objects are no longer needed: deleted (a refusal is counted, as the trash's).
+        // The objects are no longer needed: deleted, or noted to be deleted when the bucket
+        // doesn't take one now.
+        let mut left = Vec::new();
         for f in &a.files {
             let k = format!("{}/{}", a.key, f.file);
             self.archive.reader.forget(&k);
-            if ours && let Err(e) = bucket.remove(&k) {
-                self.delete_refused(&now.id, &k, &e, set.delete_tries, true);
+            if ours && bucket.remove(&k).is_err() {
+                left.push(k);
             }
+        }
+        if !left.is_empty() {
+            let mut ix = self.index.lock_ok();
+            for k in left {
+                ix.note_unneeded(k, Some(set.place()));
+            }
+            self.saved(&ix);
         }
         Ok(())
     }

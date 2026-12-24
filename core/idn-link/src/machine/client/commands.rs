@@ -3,6 +3,7 @@
 //! the machine's program.
 
 use super::*;
+use idn_common::code::{Code, Refusal};
 
 /// An item sent down being handed over ([`LinkClient::downlink`]): its claim goes when
 /// this drops (taken, refused, not taken, or the stream gone).
@@ -40,8 +41,8 @@ impl Drop for RunningMark<'_> {
 
 /// What a command sent again after a restart of the Node is answered: its first run was
 /// cut short, and may have done its work.
-const CUT_SHORT: &[u8] =
-    b"this command started before the Node restarted and may have run; it isn't run again";
+const CUT_SHORT: &str =
+    "this command started before the Node restarted and may have run; it isn't run again";
 
 impl LinkClient {
     /// An item sent down: to the handler, once (by id). While a handler is expected and
@@ -58,7 +59,10 @@ impl LinkClient {
                 return (wire::ST_DUPLICATE, Vec::new());
             }
             if !self.0.down.claims.lock_ok().insert(it.id) {
-                return (wire::ST_ERROR, b"this item is being taken already".to_vec());
+                return wire::refused(
+                    wire::ST_ERROR,
+                    Code::Busy.why("this item is being taken already"),
+                );
             }
             DownlinkClaim(self, it.id)
         };
@@ -92,9 +96,9 @@ impl LinkClient {
                 ),
                 "not taken",
             );
-            return (
+            return wire::refused(
                 wire::ST_UNKNOWN,
-                b"nothing on this machine takes it".to_vec(),
+                Code::NotRunning.why("nothing on this machine takes it"),
             );
         };
         if !f(it) {
@@ -150,9 +154,9 @@ impl LinkClient {
             }
         };
         if let Some(rx) = waiting {
-            return rx
-                .await
-                .unwrap_or((wire::ST_ERROR, b"the first run ended".to_vec()));
+            return rx.await.unwrap_or_else(|_| {
+                wire::refused(wire::ST_ERROR, Code::Conflict.why("the first run ended"))
+            });
         }
         let mark = RunningMark(self, id);
         // Claimed and answered on disk off the runtime's threads: each is a commit, and a
@@ -163,10 +167,12 @@ impl LinkClient {
             .unwrap_or_else(|e| Err(err(e)));
         let a = match claim {
             Ok(crate::store::Claim::Answered(st, p)) => (st, p),
-            Ok(crate::store::Claim::CutShort) => (wire::ST_ERROR, CUT_SHORT.to_vec()),
-            Err(e) => (
+            Ok(crate::store::Claim::CutShort) => {
+                wire::refused(wire::ST_ERROR, Code::Conflict.why(CUT_SHORT))
+            }
+            Err(e) => wire::refused(
                 wire::ST_ERROR,
-                format!("claiming the command: {e}").into_bytes(),
+                Refusal::from(e).said(|e| format!("claiming the command: {e}")),
             ),
             Ok(crate::store::Claim::New) => {
                 let kind = it.kind.clone();
@@ -226,9 +232,9 @@ impl LinkClient {
             reply: tx,
         };
         if self.0.commands.try_send(c).is_err() {
-            return Err((
+            return Err(wire::refused(
                 wire::ST_UNKNOWN,
-                b"no program takes commands on this machine".to_vec(),
+                Code::NotRunning.why("no program takes commands on this machine"),
             ));
         }
         let wait = if c_kind_is_screen_start {
@@ -239,9 +245,9 @@ impl LinkClient {
         Ok(match tokio::time::timeout(wait, rx).await {
             Ok(Ok(a)) => a,
             Ok(Err(_)) => (wire::ST_UNKNOWN, Vec::new()),
-            Err(_) => (
+            Err(_) => wire::refused(
                 wire::ST_TIMEOUT,
-                b"the program didn't answer in time".to_vec(),
+                Code::Timeout.why("the program didn't answer in time"),
             ),
         })
     }

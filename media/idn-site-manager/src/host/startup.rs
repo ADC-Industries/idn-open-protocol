@@ -37,8 +37,8 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
         .program("idn-site-manager")
         .log_name(log_name.as_deref());
     let store = idn_store::Store::open(&backend)?;
-    // Voice's recordings kept in the folder alone or in a bucket: the store's copy of the
-    // folder leaves them out (and takes out what it holds of them).
+    // The folders the store's copy leaves out. (Which of Voice's recordings it has, Voice
+    // says once it runs: until then every one stays, and is written back.)
     let recordings = voice_recordings(&cfg)?;
     store.files_skip(recordings.folders_left_out(&cfg.dir));
     store.files_start(&cfg.dir)?;

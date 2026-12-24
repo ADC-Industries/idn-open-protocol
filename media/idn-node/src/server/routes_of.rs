@@ -334,15 +334,6 @@ impl NodeCore {
         self.levels_element().with_attr("id", &rq.id)
     }
 
-    /// A route change from this machine (`idn-node route`, idn-routing.md §A.3).
-    pub(super) fn req_route(&self, rq: &Req<'_>) -> Element {
-        let m = rq.m;
-        match RouteChange::parse(m).and_then(|c| self.apply_routes(&[c], false)) {
-            Ok(()) => rq.ok(),
-            Err(e) => rq.refused(e),
-        }
-    }
-
     /// Several at once, all or none (§A.4: a matrix's drag run from a program, as
     /// the Site Manager's batches are).
     pub(super) fn req_routes(&self, rq: &Req<'_>) -> Element {
@@ -370,17 +361,6 @@ impl NodeCore {
                 m.attr("ms").and_then(|v| v.parse().ok()),
             );
             rq.ok()
-        }
-    }
-
-    /// A receiver's latency from this machine (idn-routing.md §A.12).
-    pub(super) fn req_receiver_latency(&self, rq: &Req<'_>) -> Element {
-        let m = rq.m;
-        match receiver_latency(m)
-            .and_then(|ms| self.set_receiver_latency(m.attr("receiver").unwrap_or(""), ms, false))
-        {
-            Ok(()) => rq.ok(),
-            Err(e) => rq.refused(e),
         }
     }
 }

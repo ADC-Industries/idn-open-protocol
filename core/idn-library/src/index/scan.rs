@@ -11,10 +11,11 @@ impl Index {
     /// moved or renamed, where size, time and name say which), files gone are removed,
     /// rewritten ones lose their SHA-256 (worked out again). Says whether anything changed.
     pub fn rescan(&mut self) -> bool {
-        match look(&self.dir, &self.roots) {
-            Some(l) => self.apply(l, false),
-            None => false,
-        }
+        let Some(mut l) = look(&self.dir, &self.roots) else {
+            return false;
+        };
+        l.read_ends(self.ends_to_read(&l));
+        self.apply(l, false)
     }
 
     /// What [`look`] found taken in (as [`Index::rescan`]). `recheck`: the look was taken
@@ -27,6 +28,8 @@ impl Index {
             folders,
             recordings,
             unreachable,
+            mut ends,
+            others,
         } = look;
         self.folders = folders;
         // (A folder indexed in place no longer: its files not taken in.)
@@ -36,6 +39,7 @@ impl Index {
                     .split_once('/')
                     .is_some_and(|(n, _)| self.roots.contains_key(n))
         });
+        let mut changed = self.make_way(&found, &others);
         // An indexed folder (or any folder, or file) out of reach now: its items kept as
         // they were, not removed for a share that is down a moment.
         for e in self.items.values() {
@@ -44,7 +48,8 @@ impl Index {
             }
         }
         // An archived item: its bytes in the library's bucket, not in its folder. Kept as
-        // it is (a file put at its place since is not taken in while it is archived).
+        // it is. (A file still at its place has its size, and may be its own: not taken in
+        // until its SHA-256 is known, [`Index::at_archived_places`].)
         for e in self.items.values().filter(|e| e.archived.is_some()) {
             found.insert(e.path.clone(), (e.size, e.mtime));
         }
@@ -69,7 +74,6 @@ impl Index {
                 kind_for(path)
             })
         };
-        let mut changed = false;
         let now = idn_common::epoch::secs();
         self.let_go_of_gone(now);
         // Gone: their paths no longer there.
@@ -84,7 +88,15 @@ impl Index {
         if recheck {
             found.retain(|p, _| self.paths.contains_key(p) || here(self, p));
         }
-        let mut known = self.recognised(&found, &recordings, &mut went);
+        // (A file of the size and time of one that went may be that one, put in its place:
+        // an item that kept the id by them, and whose title it would keep.)
+        if !went.is_empty() {
+            let sights: HashSet<Sight> = went.iter().map(sight).collect();
+            for e in self.items.values_mut() {
+                e.sha_here &= !sights.contains(&sight(e));
+            }
+        }
+        let mut known = self.recognised(&found, &recordings, &ends, &mut went);
         for (path, (size, mtime)) in found {
             // (By the path lookup kept with the items: a map of every item was made here
             // at each rescan.)
@@ -95,6 +107,7 @@ impl Index {
             {
                 if let Some(e) = self.items.get_mut(id) {
                     e.kind = k;
+                    e.ends = None;
                 }
                 self.note("changed", id);
                 changed = true;
@@ -102,12 +115,13 @@ impl Index {
             if let Some(e) = id.and_then(|id| self.items.get_mut(&id)) {
                 if (e.size, e.mtime) != (size, mtime) {
                     (e.size, e.mtime) = (size, mtime);
+                    e.ends = None;
                     let id = e.id.clone();
                     if let Some(sha) = e.sha256.take() {
                         unlink(&mut self.shas, &sha, &id);
                     }
                     // (Rewritten in place: itself, never an item come back by its bytes.)
-                    e.unsettled = false;
+                    (e.unsettled, e.sha_here) = (false, false);
                     self.note("changed", &id);
                     changed = true;
                 }
@@ -122,6 +136,9 @@ impl Index {
                 // (A recording from a copy: as much of it as is here by now. An archived
                 // one: as it was with its sound files.)
                 if e.archived.is_none() {
+                    if (e.size, e.mtime) != (size, mtime) {
+                        e.ends = None;
+                    }
                     (e.size, e.mtime) = (size, mtime);
                 }
                 let id = e.id.clone();
@@ -129,7 +146,9 @@ impl Index {
                 self.note(how, &id);
             } else {
                 let id = new_id();
+                let seen = ends.remove(&path);
                 let mut e = Entry::new(id.clone(), path, size, mtime);
+                e.ends = seen;
                 if let Some(k) = kind_now(&e.path, &e.kind) {
                     e.kind = k;
                 }
@@ -149,6 +168,139 @@ impl Index {
         }
         self.trim_gone();
         changed
+    }
+
+    /// The archived items whose place something else has now, each given a free place beside
+    /// it ("NAME (2).EXT", as [`free_place_for`](Self::free_place_for) gives): a file with
+    /// other bytes, a folder, or one whose name differs only in case where that is the same
+    /// place. `found`: the files a look found; `others`: those at an archived item's place
+    /// read to have other bytes than it, each as it was then. (The file was passed over, with
+    /// no item, for as long as the archived one was listed there.) Such an item keeps its id
+    /// and all it has, its object too. A file of the item's size that was not read is left
+    /// for the look that has. Not recordings: the folder at one's place is its own. Whether
+    /// any was moved.
+    fn make_way(
+        &mut self,
+        found: &BTreeMap<String, (u64, u64)>,
+        others: &HashMap<String, (u64, u64)>,
+    ) -> bool {
+        let mut lower: Option<HashSet<String>> = None;
+        let mut taken = Vec::new();
+        for e in self.items.values() {
+            if e.archived.is_none() || e.kind == crate::recording::KIND {
+                continue;
+            }
+            let file = found.contains_key(&e.path);
+            if !file && self.folders.binary_search(&e.path).is_err() {
+                let lower = lower.get_or_insert_with(|| {
+                    found
+                        .keys()
+                        .chain(self.folders.iter())
+                        .map(|p| p.to_lowercase())
+                        .collect()
+                });
+                if !lower.contains(&e.path.to_lowercase()) {
+                    continue;
+                }
+            }
+            // (Asked of the disk: the look may be older than the archiving, and only the
+            // disk knows whether case tells two names apart.)
+            let Some(m) = self.full(&e.path).and_then(|f| std::fs::metadata(f).ok()) else {
+                continue;
+            };
+            let at = (m.len(), mtime_of(&m));
+            let may_be_its_own = file
+                && m.is_file()
+                && at.0 == e.size
+                && e.sha256.is_some()
+                && others.get(&e.path) != Some(&at);
+            if !may_be_its_own {
+                taken.push(e.id.clone());
+            }
+        }
+        let mut moved = false;
+        for id in taken {
+            let to = self
+                .items
+                .get(&id)
+                .and_then(|e| self.free_place_for(&e.path));
+            let Some(to) = to else {
+                continue;
+            };
+            let Some(mut e) = self.take(&id) else {
+                continue;
+            };
+            idn_open_protocol::log::log(&format!(
+                "library: {}: something else is at this archived item's place now: the item ({id}) is listed as {to}",
+                e.path
+            ));
+            e.path = to;
+            self.put(e);
+            self.note("changed", &id);
+            moved = true;
+        }
+        moved
+    }
+
+    /// The files of `look` at an archived item's place that have the item's size, each with
+    /// where it is: read whole before the look is taken in (it needs no index held), to say
+    /// whether it is the item's own file, put back by hand ([`Index::back_by_hand`]), or
+    /// another ([`Look::another_at`]).
+    pub(crate) fn at_archived_places(&self, look: &Look) -> Vec<(Checked, PathBuf)> {
+        self.items
+            .values()
+            .filter(|e| e.archived.is_some() && e.kind != crate::recording::KIND)
+            .filter_map(|e| {
+                let at = *look.found.get(&e.path)?;
+                if at.0 != e.size || look.recordings.contains(&e.path) {
+                    return None;
+                }
+                let of = Checked {
+                    id: e.id.clone(),
+                    path: e.path.clone(),
+                    at,
+                    was: e.sha256.clone()?,
+                    sha: String::new(),
+                };
+                Some((of, self.full(&e.path)?))
+            })
+            .collect()
+    }
+
+    /// The file of `x`, read to have the bytes of the archived item at its place, is that
+    /// item's again: archived no more. Where its bytes were kept, for its object to be
+    /// deleted; `None` when the item or the file changed since.
+    pub(crate) fn back_by_hand(&mut self, x: &Checked) -> Option<Archived> {
+        let e = self.items.get(&x.id)?;
+        let a = e.archived.clone()?;
+        let same = e.path == x.path && e.size == x.at.0 && e.sha256.as_ref() == Some(&x.was);
+        let there = self
+            .full(&x.path)
+            .and_then(|f| std::fs::metadata(f).ok())
+            .is_some_and(|m| m.is_file() && (m.len(), mtime_of(&m)) == x.at);
+        if !same || !there {
+            return None;
+        }
+        self.back_from_archive(&x.id, x.at.1);
+        idn_open_protocol::log::log(&format!(
+            "library: {}: this archived item's own file is at its place again: the item ({}) is archived no more",
+            x.path, x.id
+        ));
+        Some(a)
+    }
+
+    /// Item `id` archived no more: its file, read to have its bytes, is at its place with
+    /// the time `mtime`. Told as `restored`.
+    pub(crate) fn back_from_archive(&mut self, id: &str, mtime: u64) {
+        if let Some(e) = self.items.get_mut(id) {
+            e.archived = None;
+            e.mtime = mtime;
+            (e.unsettled, e.sha_here) = (false, true);
+            e.rev += 1;
+            // (Read now: the rule leaves it for its days again.)
+            e.used = idn_common::epoch::secs();
+        }
+        self.tell("restored", id, None);
     }
 
     /// How long an item whose file went away is kept aside ([`GONE_KEPT_S`]); 0: that.
@@ -245,11 +397,14 @@ impl Index {
     /// one size written in one second, most got another's id, title and SHA-256.) One
     /// kept aside comes back at its own place, or elsewhere under its file's name.
     ///
-    /// An item taken so with a SHA-256 has it checked ([`Entry::unsettled`]).
+    /// An item taken so with a SHA-256 has it checked ([`Entry::unsettled`]). One without is
+    /// not taken when its file's ends were other ones ([`another_file`]; `ends`: those of
+    /// the files found): nothing would find the mistake later.
     fn recognised(
         &mut self,
         found: &BTreeMap<String, (u64, u64)>,
         recordings: &BTreeSet<String>,
+        ends: &HashMap<String, String>,
         went: &mut Vec<Entry>,
     ) -> HashMap<String, (Entry, &'static str)> {
         let mut out = HashMap::new();
@@ -268,7 +423,7 @@ impl Index {
             }
             let s = (size, mtime, recordings.contains(path));
             if places.contains(path)
-                && let Some(e) = self.back_at_its_place(path, s, by_sight.contains_key(&s))
+                && let Some(e) = self.back_at_its_place(path, s, by_sight.contains_key(&s), ends)
             {
                 out.insert(path.clone(), (e, "added"));
                 continue;
@@ -296,13 +451,17 @@ impl Index {
                     && let Some(which) = one_to_one(&names, paths)
                 {
                     for (i, path) in which.into_iter().zip(paths) {
-                        back.insert(others[i].id.clone(), (*path).to_owned());
+                        if !another_file(others[i], path, ends) {
+                            back.insert(others[i].id.clone(), (*path).to_owned());
+                        }
                     }
                 }
                 continue;
             }
             if let ([i], [path], true) = (gone, paths.as_slice(), others.is_empty()) {
-                moved.push((*i, (*path).to_owned()));
+                if !another_file(&went[*i], path, ends) {
+                    moved.push((*i, (*path).to_owned()));
+                }
                 continue;
             }
             let went_names: Vec<&str> = gone.iter().map(|i| name_in(&went[*i].path)).collect();
@@ -310,7 +469,9 @@ impl Index {
                 && let Some(which) = one_to_one(&went_names, paths)
             {
                 for (i, path) in which.into_iter().zip(paths) {
-                    moved.push((gone[i], (*path).to_owned()));
+                    if !another_file(&went[gone[i]], path, ends) {
+                        moved.push((gone[i], (*path).to_owned()));
+                    }
                 }
             }
         }
@@ -320,6 +481,7 @@ impl Index {
             for (i, path) in moved {
                 if let Some(mut e) = all[i].take() {
                     e.unsettled |= e.sha256.is_some();
+                    e.sha_here = false;
                     out.insert(path, (e, "changed"));
                 }
             }
@@ -330,6 +492,7 @@ impl Index {
                 match back.remove(&e.id) {
                     Some(path) if !copy => {
                         e.unsettled |= e.sha256.is_some();
+                        e.sha_here = false;
                         out.insert(path, (e, "added"));
                     }
                     _ => self.gone.push_back((e, at, copy)),
@@ -344,8 +507,14 @@ impl Index {
     /// recording whatever its size and time: its files come one after the other). Else the
     /// only one that was there with that size and time, unless an item with them went away
     /// just now (`went_too`): the file may be that one, renamed. Never one whose id is an
-    /// item now.
-    fn back_at_its_place(&mut self, path: &str, s: Sight, went_too: bool) -> Option<Entry> {
+    /// item now, nor one whose file's ends were other ones (`ends`: [`another_file`]).
+    fn back_at_its_place(
+        &mut self,
+        path: &str,
+        s: Sight,
+        went_too: bool,
+        ends: &HashMap<String, String>,
+    ) -> Option<Entry> {
         let there = |e: &Entry| e.path == path && !self.items.contains_key(&e.id);
         let expected = self.gone.iter().rposition(|(e, _, back)| {
             *back
@@ -363,7 +532,7 @@ impl Index {
         for (i, (e, _, back)) in self.gone.iter().enumerate() {
             if !*back && sight(e) == s {
                 alike += 1;
-                if there(e) && !moved_unchecked(e) {
+                if there(e) && !moved_unchecked(e) && !another_file(e, path, ends) {
                     at.push(i);
                 }
             }
@@ -374,6 +543,7 @@ impl Index {
         let (mut e, ..) = self.gone.remove(i)?;
         // (Another kept aside looks the same: the file may be that one, put here.)
         e.unsettled |= alike > 1 && e.sha256.is_some();
+        e.sha_here = false;
         Some(e)
     }
 
@@ -387,6 +557,78 @@ impl Index {
     /// held.
     pub fn look_at(&self) -> (PathBuf, BTreeMap<String, Root>) {
         (self.dir.clone(), self.roots.clone())
+    }
+
+    /// The files of `look` whose ends are to be read before it is taken in
+    /// ([`Look::read_ends`]; it needs no index held): each new one that looks like an item
+    /// with no SHA-256 that is gone, and the first [`NEW_ENDS`] others that are new (the
+    /// rest in the background, [`Index::without_ends`]).
+    pub(crate) fn ends_to_read(&self, look: &Look) -> Vec<EndsOf> {
+        let left = self
+            .items
+            .values()
+            .filter(|e| !look.found.contains_key(&e.path));
+        let aside = self.gone.iter().filter(|(_, _, back)| !*back);
+        let gone: HashSet<Sight> = left
+            .chain(aside.map(|(e, ..)| e))
+            .filter(|e| e.sha256.is_none() && e.ends.is_some())
+            .map(sight)
+            .collect();
+        let mut room = NEW_ENDS;
+        let mut out = Vec::new();
+        for (path, &(size, mtime)) in &look.found {
+            // (One at an archived item's place may be a new file.)
+            if self
+                .by_path(path)
+                .is_some_and(|e| e.archived.is_none() || e.kind == crate::recording::KIND)
+            {
+                continue;
+            }
+            let recording = look.recordings.contains(path);
+            if !gone.contains(&(size, mtime, recording)) {
+                if room == 0 {
+                    continue;
+                }
+                room -= 1;
+            }
+            if let Some(file) = self.full(path) {
+                out.push(EndsOf {
+                    path: path.clone(),
+                    file,
+                    recording,
+                    at: (size, mtime),
+                });
+            }
+        }
+        out
+    }
+
+    /// The items with no SHA-256 whose files' ends are not read yet, by id
+    /// ([`Index::set_ends`]). Recordings too.
+    pub(crate) fn without_ends(&self) -> impl Iterator<Item = (&str, EndsOf)> {
+        self.items
+            .values()
+            .filter(|e| e.sha256.is_none() && e.ends.is_none() && e.archived.is_none())
+            .filter_map(|e| {
+                let of = EndsOf {
+                    path: e.path.clone(),
+                    file: self.full(&e.path)?,
+                    recording: e.kind == crate::recording::KIND,
+                    at: (e.size, e.mtime),
+                };
+                Some((e.id.as_str(), of))
+            })
+    }
+
+    /// Item `id`'s file's ends ([`Entry::ends`]), read at its size and time `at`: not taken
+    /// if it changed since, or has its SHA-256 by now. (Not told: nothing people see.)
+    pub(crate) fn set_ends(&mut self, id: &str, at: (u64, u64), ends: String) {
+        if let Some(e) = self.items.get_mut(id)
+            && (e.size, e.mtime) == at
+            && e.sha256.is_none()
+        {
+            e.ends = Some(ends);
+        }
     }
 
     /// Items whose SHA-256 is to be worked out: (id, path): those without one, and those
@@ -439,7 +681,8 @@ impl Index {
     ///
     /// An item taken for moved by its size and time whose file has another SHA-256 is not
     /// that file: it is kept aside, and the file is the item kept aside with its bytes, or
-    /// a new one.
+    /// a new one. (Never taken for that item edited in place: its SHA-256 was not read from
+    /// this file, [`Entry::sha_here`].)
     pub fn set_sha(&mut self, id: &str, at: (u64, u64), sha: String) {
         let Some(e) = self.items.get(id) else {
             return;
@@ -450,7 +693,7 @@ impl Index {
         if e.sha256.as_deref() == Some(sha.as_str()) {
             // (Moved, as it was taken to be.)
             if let Some(e) = self.items.get_mut(id) {
-                e.unsettled = false;
+                (e.unsettled, e.sha_here) = (false, true);
             }
             return;
         }
@@ -477,7 +720,8 @@ impl Index {
         {
             let referred = self.referred_to(id);
             (old.size, old.mtime) = (new.size, new.mtime);
-            (old.sha256, old.unsettled) = (Some(sha), false);
+            (old.sha256, old.unsettled, old.ends) = (Some(sha), false, None);
+            old.sha_here = true;
             given_meanwhile(&mut old, new);
             let old_id = old.id.clone();
             self.put(old);
@@ -502,7 +746,8 @@ impl Index {
                 .entry(sha.clone())
                 .or_default()
                 .insert(id.to_owned());
-            (e.sha256, e.unsettled) = (Some(sha), false);
+            (e.sha256, e.unsettled, e.ends) = (Some(sha), false, None);
+            e.sha_here = true;
             self.note("changed", id);
         }
     }
@@ -519,7 +764,8 @@ impl Index {
         let known = old.is_some();
         let mut e = old.unwrap_or_else(|| Entry::new(self.unused_id(), path.clone(), size, mtime));
         (e.path, e.size, e.mtime) = (path, size, mtime);
-        (e.sha256, e.unsettled) = (Some(sha.to_owned()), false);
+        (e.sha256, e.unsettled, e.ends) = (Some(sha.to_owned()), false, None);
+        e.sha_here = true;
         let id = e.id.clone();
         self.put(e);
         (id, known)
@@ -543,17 +789,31 @@ impl Index {
             .collect()
     }
 
-    /// Items that carry another file's SHA-256 put right, all at once: `wrong`, each with
-    /// its file's own. All are taken out first; then each of their files is the item its
-    /// bytes are, of those taken out or kept aside (its id, title, tags, programs' data and
+    /// The file of `x` was read by a check of the library and has the SHA-256 its item has:
+    /// kept with the item ([`Entry::sha_here`]), if both are as they were. Whether anything
+    /// changed. (Not told.)
+    pub(crate) fn sha_found_here(&mut self, x: &Checked) -> bool {
+        let Some(e) = self.items.get_mut(&x.id) else {
+            return false;
+        };
+        if !x.is_still(e) || e.path != x.path || (e.sha_here && !e.unsettled) {
+            return false;
+        }
+        (e.unsettled, e.sha_here) = (false, true);
+        true
+    }
+
+    /// Items whose file has another SHA-256 put right, all at once: `wrong`, each with
+    /// its file's own. All are taken out first. One whose file was edited in place
+    /// ([`edited_in_place`](Self::edited_in_place)) keeps its id and all it has, with the
+    /// new SHA-256. Each other file is the item its bytes are, of those taken out or kept aside (its id, title, tags, programs' data and
     /// sets with it), else a new one. An item no file is found for stays kept aside. Holders'
     /// marks and sets go on naming the item, wherever its file is. One that changed since
     /// its file was read is passed over.
     pub(crate) fn put_right(&mut self, wrong: &[Checked]) -> Righted {
         let mut r = Righted::default();
         let now = idn_common::epoch::secs();
-        let mut files = Vec::new();
-        let mut taken: BTreeSet<&str> = BTreeSet::new();
+        let mut out: Vec<(Entry, &Checked)> = Vec::new();
         for x in wrong {
             let still = self.items.get(&x.id).is_some_and(|e| {
                 x.is_still(e)
@@ -563,14 +823,34 @@ impl Index {
                         .and_then(|f| std::fs::metadata(f).ok())
                         .is_some_and(|m| (m.len(), mtime_of(&m)) == x.at)
             });
-            let Some(mut e) = still.then(|| self.take(&x.id)).flatten() else {
+            let Some(e) = still.then(|| self.take(&x.id)).flatten() else {
                 r.skipped += 1;
                 continue;
             };
+            out.push((e, x));
+        }
+        // (Told of all of them before any is put back.)
+        let edited = self.edited_in_place(&out, wrong);
+        let mut files = Vec::new();
+        let mut taken: BTreeSet<&str> = BTreeSet::new();
+        for (mut e, x) in out {
+            if edited.contains(x.id.as_str()) {
+                (e.sha256, e.ends) = (Some(x.sha.clone()), None);
+                if e.kind == "font" {
+                    e.font = self
+                        .full(&e.path)
+                        .and_then(|f| crate::filekinds::names_if_font(&e.kind, &f));
+                }
+                self.put(e);
+                self.note("changed", &x.id);
+                r.edited += 1;
+                r.given.push(x.id.clone());
+                continue;
+            }
             files.push((e.path.clone(), x));
             taken.insert(x.id.as_str());
             // (Its path is another file's: it comes back by its bytes only.)
-            e.unsettled = true;
+            (e.unsettled, e.sha_here) = (true, false);
             self.gone.push_back((e, now, false));
         }
         for (path, x) in files {
@@ -596,6 +876,43 @@ impl Index {
             }
         }
         r
+    }
+
+    /// The ids of those of `out` (items taken out of the index, each with its file as a
+    /// check read it) whose file was rewritten where it is, its size and time kept (a tag
+    /// editor). Only when nothing else explains the other bytes: the item's SHA-256 was read
+    /// from the file at this path ([`Entry::sha_here`]); no item, here, kept aside or of
+    /// `wrong` (all the check found), has the file's new SHA-256; none has the old one, nor
+    /// does any file of `wrong`; and no file of that size is still to be read, which could
+    /// be the item's own, renamed.
+    fn edited_in_place(&self, out: &[(Entry, &Checked)], wrong: &[Checked]) -> HashSet<String> {
+        if !out.iter().any(|(e, _)| e.sha_here) {
+            return HashSet::new();
+        }
+        let had: HashSet<&str> = wrong.iter().map(|x| x.was.as_str()).collect();
+        let read: HashSet<&str> = wrong.iter().map(|x| x.sha.as_str()).collect();
+        let to_read: HashSet<u64> = self
+            .items
+            .values()
+            .filter(|e| {
+                (e.sha256.is_none() || e.unsettled)
+                    && e.kind != crate::recording::KIND
+                    && e.archived.is_none()
+            })
+            .map(|e| e.size)
+            .collect();
+        out.iter()
+            .filter(|(e, x)| {
+                e.sha_here
+                    && !had.contains(x.sha.as_str())
+                    && !read.contains(x.was.as_str())
+                    && !to_read.contains(&e.size)
+                    && !self.shas.contains_key(&x.sha)
+                    && !self.shas.contains_key(&x.was)
+                    && self.gone_with(&x.sha, &e.path).is_none()
+            })
+            .map(|(e, _)| e.id.clone())
+            .collect()
     }
 
     /// Where among those kept aside the item with SHA-256 `sha` is, for a file at `path`:
@@ -631,6 +948,7 @@ impl Index {
         let m = std::fs::metadata(full)?;
         let mut e = Entry {
             sha256: Some(sha),
+            sha_here: true,
             ..Entry::new(new_id(), path.to_owned(), m.len(), mtime_of(&m))
         };
         if e.kind == "font" {
@@ -870,6 +1188,8 @@ pub(crate) struct Righted {
     pub(crate) put_right: u64,
     /// Files no item was found for: new ones.
     pub(crate) new_ids: u64,
+    /// Files edited in place: their items kept, with the new SHA-256.
+    pub(crate) edited: u64,
     /// Items no file was found for.
     pub(crate) kept_aside: u64,
     /// Files changed since they were read.
@@ -890,6 +1210,66 @@ fn sight(e: &Entry) -> Sight {
 /// another file's.
 fn moved_unchecked(e: &Entry) -> bool {
     e.unsettled && e.sha256.is_some()
+}
+
+/// Whether the file at `path` is surely not that of `e`, an item with no SHA-256: their ends
+/// differ ([`Entry::ends`]; `ends`: those of the files found, by path). Not known where
+/// either's weren't read.
+fn another_file(e: &Entry, path: &str, ends: &HashMap<String, String>) -> bool {
+    e.sha256.is_none()
+        && e.ends
+            .as_ref()
+            .is_some_and(|was| ends.get(path).is_some_and(|now| now != was))
+}
+
+/// How much of a file is read at its beginning and at its end ([`Entry::ends`]).
+pub(crate) const END_BYTES: u64 = 64 * 1024;
+
+/// How many new files' ends a look reads itself ([`Index::ends_to_read`]): a few files
+/// copied in are known by them at once, and a large library doesn't hold up the look.
+const NEW_ENDS: usize = 32;
+
+/// A file whose ends are to be read ([`Entry::ends`]).
+#[derive(Debug)]
+pub(crate) struct EndsOf {
+    /// Its library path.
+    path: String,
+    /// The file, or the recording's folder.
+    file: PathBuf,
+    recording: bool,
+    /// Its size and time (a recording's folder's), as found.
+    pub(crate) at: (u64, u64),
+}
+
+impl EndsOf {
+    /// The SHA-256 of its first and last [`END_BYTES`] (a recording's: of its manifest's);
+    /// `None` when it can't be read, or isn't as it was found.
+    pub(crate) fn read(&self) -> Option<String> {
+        use std::io::{Read as _, Seek as _};
+        let manifest = self.file.join(crate::recording::SESSION);
+        let file = if self.recording {
+            &manifest
+        } else {
+            &self.file
+        };
+        let mut f = std::fs::File::open(file).ok()?;
+        let len = f.metadata().ok()?.len();
+        let mut bytes = Vec::new();
+        (&mut f).take(END_BYTES).read_to_end(&mut bytes).ok()?;
+        if len > END_BYTES {
+            let from = END_BYTES.max(len - END_BYTES);
+            f.seek(io::SeekFrom::Start(from)).ok()?;
+            (&mut f).take(END_BYTES).read_to_end(&mut bytes).ok()?;
+        }
+        // (Looked at after the read: one still being written is read again later.)
+        let now = if self.recording {
+            crate::recording::stat(&self.file).ok()?
+        } else {
+            let m = f.metadata().ok()?;
+            (m.len(), mtime_of(&m))
+        };
+        (now == self.at).then(|| idn_open_protocol::hash::sha256_hex(&bytes))
+    }
 }
 
 /// Whether item `e`, kept aside, may be one of the files still to be read, of sizes
@@ -944,6 +1324,11 @@ pub struct Look {
     /// What was out of reach: a folder as `FOLDER/` (an indexed one `@NAME/`; the
     /// library's own as an empty path), a file as its path ([`out_of_reach`]).
     pub(super) unreachable: Vec<String>,
+    /// The ends of files among `found`, those read ([`Look::read_ends`]).
+    pub(super) ends: HashMap<String, String>,
+    /// The files at an archived item's place read to have other bytes than the item's, each
+    /// with its size and time then ([`Look::another_at`]).
+    pub(super) others: HashMap<String, (u64, u64)>,
 }
 
 /// Whether the item at `path` is in `u`, a part of the library out of reach ([`Look`]):
@@ -956,6 +1341,21 @@ impl Look {
     /// The library's folders it found ("Sunday", "Backgrounds/Easter").
     pub fn folders(&self) -> &[String] {
         &self.folders
+    }
+
+    /// The file at `path`, an archived item's place, has other bytes than that item: read
+    /// at its size and time `at` ([`Index::at_archived_places`]).
+    pub(crate) fn another_at(&mut self, path: String, at: (u64, u64)) {
+        self.others.insert(path, at);
+    }
+
+    /// The ends of `files` read ([`Index::ends_to_read`]), for the look to be taken in with.
+    pub(crate) fn read_ends(&mut self, files: Vec<EndsOf>) {
+        for f in files {
+            if let Some(ends) = f.read() {
+                self.ends.insert(f.path, ends);
+            }
+        }
     }
 }
 

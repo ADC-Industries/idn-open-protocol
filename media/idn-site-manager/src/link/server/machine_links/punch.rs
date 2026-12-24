@@ -1,6 +1,7 @@
 //! A machine's link requests: punching and direct paths, toward its link's address.
 
 use super::*;
+use idn_common::code::Code;
 
 impl SiteManager {
     /// A machine's request about its link: punch towards it, or how its attempt went.
@@ -10,18 +11,21 @@ impl SiteManager {
             idn_link::punch::PUNCH => {
                 let asked = body.get("addr").and_then(|a| a.as_str()).unwrap_or("");
                 let Some(q) = self.port() else {
-                    return (
+                    return wire::refused(
                         wire::ST_REFUSED,
-                        b"QUIC is off on this Site Manager".to_vec(),
+                        Code::NotRunning.why("QUIC is off on this Site Manager"),
                     );
                 };
                 let Ok(local) = q.local_addr() else {
-                    return (wire::ST_ERROR, b"the QUIC socket has no address".to_vec());
+                    return wire::refused(
+                        wire::ST_ERROR,
+                        Code::Internal.why("the QUIC socket has no address"),
+                    );
                 };
                 let Some(to) = idn_nat::punch::punch_target(asked, local) else {
-                    return (
+                    return wire::refused(
                         wire::ST_REFUSED,
-                        b"not an address to punch towards".to_vec(),
+                        Code::BadRequest.why("not an address to punch towards"),
                     );
                 };
                 // Only towards the address the machine's link comes from (its router's
@@ -36,9 +40,10 @@ impl SiteManager {
                     .get(fp)
                     .and_then(|(l, _, _)| peer_ip(l));
                 if let Err(why) = from_link_source(seen, to.ip()) {
-                    return (
+                    return wire::refused(
                         wire::ST_REFUSED,
-                        format!("{why}; the link stays on the WebSocket").into_bytes(),
+                        Code::NotAllowed
+                            .why(format_args!("{why}; the link stays on the WebSocket")),
                     );
                 }
                 {
@@ -47,7 +52,10 @@ impl SiteManager {
                     if p.get(fp)
                         .is_some_and(|t| now.duration_since(*t) < idn_link::punch::PUNCH_MIN_GAP)
                     {
-                        return (wire::ST_REFUSED, b"asked too soon".to_vec());
+                        return wire::refused(
+                            wire::ST_REFUSED,
+                            Code::TooMany.why("asked too soon"),
+                        );
                     }
                     p.retain(|_, t| now.duration_since(*t) < idn_link::punch::PUNCH_MIN_GAP);
                     p.insert(fp.to_owned(), now);
@@ -55,7 +63,10 @@ impl SiteManager {
                 // The mapping as it is now (a router may have moved it since the offer).
                 let public = match q.public_for_punch(local, to).await {
                     Ok(a) => a,
-                    Err(e) => return (wire::ST_ERROR, format!("STUN: {e}").into_bytes()),
+                    Err(e) => {
+                        let why = Code::OutsideFailed.why(format_args!("STUN: {e}"));
+                        return wire::refused(wire::ST_ERROR, why);
+                    }
                 };
                 q.punch(to, self.link_timings().punch_window());
                 let a = serde_json::json!({ "addr": public.to_string() });
@@ -92,7 +103,7 @@ impl SiteManager {
                     self.machine_left(fp);
                     (wire::ST_OK, Vec::new())
                 }
-                Err(e) => (wire::ST_ERROR, e.to_string().into_bytes()),
+                Err(e) => wire::refused(wire::ST_ERROR, e),
             },
             _ => (wire::ST_UNKNOWN, Vec::new()),
         }
@@ -106,19 +117,19 @@ impl SiteManager {
     /// own public address, which goes back (idn-link.md §L.4.6).
     pub(super) async fn direct_ask(&self, fp: &str, body: &serde_json::Value) -> (u8, Vec<u8>) {
         use idn_link::punch::{DIRECT_ASKS_PER_MINUTE, DIRECT_OFFER, DIRECT_WAIT};
-        let refuse = |why: &str| (wire::ST_REFUSED, why.as_bytes().to_vec());
+        let refuse = |code: Code, why: &str| wire::refused(wire::ST_REFUSED, code.why(why));
         let Some(to) = body["to"]
             .as_str()
             .and_then(|t| t.parse::<SocketAddr>().ok())
             .filter(|t| t.port() >= 1024)
         else {
-            return refuse("to: a source's IP:port");
+            return refuse(Code::BadRequest, "to: a source's IP:port");
         };
         let Some(addr) = body["addr"]
             .as_str()
             .and_then(|a| a.parse::<SocketAddr>().ok())
         else {
-            return refuse("addr: this machine's public address");
+            return refuse(Code::BadRequest, "addr: this machine's public address");
         };
         // Only towards where this machine's link comes from (as for punching): the other
         // machine sends there, and nowhere a machine chooses.
@@ -129,7 +140,7 @@ impl SiteManager {
             .get(fp)
             .and_then(|(l, _, _)| peer_ip(l));
         if let Err(why) = from_link_source(seen, addr.ip()) {
-            return refuse(format!("{why}; no direct link").as_str());
+            return refuse(Code::NotAllowed, format!("{why}; no direct link").as_str());
         }
         {
             let now = std::time::Instant::now();
@@ -140,14 +151,17 @@ impl SiteManager {
             });
             let mine = asks.entry(fp.to_owned()).or_default();
             if mine.len() >= DIRECT_ASKS_PER_MINUTE as usize {
-                return refuse("too many direct links asked for this minute");
+                return refuse(Code::TooMany, "too many direct links asked for this minute");
             }
             mine.push(now);
         }
         // Only towards a source the site's Discovery Server has at that address: nothing
         // else of another machine (a loopback-only service, a firewalled port) is reached.
         let Some(ds) = self.0.cfg.listen.discovery else {
-            return refuse("this Site Manager has no Discovery Server to check sources against");
+            return refuse(
+                Code::NotRunning,
+                "this Site Manager has no Discovery Server to check sources against",
+            );
         };
         let listed = tokio::task::spawn_blocking(move || {
             idn_open_protocol::discovery::ds::query_sources(ds, Duration::from_secs(1))
@@ -163,7 +177,7 @@ impl SiteManager {
         .await
         .unwrap_or(false);
         if !listed {
-            return refuse("no source of the site at that address");
+            return refuse(Code::NotFound, "no source of the site at that address");
         }
         // The machine with that address: on the LAN (its trust connection's), else linked.
         let ip = to.ip().to_canonical();
@@ -183,9 +197,9 @@ impl SiteManager {
                 .map(|(f, _)| f.clone())
         });
         let Some(other) = other else {
-            return (
+            return wire::refused(
                 wire::ST_ERROR,
-                b"no machine of the site has that address".to_vec(),
+                Code::NotFound.why("no machine of the site has that address"),
             );
         };
         let offer = serde_json::json!({
@@ -204,7 +218,7 @@ impl SiteManager {
             .await
         {
             Ok(answer) => answer,
-            Err(e) => (wire::ST_ERROR, e.to_string().into_bytes()),
+            Err(e) => wire::refused(wire::ST_ERROR, e),
         }
     }
 }

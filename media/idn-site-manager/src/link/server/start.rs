@@ -82,6 +82,7 @@ impl SiteManager {
             audit_writer,
             key_used: Mutex::new(None),
             user_changed: Mutex::new(None),
+            copies_told: Mutex::new(None),
             ddns: Arc::new(Mutex::new(None)),
             tunnel: Arc::new(Mutex::new(None)),
             tunnel_url: Mutex::new(None),
@@ -196,6 +197,9 @@ impl SiteManager {
             self.publish_status(&m.fingerprint);
         }
         self.sidecar_start()?;
+        if self.sidecar().is_some() {
+            self.compat_at_start();
+        }
         // (Its tasks for its life are kept, to be ended by `shutdown`: each holds it, and
         // with it the store and the QUIC port, as long as it runs.)
         if cfg.endpoint.is_none() {
@@ -397,8 +401,8 @@ fn open_store(cfg: &Config, given: Option<(Store, Backend)>) -> io::Result<(Stor
                 backend = backend.with_schema(schema)?;
             }
             let store = Store::open(&backend)?;
-            // Voice's recordings kept in the folder alone or in a bucket: the store's copy
-            // of the folder leaves them out (and takes out what it holds of them).
+            // The folders the store's copy leaves out. (Which of Voice's recordings it has, Voice
+            // says once it runs: until then every one stays, and is written back.)
             store.files_skip(cfg.voice_recordings.folders_left_out(&cfg.data_dir));
             store.files_start(&cfg.data_dir)?;
             (store, backend, true)

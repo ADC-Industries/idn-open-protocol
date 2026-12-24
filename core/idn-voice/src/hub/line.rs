@@ -714,6 +714,98 @@ mod tests {
         assert!(!replayed(&mut y.dan.rx).await);
     }
 
+    /// What came of a replay since last asked: `frame`, `replay_end`, and `bye`.
+    fn of_replay(rx: &mut UnboundedReceiver<Out>) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                Out::Frame(_) => out.push("frame"),
+                Out::Json(v) if v["t"] == "replay_end" => out.push("replay_end"),
+                Out::Close(_) => out.push("bye"),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// A replay whose session ends, is closed or goes on on another connection is told its
+    /// end once, where the session's client still is; nothing of it comes after.
+    #[tokio::test]
+    async fn a_replay_ends_once_with_its_session_or_connection() {
+        let mut y = Yard::new();
+        let truck: Handset = serde_json::from_value(
+            json!({"id": "t1", "name": "Truck 1", "created_ms": 1, "secret_sha256": "aa"}),
+        )
+        .unwrap();
+        y.h.hs.lock_ok().insert("t1".into(), truck.clone());
+        let who = y.h.handset_who(&truck);
+        let tag = who.handset.clone().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (truck, _frames) = y.h.connect(who, tx).unwrap();
+        let hello = |rx: &mut UnboundedReceiver<Out>| -> String {
+            match rx.try_recv() {
+                Ok(Out::Json(v)) if v["t"] == "hello" => v["resume"].as_str().unwrap().into(),
+                _ => panic!("no hello first"),
+            }
+        };
+        let token = hello(&mut rx);
+        // One recording to the handset and to the two dispatchers.
+        let tid = recorded(
+            &y.h,
+            500,
+            Transmission {
+                from: "eve".into(),
+                to: vec!["handset:t1".into(), "bob".into(), "cat".into()],
+                ..Default::default()
+            },
+        );
+        let past = || tokio::time::sleep(Duration::from_millis(900));
+        // Resumed on another connection while it plays: told there, not on the one left.
+        y.h.replay(truck, tid).unwrap();
+        assert!(replayed(&mut rx).await);
+        let (tx, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+        y.h.handset_resume(&tag, &token, tx, None).unwrap();
+        let token = hello(&mut rx2);
+        assert_eq!(of_replay(&mut rx2), ["replay_end"]);
+        assert_eq!(of_replay(&mut rx), ["bye"]);
+        // At once another: the one before has no part in it.
+        y.h.replay(truck, tid).unwrap();
+        past().await;
+        assert_eq!(of_replay(&mut rx2), ["frame", "frame", "replay_end"]);
+        assert!(of_replay(&mut rx).is_empty());
+        // Its link lost: told at its resume, though the recording's time is over by then.
+        y.h.replay(truck, tid).unwrap();
+        assert!(replayed(&mut rx2).await);
+        drop(rx2);
+        y.h.detach(truck, 1, false);
+        past().await;
+        let (tx, mut rx3) = tokio::sync::mpsc::unbounded_channel();
+        y.h.handset_resume(&tag, &token, tx, None).unwrap();
+        hello(&mut rx3);
+        assert_eq!(of_replay(&mut rx3), ["replay_end"]);
+        // Ended by the server: before the `bye`.
+        y.h.replay(truck, tid).unwrap();
+        assert!(replayed(&mut rx3).await);
+        y.h.handset_end("t1", "test");
+        assert_eq!(of_replay(&mut rx3), ["replay_end", "bye"]);
+        // The session gone, and its connection about to be closed.
+        y.h.replay(y.bob.id, tid).unwrap();
+        y.h.replay(y.cat.id, tid).unwrap();
+        for m in [&mut y.bob, &mut y.cat] {
+            assert!(replayed(&mut m.rx).await);
+        }
+        y.h.disconnect(y.bob.id);
+        y.h.end_replay(y.cat.id, 0);
+        for m in [&mut y.bob, &mut y.cat] {
+            assert_eq!(of_replay(&mut m.rx), ["replay_end"]);
+        }
+        past().await;
+        for rx in [&mut rx3, &mut y.bob.rx, &mut y.cat.rx] {
+            assert!(of_replay(rx).is_empty());
+        }
+        assert!(y.h.st.lock_ok().replaying.is_empty());
+    }
+
     /// A site user named like a handset's key has none of that handset's recordings and
     /// direct messages; the handset has.
     #[test]

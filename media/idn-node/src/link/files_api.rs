@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 #[derive(serde::Deserialize)]
-pub(super) struct NameQuery {
+pub(crate) struct NameQuery {
     name: String,
 }
 
@@ -22,7 +22,7 @@ fn no_such_file() -> Response {
 
 /// `POST /files?name=`: the body streamed into `files/out/` and offered to the Site
 /// Manager; `{"id"}`. 413 over `[files] max_gb`, 507 when `files/` is full.
-pub(super) async fn api_post(
+pub(crate) async fn api_post(
     State(api): State<Api>,
     h: HeaderMap,
     Query(q): Query<NameQuery>,
@@ -62,7 +62,7 @@ pub(super) async fn api_post(
 }
 
 /// `GET /files`: the files the Site Manager sent, oldest first.
-pub(super) async fn api_list(State(api): State<Api>) -> Response {
+pub(crate) async fn api_list(State(api): State<Api>) -> Response {
     let files = api.node.files().clone();
     match tokio::task::spawn_blocking(move || files.list()).await {
         Ok(l) => Json(l).into_response(),
@@ -74,7 +74,7 @@ pub(super) async fn api_list(State(api): State<Api>) -> Response {
 }
 
 /// `GET /files/{id}`: a file the Site Manager sent, whole or the range asked.
-pub(super) async fn api_get(
+pub(crate) async fn api_get(
     State(api): State<Api>,
     h: HeaderMap,
     UrlPath(id): UrlPath<String>,
@@ -91,7 +91,7 @@ pub(super) async fn api_get(
 }
 
 /// `DELETE /files/{id}`: a file the Site Manager sent, deleted.
-pub(super) async fn api_delete(State(api): State<Api>, UrlPath(id): UrlPath<String>) -> Response {
+pub(crate) async fn api_delete(State(api): State<Api>, UrlPath(id): UrlPath<String>) -> Response {
     if !lf::valid_id(&id) {
         return no_such_file();
     }

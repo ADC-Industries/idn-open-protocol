@@ -4,11 +4,12 @@
 //! pictures come over a WebSocket opened with a one-time ticket, drawn by the application).
 
 use crate::link::server::{Role, SiteManager};
+use crate::ops::link_needs;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{MethodRouter, delete, get, post, put};
 use axum::{Json, Router};
 use idn_web::{self as web, TrustedProxies};
 use serde::Deserialize;
@@ -132,76 +133,11 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         trust: trust.clone(),
         voice_here: false,
     };
+    // What the table (`crate::ops`) doesn't hold: sockets, each with an access of its own, and
+    // a machine's display API passed on as it is.
     let mut r = Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route("/api/site", get(site).put(site_put))
-        .route(
-            "/api/remote-access",
-            get(remote_access).put(remote_access_put),
-        )
-        .route("/api/reach", get(reach))
-        .route("/api/voice", get(voice_info))
-        .route("/api/token", post(api::engine_token))
-        .route("/api/machines/{fp}/values", get(machine_values))
         .route(idn_link::transport::WS_PATH, get(link))
-        .route("/api/tokens", post(mint).get(tokens))
-        .route("/api/tokens/{id}", delete(withdraw))
-        .route("/api/waiting", get(waiting))
-        .route("/api/tokens/{id}/admit", post(admit))
-        .route("/api/tokens/{id}/refuse", post(refuse))
-        .route("/api/machines", get(machines))
-        .route("/api/machines/{fp}/revoke", post(revoke))
-        .route("/api/machines/{fp}/command", post(command))
-        .route("/api/machines/{fp}/to", get(down_list).post(send_to))
-        .route("/api/machines/{fp}/to/{id}", delete(down_drop))
-        // Large files (idn-link.md §L.9.2): uploads streamed to disk, machines' files, offers.
-        .route("/api/files", get(files::files_list))
-        .route(
-            "/api/files/{id}",
-            get(files::file_get)
-                .put(files::file_put)
-                .delete(files::file_delete),
-        )
-        .route("/api/machines/{fp}/files", post(files::machine_file))
-        .route("/api/inbox", get(inbox))
-        .route("/api/inbox/{seq}/done", post(inbox_done))
-        .route("/api/requests/{id}/answer", post(request_answer))
-        .route("/api/modules", get(modules))
-        .route(
-            "/api/modules/{scope}/{name}",
-            axum::routing::put(module_put).delete(module_delete),
-        )
-        .route("/api/audit", get(audit))
-        .route("/api/dead-letters", get(dead_list).post(dead_refuse))
-        .route("/api/dead-letters/{n}", get(dead_one))
-        .route("/api/dead-letters/{n}/retry", post(dead_retry))
-        .route("/api/dead-letters/{n}/resolve", post(dead_resolve))
-        .route("/api/commands", get(held_commands))
-        .route("/api/commands/{id}", delete(held_cancel))
-        // Updates (idn-site-manager.md §SM.9): releases (a file of tens of MB, streamed to disk after the
-        // role is checked: release_put), offers, pins, rollback.
-        .route("/api/releases", get(releases_list).put(release_put))
-        // The carrying applications' release keys (admins; audited).
-        .route(
-            "/api/releases/keys",
-            get(release_keys_get).put(release_keys_put),
-        )
-        .route("/api/releases/{product}/{version}", delete(release_delete))
-        .route("/api/updates", get(updates_get).post(updates_offer))
-        .route("/api/updates/stop", post(updates_stop))
-        .route("/api/machines/{fp}/rollback", post(machine_rollback))
-        .route("/api/machines/{fp}/pin", post(machine_pin))
-        .route("/api/machines/{fp}/logs", post(machine_logs))
-        .route("/api/machines/{fp}/identify", post(machine_identify))
-        .route("/api/machines/{fp}/restart", post(machine_restart))
-        .route("/api/machines/{fp}/link-test", post(machine_link_test))
-        .route("/api/machines/{fp}/tags", axum::routing::put(machine_tags))
-        .route("/api/machines/{fp}/chat", post(chat_send))
-        // A machine's service over the link, as a WebSocket (idn-link.md §L.9.3).
-        .route(
-            "/api/machines/{fp}/streams/{service}",
-            get(streams::machine_stream),
-        )
         // A machine's display API, forwarded over its link (idn-link.md §L.9.5).
         .route(
             "/api/machines/{fp}/display/{*path}",
@@ -209,36 +145,15 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
                 axum::extract::DefaultBodyLimit::max(idn_link::http::MAX_BODY),
             ),
         )
-        // Remote support (idn-site-manager.md §SM.10): users, screen sessions, and a
-        // session's WebSocket (opened with the one-time ticket `screen_start` gives).
-        .route("/api/users", get(users).post(user_set))
-        .route("/api/users/{name}", delete(user_remove))
-        .route("/api/screens", get(screens))
-        .route("/api/machines/{fp}/screen", post(screen_start))
-        .route("/api/machines/{fp}/monitors", get(machine_monitors))
-        .route("/api/screen/{session}/stop", post(screen_stop))
+        // A screen session's WebSocket, opened with the one-time ticket `screen_start` gives
+        // (idn-site-manager.md §SM.10).
         .route("/api/screen/{session}/ws", get(screen_ws))
-        // The sidecar's (idn-site-manager-sidecar.md): the event stream, refusals,
-        // snapshots, revocations, health, the journal.
-        .route("/api/stream", get(sidecar::stream))
-        .route("/api/inbox/{seq}/reject", post(sidecar::inbox_reject))
-        .route("/api/snapshot", post(sidecar::snapshot))
-        .route("/api/revocations", get(sidecar::revocations))
-        .route("/api/revocations/apply", post(sidecar::revocations_apply))
-        .route("/api/health", get(sidecar::health))
-        .route("/api/events", get(sidecar::events));
+        // The sidecar's event stream (idn-site-manager-sidecar.md), for the API key.
+        .route("/api/stream", get(sidecar::stream));
     if mqtt {
         r = r.route("/mqtt", get(mqtt_ws));
     }
-    if app.storage.is_some() {
-        r = r
-            .route("/api/storage", get(storage::list).post(storage::add))
-            .route(
-                "/api/storage/{id}",
-                axum::routing::put(storage::put).delete(storage::remove),
-            )
-            .route("/api/storage/{id}/test", post(storage::test));
-    }
+    r = with_operations(r, app.storage.is_some());
     // IDN Voice (§SM.12) at /voice: the Site Manager's own, or (a sidecar's) started here.
     let voice_routes = match opts.voice_routes {
         Some(v) => Some(v),
@@ -257,6 +172,102 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         .layer(axum::middleware::from_fn(with_request_line))
         .layer(axum::Extension(trust))
         .with_state(app)
+}
+
+/// `r` with the routes of the operations in the table (`crate::ops`); those of the storage
+/// locations only where they are `storage`'s here.
+fn with_operations(mut r: Router<App>, storage: bool) -> Router<App> {
+    for (name, door) in crate::ops::link_doors() {
+        if name.starts_with("storage.") && !storage {
+            continue;
+        }
+        // (Routes of one path, each with a method of its own, are joined by the router.)
+        if let Some(h) = handler(door.0, name) {
+            r = r.route(door.1, h);
+        }
+    }
+    r
+}
+
+/// What answers the operation `name` by `method` here.
+fn handler(method: &str, name: &str) -> Option<MethodRouter<App>> {
+    Some(match (method, name) {
+        ("GET", "storage.locations") => get(storage::list),
+        ("POST", "storage.location_add") => post(storage::add),
+        ("PUT", "storage.location_change") => put(storage::put),
+        ("DELETE", "storage.location_remove") => delete(storage::remove),
+        ("POST", "storage.location_test") => post(storage::test),
+        ("POST", "snapshot") => post(sidecar::snapshot),
+        ("GET", "users") => get(users),
+        ("POST", "user") => post(user_set),
+        ("DELETE", "user") => delete(user_remove),
+        ("POST", "token") => post(engine_token),
+        ("POST", "tokens") => post(mint),
+        ("GET", "tokens") => get(tokens),
+        ("DELETE", "tokens") => delete(withdraw),
+        ("POST", "token_admit") => post(admit),
+        ("POST", "token_refuse") => post(refuse),
+        ("GET", "waiting") => get(waiting),
+        ("GET", "machines") => get(machines),
+        ("POST", "revoke") => post(revoke),
+        ("GET", "revocations") => get(sidecar::revocations),
+        ("POST", "revocations_apply") => post(sidecar::revocations_apply),
+        ("PUT", "tags") => put(machine_tags),
+        ("POST", "restart") => post(machine_restart),
+        ("POST", "identify") => post(machine_identify),
+        ("POST", "logs") => post(machine_logs),
+        ("POST", "link_test") => post(machine_link_test),
+        ("POST", "command") => post(command),
+        ("GET", "values") => get(machine_values),
+        ("POST", "chat") => post(chat_send),
+        ("GET", "streams") => get(streams::machine_stream),
+        ("POST", "update") => post(updates_offer),
+        ("POST", "update/stop") => post(updates_stop),
+        ("GET", "updates") => get(updates_get),
+        ("POST", "rollback") => post(machine_rollback),
+        ("POST", "pin") => post(machine_pin),
+        ("GET", "releases") => get(releases_list),
+        ("PUT", "releases") => put(release_put),
+        ("DELETE", "release/delete") => delete(release_delete),
+        ("GET", "release_keys") => get(release_keys_get),
+        ("PUT", "release_keys") => put(release_keys_put),
+        ("GET", "site") => get(site),
+        ("PUT", "site") => put(site_put),
+        ("GET", "remote_access") => get(remote_access),
+        ("PUT", "remote_access") => put(remote_access_put),
+        ("GET", "reach") => get(reach),
+        ("GET", "voice") => get(voice_info),
+        ("GET", "modules") => get(modules),
+        ("PUT", "modules") => put(module_put),
+        ("DELETE", "modules") => delete(module_delete),
+        ("GET", "audit") => get(audit),
+        ("GET", "events") => get(sidecar::events),
+        ("GET", "health") => get(sidecar::health),
+        ("GET", "inbox") => get(inbox),
+        ("POST", "inbox_done") => post(inbox_done),
+        ("POST", "inbox_reject") => post(sidecar::inbox_reject),
+        ("POST", "request_answer") => post(request_answer),
+        ("GET", "dead_letters") => get(dead_list),
+        ("POST", "dead_letters") => post(dead_refuse),
+        ("GET", "dead_letter") => get(dead_one),
+        ("POST", "dead_letter_retry") => post(dead_retry),
+        ("POST", "dead_letter_resolve") => post(dead_resolve),
+        ("GET", "commands") => get(held_commands),
+        ("DELETE", "commands") => delete(held_cancel),
+        ("GET", "to_machine") => get(down_list),
+        ("POST", "to_machine") => post(send_to),
+        ("DELETE", "to_machine") => delete(down_drop),
+        ("GET", "files") => get(files::files_list),
+        ("GET", "file") => get(files::file_get),
+        ("PUT", "file") => put(files::file_put),
+        ("DELETE", "file") => delete(files::file_delete),
+        ("POST", "file_offer") => post(files::machine_file),
+        ("GET", "screens") => get(screens),
+        ("POST", "screen") => post(screen_start),
+        ("GET", "monitors") => get(machine_monitors),
+        ("POST", "screen_stop") => post(screen_stop),
+        _ => return None,
+    })
 }
 
 tokio::task_local! {
@@ -574,6 +585,20 @@ fn fail(e: std::io::Error) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every route in the table has its handler here, and no two are the same.
+    #[test]
+    fn every_operations_route_is_answered() {
+        for (name, door) in crate::ops::link_doors() {
+            assert!(
+                handler(door.0, name).is_some(),
+                "{name}: {} {}",
+                door.0,
+                door.1
+            );
+        }
+        let _ = with_operations(Router::new(), true);
+    }
 
     /// A viewer's copy of a request event or a dead letter: what came, not what it held.
     #[test]

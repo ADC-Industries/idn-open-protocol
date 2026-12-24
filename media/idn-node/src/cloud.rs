@@ -23,6 +23,9 @@
 //! ([`CloudCopy::here_asked`]): what a destination it names holds, what a restore from
 //! there would bring, and the restore, also of a program's folder that no program has told
 //! of here yet.
+//!
+//! The machine that runs its site's Site Manager is sent no plan: its programs' folders are
+//! handed to that Site Manager, whose own copy they are part of ([`CloudCopy::hand_over`]).
 
 use crate::refused::{Code, Refusal};
 use idn_cloud::backup::LIBRARY_JOB;
@@ -187,6 +190,8 @@ impl Program for Here {
 pub struct CloudCopy {
     here: Arc<Here>,
     runner: Runner,
+    /// Why the folders couldn't be handed over, as last said ("" they were).
+    not_handed: Mutex<String>,
 }
 
 impl CloudCopy {
@@ -211,6 +216,7 @@ impl CloudCopy {
         Arc::new(CloudCopy {
             runner: Runner::with_timing(state, here.clone(), timing),
             here,
+            not_handed: Mutex::default(),
         })
     }
 
@@ -271,6 +277,28 @@ impl CloudCopy {
         Ok(())
     }
 
+    /// The folders told here handed to the Site Manager whose folder is `dir`, which this
+    /// machine runs and is in the site of (`own`), or taken back from it: also while a plan
+    /// is kept here, by which this machine copies them itself. A failure is said once; it is
+    /// tried again at the next call.
+    pub(crate) fn hand_over(&self, dir: &Path, own: bool) {
+        let told = match own && !self.here.plan_file().exists() {
+            true => self.here.told.as_told(),
+            false => Vec::new(),
+        };
+        let why = match idn_open_protocol::node::folders::hand_over(dir, &told) {
+            Ok(_) => String::new(),
+            Err(e) => {
+                format!("cloud backup: this machine's folders not handed to its Site Manager: {e}")
+            }
+        };
+        let mut said = self.not_handed.lock_ok();
+        if !why.is_empty() && *said != why {
+            self.here.log(&why);
+        }
+        *said = why;
+    }
+
     /// The Site Manager's [`idn_cloud::LINK_CLOUD`] item: the plan kept (or dropped) and
     /// followed, then a copy now when it says so (with the plan it came with: a machine
     /// that had none yet copies too), or only asked how it is doing. The answer: the
@@ -322,6 +350,14 @@ impl CloudCopy {
             json!({"backup": self.runner.status(), "plan_error": plan_error,
             "has": self.here.has(), "restore": self.runner.restore_state()}),
         )
+    }
+
+    /// How the copy is doing and the health of its location here, for the Site Manager
+    /// unasked ([`idn_cloud::LINK_CLOUD_TOLD`]); `None`: nothing is copied.
+    pub(crate) fn told_site(&self) -> Option<Value> {
+        let backup = self.runner.status();
+        let health = self.here.storage.health(backup["location"].as_str()?);
+        Some(json!({"backup": backup, "health": health.to_json()}))
     }
 
     /// The plan of the item `v` kept, unless it is the one kept.

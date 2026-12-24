@@ -16,6 +16,7 @@ pub use idn_link::machine::{client, files, sites, streams};
 // The local API's parts of the files and streams.
 pub mod bridge;
 pub mod chat;
+mod copies;
 pub mod direct;
 pub mod files_api;
 pub mod handle;

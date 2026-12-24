@@ -62,7 +62,7 @@ test('storage locations of an endpoint', { timeout: 60000 }, async (t) => {
   const before = (await ep.health()).voice_recordings;
   assert.equal(before.store, 'location');
   assert.equal(before.location, 'loc-clips');
-  assert.equal(before.state, 'never_used');
+  assert.equal(before.state, 'no_location');
 
   const added = await ep.addStorageLocation({
     id: 'loc-clips',
@@ -70,6 +70,7 @@ test('storage locations of an endpoint', { timeout: 60000 }, async (t) => {
     remote: { kind: 'folder', path: clips },
   });
   assert.equal(added.id, 'loc-clips');
+  assert.equal((await ep.health()).voice_recordings.state, 'never_used');
   assert.deepEqual((await ep.testStorageLocation('loc-clips')).ok, true);
   assert.equal((await ep.health()).voice_recordings.state, 'ok');
 
@@ -91,6 +92,23 @@ test('storage locations of an endpoint', { timeout: 60000 }, async (t) => {
   assert.deepEqual(list.locations.map((l) => l.name).sort(), ['Bucket two', 'Clips']);
   assert.doesNotMatch(JSON.stringify([s3, changed, list, await ep.audit()]), new RegExp(SECRET));
 
+  // `null` takes a setting away; a guest doesn't keep the password of the user before.
+  const change = async (id, remote) => (await ep.changeStorageLocation(id, { remote })).location;
+  const disk = await ep.addStorageLocation({
+    name: 'Mounted',
+    remote: { kind: 'folder', path: path.join(dir, 'share', 'idn'), mount: path.join(dir, 'share') },
+  });
+  assert.equal((await change(disk.id, { create: true })).remote.mount, path.join(dir, 'share'));
+  assert.equal((await change(disk.id, { mount: null })).remote.mount, null);
+  await ep.removeStorageLocation(disk.id);
+  const nas = await ep.addStorageLocation({
+    name: 'NAS',
+    remote: { kind: 'smb', host: 'nas', user: 'idn', pass: SECRET, share: 'media' },
+  });
+  assert.equal((await change(nas.id, { share: 'other' })).has_sign_in, true);
+  assert.equal((await change(nas.id, { user: 'guest' })).has_sign_in, false);
+  await ep.removeStorageLocation(nas.id);
+
   // Through request(), as for a tenant: no folder and no raw rclone remote unless the options
   // name them; the application's own call above takes any.
   const asked = (method, at, body) => ep.request(method, `/api/storage${at}`, body);
@@ -108,6 +126,10 @@ test('storage locations of an endpoint', { timeout: 60000 }, async (t) => {
   // In use: not removed, and who uses it is said.
   await assert.rejects(ep.removeStorageLocation('loc-clips'), (e) => e.status === 400 && /voice recordings/.test(e.message));
   await ep.removeStorageLocation(s3.id);
+  // Unless that is meant; entered again under its id, it is the recordings' again.
+  assert.deepEqual((await ep.removeStorageLocation('loc-clips', { force: true })).used_by, ['voice recordings']);
+  assert.deepEqual((await ep.storageLocations()).locations, []);
+  await ep.addStorageLocation({ id: 'loc-clips', name: 'Clips', remote: { kind: 'folder', path: clips } });
   await assert.rejects(ep.addStorageLocation({ id: 'loc-clips', name: 'Other', remote: { kind: 'folder', path: clips } }));
 
   // Kept over a restart.

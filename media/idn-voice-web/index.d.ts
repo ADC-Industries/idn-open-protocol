@@ -101,7 +101,7 @@ export interface Transmission extends InConversation {
   end_ms: number;
   frames: number;
   handset?: string;
-  /** The recording's sound ends before the talk did (a full disk); left out otherwise. `end_ms` is where the sound ends. */
+  /** The recording's sound ends before the talk did (a full disk, the server killed during the talk); left out otherwise. `end_ms` is where the sound ends. */
   cut_short?: boolean;
 }
 
@@ -668,7 +668,7 @@ export interface RecordingEntry {
   end_ms: number;
   duration_ms?: number;
   frames?: number;
-  /** The recording's sound ends before the talk did (a full disk); left out otherwise. `end_ms` is where the sound ends. */
+  /** The recording's sound ends before the talk did (a full disk, the server killed during the talk); left out otherwise. `end_ms` is where the sound ends. */
   cut_short?: boolean;
   /** The sound file's size, while it is there. */
   bytes?: number;
@@ -676,6 +676,8 @@ export interface RecordingEntry {
   peaks?: RecordingPeaks;
   /** The recording's integrated loudness, LUFS, when the server has measured it: level matching uses it instead of its own measurement. */
   loudness_db?: number | null;
+  /** Where the sound is kept: the storage location's id and the folder in it; null for the server's own store and for a recording that noted none. */
+  place?: { location: string; folder: string } | null;
   [key: string]: unknown;
 }
 

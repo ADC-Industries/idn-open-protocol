@@ -4,6 +4,7 @@
 
 use super::upgrade::{quic_recheck_wait, quic_retry_max};
 use super::*;
+use idn_common::code::{Code, Refusal};
 
 /// Items sent together on one stream, in order.
 const BATCH: usize = 64;
@@ -207,7 +208,8 @@ impl LinkClient {
             Ok((wire::ST_OK, cfg)) => self.apply_config(&cfg, creds, site, true),
             Ok((_, why)) => {
                 link.close("refused");
-                return (format!("refused: {}", String::from_utf8_lossy(&why)), None);
+                let no = Refusal::read(&why, Code::NotAllowed);
+                return (format!("refused: {no}"), None);
             }
             Err(e) => {
                 link.close("hello failed");
@@ -493,7 +495,7 @@ async fn send_batch(link: &Link, batch: &[(u64, Item)]) -> io::Result<Vec<u8>> {
     if st != wire::ST_OK || statuses.len() != batch.len() {
         return Err(err(format!(
             "the Site Manager answered a batch with {st} ({})",
-            String::from_utf8_lossy(&statuses)
+            Refusal::read(&statuses, Code::MachineRefused)
         )));
     }
     Ok(statuses)

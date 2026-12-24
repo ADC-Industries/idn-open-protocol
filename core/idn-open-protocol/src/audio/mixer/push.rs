@@ -19,6 +19,7 @@ pub(crate) struct PushCfg {
     pub(crate) keep_start_level: bool,
     pub(crate) extra_ms: u32,
     pub(crate) rise_after: u32,
+    pub(crate) slew_ppm: f64,
 }
 
 impl PushCfg {
@@ -31,24 +32,36 @@ impl PushCfg {
             keep_start_level: c.keep_start_level,
             extra_ms: c.extra_ms,
             rise_after: c.rise_after,
+            slew_ppm: c.slew_ppm,
         }
+    }
+
+    /// The fastest a target coming down may move, ppm: [`RAMP_FAST`] times the slew, a
+    /// fifth of the largest correction left for the clocks' drift, never under the slew.
+    fn fastest_ppm(&self) -> f64 {
+        (self.slew_ppm * RAMP_FAST)
+            .min(self.max_correction_ppm * 0.8)
+            .max(self.slew_ppm)
+            .max(0.0)
     }
 }
 
 /// What a block brought, as the target sees it.
 #[derive(Clone, Copy)]
-struct Arrival {
-    now: Instant,
+pub(super) struct Arrival {
+    pub(super) now: Instant,
+    /// The same moment as the callbacks' times are said ([`crate::ptp::mono_ns`]).
+    pub(super) mono: i64,
     /// Nothing came for 300 ms before it: the source paused.
-    paused: bool,
+    pub(super) paused: bool,
     /// Playing steadily: by time, or not in the 2 s after a start or a refill.
-    steady: bool,
+    pub(super) steady: bool,
     /// The device's underruns, counted so far.
-    underruns: u64,
+    pub(super) underruns: u64,
     /// The block's length, ms.
-    in_block_ms: f64,
+    pub(super) in_block_ms: f64,
     /// How old its first sample was when it came, by its site time, ms (none without).
-    age_ms: Option<f64>,
+    pub(super) age_ms: Option<f64>,
 }
 
 /// The ring's levels with this block, in ms of device sound, and the units its edits
@@ -164,13 +177,15 @@ pub(crate) fn push_inner<C: AsRef<[f32]>>(
     // By time an underrun right after a start counts too: the start was at the
     // sample's time, so running dry again means the latency can't be met.
     let steady = inner.timed || inner.hold_until.is_none_or(|h| now >= h);
+    let mono = crate::ptp::mono_ns();
     let arrival = Arrival {
         now,
+        mono,
         paused,
         steady,
         underruns,
         in_block_ms: frames as f64 * 1000.0 / sample_rate as f64,
-        age_ms: at.map(|(t0, map)| (map.site(crate::ptp::mono_ns()) - t0) as f64 / 1e6),
+        age_ms: at.map(|(t0, map)| (map.site(mono) - t0) as f64 / 1e6),
     };
     // The target before the ring is locked: adapting takes the sync group's and the
     // stats' locks, which status threads hold too, and a device callback waiting for the
@@ -315,6 +330,7 @@ fn keep_rate(
             }
         }
         inner.servo.reset();
+        inner.applied_ppm = 0.0;
         let mut st = stats.lock_ok();
         st.source_rate = sample_rate;
         st.streams += 1;
@@ -462,9 +478,10 @@ fn take_in(
 
 /// Adapting (R.30): the target from what the path needs, the arrivals' lateness (not
 /// counted while the source pauses or the lane recovers: those aren't the path), and
-/// from underruns; then published to the lane's sync group, and the stats.
+/// from underruns; coming down, room for the consumer's late callbacks too
+/// ([`LaneStats::card_late_ms`]). Then published to the lane's sync group, and the stats.
 #[inline]
-fn adapt_target(
+pub(super) fn adapt_target(
     shared: &Shared,
     inner: &mut Inner,
     cfg: &PushCfg,
@@ -473,6 +490,7 @@ fn adapt_target(
 ) {
     let Arrival {
         now,
+        mono,
         paused,
         steady,
         underruns,
@@ -489,7 +507,8 @@ fn adapt_target(
         auto_ms,
         auto_at,
         underrun_at,
-        underran_ms,
+        raised_ms,
+        underran_n,
         resumed_at,
         measured,
         settled_from,
@@ -497,6 +516,7 @@ fn adapt_target(
         group_ms,
         timed,
         rate,
+        ramp,
         ..
     } = inner;
     // By time, a block must be here a device block before its first sample is heard: the
@@ -561,13 +581,50 @@ fn adapt_target(
         jitter.arrive(now, in_ms);
     }
     let floor = (cfg.min_ms as f64).max(0.5).max(*age_floor);
+    // What the consumer's callbacks need on top: as late as the latest of them ran, the
+    // level held is off by as much (it is held as a mean over early ones and late ones).
+    // Counted where the target comes down, not where it rises: a callback that comes late
+    // takes nothing early, and an underrun raises it. (Not counted, a lane whose card's
+    // callbacks ran late on a busy machine walked down until it ran dry.) A fifth more, as
+    // for the arrivals: the next late one may be a little later than any seen.
+    let card = shared.card.worst_ms(mono, ADAPT_WINDOW_S);
+    let hold = |late: f64, card: f64| ((late + card) * 1.2 + 0.5 + dev_ms).max(floor);
     let grow = underruns != *underruns_seen
         && !paused
         && (steady || !rush)
         && underrun_at.is_none_or(|t| now.duration_since(t) >= ADAPT_UNDERRUN_STEP);
     if grow {
-        *underran_ms = *auto_ms;
-        let grown = (*auto_ms + (*auto_ms / 2.0).clamp(0.5, 2.0)).min(500.0);
+        // (From where it was: what is still left of a step down moving in was held. And
+        // the group's target, not this lane's own need where that is less: raised from its
+        // own, a lane of a group that ran dry at 20 ms went from 17 to 19 and changed
+        // nothing, and the 17 was what was remembered.)
+        let held = group_ms.max(*auto_ms) + ramp.left();
+        // Again after a time of calm, up to as long after the hold as the hold was (it had
+        // come down once more): twice the raise and twice the hold of the last. Not within
+        // the calm time: that is the same trouble, answered a step at a time.
+        let since = underrun_at.map(|t| now.duration_since(t));
+        let same = since.is_some_and(|d| d < ADAPT_CALM);
+        if !same {
+            *underran_n = match since {
+                Some(d) if d < ADAPT_MEMORY * (2u32 << *underran_n) => {
+                    (*underran_n + 1).min(ADAPT_REPEATS)
+                }
+                _ => 0,
+            };
+        }
+        let times = if same { 1 } else { 1u32 << *underran_n };
+        let step = (held / 2.0).clamp(0.5, 2.0) * f64::from(times);
+        // Up to what the last seconds needed, where that is known to be more.
+        let short = jitter
+            .need_ms(now, ADAPT_RISE_S)
+            .map_or(0.0, |late| hold(late, card) - held);
+        let raise = if short <= ADAPT_SHORT_MAX_MS {
+            step.max(short)
+        } else {
+            step
+        };
+        let grown = (held + raise).min(500.0);
+        *raised_ms = grown;
         *auto_ms = match settled_from.take() {
             Some((guess, at)) if now.duration_since(at) < Duration::from_secs(30) => {
                 // (A cut the settle asked for, not made yet, called off: it would
@@ -586,7 +643,7 @@ fn adapt_target(
     } else if let Some(need) = jitter.need_ms(now, ADAPT_RISE_S) {
         // (A rise is taken from the last seconds' arrivals; a fall only from the whole
         // window.)
-        let want = (need * 1.2 + 0.5 + dev_ms).max(floor);
+        let want = hold(need, 0.0);
         // Grown for lateness seen in `rise_after` seconds of the window (2: not for
         // one late second alone, which the buffer there is takes or an underrun
         // answers); at the first with 1, from the last seconds as before.
@@ -594,7 +651,7 @@ fn adapt_target(
             0 | 1 => want,
             n => jitter
                 .nth_ms(now, ADAPT_WINDOW_S, ADAPT_RISE_S, n as usize)
-                .map_or(0.0, |late| (late * 1.2 + 0.5 + dev_ms).max(floor)),
+                .map_or(0.0, |late| hold(late, 0.0)),
         };
         if rise > *auto_ms {
             *auto_ms = rise.min(500.0);
@@ -613,24 +670,31 @@ fn adapt_target(
             // there was never made, and blocked the rest),
             // nor with `keep_start_level`.
             *settled_from = Some((*auto_ms, now));
-            *auto_ms = want;
+            // (Late callbacks keep it from falling so far, and never raise it.)
+            *auto_ms = want.max(hold(need, card).min(*auto_ms));
             *auto_at = Some(now);
             *measured = true;
             if relevel.is_none() {
                 *starting = true;
             }
         } else if let Some(long) = jitter.need_ms(now, ADAPT_WINDOW_S) {
-            let want = (long * 1.2 + 0.5 + dev_ms).max(floor);
+            let want = hold(long, card);
             let calm =
                 |t: &Option<Instant>, d: Duration| t.is_none_or(|t| now.duration_since(t) >= d);
-            // (Not below where it last underran, for a while.)
-            let want = if calm(underrun_at, ADAPT_MEMORY) {
+            // (Not below where the last underrun raised it to, for a while. Held at half a
+            // millisecond over where it ran dry, it was back there within a minute.)
+            let want = if calm(underrun_at, ADAPT_MEMORY * (1u32 << *underran_n)) {
                 want
             } else {
-                want.max(*underran_ms + 0.5)
+                want.max(*raised_ms)
             };
-            if want + 1.0 <= *auto_ms && calm(auto_at, ADAPT_STEP) && calm(underrun_at, ADAPT_CALM)
-            {
+            // (Far above it, as often as the ramp follows at its fastest.)
+            let every = if *auto_ms - want > ADAPT_FAR_MS && cfg.slew_ppm > 0.0 {
+                ADAPT_STEP.div_f64(cfg.fastest_ppm() / cfg.slew_ppm)
+            } else {
+                ADAPT_STEP
+            };
+            if want + 1.0 <= *auto_ms && calm(auto_at, every) && calm(underrun_at, ADAPT_CALM) {
                 *auto_ms = (*auto_ms - 1.0).max(want);
                 *auto_at = Some(now);
             }
@@ -648,7 +712,7 @@ fn adapt_target(
     } else {
         jitter
             .need_ms(now, ADAPT_RISE_S)
-            .map_or(floor, |n| (n * 1.2 + 0.5 + dev_ms).max(floor))
+            .map_or(floor, |n| hold(n, card))
             .min(*auto_ms)
     };
     // (At most every 20 ms unless it changed: with 32 sources a mixer's group was
@@ -670,6 +734,7 @@ fn adapt_target(
             .need_ms(now, ADAPT_WINDOW_S)
             .unwrap_or_else(|| jitter.need_ms(now, 1).unwrap_or(0.0))
     });
+    st.card_late_ms = card;
 }
 
 /// Not adapting: the margin on the latency set. Each underrun while playing steadily
@@ -726,7 +791,7 @@ fn step_margin(inner: &mut Inner, cfg: &PushCfg, a: Arrival) {
 #[inline]
 fn set_levels(
     shared: &Shared,
-    inner: &Inner,
+    inner: &mut Inner,
     cfg: &PushCfg,
     ring: &Ring,
     rw: usize,
@@ -738,6 +803,13 @@ fn set_levels(
     } else {
         cfg.latency_ms as f64 + inner.margin_ms
     };
+    // A small step down moves in gradually; a larger one too when it is the lanes' common
+    // target that comes down (not this lane's first settling just now, nor a latency set:
+    // those are cut once).
+    inner.ramp.fastest = cfg.fastest_ppm();
+    inner.ramp.others = cfg.adaptive && inner.settled_from.is_none_or(|(_, at)| at != a.now);
+    let playing = shared.ready.load(Ordering::Relaxed);
+    let target = inner.ramp.step(target, cfg.slew_ppm, playing, a.now);
     let block_ms = shared.block.load(Ordering::Relaxed) as f64 / per_ms;
     let in_block_ms = a.in_block_ms;
     let target = target.max(block_ms);
@@ -973,15 +1045,18 @@ fn hear_source(inner: &mut Inner, ring: &mut Ring, lv: Levels, by_time: bool) ->
 }
 
 /// The lane ready to play: the device's side told, its fill measured afresh, the servo
-/// held off for 2 s.
+/// held off for 2 s. It starts where it should be at the level `hold`, ms: nothing the
+/// level did before is left to set right.
 #[inline]
-fn mark_ready(shared: &Shared, inner: &mut Inner, now: Instant) {
+pub(super) fn mark_ready(shared: &Shared, inner: &mut Inner, now: Instant, hold: f64) {
     shared.ready.store(true, Ordering::Relaxed);
     inner.ever_ready = true;
     shared.fill_sum.store(0, Ordering::Relaxed);
     shared.fill_n.store(0, Ordering::Relaxed);
     inner.hold_until = Some(now + Duration::from_secs(2));
     inner.servo_at = None;
+    inner.watch.started(hold, &mut inner.relevel);
+    inner.ramp.mean();
 }
 
 /// By time, not playing yet: starts when the front sample is due (`late` ns, the front's
@@ -1009,7 +1084,7 @@ fn start_by_time(
         ring.drain(..frames_of(late));
         ring.cut += (frames_of(late) / rw) as u64;
         fade_in_front(ring, rw, fade, &mut inner.fade_left);
-        mark_ready(shared, inner, now);
+        mark_ready(shared, inner, now, lv.hold);
         // (A cut or a pad still waiting from before it ran dry: this start is at the
         // sample's time already. Made after it, the lane was off by as much again.)
         inner.relevel = None;
@@ -1108,5 +1183,5 @@ fn start_by_level(shared: &Shared, inner: &mut Inner, ring: &mut Ring, lv: Level
         }
         ring.moved += 1;
     }
-    mark_ready(shared, inner, now);
+    mark_ready(shared, inner, now, lv.hold);
 }

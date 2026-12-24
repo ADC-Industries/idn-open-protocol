@@ -6,7 +6,7 @@
 
 use super::Bucket;
 use idn_common::sync::LockOk as _;
-use idn_rclone::place::{Entry, Place, PutAs, Trouble, reworded, told, trouble};
+use idn_rclone::place::{Entry, Place, PutAs, Trouble, reworded, sign_in_refused, told, trouble};
 use idn_storage::speed::Busy;
 use idn_storage::{Opened, Storage};
 use serde_json::{Value, json};
@@ -75,7 +75,7 @@ impl LocationBucket {
 
     /// Whether the machine has the location: one of a site's comes once the Site Manager has
     /// heard that it is used here.
-    fn is_here(&self) -> bool {
+    pub(crate) fn is_here(&self) -> bool {
         self.storage.locations().listed(&self.id).is_some()
     }
 
@@ -143,6 +143,17 @@ impl LocationBucket {
         own: impl Fn(&io::Error) -> bool,
         call: impl FnOnce(&Now) -> io::Result<T>,
     ) -> io::Result<T> {
+        self.with_as(own, true, call)
+    }
+
+    /// [`LocationBucket::with`]; `asks`: whether a refusal that doesn't say why is asked
+    /// about ([`why_refused`]). A removal isn't: the place has asked for the object itself.
+    fn with_as<T>(
+        &self,
+        own: impl Fn(&io::Error) -> bool,
+        asks: bool,
+        call: impl FnOnce(&Now) -> io::Result<T>,
+    ) -> io::Result<T> {
         let now = self.place().inspect_err(|e| self.failed(e))?;
         match call(&now) {
             Ok(v) => {
@@ -150,8 +161,10 @@ impl LocationBucket {
                 Ok(v)
             }
             Err(e) => {
+                let e = if asks { why_refused(&now, e) } else { e };
                 now.reached.store(false, Ordering::SeqCst);
-                if !own(&e) {
+                // (Changed meanwhile: that says nothing of the location as it is now.)
+                if !own(&e) && !now.opened.stale() {
                     self.failed(&e);
                 }
                 let text = now.opened.location().remote.hide(&e.to_string());
@@ -170,6 +183,32 @@ impl LocationBucket {
         if !self.halted.load(Ordering::SeqCst) {
             self.storage.report_failed(&self.id, e);
         }
+    }
+}
+
+/// `e`, or where a store refused a question about one file without saying why (its answer has
+/// no body to say it in), its refusal of the sign-in when that is why: the store is asked for,
+/// which it answers with a reason. (A restore begins with such a question, and failed at once
+/// after a key was replaced.)
+fn why_refused(now: &Now, e: io::Error) -> io::Error {
+    // (A store may also answer a key it doesn't know with the code it gives for a call the
+    // key isn't allowed: an archive job was ended by it, and stayed undone after the key was
+    // put right. So that code is asked about too.)
+    let unclear = idn_s3::refusal(&e).is_some_and(|r| {
+        r.status == 403 && !r.key_refused && r.code.as_deref().is_none_or(|c| c == "AccessDenied")
+    });
+    if !unclear {
+        return e;
+    }
+    match now.opened.reach("") {
+        Err(why) if sign_in_refused(&why) => why,
+        // (Refused there as well, in the same words: the key is what the store refuses.)
+        Err(why) if idn_s3::refusal(&why).is_some_and(|r| matches!(r.status, 401 | 403)) => {
+            let mut r = idn_s3::refusal(&e).cloned().expect("a refusal");
+            r.key_refused = true;
+            io::Error::new(io::ErrorKind::PermissionDenied, r)
+        }
+        _ => e,
     }
 }
 
@@ -205,10 +244,12 @@ impl Place for LocationBucket {
         self.ask(|n| n.opened.rename(from, to))
     }
 
-    /// (A store with an object lock refuses a removal and works all the same.)
+    /// (A store with an object lock refuses a removal and works all the same; one that
+    /// refuses the sign-in doesn't.)
     fn remove(&self, path: &str) -> io::Result<()> {
-        self.with(
-            |e| matches!(trouble(e), Trouble::BadPath | Trouble::Refused),
+        self.with_as(
+            |e| matches!(trouble(e), Trouble::BadPath | Trouble::Refused) && !sign_in_refused(e),
+            false,
             |n| n.opened.remove(path),
         )
     }
@@ -378,6 +419,81 @@ mod tests {
         )
     }
 
+    /// A store that answers every call 403 `AccessDenied`, as one does that gives a key it
+    /// doesn't know that code: its address.
+    fn refusing_every_call() -> String {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut r = io::BufReader::new(s.unwrap());
+                let (mut first, mut length) = (String::new(), 0usize);
+                r.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    match r.read_line(&mut line) {
+                        Ok(n) if n > 0 && line != "\r\n" => {
+                            if let Some((k, v)) = line.trim().split_once(": ")
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                length = v.parse().unwrap();
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                let mut body = vec![0u8; length];
+                r.read_exact(&mut body).unwrap();
+                let said = "<Error><Code>AccessDenied</Code></Error>";
+                let said = if first.starts_with("HEAD") { "" } else { said };
+                let _ = write!(
+                    r.get_mut(),
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}",
+                    said.len()
+                );
+            }
+        });
+        address
+    }
+
+    /// A put refused by a store that refuses the key in the words of a call not allowed is
+    /// waited out, not given up.
+    #[test]
+    fn a_key_refused_in_the_words_of_a_call_not_allowed_is_waited_out() {
+        let base = idn_common::testing::TempDir::new("lib-archive-key-refused");
+        let storage = Storage::at(&base.join("state"));
+        let l = Location {
+            id: "loc-archive".into(),
+            name: "Archive".into(),
+            remote: idn_rclone::Remote::S3 {
+                provider: String::new(),
+                endpoint: refusing_every_call(),
+                region: "garage".into(),
+                access_key: "AKIAEXAMPLE".into(),
+                secret_key: "a-secret-key".into(),
+                bucket: "copies".into(),
+                path: String::new(),
+                path_style: None,
+                ca: None,
+            },
+            scope: Scope::Machine(SITE_MANAGER.into()),
+            limit: String::new(),
+        };
+        storage.locations().put(l).unwrap();
+        let b = bucket(&storage);
+        b.used();
+        let src = base.join("clip.bin");
+        std::fs::write(&src, b"0123456789").unwrap();
+        let e = b
+            .put("Lib/clip.bin", &src, PutAs::default(), &mut |_, _| true)
+            .unwrap_err();
+        assert!(sign_in_refused(&e) && super::super::unreachable(&e), "{e}");
+        // A removal is asked about by the place itself, with the object.
+        let e = b.remove("Lib/clip.bin").unwrap_err();
+        assert!(sign_in_refused(&e), "{e}");
+    }
+
     /// Files lie plain in the location's folder; stopped, every call fails and the location
     /// is no longer in use.
     #[test]
@@ -451,7 +567,7 @@ mod tests {
             }
             assert_eq!(storage.health("loc-archive").state, state);
         };
-        waited_for(State::NeverUsed);
+        waited_for(State::NoLocation);
         assert_eq!(b.state(), "not_here");
         let e = b.start().unwrap_err();
         assert!(e.to_string().contains("isn't on this machine yet"), "{e}");
@@ -487,6 +603,25 @@ mod tests {
             let e = told(trouble, "folder /srv/x: why");
             assert_eq!(super::super::unreachable(&e), waited_for, "{trouble:?}");
             assert_eq!(e.to_string(), "folder /srv/x: why");
+        }
+        for (status, code, waited_for) in [
+            (408, None, true),
+            (429, None, true),
+            (503, Some("SlowDown"), true),
+            (401, None, true),
+            (403, Some("InvalidAccessKeyId"), true),
+            (403, Some("RequestTimeTooSkewed"), true),
+            (403, Some("AccessDenied"), false),
+            (403, None, false),
+            (404, Some("NoSuchBucket"), false),
+        ] {
+            let code = code.map(str::to_owned);
+            let e = io::Error::other(idn_s3::Refusal {
+                status,
+                code,
+                key_refused: false,
+            });
+            assert_eq!(super::super::unreachable(&e), waited_for, "{e}");
         }
     }
 

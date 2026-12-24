@@ -789,6 +789,35 @@ impl Store {
         }
     }
 
+    /// Which files under `folder` (a `/`-separated path under the state folder) the store
+    /// keeps a copy of, asked at each sync from now on: `keep` is given a file's path under
+    /// `folder` and whether the state folder has it now. Until this is called every file
+    /// there is kept, and [`files_start`](Self::files_start) writes back every one the
+    /// database has. A file not kept stays in the state folder; its row is taken out at the
+    /// next sync and doesn't count among the files gone at once
+    /// ([`set_files_hold_back`](Self::set_files_hold_back)). One folder: a second call
+    /// replaces the first. `keep` runs within a sync: it must not wait, nor call this store.
+    /// Nothing on redb.
+    pub fn files_keep_if(
+        &self,
+        folder: &str,
+        keep: impl Fn(&str, bool) -> bool + Send + Sync + 'static,
+    ) {
+        match &self.0.kept {
+            Kept::Redb(_) => {
+                let _ = (folder, keep);
+            }
+            #[cfg(feature = "postgres")]
+            Kept::Pg(p) => {
+                use idn_common::sync::LockOk as _;
+                *p.files_rule.lock_ok() = Some(files::Rule {
+                    folder: folder.trim_matches('/').to_owned(),
+                    keep: Arc::new(keep),
+                });
+            }
+        }
+    }
+
     /// The program stops, and closes the store by `until`: from now on each call to the
     /// database (one on its way too) waits `call` at most for its answer, longer by a
     /// second for each megabyte of a file it sends, and none goes on past `until`; then it

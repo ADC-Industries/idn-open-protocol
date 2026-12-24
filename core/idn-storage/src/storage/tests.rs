@@ -290,6 +290,93 @@ fn another_sign_in_or_address_forgets_the_failure() {
     assert_eq!(state(&store.id), State::Ok);
 }
 
+/// A program that only notes what it is asked, and answers nothing.
+#[derive(Default)]
+struct Noted(Mutex<Vec<String>>);
+
+impl Calls for Noted {
+    fn call(&self, _: &str, params: &Value) -> io::Result<Value> {
+        self.0.lock_ok().push(params.to_string());
+        Err(io::Error::from(io::ErrorKind::NotConnected))
+    }
+}
+
+impl Limited for Noted {
+    fn limited(&self, _: &str) {}
+}
+
+impl Program for Noted {
+    fn ended(&self) -> bool {
+        false
+    }
+    fn halt(&self) {}
+}
+
+/// What a share is signed in to with once its user is a guest: the password of the user before
+/// is in nothing rclone is given, nor in what a machine or a recovery file gets.
+#[test]
+fn a_guest_is_signed_in_without_the_password_kept_before() {
+    const PASS: &str = "hunter2hunter2";
+    let d = TempDir::new("storage-guest");
+    let noted = Arc::new(Noted::default());
+    let program = noted.clone();
+    let start: Starter = Arc::new(move |_: &Path, _: &str| {
+        let p: Arc<dyn Program> = program.clone();
+        Ok(p)
+    });
+    let s = Storage::with(&d.join("state"), Some(start), Live::new(), None);
+    let nas = Location::from_call(
+        &json!({"name": "NAS", "remote": {"kind": "smb", "host": "nas", "user": "idn",
+            "pass": PASS, "share": "media"}}),
+        SITE_MANAGER,
+    )
+    .unwrap();
+    s.locations().add(nas.clone()).unwrap();
+    let kept = idn_rclone::obscure::obscured_same(PASS);
+    let asked = || {
+        noted.0.lock_ok().clear();
+        let o = s.open(&nas.id, "", never()).unwrap();
+        assert!(o.reach("").is_err());
+        noted.0.lock_ok().join("\n")
+    };
+    let before = asked();
+    assert!(before.contains("user=idn") && before.contains(&kept));
+    s.locations()
+        .change(&nas.id, &json!({"remote": {"user": "guest"}}))
+        .unwrap();
+    let after = asked();
+    assert!(after.contains("user=guest") && !after.contains(&kept));
+    assert!(!after.contains("pass="), "a password is sent");
+    let whole = s.locations().get(&nas.id).unwrap().to_json().to_string();
+    assert!(!whole.contains(PASS), "the password is still kept");
+    assert_eq!(s.list_json()["locations"][0]["has_sign_in"], false);
+}
+
+/// A feature may name a location before it is added: a state of its own till then, no failure
+/// and nothing told.
+#[test]
+fn a_location_that_isnt_there_yet_is_said_as_that() {
+    let d = TempDir::new("storage-no-location");
+    let (s, _) = storage(&d);
+    let l = folder("Disk", d.path());
+    s.set_use("voice recordings", Some(&l.id));
+    let e = told(Trouble::NotReached, "no route");
+    assert_eq!(s.report_failed(&l.id, &e), None);
+    let h = s.health(&l.id);
+    assert_eq!((h.state, h.since), (State::NoLocation, 0));
+    assert_eq!(h.used_by, ["voice recordings"]);
+    assert_eq!(s.worst(), State::Ok);
+    s.locations().add(l.clone()).unwrap();
+    assert_eq!(s.health(&l.id).state, State::NeverUsed);
+    s.test(&l.id).unwrap();
+    assert_eq!(s.health(&l.id).state, State::Ok);
+    // Removed though in use: so again, whatever it was before.
+    s.report_failed(&l.id, &e);
+    s.remove_in_use(&l.id).unwrap();
+    let h = s.health(&l.id);
+    assert_eq!((h.state, h.error.as_str()), (State::NoLocation, ""));
+}
+
 /// A machine takes the changed location from its site: the same there, also after a restart,
 /// and one sent again as it was keeps its failure.
 #[test]
@@ -365,6 +452,38 @@ fn a_location_in_use_isnt_removed() {
     s.remove(&l.id, &[]).unwrap();
     assert_eq!(s.list_json()["locations"], json!([]));
     assert_eq!(s.worst(), State::Ok);
+}
+
+/// Removed though in use: not while something is on its way there; who uses it is said, what
+/// is in the place stays, and one entered again under its id is theirs again.
+#[test]
+fn one_in_use_is_removed_when_that_is_meant() {
+    let d = TempDir::new("storage-remove-in-use");
+    let (s, _) = storage(&d);
+    let disk = d.join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::write(disk.join("clip"), b"a clip").unwrap();
+    let l = folder("Disk", &disk);
+    s.locations().add(l.clone()).unwrap();
+    s.set_use("voice recordings", Some(&l.id));
+    assert!(s.remove(&l.id, &[]).is_err());
+    let place = s.open(&l.id, "", never()).unwrap();
+    let sending = place.sending();
+    let e = s.remove_in_use(&l.id).unwrap_err();
+    assert_eq!(crate::code_of(&e), Code::Busy, "{e}");
+    assert!(s.locations().listed(&l.id).is_some());
+    drop(sending);
+    assert_eq!(s.remove_in_use(&l.id).unwrap(), ["voice recordings"]);
+    assert!(place.stale() && s.locations().listed(&l.id).is_none());
+    assert_eq!(std::fs::read(disk.join("clip")).unwrap(), b"a clip");
+    assert_eq!(s.wants(), std::slice::from_ref(&l.id));
+    let e = s.open(&l.id, "", never()).err().unwrap();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+    let e = s.remove_in_use(&l.id).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+    s.locations().add(l.clone()).unwrap();
+    assert_eq!(s.used_by(&l.id), ["voice recordings"]);
+    s.open(&l.id, "", never()).unwrap().reach("").unwrap();
 }
 
 #[test]

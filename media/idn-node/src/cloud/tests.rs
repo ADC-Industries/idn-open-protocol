@@ -189,6 +189,29 @@ fn a_programs_settings_are_copied_when_asked_for() {
     });
 }
 
+/// The folders go to the Site Manager this machine runs, but while this machine copies them
+/// itself by a plan it was sent, and only in that one's site.
+#[test]
+fn the_folders_are_copied_by_one_of_the_two() {
+    use idn_open_protocol::node::folders::handed_over;
+    let m = Machine::new("idn-node-cloud-hand-over");
+    let site = m.d.join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    m.tell_desk(&m.d.join("rec"));
+    m.cloud.hand_over(&site, false);
+    assert_eq!(handed_over(&site).unwrap(), None);
+    m.cloud.hand_over(&site, true);
+    let handed = handed_over(&site).unwrap().expect("handed over");
+    assert_eq!(handed, [OwnFolder::recordings("desk", m.d.join("rec"))]);
+    m.send(json!({"plan": m.plan(""), "recordings": true}))
+        .unwrap();
+    m.cloud.hand_over(&site, true);
+    assert_eq!(handed_over(&site).unwrap(), None);
+    m.send(json!({"plan": null})).unwrap();
+    m.cloud.hand_over(&site, true);
+    assert!(handed_over(&site).unwrap().is_some());
+}
+
 /// Two Nodes in one process: each its own plan, copy and stop.
 #[test]
 fn two_nodes_in_one_process_are_apart() {

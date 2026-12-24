@@ -1,4 +1,5 @@
 use super::*;
+use crate::index::Index;
 use crate::kinds;
 use idn_open_protocol::channel::Reply;
 use std::sync::atomic::AtomicU64;
@@ -10,6 +11,8 @@ struct Mem {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
     down: AtomicBool,
     refuse_deletes: AtomicBool,
+    /// Every call is refused for its sign-in.
+    refuse_sign_in: AtomicBool,
     /// Puts of a key with this ending are refused.
     refuse_puts: Mutex<Option<String>>,
     /// Down as soon as the next put is done (its object there, nothing said after).
@@ -31,6 +34,13 @@ impl Mem {
                 "object store: connection refused",
             ));
         }
+        if self.refuse_sign_in.load(Ordering::Relaxed) {
+            return Err(io::Error::other(idn_s3::Refusal {
+                status: 403,
+                code: Some("InvalidAccessKeyId".into()),
+                key_refused: false,
+            }));
+        }
         Ok(())
     }
     fn has(&self, key: &str) -> bool {
@@ -45,6 +55,7 @@ fn denied() -> io::Error {
         idn_s3::Refusal {
             status: 403,
             code: Some("AccessDenied".into()),
+            key_refused: false,
         },
     )
 }
@@ -176,9 +187,24 @@ impl Place for Mem {
     }
 }
 
-/// The key item `id` is archived under from `Sunday/clip.mp4`.
+/// The key of the item `id` of `Sunday/clip.mp4` with nothing random in it: another
+/// library's, or one from before.
 fn clip_key(id: &str) -> String {
     format!("Lib/Sunday/clip ({id}).mp4")
+}
+
+/// The key item `id` of `s` (here or in the trash) is archived under.
+fn key_of(s: &LibraryServer, id: &str) -> String {
+    let ix = s.index.lock_ok();
+    let e = ix.get(id).or_else(|| ix.trash.get(id).map(|t| &t.entry));
+    e.unwrap().archived.as_ref().unwrap().key.clone()
+}
+
+/// Whether `key` is `before (ID-RANDOM)after`, RANDOM 8 hex digits.
+fn is_new_key(key: &str, before: &str, id: &str, after: &str) -> bool {
+    key.strip_prefix(&format!("{before} ({id}-"))
+        .and_then(|k| k.strip_suffix(&format!("){after}")))
+        .is_some_and(|r| r.len() == 8 && r.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn settings() -> ArchiveSettings {
@@ -252,9 +278,10 @@ fn an_archived_item_keeps_its_entry_and_side_files() {
     let (_, seq, _) = s.changes(0, Duration::ZERO);
 
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
-    assert!(mem.has(&clip_key(&id)));
-    assert_eq!(mem.objects.lock_ok()[&clip_key(&id)], bytes);
-    assert_eq!(mem.types.lock_ok()[&clip_key(&id)], "video/mp4");
+    let key = key_of(&s, &id);
+    assert!(is_new_key(&key, "Lib/Sunday/clip", &id, ".mp4"), "{key}");
+    assert_eq!(mem.objects.lock_ok()[&key], bytes);
+    assert_eq!(mem.types.lock_ok()[&key], "video/mp4");
     assert!(
         !s.dir().join("Sunday/clip.mp4").exists(),
         "gone from the folder"
@@ -294,7 +321,8 @@ fn an_archived_item_keeps_its_entry_and_side_files() {
     // A move changes its place, not its object.
     let path = s.move_item(&id, "Archive", None).unwrap().path;
     assert_eq!(path, "Archive/clip.mp4");
-    assert!(mem.has(&clip_key(&id)));
+    assert_eq!(key_of(&s, &id), key);
+    assert!(mem.has(&key));
 }
 
 /// An archived item plays from the bucket through the library (ranges as asked; a link
@@ -388,6 +416,7 @@ fn a_restore_brings_the_file_back_and_goes_on_after_a_stop() {
     let mem = Arc::new(Mem::default());
     let (_base, s, id, bytes) = library("lib-archive-restore", &mem, 4000, Some(1_600_000_000));
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let key = key_of(&s, &id);
     // What an earlier try left.
     let tmp = s
         .dir()
@@ -411,7 +440,7 @@ fn a_restore_brings_the_file_back_and_goes_on_after_a_stop() {
         1_600_000_000
     );
     assert!(!s.item(&id).unwrap().archived);
-    assert!(!mem.has(&clip_key(&id)), "the object deleted");
+    assert!(!mem.has(&key), "the object deleted");
     // A look at the folder finds it as kept: no change, its SHA-256 kept.
     assert!(!s.rescan());
     assert!(s.item(&id).unwrap().sha256.is_some());
@@ -506,6 +535,7 @@ fn an_item_archived_from_anothers_old_place_never_takes_its_object() {
     };
     let (second, second_bytes) = next(2);
     s.archive_one(&second, &go).unwrap();
+    let second_key = key_of(&s, &second);
     // That one deleted, a third there: archived too.
     s.delete(&second, "test", None).unwrap();
     let (third, third_bytes) = next(3);
@@ -514,7 +544,7 @@ fn an_item_archived_from_anothers_old_place_never_takes_its_object() {
     // The second leaves the trash for good, with its own object alone.
     s.index.lock_ok().trash.get_mut(&second).unwrap().at = 1;
     s.delete_due();
-    assert!(!mem.has(&clip_key(&second)));
+    assert!(!mem.has(&second_key));
     assert_eq!(mem.objects.lock_ok().len(), 2);
     assert_ne!(second_bytes, third_bytes);
     for (i, want) in [(&id, &bytes), (&third, &third_bytes)] {
@@ -532,32 +562,31 @@ fn a_deleted_archived_item_goes_from_the_bucket_after_the_trash_days() {
     let mem = Arc::new(Mem::default());
     let (base, s, id, _) = library("lib-archive-delete", &mem, 3000, None);
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let key = key_of(&s, &id);
     s.delete(&id, "test", None).unwrap();
-    assert!(mem.has(&clip_key(&id)), "kept for the trash's days");
+    assert!(mem.has(&key), "kept for the trash's days");
     s.delete_due();
-    assert!(mem.has(&clip_key(&id)));
+    assert!(mem.has(&key));
     // Restored from the trash: archived still, at its place.
     let e = s.restore(&id).unwrap();
     assert!(e.archived.is_some());
     s.delete(&id, "test", None).unwrap();
     s.index.lock_ok().trash.get_mut(&id).unwrap().at = 1;
     s.delete_due();
-    assert!(!mem.has(&clip_key(&id)));
+    assert!(!mem.has(&key));
     assert!(s.index.lock_ok().trash.is_empty());
 
     // Refused: tried 3 times, then left and counted.
     let other = add(&base, &s, "other.mp4", 3000, None);
     s.archive_one(&other, &AtomicBool::new(false)).unwrap();
+    let other_key = key_of(&s, &other);
     s.delete(&other, "test", None).unwrap();
     s.index.lock_ok().trash.get_mut(&other).unwrap().at = 1;
     mem.refuse_deletes.store(true, Ordering::Relaxed);
     for _ in 0..3 {
         s.delete_due();
     }
-    assert!(
-        mem.has(&format!("Lib/Sunday/other ({other}).mp4")),
-        "left in the bucket"
-    );
+    assert!(mem.has(&other_key), "left in the bucket");
     assert_eq!(s.archive_status()["delete_failed"], 1);
     assert!(s.index.lock_ok().trash.is_empty());
 }
@@ -819,7 +848,7 @@ fn a_location_archives_and_restores() {
     storage.locations().add(location).unwrap();
 
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
-    let object = dest.join(ARCHIVE_FOLDER).join(clip_key(&id));
+    let object = dest.join(ARCHIVE_FOLDER).join(key_of(&s, &id));
     assert_eq!(std::fs::read(&object).unwrap(), bytes);
     assert!(!s.dir().join("Sunday/clip.mp4").exists());
     assert!(s.item(&id).unwrap().archived);
@@ -867,7 +896,7 @@ fn an_outage_is_not_said_once_the_location_is_past_it() {
     };
     storage.locations().add(location).unwrap();
     let s = LibraryServer::open(&base.join("library"), "Lib").unwrap();
-    // (The next try far away: only the location's health can end it.)
+    // (The next try far away: only the location's health can end the outage.)
     let set = ArchiveSettings {
         retry_min: Duration::from_secs(600),
         retry_max: Duration::from_secs(600),
@@ -906,9 +935,83 @@ fn an_outage_is_not_said_once_the_location_is_past_it() {
             &json!({"remote": {"path": other.display().to_string()}}),
         )
         .unwrap();
-    let st = said(false);
-    assert_eq!(st["location_state"], "never_used", "{st}");
+    said(false);
     s.clear_archive();
+}
+
+/// The wait for a location ends as soon as it is put right, not when its time is over: what is
+/// queued goes on.
+#[test]
+fn a_location_put_right_ends_the_wait() {
+    let base = idn_common::testing::TempDir::new("lib-archive-wait-ends");
+    let storage = Storage::at(&base.join("state"));
+    let location = idn_storage::Location {
+        id: "loc-archive".into(),
+        name: "Archive".into(),
+        remote: idn_rclone::Remote::Folder {
+            path: base.join("gone").display().to_string(),
+            mount: None,
+            create: false,
+        },
+        scope: idn_storage::Scope::Machine(idn_storage::THIS_MACHINE.into()),
+        limit: String::new(),
+    };
+    storage.locations().add(location).unwrap();
+    let s = LibraryServer::open(&base.join("library"), "Lib").unwrap();
+    let id = add(&base, &s, "clip.mp4", 3000, None);
+    let set = ArchiveSettings {
+        retry_min: Duration::from_secs(600),
+        retry_max: Duration::from_secs(600),
+        ..settings()
+    };
+    s.set_archive(set, &storage).unwrap();
+    let wait = Duration::from_secs(20);
+    idn_common::testing::wait_for("the wait", wait, || {
+        s.archive_status()["waiting_s"].as_u64().is_some()
+    });
+    s.archive(Some(&id), None).unwrap();
+    let dest = base.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    storage
+        .locations()
+        .change(
+            "loc-archive",
+            &json!({"remote": {"path": dest.display().to_string()}}),
+        )
+        .unwrap();
+    idn_common::testing::wait_for("the job", wait, || s.is_archived(&id));
+    idn_common::testing::wait_for("no wait", wait, || {
+        let st = s.archive_status();
+        st["waiting_s"].is_null() && st["location_state"] == "ok"
+    });
+    s.clear_archive();
+}
+
+/// A change of the location ends a wait at once; one only seen working by another use ends it
+/// after a rest, and the next wait grows on.
+#[test]
+fn a_wait_ends_early_without_asking_all_the_time() {
+    let set = settings();
+    let long = Duration::from_secs(600);
+    let mut j = Jobs::default();
+    let wait = |j: &mut Jobs, state: &str| {
+        j.wait_for_bucket(&set, json!(state), BUCKET_UNREACHABLE.into());
+        assert!(j.waiting());
+    };
+    wait(&mut j, "refused");
+    j.location_is_past_it(&json!("ok"), long);
+    assert!(j.waiting(), "asked again at once");
+    j.location_is_past_it(&json!("ok"), Duration::ZERO);
+    assert!(!j.waiting() && j.wait_until.is_none());
+    assert_eq!(j.backoff, set.retry_min);
+    wait(&mut j, "refused");
+    assert_eq!(j.backoff, set.retry_min * 2);
+    j.location_is_past_it(&json!("never_used"), long);
+    assert!(!j.waiting() && j.backoff.is_zero());
+    // It was so as the wait began: no news.
+    wait(&mut j, "never_used");
+    j.location_is_past_it(&json!("never_used"), long);
+    assert!(j.waiting());
 }
 
 /// How far a restore is, read back from its answer; an object's type by its name.
@@ -942,6 +1045,7 @@ fn an_open_brings_an_archived_item_back() {
     let mem = Arc::new(Mem::default());
     let (_base, s, id, bytes) = library("lib-archive-open", &mem, 5000, None);
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let key = key_of(&s, &id);
     let fetch = format!("{}{id}", crate::FILE_PREFIX);
     let e = s.file_for(&peer(), &fetch).unwrap_err();
     assert!(e.starts_with(RESTORING), "{e}");
@@ -950,7 +1054,7 @@ fn an_open_brings_an_archived_item_back() {
     until_restored(&s, &id);
     let p = s.file_for(&peer(), &fetch).unwrap().unwrap();
     assert_eq!(std::fs::read(&p).unwrap(), bytes);
-    assert!(!mem.has(&clip_key(&id)), "the object deleted");
+    assert!(!mem.has(&key), "the object deleted");
 }
 
 /// Bigger than is brought back by itself: refused with `archived` (the application asks
@@ -1023,16 +1127,15 @@ fn an_archived_recording_keeps_its_small_files_and_comes_back_on_open() {
     let size = s.item(&id).unwrap().size;
 
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let of = key_of(&s, &id);
+    assert!(is_new_key(&of, "Lib/Recordings/Sunday", &id, ""), "{of}");
     for f in ["01 Vox.wav", "02 Keys.wav", "02 Keys part 2.wav"] {
-        let key = format!("Lib/Recordings/Sunday ({id})/{f}");
+        let key = format!("{of}/{f}");
         assert!(mem.has(&key), "{key}");
         assert_eq!(mem.types.lock_ok()[&key], "audio/wav");
         assert!(!dir.join(f).exists(), "{f} gone from the folder");
     }
-    assert_eq!(
-        mem.objects.lock_ok()[&format!("Lib/Recordings/Sunday ({id})/01 Vox.wav")],
-        vox
-    );
+    assert_eq!(mem.objects.lock_ok()[&format!("{of}/01 Vox.wav")], vox);
     for f in [
         crate::recording::SESSION,
         crate::recording::MARKERS,
@@ -1040,7 +1143,7 @@ fn an_archived_recording_keeps_its_small_files_and_comes_back_on_open() {
     ] {
         assert!(dir.join(f).exists(), "{f} kept");
     }
-    assert!(!mem.has(&format!("Lib/Recordings/Sunday ({id})/01 Vox.peaks")));
+    assert!(!mem.has(&format!("{of}/01 Vox.peaks")));
     // A look at the folder keeps it as it was.
     s.rescan();
     let it = s.item(&id).unwrap();
@@ -1264,7 +1367,7 @@ fn the_object_of_an_item_taken_from_a_copy_is_never_deleted() {
     let (_a, first, id, bytes) = library("lib-archive-copy-first", &mem, 3000, None);
     first.archive_one(&id, &go).unwrap();
     let copy = copy_of(&first);
-    let key = clip_key(&id);
+    let key = key_of(&first, &id);
 
     let (_b, second) = new_machine("lib-archive-copy-second", &mem);
     assert_eq!(second.expect_back(&copy, &[]).archived, 1);
@@ -1277,7 +1380,8 @@ fn the_object_of_an_item_taken_from_a_copy_is_never_deleted() {
     assert!(mem.has(&key), "the first library's");
     // Archived again: an object of its own, deleted as any once it is brought back.
     second.archive_one(&id, &go).unwrap();
-    let own = clip_key(&format!("{id}-2"));
+    let own = key_of(&second, &id);
+    assert_ne!(own, key);
     assert!(mem.has(&own) && mem.has(&key));
     second.restore_one(&id, &go).unwrap();
     assert!(!mem.has(&own) && mem.has(&key));
@@ -1300,6 +1404,76 @@ fn the_object_of_an_item_taken_from_a_copy_is_never_deleted() {
     first.restore_one(&id, &go).unwrap();
     assert_eq!(std::fs::read(first.path_of(&id).unwrap()).unwrap(), bytes);
     assert!(mem.objects.lock_ok().is_empty());
+}
+
+/// Two libraries that have the same item (one restored from the other's copy), both at
+/// sending it to the same bucket: each under a key of its own, and what one deletes later
+/// is never the other's. (Both found one key free, and the object one of them brought back
+/// was the other's only copy.) A later job of one library has another key too.
+#[test]
+fn two_jobs_for_the_same_item_have_different_keys() {
+    let mem = Arc::new(Mem::default());
+    let go = AtomicBool::new(false);
+    let (_a, first, id, bytes) = library("lib-archive-both-first", &mem, 3000, None);
+    first.archive_one(&id, &go).unwrap();
+    let (_b, second) = new_machine("lib-archive-both-second", &mem);
+    assert_eq!(second.expect_back(&copy_of(&first), &[]).archived, 1);
+    second.restore_one(&id, &go).unwrap();
+    first.restore_one(&id, &go).unwrap();
+    assert!(mem.objects.lock_ok().is_empty());
+
+    // Both ask before either has sent anything.
+    let claim = |s: &LibraryServer| {
+        let (e, file) = {
+            let ix = s.index.lock_ok();
+            let e = ix.get(&id).unwrap().clone();
+            let file = ix.full(&e.path).unwrap();
+            (e, file)
+        };
+        s.claim_key(&settings(), &e, &file, &*mem)
+            .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let (one, other) = (claim(&first), claim(&second));
+    assert_ne!(one, other);
+    assert_eq!(claim(&first), one, "kept while its job goes on");
+    first.archive_one(&id, &go).unwrap();
+    second.archive_one(&id, &go).unwrap();
+    assert_eq!((key_of(&first, &id), key_of(&second, &id)), (one, other));
+    second.restore_one(&id, &go).unwrap();
+    assert_eq!(mem.objects.lock_ok().len(), 1);
+    let src = first.archived_source(&id).unwrap();
+    assert_eq!(src.read(100, 50).unwrap(), &bytes[100..150]);
+
+    let before = key_of(&first, &id);
+    first.restore_one(&id, &go).unwrap();
+    first.archive_one(&id, &go).unwrap();
+    assert_ne!(key_of(&first, &id), before);
+}
+
+/// An item archived under a key of another form goes on by it: read, brought back, its
+/// object deleted.
+#[test]
+fn an_item_archived_under_an_older_key_keeps_it() {
+    let mem = Arc::new(Mem::default());
+    let go = AtomicBool::new(false);
+    let (_base, s, id, bytes) = library("lib-archive-older-key", &mem, 3000, None);
+    s.archive_one(&id, &go).unwrap();
+    let old = format!("some/prefix/{}", clip_key(&id));
+    {
+        let mut objects = mem.objects.lock_ok();
+        let b = objects.remove(&key_of(&s, &id)).unwrap();
+        objects.insert(old.clone(), b);
+    }
+    {
+        let mut ix = s.index.lock_ok();
+        let e = ix.items.get_mut(&id).unwrap();
+        e.archived.as_mut().unwrap().key = old.clone();
+    }
+    let src = s.archived_source(&id).unwrap();
+    assert_eq!(src.read(100, 50).unwrap(), &bytes[100..150]);
+    s.restore_one(&id, &go).unwrap();
+    assert_eq!(std::fs::read(s.path_of(&id).unwrap()).unwrap(), bytes);
+    assert!(!mem.has(&old));
 }
 
 /// An archived recording of a copy comes back under its id once its small files are here,
@@ -1483,6 +1657,7 @@ fn an_object_another_item_is_archived_under_is_kept() {
     let mem = Arc::new(Mem::default());
     let (_base, s, id, _) = library("lib-archive-shared-object", &mem, 3000, None);
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let key = key_of(&s, &id);
     s.delete(&id, "test", None).unwrap();
     {
         let mut ix = s.index.lock_ok();
@@ -1493,7 +1668,7 @@ fn an_object_another_item_is_archived_under_is_kept() {
     }
     s.delete_due();
     assert!(s.index.lock_ok().trash.is_empty());
-    assert!(mem.has(&clip_key(&id)));
+    assert!(mem.has(&key));
 }
 
 /// A job that fails before anything is sent claims no key: the next try asks the bucket
@@ -1524,9 +1699,8 @@ fn a_job_that_fails_before_sending_claims_no_key() {
     mem.objects.lock_ok().insert(clip_key(&id), others.clone());
     write(&bytes);
     s.archive_one(&id, &go).unwrap();
-    let own = clip_key(&format!("{id}-2"));
     assert_eq!(mem.objects.lock_ok()[&clip_key(&id)], others);
-    assert_eq!(mem.objects.lock_ok()[&own], bytes);
+    assert_eq!(mem.objects.lock_ok()[&key_of(&s, &id)], bytes);
     assert!(s.archive.jobs.lock_ok().sending.is_empty());
 }
 
@@ -1548,7 +1722,7 @@ fn a_refused_job_leaves_anothers_object() {
     *mem.refuse_puts.lock_ok() = None;
     s.archive_one(&id, &go).unwrap();
     assert_eq!(mem.objects.lock_ok()[&clip_key(&id)], others);
-    assert_eq!(mem.objects.lock_ok()[&clip_key(&format!("{id}-2"))], bytes);
+    assert_eq!(mem.objects.lock_ok()[&key_of(&s, &id)], bytes);
 }
 
 /// A recording refused part way takes back what it sent, and only that: the objects
@@ -1593,10 +1767,11 @@ fn a_job_waiting_for_the_bucket_keeps_its_key() {
         mem.down.store(false, Ordering::Relaxed);
     };
     cut_off(&id);
-    assert_eq!(s.archive.jobs.lock_ok().sending[&id], clip_key(&id));
+    let key = s.archive.jobs.lock_ok().sending[&id].clone();
     s.archive_one(&id, &go).unwrap();
+    assert_eq!(key_of(&s, &id), key);
     assert_eq!(mem.objects.lock_ok().len(), 1);
-    assert_eq!(mem.objects.lock_ok()[&clip_key(&id)], bytes);
+    assert_eq!(mem.objects.lock_ok()[&key], bytes);
     assert!(s.archive.jobs.lock_ok().sending.is_empty());
 
     let other = add(&base, &s, "other.mp4", 3000, None);
@@ -1617,4 +1792,342 @@ fn a_job_waiting_for_the_bucket_keeps_its_key() {
     s.set_archive_bucket(settings(), Arc::new(Mem::default()))
         .unwrap();
     assert!(s.archive.jobs.lock_ok().sending.is_empty());
+}
+
+/// A file written by hand at an archived item's place is an item of its own there, whatever
+/// its size; the archived item keeps its id, object, title, tags and marks under a free name
+/// beside it, and is brought back there.
+#[test]
+fn a_file_at_an_archived_items_place_is_an_item_of_its_own() {
+    for (name, same_size) in [
+        ("lib-archive-taken", false),
+        ("lib-archive-taken-same-size", true),
+    ] {
+        let mem = Arc::new(Mem::default());
+        let (_base, s, id, bytes) = library(name, &mem, 3000, None);
+        {
+            let mut ix = s.index.lock_ok();
+            ix.set_info(&id, "The clip", &["easter".into()]).unwrap();
+            ix.mark("show", "set", std::slice::from_ref(&id)).unwrap();
+        }
+        s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+        let key = key_of(&s, &id);
+        let file = s.dir().join("Sunday/clip.mp4");
+        let other = vec![9u8; if same_size { 3000 } else { 40 }];
+        std::fs::write(&file, &other).unwrap();
+        let (_, seq, _) = s.changes(0, Duration::ZERO);
+        if same_size {
+            // (Not read yet: it may be the item's own.)
+            assert!(!s.index.lock_ok().rescan());
+            assert_eq!(s.id_of("Sunday/clip.mp4").as_ref(), Some(&id));
+        }
+
+        assert!(s.rescan(), "{name}");
+        let new = s.id_of("Sunday/clip.mp4").unwrap();
+        assert_ne!(new, id);
+        let it = s.item(&new).unwrap();
+        assert!(!it.archived && it.size == other.len() as u64);
+        let it = s.item(&id).unwrap();
+        assert!(it.archived);
+        assert_eq!(it.path, "Sunday/clip (2).mp4");
+        {
+            let ix = s.index.lock_ok();
+            let e = ix.get(&id).unwrap();
+            assert_eq!(
+                (e.title.as_str(), e.tags.clone()),
+                ("The clip", vec!["easter".to_owned()])
+            );
+            assert_eq!(ix.holders(&id), ["show"]);
+            assert!(ix.holders(&new).is_empty());
+        }
+        assert_eq!(key_of(&s, &id), key);
+        let (c, _, _) = s.changes(seq, Duration::ZERO);
+        assert!(c.iter().any(|c| c.kind == "changed" && c.id == id));
+        assert!(c.iter().any(|c| c.kind == "added" && c.id == new));
+        assert!(!s.rescan(), "done once");
+
+        s.restore_one(&id, &AtomicBool::new(false)).unwrap();
+        let back = s.dir().join("Sunday/clip (2).mp4");
+        assert_eq!(std::fs::read(&back).unwrap(), bytes);
+        assert_eq!(std::fs::read(&file).unwrap(), other);
+        assert!(!mem.has(&key));
+        assert!(!s.rescan());
+        assert_eq!(s.id_of("Sunday/clip (2).mp4"), Some(id));
+    }
+}
+
+/// An archived item's own file put back at its place by hand, with another time: the item is
+/// here again under its id, and its object is deleted; one taken from a copy of a library
+/// keeps its object.
+#[test]
+fn an_archived_items_own_file_put_back_is_that_item() {
+    for (name, from_copy) in [
+        ("lib-archive-by-hand", false),
+        ("lib-archive-by-hand-copy", true),
+    ] {
+        let mem = Arc::new(Mem::default());
+        let (_base, s, id, bytes) = library(name, &mem, 3000, Some(1_600_000_000));
+        s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+        let key = key_of(&s, &id);
+        if from_copy {
+            let mut ix = s.index.lock_ok();
+            let e = ix.items.get_mut(&id).unwrap();
+            e.archived.as_mut().unwrap().from_copy = true;
+        }
+        let file = s.dir().join("Sunday/clip.mp4");
+        std::fs::write(&file, &bytes).unwrap();
+        let (_, seq, _) = s.changes(0, Duration::ZERO);
+
+        assert!(s.rescan());
+        assert_eq!(s.id_of("Sunday/clip.mp4").as_ref(), Some(&id));
+        let it = s.item(&id).unwrap();
+        assert!(!it.archived && it.sha256.is_some());
+        let time = index::mtime_of(&std::fs::metadata(&file).unwrap());
+        assert_eq!(s.index.lock_ok().get(&id).unwrap().mtime, time);
+        assert_eq!(s.index.lock_ok().items.len(), 1);
+        let (c, _, _) = s.changes(seq, Duration::ZERO);
+        assert!(c.iter().any(|c| c.kind == "restored" && c.id == id));
+        assert!(!s.rescan());
+        if from_copy {
+            s.delete_due();
+            assert!(mem.has(&key), "another library may have it");
+        } else {
+            idn_common::testing::wait_for("its object deleted", Duration::from_secs(60), || {
+                s.delete_due();
+                !mem.has(&key)
+            });
+        }
+    }
+}
+
+/// Item `id` of `s` (`Sunday/clip.mp4`) archived, then its own file put back by hand while
+/// its bucket is out of reach (`gone` makes it so): its key.
+fn put_back_by_hand(s: &LibraryServer, id: &str, bytes: &[u8], gone: impl FnOnce()) -> String {
+    s.archive_one(id, &AtomicBool::new(false)).unwrap();
+    let key = key_of(s, id);
+    gone();
+    std::fs::write(s.dir().join("Sunday/clip.mp4"), bytes).unwrap();
+    s.rescan();
+    assert!(!s.is_archived(id));
+    key
+}
+
+/// Waits until no object of `s` is still to be deleted.
+fn until_deleted(s: &LibraryServer) {
+    idn_common::testing::wait_for("the objects deleted", Duration::from_secs(60), || {
+        s.delete_due();
+        s.archive_status()["delete_waiting"] == 0
+    });
+}
+
+/// The bucket out of reach when an item's own file is put back by hand: its object still
+/// waits to be deleted after a restart, is counted, and is deleted once the bucket answers.
+/// (It was kept in memory only, and stayed in the bucket for good.)
+#[test]
+fn an_unneeded_object_is_deleted_after_a_restart() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-archive-unneeded-restart", &mem, 3000, None);
+    let key = put_back_by_hand(&s, &id, &bytes, || mem.down.store(true, Ordering::Relaxed));
+    s.delete_due();
+    assert_eq!(s.archive_status()["delete_waiting"], 1);
+    let dir = s.dir().to_owned();
+    s.close().unwrap();
+
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    assert_eq!(s.archive_status()["delete_waiting"], 1);
+    s.set_archive_bucket(settings(), mem.clone()).unwrap();
+    s.delete_due();
+    assert!(mem.has(&key));
+    assert_eq!(s.archive_status()["delete_waiting"], 1);
+    mem.down.store(false, Ordering::Relaxed);
+    until_deleted(&s);
+    assert!(!mem.has(&key));
+    assert_eq!(s.archive_status()["delete_failed"], 0);
+    // Not noted in the files either.
+    s.close().unwrap();
+    assert!(Index::load(&dir).unwrap().unneeded.is_empty());
+}
+
+/// One that is gone from the bucket already is done; one the bucket refuses to delete is
+/// tried as often as set, then counted and left; one noted with no archive set is in the
+/// one set next.
+#[test]
+fn an_unneeded_object_gone_already_is_done_and_a_refused_one_is_counted() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-archive-unneeded-gone", &mem, 3000, None);
+    let key = put_back_by_hand(&s, &id, &bytes, || mem.down.store(true, Ordering::Relaxed));
+    mem.objects.lock_ok().remove(&key);
+    mem.down.store(false, Ordering::Relaxed);
+    until_deleted(&s);
+    assert_eq!(s.archive_status()["delete_failed"], 0);
+
+    let key = put_back_by_hand(&s, &id, &bytes, || {
+        mem.refuse_deletes.store(true, Ordering::Relaxed);
+    });
+    until_deleted(&s);
+    assert!(mem.has(&key), "left there");
+    assert_eq!(s.archive_status()["delete_failed"], 1);
+
+    mem.refuse_deletes.store(false, Ordering::Relaxed);
+    let key = put_back_by_hand(&s, &id, &bytes, || s.clear_archive());
+    s.delete_due();
+    assert!(mem.has(&key));
+    assert_eq!(s.archive_status()["delete_waiting"], 1);
+    s.set_archive_bucket(settings(), mem.clone()).unwrap();
+    until_deleted(&s);
+    assert!(!mem.has(&key));
+}
+
+/// A store that refuses the sign-in is waited for as one that doesn't answer, and the status
+/// says why: a job isn't failed, and no delete is given up on. (Both were, so the object
+/// stayed in the bucket for good once the key was put right.)
+#[test]
+fn a_refused_sign_in_is_waited_out() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, bytes) = library("lib-archive-sign-in", &mem, 3000, None);
+    let other = add(&base, &s, "other.mp4", 3000, None);
+    let refuse = |on: bool| mem.refuse_sign_in.store(on, Ordering::Relaxed);
+    let key = put_back_by_hand(&s, &id, &bytes, || refuse(true));
+    // (More often than a refused delete is tried.)
+    for _ in 0..5 {
+        s.delete_due();
+    }
+    let st = s.archive_status();
+    assert_eq!(
+        (&st["delete_waiting"], &st["delete_failed"]),
+        (&json!(1), &json!(0))
+    );
+    let e = s.archive_one(&other, &AtomicBool::new(false)).unwrap_err();
+    assert!(matches!(e, JobError::Wait(_)), "{e}");
+    let said = format!("{BUCKET_UNREACHABLE}: the sign-in is refused: ");
+    assert!(e.to_string().starts_with(&said), "{e}");
+    assert!(e.to_string().contains("InvalidAccessKeyId"), "{e}");
+    assert!(
+        st["last_error"].as_str().unwrap().starts_with(&said),
+        "{st}"
+    );
+    refuse(false);
+    until_deleted(&s);
+    assert!(!mem.has(&key));
+    s.archive_one(&other, &AtomicBool::new(false)).unwrap();
+}
+
+/// The archive set to another location while an object waits to be deleted: it is deleted in
+/// the one it is in, never in the other, and waits while that one doesn't answer or isn't in
+/// the list.
+#[test]
+fn an_unneeded_object_is_deleted_where_it_is() {
+    let base = idn_common::testing::TempDir::new("lib-archive-unneeded-elsewhere");
+    let storage = Storage::at(&base.join("state"));
+    let list = |id: &str| {
+        let location = idn_storage::Location {
+            id: id.into(),
+            name: id.into(),
+            remote: idn_rclone::Remote::Folder {
+                path: base.join(id).display().to_string(),
+                mount: None,
+                create: false,
+            },
+            scope: idn_storage::Scope::Machine(idn_storage::THIS_MACHINE.into()),
+            limit: String::new(),
+        };
+        storage.locations().add(location).unwrap();
+    };
+    for id in ["loc-a", "loc-b"] {
+        std::fs::create_dir_all(base.join(id)).unwrap();
+        list(id);
+    }
+    let at = |location: &str| ArchiveSettings {
+        location: location.into(),
+        ..settings()
+    };
+    let s = LibraryServer::open(&base.join("library"), "Lib").unwrap();
+    let id = add(&base, &s, "clip.mp4", 3000, None);
+    let bytes = std::fs::read(s.path_of(&id).unwrap()).unwrap();
+    s.set_archive(at("loc-a"), &storage).unwrap();
+    let away = base.join("away");
+    let key = put_back_by_hand(&s, &id, &bytes, || {
+        std::fs::rename(base.join("loc-a"), &away).unwrap();
+    });
+    // Another file under the same key in the other location.
+    let other = base.join("loc-b").join(ARCHIVE_FOLDER).join(&key);
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, b"another").unwrap();
+
+    s.set_archive(at("loc-b"), &storage).unwrap();
+    s.delete_due();
+    assert_eq!(s.archive_status()["delete_waiting"], 1);
+    assert_eq!(storage.used_by("loc-a"), ["media library archive (Lib)"]);
+    // Out of the list: it waits.
+    storage.remove_in_use("loc-a").unwrap();
+    std::fs::rename(&away, base.join("loc-a")).unwrap();
+    s.delete_due();
+    assert_eq!(s.archive_status()["delete_waiting"], 1);
+    let object = base.join("loc-a").join(ARCHIVE_FOLDER).join(&key);
+    assert!(object.exists());
+    // In it again.
+    list("loc-a");
+    until_deleted(&s);
+    assert!(!object.exists());
+    assert!(other.exists(), "not the other location's");
+    idn_common::testing::wait_for("its use ended", Duration::from_secs(60), || {
+        storage.used_by("loc-a").is_empty()
+    });
+}
+
+/// A folder made at an archived item's place: the item is listed beside it, so that it can
+/// be brought back; what is in the folder comes in as always.
+#[test]
+fn a_folder_at_an_archived_items_place_moves_the_item_beside_it() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-archive-folder-there", &mem, 3000, None);
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let folder = s.dir().join("Sunday/clip.mp4");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("in.mp4"), b"inside").unwrap();
+    assert!(s.rescan());
+    assert_eq!(s.item(&id).unwrap().path, "Sunday/clip (2).mp4");
+    assert!(s.id_of("Sunday/clip.mp4/in.mp4").is_some());
+    s.restore_one(&id, &AtomicBool::new(false)).unwrap();
+    let back = s.dir().join("Sunday/clip (2).mp4");
+    assert_eq!(std::fs::read(back).unwrap(), bytes);
+}
+
+/// A file at the place of an archived item that is in the trash: a new item; the trash's
+/// goes beside it when it is restored, archived still.
+#[test]
+fn a_file_at_a_trashed_archived_items_place_is_a_new_item() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, _) = library("lib-archive-trash-there", &mem, 3000, None);
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    s.delete(&id, "test", None).unwrap();
+    std::fs::write(s.dir().join("Sunday/clip.mp4"), b"another").unwrap();
+    assert!(s.rescan());
+    let new = s.id_of("Sunday/clip.mp4").unwrap();
+    assert_ne!(new, id);
+    let e = s.restore(&id).unwrap();
+    assert!(e.archived.is_some());
+    assert_eq!(e.path, "Sunday/clip (2).mp4");
+    assert_eq!(s.id_of("Sunday/clip.mp4"), Some(new));
+}
+
+/// A file whose name differs from an archived item's only in case: where the disk takes the
+/// two for one name the archived item goes beside it, elsewhere it keeps its place.
+#[test]
+fn a_file_with_an_archived_items_name_in_another_case() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, _) = library("lib-archive-case", &mem, 3000, None);
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    std::fs::write(s.dir().join("Sunday/CLIP.mp4"), b"another").unwrap();
+    let one_name = s.dir().join("Sunday/clip.mp4").exists();
+    assert!(s.rescan());
+    assert!(s.id_of("Sunday/CLIP.mp4").is_some());
+    let place = if one_name {
+        "Sunday/clip (2).mp4"
+    } else {
+        "Sunday/clip.mp4"
+    };
+    let it = s.item(&id).unwrap();
+    assert!(it.archived);
+    assert_eq!(it.path, place);
 }

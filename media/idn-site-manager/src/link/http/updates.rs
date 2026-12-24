@@ -5,7 +5,7 @@
 use super::*;
 
 pub(super) async fn releases_list(State(app): State<App>, h: HeaderMap) -> Response {
-    if let Err(e) = require(&app, &h, Role::Viewer) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "releases")) {
         return e;
     }
     Json(app.sm.updates().releases()).into_response()
@@ -15,7 +15,7 @@ pub(super) async fn releases_list(State(app): State<App>, h: HeaderMap) -> Respo
 /// besides `IDN_RELEASE_KEYS`: `{"keys": [{"product", "key"}]}`
 /// (admins).
 pub(super) async fn release_keys_get(State(app): State<App>, h: HeaderMap) -> Response {
-    if let Err(e) = require(&app, &h, Role::Admin) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "release_keys")) {
         return e;
     }
     match app.sm.updates().release_keys() {
@@ -49,7 +49,7 @@ pub(super) async fn release_keys_put(
     c: Caller,
     Json(b): Json<KeysBody>,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Admin) {
+    if let Err(e) = c.need(&app, link_needs("PUT", "release_keys")) {
         return e;
     }
     let keys: Vec<(String, String)> = b.keys.into_iter().map(|k| (k.product, k.key)).collect();
@@ -75,7 +75,7 @@ pub(super) async fn release_put(
 ) -> Response {
     use futures::StreamExt;
     use tokio::io::AsyncWriteExt;
-    let c = match require(&app, &h, Role::Admin) {
+    let c = match require(&app, &h, link_needs("PUT", "releases")) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -133,7 +133,7 @@ pub(super) async fn release_delete(
     h: HeaderMap,
     Path((product, version)): Path<(String, String)>,
 ) -> Response {
-    let c = match require(&app, &h, Role::Admin) {
+    let c = match require(&app, &h, link_needs("DELETE", "release/delete")) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -150,7 +150,7 @@ pub(super) async fn release_delete(
 }
 
 pub(super) async fn updates_get(State(app): State<App>, h: HeaderMap) -> Response {
-    if let Err(e) = require(&app, &h, Role::Viewer) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "updates")) {
         return e;
     }
     // (Off the runtime's workers: a store read, and a pins file from before moved in.)
@@ -197,7 +197,7 @@ pub(super) async fn updates_offer(
     c: Caller,
     Json(b): Json<OfferBody>,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Admin) {
+    if let Err(e) = c.need(&app, link_needs("POST", "update")) {
         return e;
     }
     let to = match crate::updates::To::from_json(&b.to) {
@@ -219,7 +219,7 @@ pub(super) async fn updates_offer(
 
 /// `POST /api/updates/stop` (admins): [`crate::site_api::machine_admin::updates_stop`].
 pub(super) async fn updates_stop(State(app): State<App>, h: HeaderMap) -> Response {
-    let c = match require(&app, &h, Role::Admin) {
+    let c = match require(&app, &h, link_needs("POST", "update/stop")) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -234,7 +234,7 @@ pub(super) async fn machine_rollback(
     h: HeaderMap,
     Path(fp): Path<String>,
 ) -> Response {
-    let c = match require(&app, &h, Role::Admin) {
+    let c = match require(&app, &h, link_needs("POST", "rollback")) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -262,7 +262,7 @@ pub(super) async fn machine_pin(
     Path(fp): Path<String>,
     Json(b): Json<PinBody>,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Admin) {
+    if let Err(e) = c.need(&app, link_needs("POST", "pin")) {
         return e;
     }
     match crate::site_api::machine_admin::machine_pin(&app.sm, fp, b.pinned, c.name).await {
@@ -307,7 +307,7 @@ pub(super) async fn machine_logs(
     h: HeaderMap,
     Path(fp): Path<String>,
 ) -> Response {
-    let c = match require(&app, &h, Role::Operator) {
+    let c = match require(&app, &h, link_needs("POST", "logs")) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -333,7 +333,7 @@ pub(super) async fn machine_identify(
     Path(fp): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Operator) {
+    if let Err(e) = c.need(&app, link_needs("POST", "identify")) {
         return e;
     }
     let seconds = serde_json::from_slice::<IdentifyBody>(&body)
@@ -358,7 +358,7 @@ pub(super) async fn machine_restart(
     // The role first, then the body (a `Json` extractor answered a bad body with 415/422
     // before the role was looked at; the caller is found before
     // the body is read).
-    if let Err(e) = c.need(&app, Role::Admin) {
+    if let Err(e) = c.need(&app, link_needs("POST", "restart")) {
         return e;
     }
     let service = serde_json::from_slice::<RestartBody>(&body)
@@ -377,7 +377,7 @@ pub(super) async fn machine_tags(
     Path(fp): Path<String>,
     Json(tags): Json<BTreeMap<String, String>>,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Admin) {
+    if let Err(e) = c.need(&app, link_needs("PUT", "tags")) {
         return e;
     }
     match crate::site_api::machine_admin::machine_tags_set(&app.sm, &fp, tags, &c.name).await {

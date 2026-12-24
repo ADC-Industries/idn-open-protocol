@@ -101,50 +101,6 @@ impl NodeCore {
         self.pairs_status().with_attr("id", &rq.id)
     }
 
-    pub(super) fn req_pair_request(&self, rq: &Req<'_>) -> Element {
-        let m = rq.m;
-        // An address and port (found on the network), or `host`: a name or an address, `:port`
-        // only when not the usual one.
-        let addr = match (m.attr("addr").zip(m.attr("port")), m.attr("host")) {
-            (Some((a, p)), _) => format!("{a}:{p}").parse().ok(),
-            (None, Some(h)) => match crate::pairs::lookup_v4(h) {
-                Some(a) => Some(a),
-                None => return rq.refused(crate::pairs::not_looked_up()),
-            },
-            (None, None) => None,
-        };
-        match addr {
-            Some(a) => match self.pair_ask(a) {
-                Ok((name, code)) => rq.ok().with_attr("name", &name).with_attr("code", &code),
-                Err(e) => rq.refused(e),
-            },
-            None => rq.error(
-                Code::BadRequest,
-                "addr and port, or host: the computer to ask",
-            ),
-        }
-    }
-
-    pub(super) fn req_pair_confirm(&self, rq: &Req<'_>) -> Element {
-        let m = rq.m;
-        match self.pair_confirm(m.attr("ok") == Some("true"), m.attr("code")) {
-            Ok(()) => rq.ok(),
-            Err(e) => rq.refused(e),
-        }
-    }
-
-    pub(super) fn req_pair_answer(&self, rq: &Req<'_>) -> Element {
-        let m = rq.m;
-        match self.pair_answer(
-            m.attr("accept") == Some("true"),
-            m.attr("remember") == Some("true"),
-            m.attr("code"),
-        ) {
-            Ok(()) => rq.ok(),
-            Err(e) => rq.refused(e),
-        }
-    }
-
     /// A program's sessions using a link (a one-time link ends with the last).
     pub(super) fn req_pair_use(&self, rq: &Req<'_>) -> Element {
         let (cid, m) = (rq.cid, rq.m);
@@ -152,21 +108,5 @@ impl NodeCore {
             self.pairs.used(cid, fp, n);
         }
         rq.ok()
-    }
-
-    pub(super) fn req_pair_remove(&self, rq: &Req<'_>) -> Element {
-        let m = rq.m;
-        match self.pair_remove(m.attr("fp").unwrap_or("")) {
-            Ok(()) => rq.ok(),
-            Err(e) => rq.refused(e),
-        }
-    }
-
-    pub(super) fn req_pair_find(&self, rq: &Req<'_>) -> Element {
-        self.pair_find()
-            .iter()
-            .fold(Element::new("machines").with_attr("id", &rq.id), |e, f| {
-                e.with_child(crate::pairs::found_element(f))
-            })
     }
 }

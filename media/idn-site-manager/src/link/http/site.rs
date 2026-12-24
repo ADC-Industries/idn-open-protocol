@@ -28,7 +28,7 @@ pub(super) async fn site_put(
     c: Caller,
     Json(b): Json<SitePut>,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Admin) {
+    if let Err(e) = c.need(&app, link_needs("PUT", "site")) {
         return e;
     }
     match crate::site_api::site_admin::site_set(
@@ -57,7 +57,7 @@ pub(super) async fn machine_link_test(
     Path(fp): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Operator) {
+    if let Err(e) = c.need(&app, link_needs("POST", "link_test")) {
         return e;
     }
     let b: serde_json::Value = if body.iter().all(u8::is_ascii_whitespace) {
@@ -94,7 +94,7 @@ pub(super) async fn machine_values(
     Path(fp): Path<String>,
 ) -> Response {
     // The plant's values: operators.
-    if let Err(e) = require(&app, &h, Role::Operator) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "values")) {
         return e;
     }
     let Some(m) = app.sm.machine_now(&fp) else {
@@ -121,7 +121,7 @@ pub(super) async fn machine_values(
 /// `PUT /api/modules/{machine:<fp>|tag:<k>=<v>}/{name}` (the TOML as the body), `DELETE`.
 pub(super) async fn modules(State(app): State<App>, h: HeaderMap) -> Response {
     // Module settings (connections, queries) are admin's.
-    if let Err(e) = require(&app, &h, Role::Admin) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "modules")) {
         return e;
     }
     match crate::site_api::site_admin::modules_list(&app.sm) {
@@ -140,7 +140,7 @@ pub(super) async fn module_put(
     body: String,
 ) -> Response {
     // Changes the site: the role for it (the API key has every role).
-    if let Err(e) = c.need(&app, Role::Admin) {
+    if let Err(e) = c.need(&app, link_needs("PUT", "modules")) {
         return e;
     }
     // JSON (`Content-Type: application/json`) is written as TOML (idn-node.md §N.45).
@@ -173,7 +173,7 @@ pub(super) async fn module_delete(
     Path((scope, name)): Path<(String, String)>,
 ) -> Response {
     // Changes the site: the role for it (the API key has every role).
-    let c = match require(&app, &h, Role::Admin) {
+    let c = match require(&app, &h, link_needs("DELETE", "modules")) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -228,7 +228,7 @@ fn to_toml(v: &serde_json::Value) -> std::io::Result<String> {
 /// `GET /api/remote-access` (admins; §SM.17.2): everything that makes the site reachable
 /// from off site, tokens left out.
 pub(super) async fn remote_access(State(app): State<App>, h: HeaderMap) -> Response {
-    if let Err(e) = require(&app, &h, Role::Admin) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "remote_access")) {
         return e;
     }
     Json(app.sm.remote_access()).into_response()
@@ -241,7 +241,7 @@ pub(super) async fn remote_access_put(
     c: Caller,
     Json(b): Json<crate::link::server::RemoteAccess>,
 ) -> Response {
-    if let Err(e) = c.need(&app, Role::Admin) {
+    if let Err(e) = c.need(&app, link_needs("PUT", "remote_access")) {
         return e;
     }
     match crate::site_api::machine_admin::remote_access_set(&app.sm, b, &c.name).await {

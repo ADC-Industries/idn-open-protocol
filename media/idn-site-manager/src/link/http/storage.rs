@@ -126,15 +126,17 @@ async fn with(
     blocking(&app.sm, move |_| call(&storage)).await
 }
 
-/// [`with`], a change by `c` (admins), audited as `what` of the location `id`, a failure too.
+/// [`with`], a change by `c` (`needs` or above), audited as `what` (its `action`, and what it was told
+/// to do all the same) of the location `id`, with who still used it; a failure too.
 async fn change(
     app: &App,
     c: &Caller,
-    what: &str,
+    needs: Role,
+    mut what: Value,
     id: String,
     call: impl FnOnce(&Arc<Storage>) -> io::Result<Value> + Send + 'static,
 ) -> Response {
-    if let Err(e) = c.need(app, Role::Admin) {
+    if let Err(e) = c.need(app, needs) {
         return e;
     }
     let r = with(app, call).await;
@@ -143,11 +145,15 @@ async fn change(
         .ok()
         .and_then(|v| v["id"].as_str())
         .map_or(id, str::to_owned);
+    what["id"] = json!(id);
+    if let Some(used_by) = r.as_ref().ok().and_then(|v| v.get("used_by")) {
+        what["used_by"] = used_by.clone();
+    }
     app.sm.audit_result(
         &c.name,
         "",
         "storage_location",
-        json!({ "action": what, "id": id }),
+        what,
         r.as_ref().err().map(ToString::to_string).as_deref(),
     );
     match r {
@@ -159,7 +165,7 @@ async fn change(
 /// `GET /api/storage`: `{locations: [{id, name, remote, scope, limit, health, …}], live,
 /// worst}`.
 pub(super) async fn list(State(app): State<App>, h: HeaderMap) -> Response {
-    if let Err(e) = require(&app, &h, Role::Viewer) {
+    if let Err(e) = require(&app, &h, link_needs("GET", "storage.locations")) {
         return e;
     }
     match with(&app, |s| Ok(s.list_json())).await {
@@ -172,19 +178,27 @@ pub(super) async fn list(State(app): State<App>, h: HeaderMap) -> Response {
 /// only for a location entered again whose id the settings still name.
 pub(super) async fn add(State(app): State<App>, c: Caller, Json(v): Json<Value>) -> Response {
     let allowed = Allowed::to(&app, &c);
-    change(&app, &c, "add", String::new(), move |s| {
-        let l = Location::from_call(&v, SITE_MANAGER).map_err(idn_common::err::invalid_input)?;
-        for_this_machine(&l)?;
-        allowed.check(&l.remote)?;
-        let answer = json!({"ok": true, "id": l.id, "location": l.public_json()});
-        s.locations().add(l)?;
-        Ok(answer)
-    })
+    change(
+        &app,
+        &c,
+        link_needs("POST", "storage.location_add"),
+        json!({"action": "add"}),
+        String::new(),
+        move |s| {
+            let l =
+                Location::from_call(&v, SITE_MANAGER).map_err(idn_common::err::invalid_input)?;
+            for_this_machine(&l)?;
+            allowed.check(&l.remote)?;
+            let answer = json!({"ok": true, "id": l.id, "location": l.public_json()});
+            s.locations().add(l)?;
+            Ok(answer)
+        },
+    )
     .await
 }
 
 /// `PUT /api/storage/{id} {name?, remote?, limit?, moved?}` (admins) → `{ok, id, location}`:
-/// the fields given; a sign-in left out stays. While something uses it, another place only
+/// the fields given ([`Location::changed`]). While something uses it, another place only
 /// with `moved` (the files are there already, or may be left behind).
 pub(super) async fn put(
     State(app): State<App>,
@@ -194,7 +208,8 @@ pub(super) async fn put(
 ) -> Response {
     let of = id.clone();
     let allowed = Allowed::to(&app, &c);
-    change(&app, &c, "change", id, move |s| {
+    let needs = link_needs("PUT", "storage.location_change");
+    change(&app, &c, needs, json!({"action": "change"}), id, move |s| {
         if !v["scope"].is_null() || !v["machine"].is_null() {
             return Err(idn_common::err::invalid_input(
                 "scope and machine: a location here is this machine's",
@@ -210,12 +225,39 @@ pub(super) async fn put(
     .await
 }
 
-/// `DELETE /api/storage/{id}` (admins) → `{ok}`: refused while something uses it, saying
-/// what. Nothing in the place itself is touched.
-pub(super) async fn remove(State(app): State<App>, c: Caller, Path(id): Path<String>) -> Response {
+#[derive(Deserialize)]
+pub(super) struct RemoveQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+/// `DELETE /api/storage/{id}?force=` (admins) → `{ok, used_by?}`: refused while something uses
+/// it, saying what. `force=true`: removed all the same, `used_by` who still names it; only a
+/// transfer under way refuses it then ([`Storage::remove_in_use`]). Nothing in the place itself
+/// is touched.
+pub(super) async fn remove(
+    State(app): State<App>,
+    c: Caller,
+    Path(id): Path<String>,
+    Query(q): Query<RemoveQuery>,
+) -> Response {
     let of = id.clone();
-    change(&app, &c, "remove", id, move |s| {
-        s.remove(&of, &[])?;
+    let what = json!({"action": "remove", "force": q.force});
+    let needs = link_needs("DELETE", "storage.location_remove");
+    change(&app, &c, needs, what, id, move |s| {
+        let _one = CHANGING.lock_ok();
+        if q.force {
+            let used_by = s.remove_in_use(&of)?;
+            return Ok(json!({"ok": true, "used_by": used_by}));
+        }
+        s.remove(&of, &[])
+            .map_err(|e| match idn_storage::code_of(&e) {
+                Code::InUse => Code::InUse.io_as(
+                    e.kind(),
+                    format_args!("{e} (force=true: removed all the same)"),
+                ),
+                _ => e,
+            })?;
         Ok(json!({"ok": true}))
     })
     .await
@@ -225,7 +267,8 @@ pub(super) async fn remove(State(app): State<App>, c: Caller, Path(id): Path<Str
 /// and removed. Waits for the end, a minute or so at most.
 pub(super) async fn test(State(app): State<App>, c: Caller, Path(id): Path<String>) -> Response {
     let of = id.clone();
-    change(&app, &c, "test", id, move |s| {
+    let needs = link_needs("POST", "storage.location_test");
+    change(&app, &c, needs, json!({"action": "test"}), id, move |s| {
         let h = s.test(&of)?;
         Ok(json!({"ok": h.state == Works::Ok, "health": h.to_json()}))
     })
@@ -241,7 +284,7 @@ fn may_change(
     allowed: &Allowed,
 ) -> io::Result<()> {
     let bad = |e: String| idn_common::err::invalid_input(e);
-    let new = crate::storage::remote_after(l, v).map_err(io::Error::from)?;
+    let new = l.remote_after(v).map_err(bad)?;
     let new = Remote::from_json(&new).map_err(|e| bad(format!("remote: {e}")))?;
     // (What the host set stays as it is.)
     if !l.location.as_ref().is_ok_and(|old| old.remote == new) {
@@ -414,7 +457,30 @@ mod tests {
         let (st, why) = call(outside, "PUT", "/loc-a", to(false));
         assert!(st == 400 && why.contains("voice recordings"), "{st} {why}");
         assert_eq!(call(outside, "PUT", "/loc-a", to(true)).0, 200);
-        drop(storage);
+        // In use: removed only when that is meant, and not while something is on its way there.
+        for path in ["/loc-a", "/loc-a?force=false"] {
+            let (st, why) = call(outside, "DELETE", path, Value::Null);
+            assert!(
+                st == 400 && why.contains("voice recordings") && why.contains("force=true"),
+                "{st} {why}"
+            );
+        }
+        let place = storage.open("loc-a", "", Arc::default()).unwrap();
+        let sending = place.sending();
+        let (st, why) = call(outside, "DELETE", "/loc-a?force=true", Value::Null);
+        let v: Value = serde_json::from_str(&why).unwrap();
+        assert!(st == 400 && v["code"] == "busy", "{st} {why}");
+        drop(sending);
+        let (st, said) = call(outside, "DELETE", "/loc-a?force=true", Value::Null);
+        let v: Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(st, 200, "{said}");
+        assert_eq!(v["used_by"], json!(["voice recordings"]));
+        assert!(storage.locations().listed("loc-a").is_none());
+        assert_eq!(
+            call(outside, "DELETE", "/loc-a?force=true", Value::Null).0,
+            404
+        );
+        drop((place, storage));
         rt.block_on(async {
             sm.shutdown().await;
             for (stop, served) in stops {

@@ -238,7 +238,7 @@ pub trait VideoDecoder: Send {
     }
 
     /// Whether the GPU turned out unable to decode this video, and the decoder went on in
-    /// software by itself: the input then opens the source's next decoder with
+    /// software by itself: the input (or the site link) then opens the source's next decoder with
     /// [`DecoderFactory::open_software`]. `false` by default.
     fn gpu_refused(&self) -> bool {
         false
@@ -274,7 +274,7 @@ pub trait DecoderFactory: Send + Sync {
         self.open(codec)
     }
 
-    /// Opens a decoder for `codec` that doesn't use the GPU: the input asks for it once
+    /// Opens a decoder for `codec` that doesn't use the GPU: the input (or the site link) asks for it once
     /// three keyframes in a row gave no picture (a video the GPU can't decode). By default,
     /// [`open`](Self::open).
     fn open_software(&self, codec: Codec) -> io::Result<Box<dyn VideoDecoder>> {
@@ -300,7 +300,7 @@ const KEYFRAMES_FAILED: u32 = 3;
 
 /// The keyframes that failed to decode since a picture last came out. One can be damaged
 /// on its way here; a video the GPU can't decode (a profile it lacks) fails at every one.
-/// Kept by whoever outlives the decoder: a new decoder has failed nothing yet.
+/// Kept by whoever outlives the decoder ([`Decoding`]): a new decoder has failed nothing yet.
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct KeyframesFailed(u32);
@@ -315,6 +315,106 @@ impl KeyframesFailed {
     /// A picture came out: this video can be decoded.
     pub fn picture_out(&mut self) {
         self.0 = 0;
+    }
+}
+
+/// The GPU's decoder doesn't take the video of the codec named `name` (`why`: its error, or
+/// what the video is): the log line of every decoder that then goes to software.
+#[doc(hidden)]
+pub fn line_refused(name: &str, why: &dyn std::fmt::Display) -> String {
+    format!("{name} decoder: the GPU can't decode this video ({why}); software from here on")
+}
+
+/// How decoding a source's compressed video went, and what a failure means for it: the
+/// input's, the site link's and the file player's one rule. An error may close the decoder,
+/// so this is kept beside it.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct Decoding {
+    /// The codec it is about: another starts afresh.
+    codec: Option<Codec>,
+    /// Keyframes failed in a row.
+    keyframes: KeyframesFailed,
+    /// A keyframe was decoded and nothing came out since, neither picture nor error.
+    keyframe_open: bool,
+    /// Three failed in a row: decoded in software from then on
+    /// ([`DecoderFactory::open_software`]).
+    software: bool,
+    /// Three failed in a row in software too: said once, until a picture comes out.
+    cant: bool,
+}
+
+/// What a decoder's failure means for the video ([`Decoding::failed`]).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failed {
+    /// Perhaps one damaged picture: the next keyframe may do.
+    Wait,
+    /// The GPU can't decode this video: in software from now on.
+    LeaveGpu,
+    /// Software can't either: to be said now.
+    Cant,
+    /// The same again, said already.
+    StillCant,
+}
+
+impl Decoding {
+    /// A decoder for `codec` is opened: another codec than before starts afresh.
+    pub fn about(&mut self, codec: Codec) {
+        if self.codec != Some(codec) {
+            *self = Decoding {
+                codec: Some(codec),
+                ..Default::default()
+            };
+        }
+    }
+
+    /// A keyframe goes to the decoder.
+    pub fn keyframe(&mut self) {
+        self.keyframe_open = true;
+    }
+
+    /// Whether the GPU was given up: the next decoder is software's.
+    pub fn software(&self) -> bool {
+        self.software
+    }
+
+    /// The decoder went on in software by itself ([`VideoDecoder::gpu_refused`]): the next
+    /// one isn't tried on the GPU again.
+    pub fn stay_in_software(&mut self) {
+        self.software = true;
+    }
+
+    /// Whether the video is decoded in software now: the GPU given up, or `decoder` (the
+    /// open one) says so.
+    pub fn in_software(&self, decoder: Option<&dyn VideoDecoder>) -> bool {
+        self.software || decoder.is_some_and(|d| d.decoding() == "cpu")
+    }
+
+    /// The decoder (`in_software`, or on the GPU) failed, or its picture couldn't be
+    /// converted. Counted once for a keyframe with no picture out since.
+    pub fn failed(&mut self, in_software: bool) -> Failed {
+        let third = std::mem::take(&mut self.keyframe_open) && self.keyframes.failed();
+        if self.cant {
+            Failed::StillCant
+        } else if !third {
+            Failed::Wait
+        } else if in_software {
+            self.cant = true;
+            Failed::Cant
+        } else {
+            self.software = true;
+            // Software's own failures count from none.
+            self.keyframes = Default::default();
+            Failed::LeaveGpu
+        }
+    }
+
+    /// A picture came out, converted: this video can be decoded.
+    pub fn picture_out(&mut self) {
+        self.cant = false;
+        self.keyframe_open = false;
+        self.keyframes.picture_out();
     }
 }
 
