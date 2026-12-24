@@ -159,10 +159,7 @@ pub(crate) fn push_inner<C: AsRef<[f32]>>(
     inner.mapped = mapped;
     // Passing through for this block's chunks (a change the servo makes below takes
     // effect with the next): which of the two the block's cost is counted to.
-    let through = inner
-        .rate
-        .as_ref()
-        .is_some_and(|(_, _, r)| r.is_through());
+    let through = inner.rate.as_ref().is_some_and(|(_, _, r)| r.is_through());
     let underruns = shared.underruns.load(Ordering::Relaxed);
     // By time an underrun right after a start counts too: the start was at the
     // sample's time, so running dry again means the latency can't be met.
@@ -261,8 +258,9 @@ pub(crate) fn push_inner<C: AsRef<[f32]>>(
         cost_to.duration_since(cost_from).as_nanos() as u64,
         sound_ns,
     );
-    if let Some((push_us, pull_us)) =
-        inner.cost_window.step(cost_to, &shared.cost, shared.dev_rate)
+    if let Some((push_us, pull_us)) = inner
+        .cost_window
+        .step(cost_to, &shared.cost, shared.dev_rate)
     {
         // (About once a second.)
         let mut st = stats.lock_ok();
@@ -1012,6 +1010,9 @@ fn start_by_time(
         ring.cut += (frames_of(late) / rw) as u64;
         fade_in_front(ring, rw, fade, &mut inner.fade_left);
         mark_ready(shared, inner, now);
+        // (A cut or a pad still waiting from before it ran dry: this start is at the
+        // sample's time already. Made after it, the lane was off by as much again.)
+        inner.relevel = None;
         inner.late_sum = 0.0;
         inner.late_n = 0;
         inner.too_old = None;

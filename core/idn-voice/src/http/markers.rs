@@ -2,7 +2,7 @@
 //! (raised, and acknowledged), text messages (as long as the retention keeps them), and
 //! the notes the site's program puts there. Administrators and the site's program only.
 
-use super::recordings::{LIST_MAX, channel_id, handset_of};
+use super::recordings::{LIST_MAX, channel_id, conversation_of, handset_of};
 use super::{admin, asked_here, bad, err, not_here};
 use crate::Voice;
 use crate::store::{Message, Note, SosFrom, SosRecord};
@@ -31,6 +31,9 @@ pub(super) struct MarkersQuery {
     channel: Option<String>,
     /// One handset's (its id or name): its SOS alerts and messages only.
     handset: Option<String>,
+    /// One conversation of a dispatch line (its driver's key): its messages, and that
+    /// driver's SOS alerts, only.
+    conversation: Option<String>,
     /// Kinds, comma-separated: `sos`, `message`, `note` or a note's own word.
     kind: Option<String>,
     /// At most this many, the oldest ([`MARKERS_DEFAULT`], at most [`MARKERS_MAX`]).
@@ -99,6 +102,8 @@ fn message_marker(x: &Message) -> Value {
         "handset_id": x.handset_id,
         "channel": conv_channel(&x.conv),
         "to": conv_people(&x.conv),
+        "conversation": x.conversation,
+        "conversation_name": x.conversation_name,
     })
 }
 
@@ -132,6 +137,7 @@ pub(super) async fn list(
         let channel =
             channel_id(&v, q.channel.as_deref()).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         let handset = handset_of(&v, q.handset.as_deref());
+        let conversation = conversation_of(q.conversation.as_deref());
         let kinds: Option<Vec<String>> = q.kind.as_deref().map(|k| {
             k.split(',')
                 .map(|x| x.trim().to_ascii_lowercase())
@@ -147,6 +153,9 @@ pub(super) async fn list(
                 if handset
                     .as_ref()
                     .is_none_or(|(id, _, _)| r.raised.handset_id() == Some(id.as_str()))
+                    && conversation
+                        .as_ref()
+                        .is_none_or(|c| r.from_id.as_ref() == Some(c))
                 {
                     out.push((r.first_ms, format!("sos:{:020}", r.key), sos_marker(&r)));
                 }
@@ -166,13 +175,13 @@ pub(super) async fn list(
                             .is_some_and(|n| n.eq_ignore_ascii_case(name))
                         || m.from_id.as_deref() == Some(key.as_str())
                 });
-                if from_it {
+                if from_it && (conversation.is_none() || m.conversation == conversation) {
                     out.push((m.time_ms, format!("msg:{:020}", m.seq), message_marker(&m)));
                 }
             }
         }
-        // (Notes are no handset's.)
-        if handset.is_none() {
+        // (Notes are no handset's, and no conversation's.)
+        if handset.is_none() && conversation.is_none() {
             for n in v.hub.store.notes(since, until).map_err(fail)? {
                 let here = channel.is_none() || n.channel.is_none() || n.channel == channel;
                 if here && wants(&n.kind) {

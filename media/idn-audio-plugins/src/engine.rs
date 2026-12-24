@@ -11,15 +11,20 @@
 //! live on a control thread, and the audio thread takes their results without waiting
 //! (`try_lock`); a block that finds them busy is skipped (a send) or passes dry (a
 //! return). Rendering offline (faster than real time) neither sends nor returns.
+//!
+//! What a send sends is stamped with the time its first sample was due on the host's clock,
+//! counted in samples (`host_clock`), as the ASIO driver stamps its outputs: not with the
+//! moment the pump sends it.
 
+use crate::host_clock::HostClock;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{
     AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig, SamplePool, Samples,
 };
-use idn_open_protocol::audio::{Lane, LaneConfig, Mixer};
+use idn_open_protocol::audio::{Follow, LaneConfig, Mixer, RoutedLanes};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::routing::{AudioReceiver, Router, RouterConfig, RouterEvent};
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -115,6 +120,29 @@ pub fn host_label(given: Option<&str>) -> String {
 /// While active: the stop flag of its threads (control, and a send's pump), and them.
 type Running = (Arc<AtomicBool>, Vec<std::thread::JoinHandle<()>>);
 
+/// A send's sound on its way from the audio thread to the pump.
+struct SendRing {
+    /// Interleaved frames.
+    sound: VecDeque<f32>,
+    /// The host's clock, by the blocks it asked for.
+    clock: HostClock,
+    /// When the ring's first sample was due (monotonic ns), while it holds any.
+    front_at: i64,
+}
+
+impl std::ops::Deref for SendRing {
+    type Target = VecDeque<f32>;
+    fn deref(&self) -> &VecDeque<f32> {
+        &self.sound
+    }
+}
+
+impl std::ops::DerefMut for SendRing {
+    fn deref_mut(&mut self) -> &mut VecDeque<f32> {
+        &mut self.sound
+    }
+}
+
 /// What one plugin instance shares between the host's threads.
 pub struct Engine {
     kind: Kind,
@@ -130,7 +158,10 @@ pub struct Engine {
     scratch: Mutex<Vec<f32>>,
     /// Send: the track's sound (interleaved), copied in by the audio thread, sent by the
     /// pump. Its room is made once: the audio thread never allocates.
-    ring: Mutex<std::collections::VecDeque<f32>>,
+    ring: Mutex<SendRing>,
+    /// Send: frames of the host's not taken into the ring because the pump had it: they
+    /// count for the time of the next ones.
+    missed: AtomicU32,
     control: Mutex<Option<Running>>,
     /// What the control thread last did, for the log and the tests.
     status: Arc<Mutex<String>>,
@@ -148,9 +179,12 @@ impl Engine {
             output: Mutex::new(None),
             mixer: Mutex::new(None),
             scratch: Mutex::new(Vec::new()),
-            ring: Mutex::new(std::collections::VecDeque::with_capacity(
-                RING_FRAMES * CHANNELS,
-            )),
+            ring: Mutex::new(SendRing {
+                sound: VecDeque::with_capacity(RING_FRAMES * CHANNELS),
+                clock: HostClock::default(),
+                front_at: 0,
+            }),
+            missed: AtomicU32::new(0),
             control: Mutex::new(None),
             status: Arc::default(),
         })
@@ -225,7 +259,12 @@ impl Engine {
             Err(e) => log(&format!("control thread: {e}")),
         }
         if self.kind == Kind::Send {
-            self.ring.lock_ok().clear();
+            {
+                let mut ring = self.ring.lock_ok();
+                ring.clear();
+                ring.clock = HostClock::default();
+            }
+            self.missed.store(0, Ordering::Relaxed);
             let (me, stop) = (self.clone(), stop.clone());
             match std::thread::Builder::new()
                 .name("idn-audio-plugins-send".into())
@@ -302,11 +341,12 @@ impl Engine {
             } else {
                 PUMP
             });
-            {
+            let front_at = {
                 let mut r = self.ring.lock_ok();
                 buf.clear();
                 buf.extend(r.drain(..));
-            }
+                r.front_at
+            };
             let frames = buf.len() / CHANNELS;
             if frames == 0 {
                 continue;
@@ -319,7 +359,15 @@ impl Engine {
                 self.rate.load(Ordering::Relaxed),
                 split(&pool, &buf, frames),
             );
-            let _ = out.send_audio(block, AudioOptions::default());
+            // Stamped with the time its first sample was due on the host's clock, not this
+            // moment: that moves with every wake-up, and a receiver playing by time moves
+            // its sound with it. (Not marked as cut by the site clock: the host's card is
+            // what cuts it.)
+            let opts = AudioOptions {
+                timestamp: Some(idn_open_protocol::api::timestamp_at(front_at)),
+                ..AudioOptions::default()
+            };
+            let _ = out.send_audio(block, opts);
         }
     }
 
@@ -364,12 +412,9 @@ impl Engine {
         );
         // In line with the site's other receivers of its sources (§A.14).
         rx.attach_mixer(&mixer);
-        let lanes: Arc<Mutex<BTreeMap<String, Lane>>> = Arc::default();
+        let lanes: Arc<Mutex<RoutedLanes>> = Arc::default();
         // Each route's lane lock to the Node, for its status and the Site Manager's.
-        {
-            let lanes = lanes.clone();
-            rx.lanes_from(move |tx| lanes.lock_ok().get(tx).map(Lane::stats));
-        }
+        RoutedLanes::report_to(&lanes, &rx);
         let router = Router::start(
             node,
             rx.clone(),
@@ -379,34 +424,24 @@ impl Engine {
             },
             move |ev| match ev {
                 RouterEvent::Block(b) => {
-                    let mut l = lanes.lock_ok();
                     // Its own latency, unless the site sets the receiver's (§A.12).
                     // Adapting to the path (R.30), from its start (at most the return's
                     // own), in line with the return's other sources.
-                    let lane = l.entry(b.tx.to_owned()).or_insert_with(|| {
-                        mixer.lane(&LaneConfig {
-                            latency_ms: b
-                                .latency_ms
-                                .unwrap_or(b.path.start_ms().min(RETURN_LATENCY_MS)),
-                            max_correction_ppm: 1000.0,
-                            adaptive: true,
-                            ..Default::default()
-                        })
+                    lanes.lock_ok().play(&b, Follow::Site(b.latency_ms), || {
+                        Some(
+                            mixer.lane(&LaneConfig {
+                                latency_ms: b
+                                    .latency_ms
+                                    .unwrap_or(b.path.start_ms().min(RETURN_LATENCY_MS)),
+                                max_correction_ppm: 1000.0,
+                                adaptive: true,
+                                ..Default::default()
+                            }),
+                        )
                     });
-                    lane.follow_site(b.latency_ms);
-                    let at = idn_open_protocol::audio::site_time(
-                        b.audio.header.timestamp,
-                        b.audio.header.metadata.as_deref(),
-                    );
-                    lane.push_timed(
-                        b.audio.header.sample_rate,
-                        &b.audio.channels,
-                        Some(b.map),
-                        at,
-                    );
                 }
                 RouterEvent::Gone(tx) => {
-                    lanes.lock_ok().remove(tx);
+                    lanes.lock_ok().gone(tx);
                 }
                 // Identify (not announced: this router leaves `identify` off) and later events.
                 _ => {}
@@ -427,8 +462,16 @@ impl Engine {
             Kind::Send => {
                 // Into the ring (no allocation: its room was made); the pump sends it.
                 let Some(mut ring) = self.ring.try_lock_ok() else {
+                    self.missed.fetch_add(frames as u32, Ordering::Relaxed);
                     return;
                 };
+                let now = idn_open_protocol::ptp::mono_ns();
+                let missed = self.missed.swap(0, Ordering::Relaxed) as usize;
+                let rate = self.rate.load(Ordering::Relaxed);
+                let due = ring.clock.block(frames, missed, rate, now);
+                if ring.is_empty() {
+                    ring.front_at = due;
+                }
                 if ring.len() + frames * CHANNELS > ring.capacity() {
                     return; // the pump is far behind: this block is skipped
                 }
@@ -548,6 +591,24 @@ mod tests {
         assert!(again.iter().all(|c| at.contains(&c.as_ptr())));
         assert_eq!(again[0].to_vec(), [0.0, 2.0]);
         assert_eq!(again[1].to_vec(), [1.0, 3.0]);
+    }
+
+    /// The ring's first sample keeps its own time while blocks join it, and an emptied
+    /// ring takes the next block's.
+    #[test]
+    fn a_sends_ring_knows_when_its_first_sample_was_due() {
+        let e = Engine::new(Kind::Send, "Test");
+        let (mut l, mut r) = (vec![0.1f32; 128], vec![0.2f32; 128]);
+        let before = idn_open_protocol::ptp::mono_ns();
+        e.process(&mut [&mut l[..], &mut r[..]], 128);
+        let first = e.ring.lock_ok().front_at;
+        assert!((before..=idn_open_protocol::ptp::mono_ns()).contains(&first));
+        e.process(&mut [&mut l[..], &mut r[..]], 128);
+        assert_eq!(e.ring.lock_ok().front_at, first);
+        assert_eq!(e.ring.lock_ok().len(), 2 * 128 * CHANNELS);
+        e.ring.lock_ok().clear();
+        e.process(&mut [&mut l[..], &mut r[..]], 128);
+        assert!(e.ring.lock_ok().front_at > first);
     }
 
     /// The audio thread's cost per block (a profile): `cargo test --release -p idn-audio-plugins

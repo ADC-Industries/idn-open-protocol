@@ -50,10 +50,16 @@ impl Store {
     }
 }
 
-/// The folder of the local versions of the recording whose folder is named `recording`,
-/// under the machine's folder of local versions `root`: `<root>/<recording>`.
-pub fn local_dir(root: &Path, recording: &str) -> PathBuf {
-    root.join(recording)
+/// The folder of the local versions of the recording in the folder `recording`, under the
+/// machine's folder of local versions `root`: named by the recording's id
+/// ([`crate::record::id_of`]), so another recording that gets its name later has none of
+/// them; by its folder's name for a recording without one.
+pub fn local_dir(root: &Path, recording: impl AsRef<Path>) -> PathBuf {
+    let dir = recording.as_ref();
+    match crate::record::id_of(dir) {
+        Some(id) => root.join(id),
+        None => root.join(dir.file_name().unwrap_or_default()),
+    }
 }
 
 /// A recording's versions as they are listed: `{"name", "store"}` each, those with the

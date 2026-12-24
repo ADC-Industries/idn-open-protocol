@@ -514,6 +514,10 @@ impl Hub {
                     }
                 }
             }
+            // (What it heard and was told in a dispatch line was for who it was.)
+            if !same_person || is_dispatch(&old, &st.settings) != dispatch {
+                self.line_sight_changed(st, sid);
+            }
             self.join_granted(st, sid, &who.granted);
         }
     }

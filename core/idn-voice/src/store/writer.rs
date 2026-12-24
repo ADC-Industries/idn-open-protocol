@@ -311,7 +311,8 @@ impl Writer {
         let until = Instant::now() + self.settings.stop_wait;
         while let Err(e) = self.write_pending() {
             let wait = backoff.next();
-            if Instant::now() + wait < until {
+            // (Not once the database gave no answer: it isn't asked again.)
+            if Instant::now() + wait < until && !self.kv.gave_up() {
                 std::thread::sleep(wait);
                 continue;
             }
@@ -372,6 +373,10 @@ impl Writer {
             for i in self.pending.drain(..n) {
                 self.shared.done(i.size);
                 if let Entry::Recorded(t) = &i.entry {
+                    // (Listed: its file needs its note no more.)
+                    if let Some(d) = &self.dir {
+                        crate::record::remove_note(d, t.id);
+                    }
                     for hook in [&self.to_send, &self.to_tell] {
                         if let Some(h) = hook.get() {
                             h(t.id);

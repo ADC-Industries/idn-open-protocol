@@ -24,10 +24,9 @@ impl Prepared {
             && (c.panel_pin.is_some() || c.panel_pin_hash.is_some() || c.panel_site_only.is_some())
             && (now.panel_site_only || c.panel_site_only.is_some())
         {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the simple-mode PIN is set by the site's Site Manager",
-            ));
+            return Err(
+                Code::SiteLocked.io("the simple-mode PIN is set by the site's Site Manager")
+            );
         }
         let pin_hash = match (c.panel_pin.take(), c.panel_pin_hash.take()) {
             (Some(Some(p)), _) if !p.trim().is_empty() => {
@@ -231,7 +230,7 @@ pub(crate) fn apply_to(s: &mut Settings, p: &Prepared) -> io::Result<bool> {
                 }
             }
             _ => {
-                return Err(idn_common::err::invalid_input(format!("no service {id:?}")));
+                return Err(no_service(id));
             }
         }
         Ok(())
@@ -245,7 +244,7 @@ pub(crate) fn apply_to(s: &mut Settings, p: &Prepared) -> io::Result<bool> {
     }
     if let Some((id, on)) = &c.service_now {
         if !s.services().iter().any(|x| x.id == *id) {
-            return Err(idn_common::err::invalid_input(format!("no service {id:?}")));
+            return Err(no_service(id));
         }
         s.services_now.0.insert(id.clone(), *on);
     }
@@ -544,7 +543,7 @@ impl NodeCore {
     pub(crate) fn do_command(
         self: &Arc<Self>,
         c: &idn_open_protocol::node::command::Command,
-    ) -> Result<Vec<Element>, String> {
+    ) -> Result<Vec<Element>, Refusal> {
         use idn_open_protocol::node::command::Command;
         match c {
             Command::Identify { seconds } => {
@@ -558,12 +557,14 @@ impl NodeCore {
     }
 
     /// A service restarted from the site: off, then on, a second later.
-    fn restart_service(self: &Arc<Self>, id: &str) -> Result<(), String> {
+    fn restart_service(self: &Arc<Self>, id: &str) -> Result<(), Refusal> {
         let id = id.to_owned();
         // Only one that runs (a restart switched on a service that was off).
         match self.settings().services().into_iter().find(|x| x.id == id) {
-            None => return Err(format!("no service {id:?}")),
-            Some(x) if !x.on => return Err(format!("{id} isn't on: nothing to restart")),
+            None => return Err(no_service(&id).into()),
+            Some(x) if !x.on => {
+                return Err(Code::NotRunning.why(format!("{id} isn't on: nothing to restart")));
+            }
             Some(_) => {}
         }
         // (From the site: a machine the site locked takes it too.)
@@ -571,8 +572,7 @@ impl NodeCore {
             service_now: Some((id.clone(), false)),
             from_site: true,
             ..Default::default()
-        })
-        .map_err(|e| e.to_string())?;
+        })?;
         // (On again unless this service was switched meanwhile: someone switched it off,
         // or restarted it again. Another service's change is not this one's.)
         let changes = |me: &NodeCore, id: &str| me.service_changes.lock_ok().get(id).copied();
@@ -603,7 +603,7 @@ impl NodeCore {
             Element::new("idn_node_set_result").with_attr("id", m.attr("id").unwrap_or("0"));
         // A value the settings' table refuses (the clock's protocol, the rate).
         if let Err(e) = table::refused(m) {
-            return reply.with_attr("ok", "false").with_attr("error", e);
+            return no(reply, e);
         }
         // A command from the site (a client's Site page: identify, restart a service, the
         // logs; `idn_open_protocol::node::command`): the one handler, as over the link.
@@ -612,7 +612,7 @@ impl NodeCore {
                 Ok(logs) => logs
                     .into_iter()
                     .fold(reply.with_attr("ok", "true"), Element::with_child),
-                Err(e) => reply.with_attr("ok", "false").with_attr("error", &e),
+                Err(e) => no(reply, e),
             };
         }
         // The site's newest release for this machine, asked for (§N.42; empty: none).
@@ -625,32 +625,24 @@ impl NodeCore {
         if let Some(v) = m.attr(super::sites::SITE_SETTINGS) {
             // (Only the active site's: one switched away from has no say here.)
             if self.enrollment().is_none_or(|e| !Arc::ptr_eq(&e, from)) {
-                return reply
-                    .with_attr("ok", "false")
-                    .with_attr("error", "this machine's active site changed: not applied");
+                return no(reply, other_site());
             }
             return match serde_json::from_str::<serde_json::Value>(v) {
                 Ok(cfg) if cfg.is_object() => {
                     if self.take_site_settings(cfg) {
                         reply.with_attr("ok", "true")
                     } else {
-                        reply
-                            .with_attr("ok", "false")
-                            .with_attr("error", "the Node's modules aren't running here")
+                        no(reply, no_modules())
                     }
                 }
-                _ => reply
-                    .with_attr("ok", "false")
-                    .with_attr("error", "site_settings: a JSON object"),
+                _ => no(reply, "site_settings: a JSON object"),
             };
         }
         // An update, or back to the programs before it (idn-site-manager.md §SM.9).
         if let Some(u) = m.children_named("update").next() {
             return match self.take_update(u) {
                 Ok(()) => reply.with_attr("ok", "true"),
-                Err(e) => reply
-                    .with_attr("ok", "false")
-                    .with_attr("error", &e.to_string()),
+                Err(e) => no(reply, e),
             };
         }
         if m.children_named("rollback").next().is_some() {
@@ -659,18 +651,18 @@ impl NodeCore {
             let _busy = match idn_open_protocol::update::take_busy(&self.dir) {
                 Ok(b) => b,
                 Err(_) => {
-                    return reply.with_attr("ok", "false").with_attr(
-                        "error",
-                        "an update is downloading or installing: roll back once it is done",
+                    return no(
+                        reply,
+                        Code::Busy.why(
+                            "an update is downloading or installing: roll back once it is done",
+                        ),
                     );
                 }
             };
             crate::update::forget_fetching(&self.dir);
-            return match crate::update::rollback(&self.dir, self.service.load(Ordering::Relaxed)) {
+            return match crate::update::rollback(&self.dir, self.service) {
                 Ok(()) => reply.with_attr("ok", "true"),
-                Err(e) => reply
-                    .with_attr("ok", "false")
-                    .with_attr("error", &e.to_string()),
+                Err(e) => no(reply, e),
             };
         }
         // A change to the network's devices (roadmap R.32 stage 1b): done here, answered
@@ -686,7 +678,7 @@ impl NodeCore {
                         }
                         r
                     }
-                    Err(e) => reply.with_attr("ok", "false").with_attr("error", &e),
+                    Err(e) => no(reply, e),
                 };
             }
             // A device's settings read (R.32 stage 2): what it has and offers.
@@ -699,12 +691,12 @@ impl NodeCore {
                         }
                         r
                     }
-                    Err(e) => reply.with_attr("ok", "false").with_attr("error", &e),
+                    Err(e) => no(reply, e),
                 };
             }
             return match self.netaudio_do(d) {
                 Ok(said) => reply.with_attr("ok", "true").with_attr("did", &said),
-                Err(e) => reply.with_attr("ok", "false").with_attr("error", &e),
+                Err(e) => no(reply, e),
             };
         }
         // The Site Manager's matrix asks for this machine's levels (idn-routing.md §A.15).
@@ -743,9 +735,7 @@ impl NodeCore {
             // new one, and its values kept as the new site's pushed ones.
             let _one_at_a_time = self.changing.lock_ok();
             if self.enrollment().is_none_or(|e| !Arc::ptr_eq(&e, from)) {
-                return Err(io::Error::other(
-                    "this machine's active site changed: not applied",
-                ));
+                return Err(other_site().into());
             }
             if settings {
                 let c = change_from_message(m);
@@ -760,10 +750,11 @@ impl NodeCore {
             // clears one.
             if let Err(e) = self.put_routes(&routes, &latencies) {
                 return Err(if settings {
-                    io::Error::new(
-                        e.kind(),
-                        format!("the settings were applied; the routes and latencies not: {e}"),
-                    )
+                    let kind = e.kind();
+                    let why = Refusal::from(e).said(|e| {
+                        format!("the settings were applied; the routes and latencies not: {e}")
+                    });
+                    io::Error::new(kind, why)
                 } else {
                     e
                 });
@@ -783,9 +774,7 @@ impl NodeCore {
                 reply = reply.with_attr("ok", "true");
             }
             Err(e) => {
-                reply = reply
-                    .with_attr("ok", "false")
-                    .with_attr("error", &e.to_string());
+                reply = no(reply, e);
             }
         }
         reply
@@ -801,35 +790,33 @@ impl NodeCore {
         let reply =
             || Element::new("idn_node_set_result").with_attr("id", m.attr("id").unwrap_or("0"));
         let ok = || reply().with_attr("ok", "true");
-        let no = |e: &str| reply().with_attr("ok", "false").with_attr("error", e);
         if m.name != "idn_node_set" {
-            return no("not an idn_node_set");
+            return no(reply(), "not an idn_node_set");
         }
         if !m.children.is_empty() {
-            return no("over the link, settings only");
+            return no(reply(), "over the link, settings only");
         }
         if let Err(e) = table::refused(m) {
-            return no(e);
+            return no(reply(), e);
         }
         if let Some(v) = m.attr("update_available") {
             self.take_update_available(v);
             return ok();
         }
         let switched = || self.settings().site.as_deref() != Some(slot);
-        let changed = "this machine's active site changed: not applied";
         if let Some(v) = m.attr(super::sites::SITE_SETTINGS) {
             if switched() {
-                return no(changed);
+                return no(reply(), other_site());
             }
             return match serde_json::from_str::<serde_json::Value>(v) {
                 Ok(cfg) if cfg.is_object() => {
                     if self.take_site_settings(cfg) {
                         ok()
                     } else {
-                        no("the Node's modules aren't running here")
+                        no(reply(), no_modules())
                     }
                 }
-                _ => no("site_settings: a JSON object"),
+                _ => no(reply(), "site_settings: a JSON object"),
             };
         }
         if !m.attrs.iter().any(|(k, _)| k != "id") {
@@ -840,7 +827,7 @@ impl NodeCore {
             // would keep the old site's values as the new one's pushed ones.
             let _one_at_a_time = self.changing.lock_ok();
             if switched() {
-                return Err(io::Error::other(changed));
+                return Err(other_site().into());
             }
             let c = change_from_message(m);
             // (On a copy first: a value refused here leaves everything as it was.)
@@ -856,7 +843,7 @@ impl NodeCore {
                 self.log("settings changed by the Site Manager over the link");
                 ok()
             }
-            Err(e) => no(&e.to_string()),
+            Err(e) => no(reply(), e),
         }
     }
 
@@ -874,12 +861,12 @@ impl NodeCore {
         let approvals = table::needs_admin(m, || self.settings().approve_programs);
         if approvals && !self.clients.lock_ok().get(&cid).is_some_and(|c| c.admin) {
             return rq.error(
-                "denied",
+                Code::NotAllowed,
                 "which programs may use the Node is set in the panel, or as root / an elevated administrator",
             );
         }
         if let Err(e) = table::refused(m) {
-            return rq.error("bad_value", e);
+            return rq.refused(e);
         }
         let mut c = table::change_from_request(m);
         // A program rule carries the name the program gave.
@@ -889,9 +876,36 @@ impl NodeCore {
         let r = self.set(c);
         match r {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("bad", &e.to_string()),
+            Err(e) => rq.refused(e),
         }
     }
+}
+
+/// The Site Manager's message refused: `why`, and its code beside it.
+fn no(reply: Element, why: impl Into<Refusal>) -> Element {
+    let why = why.into();
+    reply
+        .with_attr("ok", "false")
+        .with_attr("error", &why.text)
+        .with_attr("code", why.code.as_str())
+}
+
+/// A message of a site that isn't the active one any more.
+fn other_site() -> Refusal {
+    Code::Conflict.why("this machine's active site changed: not applied")
+}
+
+/// Settings for modules that don't run here.
+fn no_modules() -> Refusal {
+    Code::NotRunning.why("the Node's modules aren't running here")
+}
+
+/// A service these settings have none of.
+fn no_service(id: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        Code::NotFound.why(format!("no service {id:?}")),
+    )
 }
 
 /// The changes that take the settings from `now` to the Node's keys of document

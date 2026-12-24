@@ -911,8 +911,13 @@ mod tests {
         assert!(r.status.starts_with("404"), "{}", r.status);
         let v: Value = serde_json::from_slice(&r.body).unwrap();
         let missing = !idn_library::proxy::make::ffmpeg_missing().is_empty();
-        let code = missing.then_some(idn_common::ffmpeg::NOT_FOUND);
-        assert_eq!(v["code"].as_str(), code, "{v}");
+        // (Why there is none where FFmpeg is missing; else the answer's own code.)
+        let code = if missing {
+            idn_common::ffmpeg::NOT_FOUND
+        } else {
+            "not_found"
+        };
+        assert_eq!(v["code"].as_str(), Some(code), "{v}");
         let at = idn_library::proxy_file(&dir.join("media"), id);
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::fs::write(&at, b"0123456789").unwrap();

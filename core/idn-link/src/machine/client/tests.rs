@@ -338,3 +338,25 @@ fn a_busy_door_is_read_as_busy_and_the_name_picks_the_site() {
         }
     });
 }
+
+/// Settings that come while a program is first given the ones held reach it too, after
+/// those.
+#[test]
+fn settings_that_come_during_the_first_hand_over_are_not_lost() {
+    let (c, _dir) = client("link-config-first");
+    c.take_settings(serde_json::json!({"modules": {"m": 1}}));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let me = c.clone();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    c.set_on_config(move |cfg| {
+        // The newer ones while the first are being taken.
+        if first.swap(false, Relaxed) {
+            me.take_settings(serde_json::json!({"modules": {"m": 2}}));
+        }
+        let _ = tx.send(cfg["modules"]["m"].as_i64());
+    });
+    let wait = Duration::from_secs(20);
+    assert_eq!(rx.recv_timeout(wait).unwrap(), Some(1));
+    assert_eq!(rx.recv_timeout(wait).unwrap(), Some(2));
+    c.stop();
+}

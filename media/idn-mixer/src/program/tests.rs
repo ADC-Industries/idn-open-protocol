@@ -865,3 +865,15 @@ fn the_desk_pushes_its_state_and_takes_commands() {
     assert_eq!(next_event(&mut ws, "x32_unreachable")["text"], "test");
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
 }
+
+/// A port given is the one used, the live desk's own for an offline desk too; only a port
+/// not given is the offline desk's.
+#[test]
+fn a_port_given_is_kept() {
+    use idn_common::ports::{DESK, DESK_LAN, OFFLINE_DESK, OFFLINE_DESK_LAN};
+    assert_eq!(ports(None, None, false), (DESK, DESK_LAN));
+    assert_eq!(ports(None, None, true), (OFFLINE_DESK, OFFLINE_DESK_LAN));
+    assert_eq!(ports(Some(DESK), None, true), (DESK, OFFLINE_DESK_LAN));
+    assert_eq!(ports(None, Some(DESK_LAN), true), (OFFLINE_DESK, DESK_LAN));
+    assert_eq!(ports(Some(29300), Some(29301), true), (29300, 29301));
+}

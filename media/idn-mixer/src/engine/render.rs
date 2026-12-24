@@ -86,6 +86,14 @@ struct Job {
 }
 
 impl Job {
+    /// How it is called in a refusal: its number, and its name when it was given one.
+    fn called(&self) -> String {
+        match &self.spec.name {
+            Some(n) => format!("export {} ({n:?})", self.id),
+            None => format!("export {}", self.id),
+        }
+    }
+
     fn json(&self) -> Value {
         let mut v = json!({"id": self.id, "recording": self.recording,
             "what": self.spec.what.iter().map(|w| w.json()).collect::<Vec<_>>(),
@@ -104,6 +112,8 @@ fn edit_fields(v: &mut Value, edit: Option<&Through>) {
 #[derive(Default)]
 struct Inner {
     queue: VecDeque<Job>,
+    /// The one under way: its recording's folder, and how it is called.
+    under_way: Option<(PathBuf, String)>,
     /// The one under way, as its state says it; the folder it writes in, once made.
     running: Option<Value>,
     folder: Option<PathBuf>,
@@ -179,12 +189,32 @@ impl Renders {
         Ok(())
     }
 
+    /// Refused while an export of the recording in `dir` runs or waits (it is not to be
+    /// moved, renamed or deleted), with which one.
+    pub(super) fn not_wanted(&self, dir: &Path) -> Result<(), String> {
+        let g = self.inner.lock_ok();
+        let running = g.under_way.as_ref().filter(|(d, _)| d == dir);
+        let (which, how) = match running {
+            Some((_, called)) => (called.clone(), "runs"),
+            None => match g.queue.iter().find(|j| j.dir == dir) {
+                Some(j) => (j.called(), "waits its turn"),
+                None => return Ok(()),
+            },
+        };
+        Err(format!(
+            "{which} of this recording {how}: it can't be moved, renamed or deleted until \
+             that ends (render_cancel stops it)"
+        ))
+    }
+
     /// The desk stops: the export under way given up, its thread ended.
     pub(super) fn stop(&self) {
-        self.stopping.store(true, Ordering::Relaxed);
-        self.cancel.store(true, Ordering::Relaxed);
         let t = {
             let mut g = self.inner.lock_ok();
+            // (With the queue held: an export begun at this moment starts with `cancel`
+            // let go, and would run to its end.)
+            self.stopping.store(true, Ordering::Relaxed);
+            self.cancel.store(true, Ordering::Relaxed);
             g.queue.clear();
             g.thread.take()
         };
@@ -338,6 +368,11 @@ impl Console {
         if g.queue.len() >= QUEUE_MAX {
             return Err(format!("{QUEUE_MAX} exports are waiting already"));
         }
+        // (Moved, renamed or deleted since it was looked at above, or being so now.)
+        self.not_moving(&dir)?;
+        if !dir.is_dir() {
+            return Err(format!("no recording {recording:?}"));
+        }
         g.next_id += 1;
         let id = g.next_id;
         let mut answer = json!({"id": id});
@@ -476,11 +511,14 @@ fn work(sh: &Arc<Shared>) {
                 return;
             };
             g.running = Some(job.json());
+            g.under_way = Some((job.dir.clone(), job.called()));
+            // (With the queue held, as a cancel and the desk's stop are given: one that
+            // comes from here on is this export's, and is never wiped.)
+            r.cancel.store(false, Ordering::Relaxed);
             job
         };
         keep(sh);
         let running = Running::begin(sh, &job.dir);
-        r.cancel.store(false, Ordering::Relaxed);
         r.done.store(0, Ordering::Relaxed);
         r.speed.store(0, Ordering::Relaxed);
         sh.version.bump();
@@ -518,6 +556,7 @@ fn work(sh: &Arc<Shared>) {
         };
         let mut g = r.inner.lock_ok();
         g.running = None;
+        g.under_way = None;
         g.folder = None;
         g.last = Some(last);
         drop(g);

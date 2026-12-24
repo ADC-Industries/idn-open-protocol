@@ -8,7 +8,8 @@
 //!   own, synced to the disk and renamed when complete, so a half-written snapshot is
 //!   never taken for one.
 //! - [`copy_dir`]: a folder's files copied and synced, links not followed (each logged),
-//!   names the caller skips left out; a name it can't copy fails it.
+//!   names the caller skips left out; a name it can't copy fails it. [`copy_dir_in_use`]
+//!   the same of a folder a program works in, whose files may go while it is copied.
 //! - For a restore: [`ensure_closed`] (no program has the redb file open), [`is_empty_dir`]
 //!   and [`empty_dir`].
 //!
@@ -299,60 +300,116 @@ pub fn copy_dir(
     skip: &dyn Fn(&str) -> bool,
     log_name: Option<&str>,
 ) -> io::Result<(u64, u64)> {
-    let (mut files, mut bytes) = (0u64, 0u64);
-    copy_dir_at(from, to, skip, log_name, "", &mut files, &mut bytes)?;
-    Ok((files, bytes))
+    let mut c = CopyDir {
+        skip,
+        must: &|_| true,
+        log_name,
+        files: 0,
+        bytes: 0,
+    };
+    c.copy(from, to, "")?;
+    Ok((c.files, c.bytes))
 }
 
-fn copy_dir_at(
+/// [`copy_dir`] of a folder a program works in: a file or a folder removed between its
+/// listing and its copy (a recording sent on, a backup pruned) is one that is gone, not a
+/// failure, unless `must(path)` says the copy is worth nothing without it.
+pub fn copy_dir_in_use(
     from: &Path,
     to: &Path,
     skip: &dyn Fn(&str) -> bool,
+    must: &dyn Fn(&str) -> bool,
     log_name: Option<&str>,
-    under: &str,
-    files: &mut u64,
-    bytes: &mut u64,
-) -> io::Result<()> {
-    for e in std::fs::read_dir(from)? {
-        let e = e?;
-        let name = e.file_name();
-        let Some(n) = name.to_str() else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "{} has a name that isn't UTF-8: rename or remove it, then copy again",
-                    e.path().display()
-                ),
-            ));
-        };
-        let rel = if under.is_empty() {
-            n.to_owned()
-        } else {
-            format!("{under}/{n}")
-        };
-        if skip(&rel) {
-            continue;
-        }
-        let t = e.file_type()?;
-        let dest = to.join(&name);
-        if t.is_dir() {
-            std::fs::create_dir(&dest)?;
-            copy_dir_at(&e.path(), &dest, skip, log_name, &rel, files, bytes)?;
-        } else if t.is_file() {
-            *bytes += std::fs::copy(e.path(), &dest)?;
-            sync_file(&dest)?;
-            *files += 1;
-        } else {
-            idn_common::log::log_as(
-                log_name,
-                &format!(
-                    "store: {} left out of the copy (a link, or not a file)",
-                    e.path().display()
-                ),
-            );
-        }
+) -> io::Result<(u64, u64)> {
+    let mut c = CopyDir {
+        skip,
+        must,
+        log_name,
+        files: 0,
+        bytes: 0,
+    };
+    c.copy(from, to, "")?;
+    Ok((c.files, c.bytes))
+}
+
+/// A folder's copy under way.
+struct CopyDir<'a> {
+    skip: &'a dyn Fn(&str) -> bool,
+    /// Whether one that is gone meanwhile fails the copy.
+    must: &'a dyn Fn(&str) -> bool,
+    log_name: Option<&'a str>,
+    files: u64,
+    bytes: u64,
+}
+
+impl CopyDir<'_> {
+    /// Whether `e`, met at `path` (`rel` under the folder), says only that it was removed
+    /// meanwhile.
+    fn gone(&self, e: &io::Error, path: &Path, rel: &str) -> bool {
+        let missing = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+        // (Looked at again: a missing folder of the copy says the same.)
+        missing(e) && !(self.must)(rel) && path.symlink_metadata().is_err_and(|e| missing(&e))
     }
-    sync_dir(to)
+
+    /// The folder `from` (`under` in the whole) into `to`, which exists.
+    fn copy(&mut self, from: &Path, to: &Path, under: &str) -> io::Result<()> {
+        for e in std::fs::read_dir(from)? {
+            let e = e?;
+            let name = e.file_name();
+            let Some(n) = name.to_str() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{} has a name that isn't UTF-8: rename or remove it, then copy again",
+                        e.path().display()
+                    ),
+                ));
+            };
+            let rel = if under.is_empty() {
+                n.to_owned()
+            } else {
+                format!("{under}/{n}")
+            };
+            if (self.skip)(&rel) {
+                continue;
+            }
+            let path = e.path();
+            match self.entry(&e, &path, &to.join(&name), &rel) {
+                Err(e) if self.gone(&e, &path, &rel) => {}
+                r => r?,
+            }
+        }
+        sync_dir(to)
+    }
+
+    /// One entry of a folder, `e` at `path`, to `dest`.
+    fn entry(
+        &mut self,
+        e: &std::fs::DirEntry,
+        path: &Path,
+        dest: &Path,
+        rel: &str,
+    ) -> io::Result<()> {
+        let t = e.file_type()?;
+        if t.is_dir() {
+            std::fs::create_dir(dest)?;
+            return self.copy(path, dest, rel);
+        }
+        if t.is_file() {
+            self.bytes += std::fs::copy(path, dest)?;
+            sync_file(dest)?;
+            self.files += 1;
+            return Ok(());
+        }
+        idn_common::log::log_as(
+            self.log_name,
+            &format!(
+                "store: {} left out of the copy (a link, or not a file)",
+                path.display()
+            ),
+        );
+        Ok(())
+    }
 }
 
 /// Every file and folder under `dir` (and `dir`) synced to the disk; links left alone.
@@ -386,10 +443,13 @@ pub fn is_empty_dir(dir: &Path) -> io::Result<bool> {
     Ok(std::fs::read_dir(dir)?.next().is_none())
 }
 
-/// Removes everything in the folder (it stays).
-pub fn empty_dir(dir: &Path) -> io::Result<()> {
+/// Removes everything in the folder (it stays) but what is named `keep` there.
+pub fn empty_dir(dir: &Path, keep: &[&str]) -> io::Result<()> {
     for e in std::fs::read_dir(dir)? {
         let e = e?;
+        if keep.iter().any(|k| e.file_name() == *k) {
+            continue;
+        }
         if e.file_type()?.is_dir() {
             std::fs::remove_dir_all(e.path())?;
         } else {
@@ -574,8 +634,47 @@ mod tests {
         assert_eq!((files, bytes), (2, 5));
         assert!(to.join("sub/b").exists() && !to.join("sub/a").exists());
         assert!(!is_empty_dir(&to).unwrap());
-        empty_dir(&to).unwrap();
+        empty_dir(&to, &["sub"]).unwrap();
+        assert!(to.join("sub/b").exists() && !to.join("a").exists());
+        empty_dir(&to, &[]).unwrap();
         assert!(is_empty_dir(&to).unwrap());
+    }
+
+    /// A file or a folder that goes while a folder in use is copied is left out, unless the
+    /// copy is worth nothing without it; one of a folder at rest fails the copy.
+    #[test]
+    fn a_file_gone_meanwhile_is_left_out_of_a_folder_in_use() {
+        let d = TempDir::new("store-snap-gone");
+        let from = d.join("from");
+        // (Removed as it is looked at: after its listing, before its copy.)
+        let going = |rel: &str| {
+            let p = from.join(rel);
+            if rel == "goes" {
+                std::fs::remove_file(p).unwrap();
+            } else if rel == "sub" {
+                std::fs::remove_dir_all(p).unwrap();
+            }
+            false
+        };
+        let copy = |to: &str, must: Option<&dyn Fn(&str) -> bool>| {
+            std::fs::create_dir_all(from.join("sub")).unwrap();
+            for f in ["stays", "goes", "sub/c"] {
+                std::fs::write(from.join(f), b"12").unwrap();
+            }
+            let to = d.join(to);
+            std::fs::create_dir(&to).unwrap();
+            match must {
+                Some(must) => copy_dir_in_use(&from, &to, &going, must, None),
+                None => copy_dir(&from, &to, &going, None),
+            }
+        };
+        assert_eq!(copy("a", Some(&|_| false)).unwrap(), (1, 2));
+        assert_eq!(std::fs::read(d.join("a/stays")).unwrap(), b"12");
+        assert!(!d.join("a/goes").exists());
+        let e = copy("b", Some(&|rel| rel == "goes")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        let e = copy("c", None).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
     }
 
     /// A name that isn't UTF-8 fails the copy, rather than being left out unseen.

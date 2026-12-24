@@ -288,3 +288,97 @@ fn a_want_is_taken_and_answered() {
     assert_eq!(media::thinned((60000, 1001), Some(2)), (60000, 2002));
     assert_eq!(media::thinned((30, 1), None), (30, 1));
 }
+
+/// A decoder that can't be opened is tried again after a while, not for each packet, and
+/// said once; another codec is tried at once.
+#[test]
+fn a_missing_decoder_is_not_tried_for_every_packet() {
+    let mut no = media::NoDecoder::<Codec>::default();
+    let t = Instant::now();
+    assert!(!no.waits(&Codec::Hevc, t) && !no.opened());
+    assert!(no.failed(Codec::Hevc, t), "the first time");
+    assert!(no.waits(&Codec::Hevc, t + Duration::from_millis(16)));
+    assert!(!no.waits(&Codec::H264, t), "another codec: at once");
+    let again = t + REFUSED_RETRY;
+    assert!(!no.waits(&Codec::Hevc, again));
+    assert!(!no.failed(Codec::Hevc, again), "said already");
+    assert!(no.waits(&Codec::Hevc, again + Duration::from_secs(1)));
+    assert!(no.opened() && !no.opened());
+    assert!(!no.waits(&Codec::Hevc, again));
+}
+
+/// A `refused` for a source sent across (the far end can't decode it) reaches the status
+/// and leaves the source sent; it is gone once the source is no longer asked for, or not
+/// said again.
+#[test]
+fn a_refused_source_is_in_the_status() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = l.local_addr().unwrap();
+    let near = std::net::TcpStream::connect(at).unwrap();
+    let _far = l.accept().unwrap();
+    let conn = SiteConn::over_tcp(near, true, "FAR".into(), String::new(), at).unwrap();
+    let s = Arc::new(Session::new(
+        conn,
+        Arc::new(LinkSettings::new(no_site())),
+        Arc::new(Ffmpeg::probe()),
+    ));
+    let sub = Sub {
+        stop: Default::default(),
+        reserved: Default::default(),
+        keyframe: Default::default(),
+        back: Default::default(),
+        want: Default::default(),
+    };
+    let stop = sub.stop.clone();
+    s.subs.lock_ok().insert("A (b)".into(), sub);
+    let why = "no hevc decoder here";
+    // One of the same name offered here, asked of the far side.
+    let p = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let output = Output::new(&p, OutputConfig::new("b")).unwrap();
+    s.offers.lock_ok().insert(
+        "A (b)".into(),
+        Offer {
+            output: Arc::new(output),
+            to: None,
+            direct: None,
+            direct_failed: Default::default(),
+            tally: (false, false),
+            subscribed: true,
+            unused_since: None,
+            retry_at: None,
+            receiving: Default::default(),
+        },
+    );
+    let asked = |s: &Session| {
+        let offers = s.offers.lock_ok();
+        let o = &offers["A (b)"];
+        (o.subscribed, o.retry_at.is_some())
+    };
+    s.control(&json!({"t": "refused", "source": "A (b)", "why": why, "cant_decode": true}));
+    assert_eq!(asked(&s), (true, false), "the other way's");
+    let st = s.status();
+    assert_eq!(st.refused, vec![("A (b)".to_owned(), why.to_owned())]);
+    assert_eq!(
+        st.to_json()["refused"],
+        json!([{"source": "A (b)", "why": why}])
+    );
+    assert_eq!(st.sending, vec!["A (b)".to_owned()]);
+    assert!(!stop.load(Ordering::Relaxed), "its sound goes on");
+    // The far side won't send its own: asked again later, ours goes on.
+    s.control(&json!({"t": "refused", "source": "A (b)", "why": "the link is full"}));
+    assert_eq!(asked(&s), (false, true));
+    assert!(!stop.load(Ordering::Relaxed));
+    assert_eq!(s.status().sending, vec!["A (b)".to_owned()]);
+    s.control(&json!({"t": "unsubscribe", "source": "A (b)"}));
+    assert!(s.status().refused.is_empty());
+
+    let (mut r, t) = (Refusals::default(), Instant::now());
+    assert!(r.said("A (b)", why, t));
+    assert!(!r.said("A (b)", why, t + REFUSED_RETRY), "no news");
+    assert_eq!(r.at(t + REFUSED_KEPT).len(), 1, "said again since");
+    assert!(r.at(t + REFUSED_RETRY + REFUSED_KEPT).is_empty());
+}

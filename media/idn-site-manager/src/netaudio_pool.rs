@@ -37,11 +37,13 @@ fn pool_machines(reports: &[NodeReport], device: &str, machine: &str, out: bool)
 
 /// The first of [`pool_machines`] (for tests and the "in" order).
 #[cfg(test)]
-fn pool_machine(reports: &[NodeReport], device: &str, machine: &str) -> Result<String, String> {
+fn pool_machine(reports: &[NodeReport], device: &str, machine: &str) -> Result<String, SiteError> {
     pool_machines(reports, device, machine, false)
         .into_iter()
         .next()
-        .ok_or_else(|| format!("no machine running a network audio device reads {device} now"))
+        .ok_or_else(|| {
+            format!("no machine running a network audio device reads {device} now").into()
+        })
 }
 
 /// Asks the Node `fp` for a pool change: its answer's attributes, or why not.
@@ -49,11 +51,11 @@ fn pool_machine(reports: &[NodeReport], device: &str, machine: &str) -> Result<S
 /// not answering in time may still be doing it, and an IDN route that failed fails on
 /// any (the next machine took the same channel, or another pool
 /// channel each).
-struct Failed(String, bool);
+struct Failed(SiteError, bool);
 
 impl From<&str> for Failed {
     fn from(e: &str) -> Self {
-        Failed(e.to_owned(), false)
+        Failed(e.into(), false)
     }
 }
 
@@ -61,13 +63,10 @@ fn ask(a: &Authority, fp: &str, e: Element) -> Result<Element, Failed> {
     match a.netaudio_node(fp, e, Duration::from_secs(8)) {
         Ok(reply) if reply.attr("ok") == Some("true") => Ok(reply),
         Ok(reply) => Err(Failed(
-            reply
-                .attr("error")
-                .unwrap_or("the machine refused")
-                .to_owned(),
+            crate::machine_ops::node_refusal(&reply, "the machine refused"),
             true,
         )),
-        Err(e) => Err(Failed(e.to_string(), false)),
+        Err(e) => Err(Failed(e.into(), false)),
     }
 }
 
@@ -75,7 +74,7 @@ fn ask(a: &Authority, fp: &str, e: Element) -> Result<Element, Failed> {
 /// receiver, ch}` (a device's output to an IDN receiver's channel, `ch` from 0) or `{dir:
 /// "out", tx, tx_ch, device, channel}` (an IDN transmitter's channel, from 0, to a device's
 /// input, from 1). What was done.
-pub(super) fn request(a: &Authority, v: &Value) -> Result<String, String> {
+pub(super) fn request(a: &Authority, v: &Value) -> Result<String, SiteError> {
     let t = |k: &str| {
         v.get(k)
             .map(|x| match x {
@@ -92,33 +91,30 @@ pub(super) fn request(a: &Authority, v: &Value) -> Result<String, String> {
     let reports = a.node_reports();
     // Read only on any machine: read only for the site (K.5).
     if netaudio::read_only(&reports) {
-        return Err(
-            "the network's devices are read only on this site (a machine's network audio setting)"
-                .into(),
-        );
+        return Err(netaudio::devices_read_only());
     }
     // A machine's own IDN device isn't fed from here, whichever machine is asked (a bug run,
     // as an earlier fix for the stage 1b changes); said as such, before which machine (lab
     // round: "no machine … reads" was said).
     if t("dir") == "out" && netaudio::own_device(&reports, &device) {
-        return Err(format!(
+        return Err(Code::NotAllowed.why(format!(
             "{device} is a machine's own IDN network audio device: route to it in IDN"
-        ));
+        )));
     }
     let machines = pool_machines(&reports, &device, &t("machine"), t("dir") == "out");
     if machines.is_empty() {
-        return Err(format!(
+        return Err(Code::MachineOffline.why(format!(
             "no machine running a network audio device{} reads {device} now",
             if t("dir") == "out" {
                 " (without its desk in it)"
             } else {
                 ""
             }
-        ));
+        )));
     }
     // Each in turn until one does it (one refusing, the next may not); only after a
     // refusal.
-    let mut why = String::new();
+    let mut why = SiteError::from("the machine refused");
     for fp in &machines {
         match request_on(a, v, fp, &device) {
             Ok(did) => return Ok(did),
@@ -165,7 +161,12 @@ fn request_on(a: &Authority, v: &Value, fp: &str, device: &str) -> Result<String
                 .attr("k")
                 .and_then(|k| k.parse().ok())
                 .filter(|&k| k >= 1)
-                .ok_or("the machine gave no channel")?;
+                .ok_or_else(|| {
+                    Failed(
+                        Code::MachineRefused.why("the machine gave no channel"),
+                        false,
+                    )
+                })?;
             let source = reply.attr("source").unwrap_or("").to_owned();
             let change = RouteChange {
                 receiver: receiver.clone(),
@@ -176,12 +177,11 @@ fn request_on(a: &Authority, v: &Value, fp: &str, device: &str) -> Result<String
             match a.route_node(&rx_fp, &[change], Duration::from_secs(5)) {
                 Ok(r) if r.attr("ok") == Some("true") => {}
                 Ok(r) => {
-                    return Err(r
-                        .attr("error")
-                        .unwrap_or("the receiver's machine refused")
-                        .into());
+                    let why =
+                        crate::machine_ops::node_refusal(&r, "the receiver's machine refused");
+                    return Err(Failed(why, false));
                 }
-                Err(e) => return Err(Failed(e.to_string(), false)),
+                Err(e) => return Err(Failed(e.into(), false)),
             }
             format!(
                 "{} → {receiver} channel {} (through {source} {k})",
@@ -202,7 +202,7 @@ fn request_on(a: &Authority, v: &Value, fp: &str, device: &str) -> Result<String
             )?;
             reply.attr("did").unwrap_or("done").to_owned()
         }
-        other => return Err(Failed(format!("dir {other:?}: in or out"), false)),
+        other => return Err(Failed(format!("dir {other:?}: in or out").into(), false)),
     };
     // (No sweep here: the reports don't carry the new route for a moment, and the channel
     // just used could go with it; the watch thread's every 30 s does.)

@@ -77,15 +77,15 @@ impl LibraryServer {
     }
 
     /// Recording `want` (its folder `dir`) archived now (on the archive's thread): its
-    /// sound files' SHA-256s worked out, each sent under `key` and its size checked, then
-    /// (all still as they were, the recording still not in use) the entry marked with them
-    /// and its facts, and the files removed. A refusal of the bucket takes back what was
-    /// sent; the bucket not answering leaves it for the next try.
+    /// sound files' SHA-256s worked out, its key claimed ([`LibraryServer::claim_key`]),
+    /// each sent under it and its size checked, then (all still as they were, the recording
+    /// still not in use) the entry marked with them and its facts, and the files removed. A refusal of the bucket takes back what this
+    /// try sent; the bucket not answering leaves it for the next try.
     pub(crate) fn archive_recording(
         &self,
+        set: &ArchiveSettings,
         want: &Entry,
         dir: &Path,
-        key: &str,
         bucket: &Arc<dyn Bucket>,
         stop: &AtomicBool,
     ) -> Result<(), JobError> {
@@ -121,6 +121,7 @@ impl LibraryServer {
             return Err(fail("a recording with no sound files in its folder".into()));
         }
         let total: u64 = files.iter().map(|f| f.size).sum();
+        let key = &self.claim_key(set, want, dir, bucket.as_ref())?;
         // Sent one after the other, the progress over all of them.
         let go_on = || !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed);
         let mut told = Instant::now();
@@ -197,6 +198,7 @@ impl LibraryServer {
                 key: key.to_owned(),
                 files,
                 facts,
+                from_copy: false,
             });
             e.rev += 1;
         }
@@ -212,7 +214,8 @@ impl LibraryServer {
     /// Archived recording `want` brought back now (on the archive's thread): each of its
     /// files fetched beside the library (carried on from an earlier try), its size and
     /// SHA-256 checked, then all put back into its folder with their times (one already
-    /// there as it was kept is left), the entry no longer archived, the objects deleted.
+    /// there as it was kept is left), the entry no longer archived, the objects deleted
+    /// when they are this library's to delete ([`index::Index::may_delete_object`]).
     pub(crate) fn restore_recording(
         &self,
         want: &Entry,
@@ -323,6 +326,10 @@ impl LibraryServer {
             crate::merge::move_file(&tmp_root.join(&f.file), &place)
                 .map_err(|e| fail(format!("{}: {e}", f.file)))?;
         }
+        let ours = now
+            .archived
+            .as_ref()
+            .is_some_and(|x| ix.may_delete_object(x, &now.id));
         if let Some(e) = ix.items.get_mut(&now.id) {
             e.archived = None;
             e.rev += 1;
@@ -337,7 +344,7 @@ impl LibraryServer {
         for f in &a.files {
             let k = format!("{}/{}", a.key, f.file);
             self.archive.reader.forget(&k);
-            if let Err(e) = bucket.remove(&k) {
+            if ours && let Err(e) = bucket.remove(&k) {
                 self.delete_refused(&now.id, &k, &e, set.delete_tries, true);
             }
         }

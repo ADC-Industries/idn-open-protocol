@@ -101,6 +101,36 @@ fn with_release(dir: &Path, product: &str, version: &str) -> Arc<Updates> {
     u
 }
 
+impl Updates {
+    /// `version` sent to the machines of `scope` at once.
+    fn offer(
+        &self,
+        product: &str,
+        version: &str,
+        scope: &str,
+        when: &str,
+        by: &str,
+    ) -> Result<Offered, SiteError> {
+        let to = To::from_json(&json!(scope))?;
+        self.send(product, version, &to, when, false, by)
+            .map(|(o, _)| o)
+    }
+
+    /// A rollout to the machines `to`: its job.
+    fn start(
+        &self,
+        product: &str,
+        version: &str,
+        to: Vec<String>,
+        when: &str,
+        staged: bool,
+        by: &str,
+    ) -> Result<Value, SiteError> {
+        self.send(product, version, &To::These(to), when, staged, by)
+            .map(|(_, job)| job)
+    }
+}
+
 /// A store of its own for a test's manager, in its folder (not `site.redb`, which a
 /// test may open beside it).
 fn test_store(dir: &Path) -> idn_store::Store {
@@ -256,8 +286,9 @@ fn a_staged_rollout_over_both_ways() {
             "test",
         )
         .unwrap_err();
+    assert_eq!(e.code, Code::Conflict);
     assert_eq!(
-        e,
+        e.text,
         "carried by other-app, not example-player: its releases only"
     );
     assert_eq!(all_refused(&[]), "choose the machines");
@@ -624,6 +655,71 @@ fn a_stop_while_the_rest_are_sent_goes_on_after_a_restart() {
     );
     assert_eq!(again.job()["state"], "sent");
     assert_eq!(again.job()["waiting"], json!([]));
+}
+
+/// A rollout stopped while its rest are sent: those whose turn hasn't come aren't sent it,
+/// it stays "stopped" and is not taken up again; meanwhile no other starts and its release
+/// can't be removed. With nothing under way there is nothing to stop.
+#[test]
+fn a_rollout_is_stopped_while_the_rest_are_sent() {
+    /// A LAN way that stops the rollout as the rest's first send starts.
+    struct Stops {
+        way: Arc<FakeWay>,
+        updates: Mutex<Option<Arc<Updates>>>,
+    }
+    impl UpdateWay for Stops {
+        fn name(&self) -> &'static str {
+            self.way.name()
+        }
+        fn machines(&self) -> Vec<(String, UpdateFacts)> {
+            self.way.machines()
+        }
+        fn connected(&self, fp: &str) -> bool {
+            self.way.connected(fp)
+        }
+        fn send(&self, fp: &str, r: &Release, t: &str, w: &str, b: &str) -> Tried<()> {
+            let mut updates = self.updates.lock_ok();
+            if fp != "first"
+                && let Some(u) = updates.take()
+            {
+                let e = u
+                    .start("example-player", "2.0.0", vec![fp.into()], "now", true, "t")
+                    .unwrap_err();
+                assert!(e.text.contains("being sent"), "{e}");
+                assert!(u.remove_release("example-player", "2.0.0", "t").is_err());
+                assert!(u.stop());
+                assert!(!u.stop(), "stopped already");
+            }
+            drop(updates);
+            self.way.send(fp, r, t, w, b)
+        }
+        fn rollback(&self, fp: &str, by: &str) -> io::Result<()> {
+            self.way.rollback(fp, by)
+        }
+    }
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-stopped");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    assert!(!u.stop(), "nothing under way");
+    // One group more than are sent at once.
+    let group = sends_at_once();
+    let names: Vec<String> = (0..group + 1).map(|n| format!("m{n:03}")).collect();
+    let mut machines = vec![("first", "Stage PC", "example-player")];
+    machines.extend(names.iter().map(|n| (n.as_str(), "Box", "example-player")));
+    let lan = Arc::new(Stops {
+        way: fake("lan", &machines),
+        updates: Mutex::new(Some(u.clone())),
+    });
+    u.set_lan(lan.clone());
+    let to = machines.iter().map(|m| m.0.to_owned()).collect();
+    u.start("example-player", "2.0.0", to, "now", true, "test")
+        .unwrap();
+    lan.way.machines.lock_ok()[0].1.update = Some(("done".into(), "2.0.0".into()));
+    u.tick();
+    assert_eq!(u.job()["state"], "stopped");
+    assert_eq!(u.job()["waiting"], json!([names[group]]));
+    u.tick();
+    assert_eq!(lan.way.sent.lock_ok().len(), 1 + group);
+    assert!(u.remove_release("example-player", "2.0.0", "test").unwrap());
 }
 
 /// A rollout taken up after a restart waits for a machine of its rest that hasn't

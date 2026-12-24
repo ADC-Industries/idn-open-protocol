@@ -10,6 +10,7 @@
 //! driver loaded there); the kernel's command line (kernelstub on Pop!_OS, else GRUB's
 //! `/etc/default/grub`). It takes effect at the next start.
 
+use crate::refused::Code;
 use idn_common::cmd::RunWithin as _;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -404,7 +405,9 @@ pub fn command(mut args: idn_open_protocol::cli::Args) -> io::Result<()> {
 
 fn add(mode: &str, connector: Option<String>) -> io::Result<()> {
     let (w, h, hz) = idn_common::edid::parse_mode(mode).ok_or_else(|| {
-        io::Error::other(format!("{mode}: a mode is WxH or WxH@HZ (3840x2160@60)"))
+        io::Error::other(
+            Code::BadRequest.why(format!("{mode}: a mode is WxH or WxH@HZ (3840x2160@60)")),
+        )
     })?;
     let t = idn_common::edid::cvt_rb(w, h, hz)
         .ok_or_else(|| {
@@ -414,7 +417,10 @@ fn add(mode: &str, connector: Option<String>) -> io::Result<()> {
         })?;
     root()?;
     let b = boot().ok_or_else(|| {
-        io::Error::other("neither kernelstub nor GRUB here: add the kernel parameters by hand")
+        io::Error::other(
+            Code::Unsupported
+                .why("neither kernelstub nor GRUB here: add the kernel parameters by hand"),
+        )
     })?;
     let old = configured(b)?;
     let mut forced = Forced::parse(&old);
@@ -426,7 +432,10 @@ fn add(mode: &str, connector: Option<String>) -> io::Result<()> {
                 .find(|x| x.name.eq_ignore_ascii_case(&c))
                 .ok_or_else(|| {
                     let names: Vec<&str> = all.iter().map(|x| x.name.as_str()).collect();
-                    io::Error::other(format!("no connector {c} (there are {})", names.join(", ")))
+                    io::Error::other(
+                        Code::NotFound
+                            .why(format!("no connector {c} (there are {})", names.join(", "))),
+                    )
                 })?;
             if found.connected && !forced.on.iter().any(|x| x.eq_ignore_ascii_case(&c)) {
                 return Err(io::Error::other(format!(
@@ -460,6 +469,17 @@ fn add(mode: &str, connector: Option<String>) -> io::Result<()> {
     Ok(())
 }
 
+/// A removal's steps in their order: the boot's parameters first, and only once they name the
+/// EDID files no more, those files. (The other way round, a boot loader's change that failed
+/// left the connector forced on with a file that was gone.)
+fn boot_then_files(
+    boot: impl FnOnce() -> io::Result<()>,
+    files: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    boot()?;
+    files()
+}
+
 fn remove(which: Option<String>) -> io::Result<()> {
     root()?;
     let b = boot().ok_or_else(|| io::Error::other("neither kernelstub nor GRUB here"))?;
@@ -475,11 +495,17 @@ fn remove(which: Option<String>) -> io::Result<()> {
     }
     for c in &gone {
         forced.remove(c);
-        let _ = std::fs::remove_file(Path::new(EDID_DIR).join(format!("{PREFIX}{c}.bin")));
     }
     let new = forced.apply(&old);
-    update_initramfs(!edid_files().is_empty())?;
-    write_boot(b, &old, &new)?;
+    boot_then_files(
+        || write_boot(b, &old, &new),
+        || {
+            for c in &gone {
+                let _ = std::fs::remove_file(Path::new(EDID_DIR).join(format!("{PREFIX}{c}.bin")));
+            }
+            update_initramfs(!edid_files().is_empty())
+        },
+    )?;
     println!(
         "removed: {}. Restart the computer for it to go.",
         gone.join(", ")
@@ -592,17 +618,21 @@ pub fn request(
     connector: Option<&str>,
 ) -> io::Result<()> {
     if !matches!(action, "add" | "remove") {
-        return Err(io::Error::other("add or remove"));
+        return Err(io::Error::other(Code::BadRequest.why("add or remove")));
     }
     if let Some(m) = mode
         && idn_common::edid::parse_mode(m).is_none()
     {
-        return Err(io::Error::other(format!("{m}: a mode is WxH or WxH@HZ")));
+        return Err(io::Error::other(
+            Code::BadRequest.why(format!("{m}: a mode is WxH or WxH@HZ")),
+        ));
     }
     if let Some(c) = connector
         && !plain_name(c)
     {
-        return Err(io::Error::other("not a connector's name"));
+        return Err(io::Error::other(
+            Code::BadRequest.why("not a connector's name"),
+        ));
     }
     // A change asked for over two minutes ago and never taken (the root helper not
     // there or failed before it could clear it) doesn't refuse every change after it
@@ -615,7 +645,9 @@ pub fn request(
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age > std::time::Duration::from_secs(120));
         if !stale {
-            return Err(io::Error::other("a change is being made: wait for it"));
+            return Err(io::Error::other(
+                Code::Busy.why("a change is being made: wait for it"),
+            ));
         }
         let _ = std::fs::remove_file(dir.join("apply"));
     }
@@ -629,7 +661,9 @@ pub fn request(
             .and_then(|t| t.elapsed().ok())
             .is_none_or(|age| age < HELPER_MAX);
         if running {
-            return Err(io::Error::other("a change is being made: wait for it"));
+            return Err(io::Error::other(
+                Code::Busy.why("a change is being made: wait for it"),
+            ));
         }
         let _ = std::fs::remove_file(dir.join(APPLYING));
     }
@@ -661,12 +695,12 @@ fn apply(dir: &Path) -> io::Result<()> {
     let connector = get("connector");
     let r = match (get("action").as_deref(), get("mode")) {
         // (A name that isn't a connector's is refused, not taken as "the Node's choice".)
-        _ if connector.as_deref().is_some_and(|c| !plain_name(c)) => {
-            Err(io::Error::other("not a connector's name"))
-        }
+        _ if connector.as_deref().is_some_and(|c| !plain_name(c)) => Err(io::Error::other(
+            Code::BadRequest.why("not a connector's name"),
+        )),
         (Some("add"), Some(mode)) => add(&mode, connector),
         (Some("remove"), _) => remove(connector),
-        _ => Err(io::Error::other("an unknown request")),
+        _ => Err(io::Error::other(Code::BadRequest.why("an unknown request"))),
     };
     let at = idn_common::epoch::secs();
     let out = match &r {
@@ -755,6 +789,29 @@ mod tests {
         })
         .unwrap();
         assert!(ran.is_empty());
+    }
+
+    /// The boot's parameters not changed: the EDID files they name stay.
+    #[test]
+    fn the_files_stay_while_the_boot_names_them() {
+        let mut gone = false;
+        let r = boot_then_files(
+            || Err(io::Error::other("the ESP isn't mounted")),
+            || {
+                gone = true;
+                Ok(())
+            },
+        );
+        assert!(r.is_err() && !gone);
+        boot_then_files(
+            || Ok(()),
+            || {
+                gone = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(gone);
     }
 
     #[test]

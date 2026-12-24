@@ -55,7 +55,7 @@ impl Console {
     pub fn preset_save(&self, name: &str, n: usize) -> Result<(), String> {
         let name = name.trim();
         check_new(&*self.shared.presets.lock_ok(), name, "preset")?;
-        store_states(&self.shared, true);
+        store_states(&self.shared, true, None);
         let s = super::moves::own_settings(&self.shared);
         // (A pair's second: the pair's, its plugins being on the first.)
         let c = &s.channels[lead_index(&s, n)?];
@@ -105,20 +105,12 @@ impl Console {
     pub fn snapshot_save_with(&self, name: &str, include_iem: bool) -> Result<(), String> {
         let name = name.trim();
         check_new(&*self.shared.snapshots.lock_ok(), name, "snapshot")?;
-        let s = as_snapshot(self.snapshot_form(), include_iem);
+        let s = as_snapshot(snapshot_form(&self.shared, None), include_iem);
         self.shared.snapshots.lock_ok().insert(name.to_owned(), s);
         self.save_snapshots()?;
         self.set_snapshot(name);
         self.changed();
         Ok(())
-    }
-
-    /// The desk as a snapshot holds it, every plugin's state as it is now, the IEM mixes
-    /// and marks with it (a recording's `desk.json`, §M.34).
-    pub(super) fn snapshot_form(&self) -> Settings {
-        store_states(&self.shared, true);
-        let s = super::moves::own_settings(&self.shared);
-        as_snapshot((*s).clone(), true)
     }
 
     /// Recalls snapshot `name` (gains move over 0.2 s).
@@ -225,7 +217,7 @@ impl Console {
     /// their state; name, input, fader, pan, sends and routing stay). A linked pair's
     /// second stands for the pair (its first).
     pub fn copy_channel(&self, from: usize, to: usize) -> Result<(), String> {
-        store_states(&self.shared, true);
+        store_states(&self.shared, true, None);
         self.edit_loading(|s| {
             let p = ChannelPreset::of(&s.channels[lead_index(s, from)?]);
             let to = lead_index(s, to)?;
@@ -240,7 +232,7 @@ impl Console {
     /// sends, groups), keeping what it is: its name, colour, inputs, failover, place on
     /// the desk and link. A linked pair's second resets the pair.
     pub fn channel_reset(&self, n: usize) -> Result<(), String> {
-        store_states(&self.shared, true);
+        store_states(&self.shared, true, None);
         self.edit_loading(|s| {
             let to = lead_index(s, n)?;
             let old = s.channels[to].clone();
@@ -254,6 +246,15 @@ impl Console {
             Ok(())
         })
     }
+}
+
+/// The desk as a snapshot holds it, every plugin's state as it is now, the IEM mixes and
+/// marks with it (a recording's `desk.json`, §M.34). `within`: the longest the plugins are
+/// asked for their states ([`Plugins::refresh`]).
+pub(super) fn snapshot_form(sh: &Shared, within: Option<Duration>) -> Settings {
+    store_states(sh, true, within);
+    let s = super::moves::own_settings(sh);
+    as_snapshot((*s).clone(), true)
 }
 
 /// Settings as a snapshot holds them: not the X32 (the desk's, §M.23.1); the IEM mixes

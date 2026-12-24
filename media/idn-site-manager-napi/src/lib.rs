@@ -7,6 +7,7 @@
 //! live in `index.js` / `index.d.ts`, each one a request to the same routes the sidecar
 //! serves, so both have the same rules, checks, audit and errors.
 
+use idn_common::code::{Code, Refusal};
 use idn_open_protocol::log::Format;
 use napi_derive::napi;
 
@@ -46,9 +47,7 @@ pub fn set_log_mode(mode: String) -> napi::Result<()> {
         "plain" => Format::Plain,
         "off" => Format::Off,
         _ => {
-            return Err(napi::Error::from_reason(
-                "the log mode is json, plain or off",
-            ));
+            return Err(js_err("the log mode is json, plain or off"));
         }
     };
     install_logger();
@@ -74,7 +73,7 @@ pub async fn restore_snapshot(from: String, data_dir: String, replace: bool) -> 
         )
     })
     .await
-    .map_err(js_err)?;
+    .map_err(js_fault)?;
     r.map(|n| n as i64).map_err(js_err)
 }
 
@@ -92,11 +91,11 @@ pub async fn mark_restored(store: endpoint::StoreOptions) -> napi::Result<()> {
         idn_store::Store::mark_restored(&idn_store::Backend::Postgres(pg))
     })
     .await
-    .map_err(js_err)?;
+    .map_err(js_fault)?;
     r.map_err(|e| match e.kind() {
-        std::io::ErrorKind::AddrInUse => js_err(format_args!(
+        std::io::ErrorKind::AddrInUse => js_err(Code::InUse.why(format!(
             "the schema {schema:?} is in use by a running endpoint: close it first"
-        )),
+        ))),
         _ => js_err(e),
     })
 }
@@ -120,7 +119,18 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
-/// An error for JavaScript: its message.
-pub(crate) fn js_err(e: impl std::fmt::Display) -> napi::Error {
-    napi::Error::from_reason(e.to_string())
+/// What parts a native error's code from its words on their way to `index.js`, which makes
+/// an `IdnError` of the two.
+const CODE_END: char = '\u{1f}';
+
+/// An error for JavaScript: its code (a text's alone is `bad_request`, an I/O error's the
+/// one it carries or its kind says) and its words.
+pub(crate) fn js_err(e: impl Into<Refusal>) -> napi::Error {
+    let e = e.into();
+    napi::Error::from_reason(format!("{}{CODE_END}{}", e.code.as_str(), e.text))
+}
+
+/// [`js_err`] of the addon's own failure (a task that panicked).
+pub(crate) fn js_fault(e: impl std::fmt::Display) -> napi::Error {
+    js_err(Code::Internal.why(e.to_string()))
 }

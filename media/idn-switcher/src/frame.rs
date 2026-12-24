@@ -133,6 +133,86 @@ pub struct OnGpu {
     pub picture: idn_open_protocol::gpu::GpuPicture,
     #[cfg(feature = "gpu")]
     pub hand: idn_open_protocol::gpu::GpuHandIn,
+    /// Its source's pictures read back so far.
+    #[cfg(feature = "gpu")]
+    pub reads: Arc<ReadBack>,
+}
+
+/// One source's pictures (an input's, a mix's) as read back from the GPU: the last one
+/// read stands in for one that can't be (it came out black, and nothing said so), with the
+/// error logged once and kept for the state.
+#[cfg(feature = "gpu")]
+#[derive(Default)]
+pub struct ReadBack(std::sync::Mutex<Reads>);
+
+#[cfg(feature = "gpu")]
+#[derive(Default)]
+struct Reads {
+    /// The last picture read, and when.
+    last: Option<(std::time::Instant, Frame)>,
+    /// When reading last failed, and why.
+    failed: Option<(std::time::Instant, String)>,
+}
+
+#[cfg(feature = "gpu")]
+impl ReadBack {
+    /// A larger picture read this recently stays the one kept, not a smaller one read
+    /// since (a multiview tile's).
+    const LARGER_FOR: std::time::Duration = std::time::Duration::from_secs(1);
+    /// Reading is failing for this long after it last did; a failure later than that is
+    /// logged again.
+    const FAILING_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// `f`, just read back: kept (its planes shared, not copied) and handed on.
+    fn read(&self, f: Frame) -> Frame {
+        let now = std::time::Instant::now();
+        let mut s = self.0.lock_ok();
+        if s.last
+            .as_ref()
+            .is_none_or(|(at, l)| f.width >= l.width || now.duration_since(*at) >= Self::LARGER_FOR)
+        {
+            s.last = Some((now, f.clone()));
+        }
+        f
+    }
+
+    /// The picture to show for one of `w` × `h` that couldn't be read (`error`): the last
+    /// one read, at that size (4:2:0 only with `keep_420`), or black when there is none.
+    fn failed(&self, error: String, (w, h): (usize, usize), keep_420: bool) -> Frame {
+        let last = {
+            let now = std::time::Instant::now();
+            let mut s = self.0.lock_ok();
+            if s.failed
+                .as_ref()
+                .is_none_or(|(at, _)| now.duration_since(*at) >= Self::FAILING_FOR)
+            {
+                idn_open_protocol::log::log(&format!(
+                    "switcher: a picture can't be read back from the GPU ({error}); the last one stays"
+                ));
+            }
+            s.failed = Some((now, error));
+            s.last.as_ref().map(|(_, f)| f.clone())
+        };
+        let Some(f) = last else {
+            return Frame::black(w, h);
+        };
+        let f = if (f.width, f.height) == (w, h) {
+            f
+        } else {
+            f.scaled((0.0, 0.0, 1.0, 1.0), w, h)
+        };
+        if keep_420 { f } else { f.into_422() }
+    }
+
+    /// Why pictures can't be read back, while they can't.
+    pub fn error(&self) -> Option<String> {
+        self.0
+            .lock_ok()
+            .failed
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < Self::FAILING_FOR)
+            .map(|(_, e)| e.clone())
+    }
 }
 
 impl OnGpu {
@@ -885,8 +965,8 @@ impl Frame {
         #[cfg(feature = "gpu")]
         if let Some(g) = &self.gpu {
             return match g.read() {
-                Ok(p) => Frame::from_owned_as(p, keep_420),
-                Err(_) => Frame::black(self.width, self.height),
+                Ok(p) => g.reads.read(Frame::from_owned_as(p, keep_420)),
+                Err(e) => g.reads.failed(e, (self.width, self.height), keep_420),
             };
         }
         match &self.coefs {
@@ -902,18 +982,23 @@ impl Frame {
     }
 
     /// A picture kept on the GPU (§E.27), as decoded or received there: its sizes, no
-    /// samples here.
+    /// samples here. `reads`: its source's.
     #[cfg(feature = "gpu")]
     pub fn on_gpu(
         picture: idn_open_protocol::gpu::GpuPicture,
         hand: idn_open_protocol::gpu::GpuHandIn,
+        reads: Arc<ReadBack>,
     ) -> Frame {
         let (w, h) = (
             picture.planes[0].width as usize,
             picture.planes[0].height as usize,
         );
         let mut f = Frame::from_planes(w, h, Sampling::S422, Vec::new(), Vec::new(), Vec::new());
-        f.gpu = Some(Arc::new(OnGpu { picture, hand }));
+        f.gpu = Some(Arc::new(OnGpu {
+            picture,
+            hand,
+            reads,
+        }));
         f
     }
 
@@ -1034,7 +1119,7 @@ impl Frame {
             && let Ok(p) = g.read_shrunk(width, height)
         {
             // Shrunk there: the size asked for exactly.
-            return Frame::from_owned(p);
+            return g.reads.read(Frame::from_owned(p));
         }
         if self.gpu.is_some() {
             return self.pixels().scaled(crop, width, height);

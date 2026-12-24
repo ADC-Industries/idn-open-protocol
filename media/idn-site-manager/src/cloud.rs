@@ -48,7 +48,7 @@ use idn_library::server::LibraryServer;
 use idn_storage::{SITE_MANAGER, Scope};
 use machines::Running;
 use serde_json::{Value, json};
-use settings::{NO_LOCATION, Planned, Settings};
+use settings::{Planned, Settings};
 use std::collections::BTreeMap;
 use std::sync::Weak;
 
@@ -92,18 +92,40 @@ impl Cloud {
     }
 }
 
+/// The runner's refusal to begin a job: another runs, or it is stopping.
+fn busy(why: String) -> SiteError {
+    Code::Busy.why(why)
+}
+
 impl State {
     /// `cloud_backup {on?, location?, folder?, from_hour?, to_hour?, keep_days?,
     /// hold_back_percent?, leftover_hours?, site?, library?, recordings?, settings?,
     /// overdue_days?}` (admins): the fields given. `location`: a storage location's id
     /// (`storage.locations`; "" none, with the backup off). `overdue_days`: 0 to 365 (0: not
     /// looked at). The others' ranges: [`Rules`]; what is copied, on or off: [`Parts`].
-    pub(super) fn cloud_backup(&self, v: &Value) -> Result<(), String> {
+    /// Another field is refused (a destination's own belong to its location).
+    pub(super) fn cloud_backup(&self, v: &Value) -> Result<(), SiteError> {
+        const FIELDS: &[&str] = &[
+            "on",
+            "location",
+            "folder",
+            "from_hour",
+            "to_hour",
+            "keep_days",
+            "hold_back_percent",
+            "leftover_hours",
+            "overdue_days",
+            "site",
+            "library",
+            "recordings",
+            "settings",
+        ];
+        crate::commands::only_fields(v, FIELDS)?;
         let s = {
             let _one = self.cloud.edit.lock_ok();
             let mut s = self.cloud_settings();
             self.cloud_change(&mut s, v)?;
-            settings::store(&self.dir, &s).map_err(|e| e.to_string())?;
+            settings::store(&self.dir, &s)?;
             self.cloud_uses(&s);
             s
         };
@@ -125,11 +147,11 @@ impl State {
 
     /// Copies now, outside the hours too: here, and on every machine (each sent the plan
     /// with it, within seconds; a machine coming online within [`machines::NOW_LATE`] too).
-    pub(super) fn cloud_backup_now(&self) -> Result<(), String> {
+    pub(super) fn cloud_backup_now(&self) -> Result<(), SiteError> {
         let s = self.cloud_settings();
         match self.plan_of(&s) {
             Planned::On(_) => {}
-            Planned::Off => return Err("cloud backup is off".into()),
+            Planned::Off => return Err(Code::Conflict.why("cloud backup is off")),
             Planned::Broken(why) => return Err(why),
         }
         self.cloud.runner.follow();

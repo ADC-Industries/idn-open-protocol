@@ -633,3 +633,30 @@ fn memory_counted_as_allocated_and_made_to_fit() {
     g.fit_memory();
     assert_eq!(g.bytes(), before);
 }
+
+/// A picture that can't be read back from the GPU is the last one of its source that was,
+/// at the size and in the chroma asked for (black before the first), and the error is there
+/// for the state.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_failed_read_from_the_gpu_keeps_the_last_picture() {
+    let reads = ReadBack::default();
+    let (w, h) = (64usize, 36usize);
+    assert_eq!(reads.error(), None);
+    let failed = |size, keep_420| reads.failed("device lost".into(), size, keep_420);
+    assert_eq!(failed((w, h), false), Frame::black(w, h));
+    assert_eq!(reads.error().as_deref(), Some("device lost"));
+    let pic = varied(w, h, 3, false);
+    assert_eq!(reads.read(pic.clone()), pic);
+    // A tile's smaller copy read just after doesn't take its place.
+    reads.read(varied(w / 2, h / 2, 5, false));
+    assert_eq!(failed((w, h), false), pic);
+    let small = failed((w / 2, h / 2), false);
+    assert_eq!((small.width, small.height), (w / 2, h / 2));
+    assert_ne!(small, Frame::black(w / 2, h / 2));
+    // Kept in 4:2:0: handed out so only where that is asked for.
+    let pic = varied(w, h, 7, false).into_420();
+    reads.read(pic.clone());
+    assert_eq!(failed((w, h), true), pic);
+    assert_eq!(failed((w, h), false), pic.into_422());
+}

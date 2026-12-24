@@ -41,7 +41,7 @@ pub use decode::*;
 #[cfg(feature = "opus")]
 mod decode {
     use super::{QUEUE, pairs_per_s, peaks};
-    use crate::hub::Hub;
+    use crate::hub::{Hub, Sound};
     use crate::store::{Peaks, Transmission};
     use idn_dsp::loudness::{Loudness, SILENCE_LUFS};
     use idn_dsp::peaks::Pairs;
@@ -62,21 +62,15 @@ mod decode {
     pub type FrameIter = Box<dyn Iterator<Item = io::Result<(u32, Vec<u8>)>> + Send>;
 
     /// A recording's frames: its file while it is on disk, else its object in the site's
-    /// bucket (fetched whole: a recording's Opus is small). Its entry is read again when
-    /// the file is gone, for one sent to the bucket meanwhile. On a thread that may wait.
+    /// bucket (fetched whole: a recording's Opus is small), as `Hub::sound_of` finds it.
+    /// On a thread that may wait.
     pub fn frames_of(hub: &Hub, t: &Transmission) -> io::Result<FrameIter> {
-        match crate::record::Frames::open(&hub.dir, t.id) {
-            Ok(f) => Ok(Box::new(f)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let key = match &t.object {
-                    Some(k) => Some(k.clone()),
-                    None => hub.store.transmission(t.id)?.and_then(|t| t.object),
-                };
-                let Some(key) = key else { return Err(e) };
+        match hub.sound_of(t)? {
+            Sound::Disk(f) => Ok(Box::new(f)),
+            Sound::Bucket(key) => {
                 let frames = hub.bucket_frames(&key).map_err(io::Error::other)?;
                 Ok(Box::new(frames.into_iter().map(Ok)))
             }
-            Err(e) => Err(e),
         }
     }
 

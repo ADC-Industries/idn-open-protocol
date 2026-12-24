@@ -5,6 +5,7 @@
 
 use crate::location::{Location, overlaid, set_scope};
 use crate::{Scope, Sealed};
+use idn_common::code::Code;
 use idn_common::sync::LockOk as _;
 use idn_rclone::Allowed;
 use idn_rclone::place::{Trouble, told};
@@ -130,7 +131,7 @@ impl Locations {
         location.check()?;
         self.edit(|list| {
             if list.iter().any(|l| l.id == location.id) {
-                return Err(idn_common::err::invalid_input("id: already in the list"));
+                return Err(taken("id: already in the list"));
             }
             free_name(list, &location.name, &location.id)?;
             list.push(whole(location, None));
@@ -147,7 +148,7 @@ impl Locations {
             match list.iter_mut().find(|l| l.id == new.id) {
                 Some(l) if *l == new => return Ok(false),
                 Some(l) if l.site.is_some() => {
-                    return Err(io::Error::new(
+                    return Err(Code::Conflict.io_as(
                         io::ErrorKind::PermissionDenied,
                         "it is the site's: set at the Site Manager",
                     ));
@@ -203,7 +204,7 @@ impl Locations {
                 .position(|l| l.id == id)
                 .ok_or_else(|| none(id))?;
             if !used_by.is_empty() {
-                return Err(idn_common::err::invalid_input(format!(
+                return Err(taken(format!(
                     "{} is in use by: {}",
                     list[at].name,
                     used_by.join(", ")
@@ -312,17 +313,19 @@ impl Locations {
 }
 
 fn none(id: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("no storage location {id:?}"),
-    )
+    Code::NotFound.io(format_args!("no storage location {id:?}"))
+}
+
+/// A name or an id that is another's, or a location something uses.
+fn taken(why: impl std::fmt::Display) -> io::Error {
+    Code::InUse.io_as(io::ErrorKind::InvalidInput, why)
 }
 
 /// An error when another location than `id` has the name `name`.
 fn free_name(list: &[Listed], name: &str, id: &str) -> io::Result<()> {
     let same = |l: &&Listed| l.id != id && l.name.to_lowercase() == name.to_lowercase();
     match list.iter().find(same) {
-        Some(l) => Err(idn_common::err::invalid_input(format!(
+        Some(l) => Err(taken(format!(
             "name: another storage location is called {}",
             l.name
         ))),
@@ -429,8 +432,14 @@ mod tests {
         });
         let a = store("Store");
         l.add(a.clone()).unwrap();
-        assert!(l.add(a.clone()).is_err(), "the same id");
-        assert!(l.add(store("STORE")).is_err(), "the same name");
+        let e = l.add(a.clone()).unwrap_err();
+        assert_eq!(crate::code_of(&e), Code::InUse, "the same id: {e}");
+        let e = l.add(store("STORE")).unwrap_err();
+        assert_eq!(crate::code_of(&e), Code::InUse, "the same name: {e}");
+        let e = l.get("loc-none").unwrap_err();
+        assert_eq!(crate::code_of(&e), Code::NotFound);
+        let e = told(Trouble::NotReached, "no route");
+        assert_eq!(crate::code_of(&e), Code::OutsideFailed);
         assert_eq!((l.generation(), n.load(Ordering::SeqCst)), (1, 1));
         let text = std::fs::read_to_string(d.join(FILE)).unwrap();
         assert!(!text.contains("the-secret-key") && !text.contains("AKIDEXAMPLE1234"));

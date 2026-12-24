@@ -7,7 +7,7 @@ impl Switcher {
     /// under [`SwitcherConfig::data_access`]): for an API client setting one. A source
     /// restored from before is held to the same rules when read.
     pub fn title_data_allowed(&self, src: &crate::data::Source) -> Result<(), String> {
-        src.check(&self.shared.cfg.data_access)
+        src.check(&self.shared.data_access())
     }
 
     /// Sets a title's layers (§S.16), as a whole, and draws it (at the program's size; on a

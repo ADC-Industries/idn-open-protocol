@@ -367,7 +367,6 @@ impl Index {
     /// Takes item `id` out of the items and the lookups.
     pub(crate) fn take(&mut self, id: &str) -> Option<Entry> {
         let e = self.items.remove(id)?;
-        self.fresh.remove(id);
         if let Some(to) = &e.attached_to {
             unlink(&mut self.attached, to, id);
         }
@@ -482,6 +481,17 @@ impl Index {
     pub fn by_path(&self, path: &str) -> Option<&Entry> {
         let id = self.paths.get(path)?.first()?;
         self.items.get(id)
+    }
+
+    /// The item whose file is known to have this SHA-256, if any ([`Index::by_sha`]): not
+    /// one just moved whose SHA-256 is still to be checked ([`Entry::unsettled`]). What
+    /// goes by it may drop a file for one that is here already.
+    pub(crate) fn holding_sha(&self, sha: &str) -> Option<&Entry> {
+        self.shas
+            .get(sha)?
+            .iter()
+            .filter_map(|id| self.items.get(id))
+            .find(|e| !e.unsettled)
     }
 
     /// The item with this SHA-256, if any (of copies, the one with the lowest id).

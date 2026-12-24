@@ -10,7 +10,7 @@ use idn_common::sync::LockOk as _;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -19,6 +19,32 @@ use std::time::Duration;
 /// Called on receiving threads and async tasks, the link's with a lock held to keep its
 /// pictures in order: it must hand the message on without blocking.
 pub type Sink = Arc<dyn Fn(MediaKind, &'static str, Result<Frame, FrameError>) + Send + Sync>;
+
+/// Media messages lost on the way, all sessions together: what a UDP or multicast stream
+/// lost after repair, and what came but couldn't be read (§E.5 `v_lost`, `a_lost`).
+#[derive(Debug, Default)]
+pub struct MediaLost {
+    video: AtomicU64,
+    audio: AtomicU64,
+}
+
+impl MediaLost {
+    /// Counts `n` more messages of `kind` lost.
+    pub fn add(&self, kind: MediaKind, n: u64) {
+        let of = match kind {
+            MediaKind::Video => &self.video,
+            MediaKind::Audio => &self.audio,
+            MediaKind::Unknown(_) => return,
+        };
+        of.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// The messages lost so far: (video, audio).
+    pub fn get(&self) -> (usize, usize) {
+        let of = |c: &AtomicU64| c.load(Ordering::Relaxed) as usize;
+        (of(&self.video), of(&self.audio))
+    }
+}
 
 /// Stops its threads when dropped.
 pub struct Endpoint {
@@ -60,6 +86,9 @@ fn udp_loop(
     live: Option<(crate::quic::server::StreamIds, usize)>,
     // Unicast: the session's sender (not checked: see where datagrams are read).
     _sender: Option<Allowed>,
+    // Where messages lost are counted. (Not those of encrypted multicast: they are asked for
+    // again, and counted when that fails, §E.17.6.)
+    lost: Arc<MediaLost>,
 ) {
     let mut id = id;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
@@ -81,6 +110,8 @@ fn udp_loop(
     let mut r = fresh(id);
     let mut buf = vec![0u8; 65_536];
     let mut out = Vec::new();
+    // Of this stream's lost messages, those counted.
+    let mut told = 0;
     while !stop.load(Ordering::Relaxed) {
         let (n, from) = match sock.recv_from(&mut buf) {
             Ok(got) => got,
@@ -107,6 +138,7 @@ fn udp_loop(
                 id = if *which == 0 { now.0 } else { now.1 };
             }
             r = fresh(id);
+            told = 0;
         }
         if unicast && is_probe(d, &[id]) {
             let _ = sock.send_to(&probe_reply(d.try_into().unwrap()), from);
@@ -119,6 +151,10 @@ fn udp_loop(
                 None => continue,
             },
             None => r.push(d, &mut out),
+        }
+        if sealed.is_none() && r.stats.dropped_messages > told {
+            lost.add(kind, r.stats.dropped_messages - told);
+            told = r.stats.dropped_messages;
         }
         for f in out.drain(..) {
             sink(kind, via, f);
@@ -147,13 +183,15 @@ impl UdpUnicast {
     /// The identifiers are renewed for each session through [`UdpUnicast::ids`] (before
     /// the generation is counted on). Datagrams are taken from any address (`allowed` is
     /// not checked: a sender with several addresses sends from another than its control
-    /// connection's); the session's random identifiers are the check.
+    /// connection's); the session's random identifiers are the check. Messages lost on the
+    /// way are counted in `lost`.
     pub fn start(
         video_port: u16,
         audio_port: u16,
         limits: Limits,
         allowed: Allowed,
         sink: Sink,
+        lost: Arc<MediaLost>,
     ) -> io::Result<Self> {
         // The endpoint first: a failure half-way stops the threads already started.
         let mut endpoint = Endpoint::new();
@@ -178,6 +216,7 @@ impl UdpUnicast {
             adv.push((sock.local_addr()?.port(), id));
             let (sink, stop, session) = (sink.clone(), stop.clone(), generation.clone());
             let (live, allowed) = ((ids.clone(), which), allowed.clone());
+            let lost = lost.clone();
             endpoint.threads.push(std::thread::spawn(move || {
                 udp_loop(
                     sock,
@@ -192,6 +231,7 @@ impl UdpUnicast {
                     Some(session),
                     Some(live),
                     Some(allowed),
+                    lost,
                 )
             }));
         }
@@ -238,7 +278,8 @@ pub fn parse_multicast_announcement(xml: &str) -> Vec<MulticastStream> {
 }
 
 /// Multicast (§6.4): joins the announced groups for the wanted streams. With `keys`,
-/// the streams are encrypted (§E.17) and only datagrams that open are taken.
+/// the streams are encrypted (§E.17) and only datagrams that open are taken. Messages lost
+/// on the way are counted in `lost`, those of encrypted streams left to who orders them.
 pub fn start_multicast(
     streams: &[MulticastStream],
     low: bool,
@@ -246,6 +287,7 @@ pub fn start_multicast(
     limits: Limits,
     sink: Sink,
     keys: Option<Arc<crate::mcast::Keyring>>,
+    lost: Arc<MediaLost>,
 ) -> io::Result<Endpoint> {
     let want_video = if low { "vmclq" } else { "vmchq" };
     let ifaces: Vec<Ipv4Addr> = match iface {
@@ -300,6 +342,7 @@ pub fn start_multicast(
         }
         let sock: UdpSocket = sock.into();
         let (sink, stop, id) = (sink.clone(), stop.clone(), s.id);
+        let lost = lost.clone();
         let sealed = keys.clone().zip(crate::mcast::stream_of(&s.kind));
         endpoint.threads.push(std::thread::spawn(move || {
             udp_loop(
@@ -315,6 +358,7 @@ pub fn start_multicast(
                 None,
                 None,
                 None,
+                lost,
             )
         }));
     }
@@ -544,6 +588,7 @@ mod tests {
                     Some(g),
                     Some(live),
                     None,
+                    Arc::default(),
                 )
             })
         };
@@ -563,6 +608,45 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         t.join().unwrap();
         assert!(answered, "the renewed identifier's probe wasn't answered");
+    }
+
+    /// A message lost on the way (more than its error correction repairs) is counted, for
+    /// its kind of media.
+    #[test]
+    fn a_lost_message_is_counted() {
+        use super::super::udp::packetize;
+        let lost: Arc<MediaLost> = Arc::default();
+        let u = UdpUnicast::start(
+            0,
+            0,
+            Limits::default(),
+            Allowed::default(),
+            Arc::new(|_, _, _| {}),
+            lost.clone(),
+        )
+        .unwrap();
+        let me = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (port, id) = u.audio;
+        let frame = Frame {
+            kind: crate::frame::kind::AUDIO,
+            scrambled: true,
+            version: 0,
+            ext: vec![0; 57],
+            payload: vec![7; 3000],
+        };
+        let mut seq = 0;
+        for n in 0..4 {
+            for p in packetize(&frame.encode(), id, &mut seq) {
+                if n != 1 {
+                    me.send_to(&p, ("127.0.0.1", port)).unwrap();
+                }
+            }
+        }
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while lost.get() != (0, 1) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(lost.get(), (0, 1));
     }
 
     #[test]

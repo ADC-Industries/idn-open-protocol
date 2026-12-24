@@ -286,11 +286,8 @@ impl State {
                 Ok((st, body)) if st == idn_link::wire::ST_OK => {
                     (serde_json::from_slice(&body).unwrap_or(Value::Null), true)
                 }
-                Ok((_, body)) => (json!({ "error": String::from_utf8_lossy(&body) }), true),
-                Err(e) => (
-                    json!({ "error": e.to_string() }),
-                    e.kind() == io::ErrorKind::TimedOut,
-                ),
+                Ok((_, body)) => (failed(&crate::machine_ops::machine_refusal(&body)), true),
+                Err(e) => (failed(&(&e).into()), e.kind() == io::ErrorKind::TimedOut),
             };
         let news = {
             let mut c = self.cloud.running.lock_ok();
@@ -314,6 +311,11 @@ impl State {
             self.restore_said(&last, &folder, &fp);
         }
     }
+}
+
+/// What is kept as the answer of a machine that refused, or gave none: why, and its code.
+fn failed(no: &SiteError) -> Value {
+    json!({ "error": no.text, "code": no.code })
 }
 
 impl Running {

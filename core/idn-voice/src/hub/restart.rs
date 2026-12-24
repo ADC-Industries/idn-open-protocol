@@ -1,10 +1,11 @@
-//! What a start takes up from before: what the store hadn't written, the sound files no
-//! entry names, the SOS alerts nobody acknowledged; and the site's settings while they
-//! can't be read.
+//! What a start takes up from before: what the store hadn't written, the recordings whose
+//! entry never reached it, the sound files no entry names, the SOS alerts nobody
+//! acknowledged; and the site's settings while they can't be read.
 
 use super::*;
 
-/// The files in `rec/` that no entry names, as the status has them (`set_aside`).
+/// The files in `rec/` that no entry names and that can't be listed, as the status has them
+/// (`set_aside`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SetAside {
     /// Kept in `rec/unlisted/` now.
@@ -16,9 +17,14 @@ pub struct SetAside {
 
 impl Hub {
     /// At the start, once the hub and its hooks are made: what waited for the store at the
-    /// last stop is written, files without an entry are set aside, and SOS alerts still
-    /// open are dispatch's again.
+    /// last stop is written, files without an entry are listed or set aside, and SOS alerts
+    /// still open are dispatch's again.
     pub(super) fn take_up(&self) -> std::io::Result<()> {
+        // (No file's number given again, to a talk that would write over it: whether the
+        // files can be looked through now or not.)
+        for (id, _) in record::files(&self.dir) {
+            self.store.numbers_after(id);
+        }
         self.store.take_up_waiting();
         match self.store.flush() {
             Ok(()) => self.sort_files(),
@@ -32,14 +38,15 @@ impl Hub {
         crate::log_as(self.log_name.as_deref(), &format!("voice: {msg}"));
     }
 
-    /// The files in `rec/` held against the entries: one without an entry (a talk cut
-    /// short by a crash, an older database put back) is moved to `rec/unlisted/`, kept
+    /// The files in `rec/` held against the entries: one whose entry never reached the
+    /// store (the store gone at the stop, a crash) gets it from its note and is listed; one
+    /// without either (an older database put back) is moved to `rec/unlisted/`, kept
     /// there for `keep_days`; one whose sound is in the site's bucket already (a stop came
     /// between the upload and the file's removal) is removed. With the entries not
     /// readable, nothing is touched.
     fn sort_files(&self) {
         let files = record::files(&self.dir);
-        let mut moved = 0;
+        let (mut moved, mut listed) = (0, 0);
         if !files.is_empty() {
             let entries = match self.store.transmission_ids() {
                 Ok(e) => e,
@@ -49,20 +56,35 @@ impl Hub {
                 }
             };
             for (id, bytes) in files {
-                // (Never given again, to a talk that would write over the file.)
-                self.store.numbers_after(id);
                 match entries.get(&id) {
                     Some(true) if self.settings_error().is_none() => {
                         record::remove(&self.dir, id);
                     }
-                    Some(_) => {}
+                    // (Its note left by a stop between the entry's write and its removal.)
+                    Some(_) => record::remove_note(&self.dir, id),
                     None if bytes == 0 => record::remove(&self.dir, id),
-                    None => match record::set_aside(&self.dir, id, now_ms()) {
-                        Ok(_) => moved += 1,
-                        Err(e) => self.log(&format!("recording {id} without an entry: {e}")),
-                    },
+                    None => {
+                        if let Some(t) = record::rebuilt(&self.dir, id) {
+                            self.store.put_transmission_when_recorded(move || Some(t));
+                            listed += 1;
+                            continue;
+                        }
+                        match record::set_aside(&self.dir, id, now_ms()) {
+                            Ok(Some(_)) => moved += 1,
+                            Ok(None) => {}
+                            Err(e) => self.log(&format!("recording {id} without an entry: {e}")),
+                        }
+                    }
                 }
             }
+        }
+        record::remove_lone_notes(&self.dir);
+        if listed > 0 {
+            // (Not written now: they wait as any entry does.)
+            let _ = self.store.flush();
+            self.log(&format!(
+                "{listed} recordings whose entries hadn't reached the store are listed now"
+            ));
         }
         let (files, bytes) = record::unlisted(&self.dir);
         *self.set_aside.lock_ok() = SetAside {
@@ -299,6 +321,41 @@ mod tests {
         assert_eq!(h.set_aside().files, 0);
         assert_eq!(record::unlisted(&d), (0, 0));
         assert!(record::path(&d, 1).exists());
+    }
+
+    /// The program ended before a running talk's entry reached the store: the next start
+    /// lists it from its note, as whose it was, and only once; its note is gone then.
+    #[test]
+    fn a_talk_whose_entry_never_reached_the_store_is_listed_at_the_next_start() {
+        let d = TempDir::new("voice-note");
+        drop(store(&d));
+        {
+            let w = record::Writer::start(&d).unwrap();
+            let talk = Transmission {
+                frames: 0,
+                handset: Some("Truck 1".into()),
+                ..entry(5, now_ms())
+            };
+            let mut r = w.begin(&[talk]).unwrap();
+            r.frame(&Arc::from(&[0xF8u8, 1][..]));
+            w.settle();
+        }
+        let note = d.join("rec").join("5.talk");
+        assert!(note.exists());
+        for _ in 0..2 {
+            // (The one before lets go of the store, its analysis done.)
+            wait_for("the store closed", Duration::from_secs(10), || {
+                Store::open_with(&d, None, quick()).is_ok()
+            });
+            let h = hub(&d);
+            let t = h.store.transmission(5).unwrap().unwrap();
+            assert_eq!((t.channel, t.from.as_str()), (Some(1), "ann"));
+            assert_eq!(t.handset.as_deref(), Some("Truck 1"));
+            assert_eq!((t.frames, t.cut_short), (1, false));
+            assert_eq!(h.set_aside(), super::SetAside::default());
+            assert!(record::path(&d, 5).exists() && !note.exists());
+            assert_eq!(h.store.next_transmission().unwrap(), 6);
+        }
     }
 
     /// With the store taking no writes, a recording's entry left from the last stop still

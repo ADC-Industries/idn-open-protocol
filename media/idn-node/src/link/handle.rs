@@ -9,6 +9,7 @@
 
 use crate::link::client::{Command, LinkClient, Status};
 use crate::link::service::Slot;
+use crate::refused::Code;
 use idn_common::sync::LockOk as _;
 pub use idn_link::Value;
 use std::io;
@@ -37,10 +38,7 @@ impl std::fmt::Debug for LinkHandle {
 }
 
 fn not_running() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotConnected,
-        "the link isn't running (the Node stopped)",
-    )
+    Code::NoLink.io("the link isn't running (the Node stopped)")
 }
 
 /// The site's media library over `client`'s link ([`LinkHandle::library`], for a program
@@ -110,7 +108,7 @@ fn library_with(
 }
 
 fn not_started() -> io::Error {
-    io::Error::new(io::ErrorKind::NotConnected, "the link isn't started yet")
+    Code::NoLink.io("the link isn't started yet")
 }
 
 impl LinkHandle {
@@ -137,7 +135,7 @@ impl LinkHandle {
         let g = slot.lock_ok();
         let s = g.started.as_ref().ok_or_else(not_started)?;
         s.host_commands()
-            .ok_or_else(|| io::Error::other("the Site Manager's commands go to the local API"))
+            .ok_or_else(|| Code::Conflict.io("the Site Manager's commands go to the local API"))
     }
 
     /// What the link is doing: joined, connected, its transport, the outbox (as the local

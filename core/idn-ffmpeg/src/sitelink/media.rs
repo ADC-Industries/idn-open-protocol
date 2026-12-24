@@ -26,7 +26,49 @@ pub(super) fn serving(source: &str, ask: Ask, fixed: bool) -> Value {
     json!({"t": "serving", "source": source, "size": size, "every": every, "fixed": fixed})
 }
 
+/// A decoder that couldn't be opened, for what (`K`: a codec, a configuration): tried
+/// again only after [`REFUSED_RETRY`], not for each packet; another `K` at once.
+#[derive(Debug)]
+pub(super) struct NoDecoder<K>(Option<(K, Instant)>);
+
+impl<K> Default for NoDecoder<K> {
+    fn default() -> Self {
+        NoDecoder(None)
+    }
+}
+
+impl<K: PartialEq> NoDecoder<K> {
+    /// Whether `k`'s decoder isn't to be tried yet.
+    pub fn waits(&self, k: &K, now: Instant) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|(f, at)| f == k && now.saturating_duration_since(*at) < REFUSED_RETRY)
+    }
+
+    /// `k`'s couldn't be opened; whether for the first time.
+    pub fn failed(&mut self, k: K, now: Instant) -> bool {
+        let first = self.0.as_ref().is_none_or(|(f, _)| *f != k);
+        self.0 = Some((k, now));
+        first
+    }
+
+    /// One was opened; whether one couldn't be before.
+    pub fn opened(&mut self) -> bool {
+        self.0.take().is_some()
+    }
+}
+
 impl Session {
+    /// A far source that can't be decoded here: said to the far side and in the status,
+    /// and logged when it is the `first` time.
+    fn cant_decode(&self, source: &str, why: String, first: bool) {
+        if first {
+            log(&format!("{source}: {why}"));
+        }
+        self.refusals.lock_ok().said(source, &why, Instant::now());
+        self.send_ctl(json!({"t": "refused", "source": source, "why": why, "cant_decode": true}));
+    }
+
     pub(super) fn subscribe(self: &Arc<Self>, source: &str) {
         let refuse =
             |why: String| self.send_ctl(json!({"t": "refused", "source": source, "why": why}));
@@ -411,6 +453,13 @@ impl Session {
         let mut coded = crate::coded::CodedByPts::<CodedPicture>::new(8);
         let mut rate = (0u32, 0u32);
         let mut opus: Option<crate::opus::OpusDecoder> = None;
+        let (mut no_video, mut no_opus, mut no_aac) = (
+            NoDecoder::<Codec>::default(),
+            NoDecoder::<()>::default(),
+            NoDecoder::<Vec<u8>>::default(),
+        );
+        // Sound packets the decoder refuses.
+        let mut bad = idn_open_protocol::log::Throttle::new(DECODE_LOG_EVERY);
         // AAC as the source sent it: decoded here for receivers that take samples, and
         // sent on as it came to those that take AAC.
         let mut aac: Option<(Vec<u8>, Box<dyn idn_open_protocol::codec::AudioDecoder>)> = None;
@@ -425,11 +474,23 @@ impl Session {
                         output.set_frame_rate(rate);
                     }
                     if dec.as_ref().is_none_or(|d| d.0 != v.codec) {
+                        let now = Instant::now();
+                        if no_video.waits(&v.codec, now) {
+                            continue;
+                        }
                         match DecoderFactory::open(&*self.ff, v.codec) {
                             Ok(d) => dec = Some((v.codec, d)),
                             Err(e) => {
-                                log(&format!("{name}: no {} decoder: {e}", v.codec.name()));
+                                let why = format!("no {} decoder here: {e}", v.codec.name());
+                                self.cant_decode(&name, why, no_video.failed(v.codec, now));
                                 continue;
+                            }
+                        }
+                        if no_video.opened() {
+                            self.refusals.lock_ok().over(&name);
+                            // (In the middle of a group: not left to wait for its end.)
+                            if !v.keyframe {
+                                self.send_ctl(json!({"t": "keyframe", "source": name}));
                             }
                         }
                         waiting_key = true;
@@ -481,12 +542,20 @@ impl Session {
                 // One Opus packet: 20 ms of stereo 48 kHz sound (X.12.8).
                 Some(b'O') => {
                     if opus.is_none() {
+                        let now = Instant::now();
+                        if no_opus.waits(&(), now) {
+                            continue;
+                        }
                         match crate::opus::decoder() {
                             Ok(d) => opus = Some(d),
                             Err(e) => {
-                                log(&format!("{name}: no Opus decoder: {e}"));
+                                let why = format!("no Opus decoder here: {e}");
+                                self.cant_decode(&name, why, no_opus.failed((), now));
                                 continue;
                             }
+                        }
+                        if no_opus.opened() {
+                            self.refusals.lock_ok().over(&name);
                         }
                     }
                     match opus.as_mut().unwrap().decode(&m[1..]) {
@@ -495,18 +564,29 @@ impl Session {
                                 .send_audio(AudioBlock::new(48_000, ch), AudioOptions::default());
                         }
                         Ok(_) => {}
-                        Err(e) => log(&format!("{name}: Opus: {e}")),
+                        Err(e) => {
+                            bad.log(&format!("site link: {name}: Opus: {e}"), "packets refused");
+                        }
                     }
                 }
                 Some(b'C') => {
                     let Some(c) = parse_aac(&m) else { continue };
                     if aac.as_ref().is_none_or(|a| a.0 != c.config) {
+                        let now = Instant::now();
+                        if no_aac.waits(&c.config, now) {
+                            continue;
+                        }
                         match self.ff.open_aac(&c.config) {
                             Ok(d) => aac = Some((c.config.clone(), d)),
                             Err(e) => {
-                                log(&format!("{name}: no AAC decoder: {e}"));
+                                let why = format!("no AAC decoder here: {e}");
+                                let first = no_aac.failed(c.config.clone(), now);
+                                self.cant_decode(&name, why, first);
                                 continue;
                             }
+                        }
+                        if no_aac.opened() {
+                            self.refusals.lock_ok().over(&name);
                         }
                     }
                     match aac.as_mut().unwrap().1.decode(&c.data) {
@@ -522,7 +602,7 @@ impl Session {
                         }
                         Ok(_) => {}
                         Err(e) => {
-                            log(&format!("{name}: AAC: {e}"));
+                            bad.log(&format!("site link: {name}: AAC: {e}"), "packets refused");
                             aac = None;
                         }
                     }

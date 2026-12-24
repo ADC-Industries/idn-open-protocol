@@ -122,3 +122,43 @@ fn unread_state_changes_are_bounded() {
     assert!(n <= super::state::EVENTS_KEPT, "{n} kept");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A pairing asked through the IDN Node: a ticket the Node doesn't know, or one of a machine
+/// in no site, is answered, with the Node's own words; any other refusal, and a request that
+/// got no answer, leave it waiting.
+#[test]
+fn a_ticket_only_ends_when_the_node_no_longer_has_it() {
+    use crate::trust::KeyStatus;
+    let refusal = |code: &str, text: &str| {
+        keys::node_key_status(Err(crate::node::Refused::error(
+            &Element::new("error")
+                .with_attr("code", code)
+                .with_attr("text", text),
+        )))
+    };
+    for (code, text) in [
+        ("not_found", "no such pairing"),
+        ("no_site", "this machine isn't in a site"),
+    ] {
+        match refusal(code, text) {
+            KeyStatus::Answered(g) => {
+                assert!(!g.approved);
+                assert_eq!(g.error, text);
+            }
+            s => panic!("still waiting: {s:?}"),
+        }
+    }
+    for code in ["needs_approval", "not_running", "internal", "new_word"] {
+        assert_eq!(
+            refusal(code, "not now"),
+            KeyStatus::Waiting { code_wrong: false },
+            "{code}"
+        );
+    }
+    for kind in [io::ErrorKind::TimedOut, io::ErrorKind::NotConnected] {
+        assert_eq!(
+            keys::node_key_status(Err(io::Error::new(kind, "no answer"))),
+            KeyStatus::Waiting { code_wrong: false }
+        );
+    }
+}

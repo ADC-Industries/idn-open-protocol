@@ -5,6 +5,7 @@
 //! support to a machine on the LAN with no link (idn-site-manager.md §SM.10.7).
 
 use super::*;
+use idn_common::code::Refusal;
 
 /// The application's side of what IDN Nodes send over their trust connections
 /// ([`Authority::set_node_traffic`]). Called on the connection's own thread.
@@ -13,8 +14,9 @@ pub trait NodeTraffic: Send + Sync {
     /// (`audit.remote`, `audit.chat`) and its payload (JSON text).
     fn message(&self, fingerprint: &str, kind: &str, payload: &str);
     /// A dedicated stream the Node `fingerprint` opens, its first message `first`
-    /// (`<idn_screen session="…"/>`): `Ok` takes it, else why not (told to the Node).
-    fn accept_stream(&self, fingerprint: &str, first: &Element) -> Result<(), String>;
+    /// (`<idn_screen session="…"/>`): `Ok` takes it, else why not (told to the Node
+    /// with its code).
+    fn accept_stream(&self, fingerprint: &str, first: &Element) -> Result<(), Refusal>;
     /// The stream once taken, read here until it ends (the socket carries the plaintext;
     /// the connection is closed when this returns).
     fn stream(&self, fingerprint: &str, first: &Element, stream: TcpStream);
@@ -95,9 +97,9 @@ impl DeviceRates {
     /// Whether both have had the time to fill since they were last used (nothing is lost
     /// by forgetting them).
     pub(super) fn idle(&self, now: std::time::Instant) -> bool {
-        [&self.notices, &self.keys].into_iter().all(|b| {
-            now.saturating_duration_since(b.at).as_secs_f64() * b.rate >= b.burst
-        })
+        [&self.notices, &self.keys]
+            .into_iter()
+            .all(|b| now.saturating_duration_since(b.at).as_secs_f64() * b.rate >= b.burst)
     }
 }
 
@@ -163,6 +165,14 @@ impl MessageGate {
     }
 }
 
+/// The answer to a dedicated stream not taken: why, and its code.
+fn stream_refused(why: &Refusal) -> Element {
+    Element::new("idn_stream_result")
+        .with_attr("ok", "false")
+        .with_attr("error", &why.text)
+        .with_attr("code", why.code.as_str())
+}
+
 impl Lists {
     /// Whether device `info` may hold a dedicated stream: enrolled here, not denied, its
     /// certificate not revoked.
@@ -197,7 +207,7 @@ impl Authority {
     ) -> io::Result<(u8, String)> {
         // (A trust message over its cap would close the Node's connection.)
         if proto::remote_payload_size(payload) > proto::MAX_REMOTE_PAYLOAD {
-            return Err(io::Error::new(
+            return Err(Code::TooLarge.io_as(
                 io::ErrorKind::InvalidInput,
                 format!(
                     "a remote-support request too large for the trust connection (at most {} KiB)",
@@ -220,7 +230,8 @@ impl Authority {
                 a.text.clone(),
             )),
             None if r.attr("ok") == Some("false") => {
-                Err(err(r.attr("error").unwrap_or("refused").to_owned()))
+                Err(Code::sent(r.attr("code"), Code::MachineRefused)
+                    .io_as(io::ErrorKind::Other, r.attr("error").unwrap_or("refused")))
             }
             None => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -231,7 +242,8 @@ impl Authority {
 
     /// A dedicated stream from an enrolled Node (`<idn_starttls stream="true"/>` read):
     /// TLS with its device certificate as on its trust connection, then its first
-    /// message, answered `<idn_stream_result ok="true"/>` (or `ok="false" error="…"`)
+    /// message, answered `<idn_stream_result ok="true"/>` (or `ok="false" error="…"
+    /// code="…"`)
     /// once the application takes it; the rest of the connection is the application's.
     pub(super) fn node_stream(&self, mut s: TcpStream) -> io::Result<()> {
         proto::send(&mut s, "<idn_starttls_ok/>")?;
@@ -244,11 +256,16 @@ impl Authority {
         .map_err(err)?;
         let (mut tls, peer_cert) =
             idn_open_protocol::secure::wrap_with_peer(s, rustls::Connection::Server(conn))?;
-        let cert = peer_cert.ok_or_else(|| err("no client certificate"))?;
+        let cert = peer_cert.ok_or_else(|| {
+            Code::NotSignedIn.io_as(io::ErrorKind::Other, "no client certificate")
+        })?;
         // A device of the site, not revoked (in the CRL, marked, or denied).
         let info = self.0.anchor.verify_with(&cert, true)?;
         if !self.0.lists.lock_ok().stream_allowed(&info) {
-            return Err(err("a stream from a device not enrolled here, or revoked"));
+            return Err(Code::NotSignedIn.io_as(
+                io::ErrorKind::Other,
+                "a stream from a device not enrolled here, or revoked",
+            ));
         }
         tls.set_write_timeout(Some(idn_open_protocol::transport::WRITE_TIMEOUT))?;
         // Read a byte at a time (what follows the first message is the application's),
@@ -260,15 +277,18 @@ impl Authority {
         let traffic = self.0.traffic.lock_ok().clone();
         let verdict = match &traffic {
             Some(t) => t.accept_stream(&info.fingerprint, &first),
-            None => Err("this site takes no streams".to_owned()),
+            None => Err(Code::Unsupported.why("this site takes no streams")),
         };
-        let (Ok(()), Some(traffic)) = (verdict.clone(), traffic) else {
-            let why = verdict.err().unwrap_or_default();
-            let reply = Element::new("idn_stream_result")
-                .with_attr("ok", "false")
-                .with_attr("error", &why);
-            let _ = proto::send(&mut tls, &reply.to_xml());
-            return Err(err(format!("a stream refused: {why}")));
+        if let Err(why) = verdict {
+            let _ = proto::send(&mut tls, &stream_refused(&why).to_xml());
+            return Err(why.code.io_as(
+                io::ErrorKind::Other,
+                format_args!("a stream refused: {why}"),
+            ));
+        }
+        // (Refused just above without one.)
+        let Some(traffic) = traffic else {
+            return Ok(());
         };
         // Kept until it ends, so that a revocation closes it; checked again as it is kept,
         // under the same lock a revocation takes: one while the first message was read
@@ -279,11 +299,12 @@ impl Authority {
             if !lists.stream_allowed(&info) {
                 drop(st);
                 drop(lists);
-                let reply = Element::new("idn_stream_result")
-                    .with_attr("ok", "false")
-                    .with_attr("error", "revoked");
-                let _ = proto::send(&mut tls, &reply.to_xml());
-                return Err(err("a stream from a device revoked as it opened"));
+                let revoked = Code::CodeRevoked.why("revoked");
+                let _ = proto::send(&mut tls, &stream_refused(&revoked).to_xml());
+                return Err(Code::NotSignedIn.io_as(
+                    io::ErrorKind::Other,
+                    "a stream from a device revoked as it opened",
+                ));
             }
             let id = st.next_conn;
             st.next_conn += 1;

@@ -64,14 +64,29 @@ pub fn move_dir(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Deletes the recording's folder `dir`: out of every list at once (one rename), then
-/// removed, so one half deleted is never taken for a recording.
+/// removed, so one half deleted is never taken for a recording. What an earlier one of its
+/// name left and can't be removed is passed by: this one gets a hidden name of its own.
 pub(crate) fn delete_dir(dir: &Path) -> io::Result<()> {
-    let gone = hidden(dir, LEAVING);
-    if gone.is_dir() {
-        std::fs::remove_dir_all(&gone)?;
+    let first = hidden(dir, LEAVING);
+    let mut gone = first.clone();
+    let mut k = 2;
+    while gone.symlink_metadata().is_ok() && std::fs::remove_dir_all(&gone).is_err() {
+        gone = first.with_file_name(format!(
+            "{} ({k})",
+            first.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        k += 1;
     }
     std::fs::rename(dir, &gone)?;
-    std::fs::remove_dir_all(&gone)
+    match std::fs::remove_dir_all(&gone) {
+        // (Cleared meanwhile, as what was left: [`clear_left`].)
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(idn_common::err::other(format_args!(
+            "out of the recordings, but not all of it could be removed (tried again when \
+                 a desk starts; it is in {}): {e}",
+            gone.display()
+        ))),
+        _ => Ok(()),
+    }
 }
 
 fn taken(to: &Path) -> io::Error {
@@ -305,6 +320,19 @@ mod tests {
         std::fs::create_dir(&to).unwrap();
         assert!(arriving.place(&to).is_err());
         assert!(to.is_dir() && from.join("01 Vox.wav").is_file());
+    }
+
+    /// What an earlier deletion of a recording of that name left, and can't be removed, is
+    /// no reason to refuse this one's.
+    #[test]
+    fn a_deletion_passes_by_what_an_earlier_one_left() {
+        let d = idn_common::testing::TempDir::new("mixer-delete-left");
+        let root = d.join("a");
+        let from = take(&root);
+        // (A file: no folder to remove.)
+        std::fs::write(root.join(".deleting-Take"), b"x").unwrap();
+        delete_dir(&from).unwrap();
+        assert_eq!(names(&root), [".deleting-Take"]);
     }
 
     /// What moves and deletions cut short left is cleared; recordings are not.

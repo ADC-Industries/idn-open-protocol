@@ -142,7 +142,7 @@ pub(super) async fn release_delete(
         crate::site_api::release_delete(sm.updates(), &product, &version, &c.name)
     })
     .await
-    .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string())));
+    .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string().into())));
     match r {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => api_err(&e),
@@ -155,30 +155,40 @@ pub(super) async fn updates_get(State(app): State<App>, h: HeaderMap) -> Respons
     }
     // (Off the runtime's workers: a store read, and a pins file from before moved in.)
     let u = app.sm.updates().clone();
+    let job = u.job();
     let pins = tokio::task::spawn_blocking(move || u.pins())
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
     match pins {
-        Ok(p) => Json(serde_json::json!({ "pinned": p })).into_response(),
+        Ok(p) => Json(serde_json::json!({ "pinned": p, "job": job })).into_response(),
         Err(e) => fail(e),
     }
 }
 
+/// (A field it doesn't know is refused, by its name: one left unread that says which
+/// machines would send the update to every one of them.)
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct OfferBody {
     product: String,
     version: String,
-    #[serde(default = "all_scope")]
-    scope: String,
+    /// A list of fingerprints, `all`, `machine:<fingerprint>` or `tag:<key>=<value>`.
+    #[serde(default = "every_machine")]
+    to: serde_json::Value,
     #[serde(default = "now_when")]
     when: String,
+    #[serde(default = "one_first")]
+    staged: bool,
 }
 
-pub(super) fn all_scope() -> String {
+fn every_machine() -> serde_json::Value {
     "all".into()
 }
-pub(super) fn now_when() -> String {
+fn now_when() -> String {
     "now".into()
+}
+fn one_first() -> bool {
+    true
 }
 
 /// `POST /api/updates` (admins): [`crate::site_api::machine_admin::updates_offer`].
@@ -190,14 +200,31 @@ pub(super) async fn updates_offer(
     if let Err(e) = c.need(&app, Role::Admin) {
         return e;
     }
+    let to = match crate::updates::To::from_json(&b.to) {
+        Ok(to) => to,
+        Err(e) => return api_err(&crate::site_api::ApiError::BadRequest(e.into())),
+    };
     let ask = crate::site_api::machine_admin::OfferAsk {
         product: b.product,
         version: b.version,
-        scope: b.scope,
+        to,
         when: b.when,
+        staged: b.staged,
     };
     match crate::site_api::machine_admin::updates_offer(&app.sm, ask, c.name).await {
         Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(&e),
+    }
+}
+
+/// `POST /api/updates/stop` (admins): [`crate::site_api::machine_admin::updates_stop`].
+pub(super) async fn updates_stop(State(app): State<App>, h: HeaderMap) -> Response {
+    let c = match require(&app, &h, Role::Admin) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    match crate::site_api::machine_admin::updates_stop(&app.sm, &c.name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => api_err(&e),
     }
 }
@@ -215,7 +242,7 @@ pub(super) async fn machine_rollback(
     let (sm, by) = (app.sm.clone(), c.name);
     let r = tokio::task::spawn_blocking(move || crate::site_api::rollback(sm.updates(), &fp, &by))
         .await
-        .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string())));
+        .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string().into())));
     match r {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => api_err(&e),
@@ -266,7 +293,7 @@ async fn machine_command(
     let sm = app.sm.clone();
     let r = tokio::task::spawn_blocking(move || crate::machine_ops::run(&sm.ways(), &fp, &c))
         .await
-        .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string())));
+        .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string().into())));
     match r {
         Ok(v) => Json(v).into_response(),
         Err(e) => api_err(&e),

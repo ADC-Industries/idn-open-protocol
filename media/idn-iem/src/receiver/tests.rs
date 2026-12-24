@@ -422,3 +422,173 @@ fn auto_goes_back_to_multicast_when_unicast_is_full() {
     core.tick();
     assert_eq!(flags(), wire::WANT_MULTICAST);
 }
+
+/// Auto, on multicast: a gap (the desk started again, the Wi-Fi away) and a session made
+/// again wait for the group's audio afresh. What was heard before the gap is no reason to
+/// go to unicast; a group that then stays silent is.
+#[test]
+fn auto_stays_on_multicast_after_a_gap() {
+    let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+    desk.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let rx = bare(&desk);
+    let core = &rx.core;
+    let flags = || {
+        let mut b = vec![0u8; wire::MAX_PACKET + 1];
+        let (len, _) = desk.recv_from(&mut b).unwrap();
+        match wire::parse(&b[..len]).unwrap() {
+            Packet::Subscribe(s) => s.flags,
+            p => panic!("not a SUBSCRIBE: {p:?}"),
+        }
+    };
+    {
+        // Audio came, then nothing for 10 s: the desk stopped answering too.
+        let now = Instant::now();
+        let mut n = core.net.lock_ok();
+        n.asked = Transport::Auto;
+        n.transport = Transport::Multicast;
+        n.group = Some((Ipv4Addr::new(239, 1, 2, 3), 29_400));
+        n.keepalive = Duration::from_secs(60);
+        n.session = Session::Ok;
+        n.last_reply = Some(now - Duration::from_secs(10));
+        n.subscribed_at = Some(now - Duration::from_secs(60));
+        n.mcast_audio_at = Some(now - Duration::from_secs(10));
+    }
+    core.tick();
+    assert_eq!(flags(), wire::WANT_MULTICAST);
+    core.reply(wire::Reply {
+        flow: 7,
+        client: 42,
+        status: Reply::Ok,
+        layout: 1,
+        keepalive_ms: 0,
+        timeout_ms: 0,
+        message: String::new(),
+    });
+    assert_eq!(core.net.lock_ok().session, Session::Ok);
+    core.tick();
+    assert_eq!(core.net.lock_ok().transport, Transport::Multicast);
+    // No audio from the group since the new session, past the wait for it.
+    core.net.lock_ok().subscribed_at = Some(Instant::now() - Duration::from_secs(10));
+    core.tick();
+    assert_eq!(core.net.lock_ok().transport, Transport::Unicast);
+}
+
+/// Auto, fallen back to unicast as the desk went away: the desk back with another flow and
+/// group, the phone goes to multicast again, its audio waited for afresh. Only then: the
+/// same desk described again (a new layout) leaves it on unicast, and so does a phone
+/// asked to stay there.
+#[test]
+fn auto_goes_back_to_multicast_when_the_desk_starts_again() {
+    let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+    desk.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let rx = bare(&desk);
+    let core = &rx.core;
+    let flags = || {
+        let mut b = vec![0u8; wire::MAX_PACKET + 1];
+        let (len, _) = desk.recv_from(&mut b).unwrap();
+        match wire::parse(&b[..len]).unwrap() {
+            Packet::Subscribe(s) => s.flags,
+            p => panic!("not a SUBSCRIBE: {p:?}"),
+        }
+    };
+    let ok = |flow| wire::Reply {
+        flow,
+        client: 42,
+        status: Reply::Ok,
+        layout: 1,
+        keepalive_ms: 0,
+        timeout_ms: 0,
+        message: String::new(),
+    };
+    let old = (Ipv4Addr::new(239, 1, 2, 3), 29_400);
+    let new = (Ipv4Addr::new(239, 4, 5, 6), 29_400);
+    core.desc.lock_ok().multicast = Some(old);
+    {
+        let now = Instant::now();
+        let mut n = core.net.lock_ok();
+        n.asked = Transport::Auto;
+        n.transport = Transport::Multicast;
+        n.group = Some(old);
+        n.keepalive = Duration::from_secs(60);
+        n.session = Session::Ok;
+        n.last_reply = Some(now);
+        n.subscribed_at = Some(now - Duration::from_secs(60));
+        n.mcast_audio_at = Some(now - Duration::from_secs(3));
+    }
+    // The desk away: its audio stopped, unicast asked for.
+    core.tick();
+    assert_eq!(core.net.lock_ok().transport, Transport::Unicast);
+    assert_eq!(flags(), wire::WANT_UNICAST);
+    // Another layout of the same flow and group: unicast stays.
+    let mut d = core.desc.lock_ok().clone();
+    d.layout = 2;
+    core.described(d.clone());
+    assert_eq!(core.net.lock_ok().transport, Transport::Unicast);
+    // The desk back: its OK names the new flow, whose description is fetched.
+    core.reply(ok(8));
+    assert_eq!(core.net.lock_ok().session, Session::Ok);
+    assert!(core.refetch.load(Ordering::Relaxed));
+    d.flow = 8;
+    d.multicast = Some(new);
+    core.described(d.clone());
+    {
+        let n = core.net.lock_ok();
+        assert_eq!((n.transport, n.group), (Transport::Multicast, Some(new)));
+        assert_eq!(n.session, Session::Connecting);
+    }
+    core.tick();
+    assert_eq!(flags(), wire::WANT_MULTICAST);
+    core.reply(ok(8));
+    core.tick();
+    {
+        let n = core.net.lock_ok();
+        assert_eq!(
+            (&n.session, n.transport),
+            (&Session::Ok, Transport::Multicast)
+        );
+    }
+    // Started again once more, seen before its audio was missed: still multicast, and
+    // subscribed again (the new desk has no session of this phone's).
+    core.net.lock_ok().mcast_audio_at = Some(Instant::now() - Duration::from_secs(3));
+    d.flow = 9;
+    d.multicast = Some(old);
+    core.described(d.clone());
+    core.tick();
+    assert_eq!(core.net.lock_ok().transport, Transport::Multicast);
+    assert_eq!(flags(), wire::WANT_MULTICAST);
+    core.reply(ok(9));
+    // The new group silent past the wait for it: unicast.
+    core.net.lock_ok().subscribed_at = Some(Instant::now() - Duration::from_secs(10));
+    core.tick();
+    assert_eq!(core.net.lock_ok().transport, Transport::Unicast);
+    assert_eq!(flags(), wire::WANT_UNICAST);
+    // Asked for unicast: a desk started again changes nothing.
+    core.net.lock_ok().asked = Transport::Unicast;
+    d.flow = 10;
+    d.multicast = Some(new);
+    core.described(d);
+    assert_eq!(core.net.lock_ok().transport, Transport::Unicast);
+}
+
+/// A desk that answers it is busy until the time to connect is over: the error is the
+/// desk's answer, not that none came; also when the last try got none.
+#[test]
+fn a_busy_desk_is_told_from_a_silent_one() {
+    let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx = bare(&desk);
+    let core = rx.core.clone();
+    let soon = || Instant::now().checked_add(Duration::from_millis(300));
+    assert_eq!(core.answered(soon()), Err(Error::Timeout));
+    let busy = Error::Busy("too many at once".into());
+    core.net.lock_ok().session = Session::Refused(busy.clone());
+    let later = core.clone();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        later.net.lock_ok().session = Session::Connecting;
+        later.net_cv.notify_all();
+    });
+    assert_eq!(core.answered(soon()), Err(busy));
+    t.join().unwrap();
+    core.net.lock_ok().session = Session::Ok;
+    assert_eq!(core.answered(soon()), Ok(()));
+}

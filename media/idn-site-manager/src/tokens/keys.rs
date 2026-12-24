@@ -8,22 +8,32 @@ use super::*;
 /// before" of a revoked key is dropped meanwhile).
 pub(super) const API_KEYS_FILE: &str = "api_keys.json";
 
-pub(super) fn api_keys_in(dir: &std::path::Path) -> Result<Vec<Value>, String> {
+pub(super) fn api_keys_in(dir: &std::path::Path) -> Result<Vec<Value>, SiteError> {
     let path = dir.join(API_KEYS_FILE);
     match std::fs::read(&path) {
         Ok(b) => serde_json::from_slice(&b)
-            .map_err(|e| format!("{}: can't be read: {e}", path.display())),
+            .map_err(|e| unread(format!("{}: can't be read: {e}", path.display()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+        Err(e) => Err(unread(format!("{}: {e}", path.display()))),
     }
+}
+
+/// Our own fault: the keys' file can't be read or written.
+fn unread(why: String) -> SiteError {
+    Code::Internal.why(why)
+}
+
+/// No named API key has that id.
+fn no_key(id: &str) -> SiteError {
+    Code::NotFound.why(format!("no API key {id:?}"))
 }
 
 /// A named API key's `name` in `v`, at its making and at a rename: trimmed, 1 to
 /// [`MAX_KEY_NAME`] characters.
-pub(super) fn key_name(v: &Value) -> Result<&str, String> {
+pub(super) fn key_name(v: &Value) -> Result<&str, SiteError> {
     let name = v["name"].as_str().map(str::trim).unwrap_or("");
     if name.is_empty() || name.chars().count() > MAX_KEY_NAME {
-        return Err(format!("name: 1 to {MAX_KEY_NAME} characters"));
+        return Err(format!("name: 1 to {MAX_KEY_NAME} characters").into());
     }
     Ok(name)
 }
@@ -31,7 +41,7 @@ pub(super) fn key_name(v: &Value) -> Result<&str, String> {
 /// The "not before" options of the revoked keys still within their life (kept).
 pub(super) fn revoked_key_options(
     dir: &std::path::Path,
-) -> Result<std::collections::BTreeSet<String>, String> {
+) -> Result<std::collections::BTreeSet<String>, SiteError> {
     let now = idn_common::epoch::secs();
     Ok(api_keys_in(dir)?
         .iter()
@@ -253,7 +263,7 @@ impl State {
     }
 
     /// The named API keys ([`api_keys_in`]).
-    pub(super) fn api_keys_checked(&self) -> Result<Vec<Value>, String> {
+    pub(super) fn api_keys_checked(&self) -> Result<Vec<Value>, SiteError> {
         api_keys_in(&self.dir)
     }
 
@@ -291,10 +301,10 @@ impl State {
         })
     }
 
-    pub(super) fn store_api_keys(&self, list: &[Value]) -> Result<(), String> {
-        let data = serde_json::to_vec_pretty(list).map_err(|e| e.to_string())?;
+    pub(super) fn store_api_keys(&self, list: &[Value]) -> Result<(), SiteError> {
+        let data = serde_json::to_vec_pretty(list).map_err(|e| unread(e.to_string()))?;
         idn_common::fsutil::write_private(&self.api_keys_path(), &data)
-            .map_err(|e| format!("saving the API keys: {e}"))?;
+            .map_err(|e| unread(format!("saving the API keys: {e}")))?;
         crate::files::changed(&self.dir);
         Ok(())
     }
@@ -302,7 +312,7 @@ impl State {
     /// `POST /api/v1/api_key {name, aud: {engine, machine?}, scope}` (admin): a named,
     /// long-lived key (Stream Deck, Companion); the key in the answer
     /// only.
-    pub(crate) fn api_key_new(&self, v: &Value, by: &str) -> Result<Value, String> {
+    pub(crate) fn api_key_new(&self, v: &Value, by: &str) -> Result<Value, SiteError> {
         let name = key_name(v)?;
         let ask = Ask::parse(&json!({"aud": v["aud"], "scope": v["scope"]}))?;
         let life = match &v["days"] {
@@ -320,20 +330,17 @@ impl State {
         // Keys past their life are gone for good (revoked or not): dropped from the list.
         list.retain(|k| key_holds(k, now));
         if list.iter().filter(|k| k["revoked"] != true).count() >= MAX_API_KEYS {
-            return Err(format!("at most {MAX_API_KEYS} API keys"));
+            return Err(Code::TooMany.why(format!("at most {MAX_API_KEYS} API keys")));
         }
         let id = idn_open_protocol::random::token_hex(6);
-        let (tok, c) = self
-            .authority
-            .issue_key(
-                &id,
-                name,
-                &ask.engine,
-                &ask.machine,
-                ask.scope.clone(),
-                life,
-            )
-            .map_err(|e| e.to_string())?;
+        let (tok, c) = self.authority.issue_key(
+            &id,
+            name,
+            &ask.engine,
+            &ask.machine,
+            ask.scope.clone(),
+            life,
+        )?;
         list.push(json!({
             "id": id, "name": name,
             "aud": {"engine": c.engine, "machine": c.machine},
@@ -348,7 +355,7 @@ impl State {
     }
 
     /// `POST /api/v1/api_key_revoke {id}` (admin): the key stops at once on every machine.
-    pub(crate) fn api_key_revoke(&self, v: &Value) -> Result<(), String> {
+    pub(crate) fn api_key_revoke(&self, v: &Value) -> Result<(), SiteError> {
         let id = v["id"].as_str().unwrap_or("");
         let _one = self.keys_lock.lock_ok();
         let mut list = self.api_keys_checked()?;
@@ -359,7 +366,7 @@ impl State {
             .position(|k| {
                 k["id"] == id && (k["revoked"] != true || !key_stopped(&self.authority, id))
             })
-            .ok_or(format!("no API key {id:?}"))?;
+            .ok_or_else(|| no_key(id))?;
         let before = list[i].clone();
         list[i]["revoked"] = json!(true);
         list[i]["revoked_at"] = json!(idn_common::epoch::secs());
@@ -377,8 +384,10 @@ impl State {
             // Not stopped: listed as not revoked again, so a retry finds it.
             list[i] = before;
             return Err(match self.store_api_keys(&list) {
-                Ok(()) => format!("the key isn't stopped ({e}): revoke it again"),
-                Err(u) => format!("the key isn't stopped ({e}), though listed as revoked ({u})"),
+                Ok(()) => unread(format!("the key isn't stopped ({e}): revoke it again")),
+                Err(u) => unread(format!(
+                    "the key isn't stopped ({e}), though listed as revoked ({u})"
+                )),
             });
         }
         Ok(())
@@ -388,7 +397,7 @@ impl State {
     /// at the key's making ([`key_name`]). Refused for a key not listed, revoked or past
     /// its life. The key itself is unchanged: its tokens go on working and still carry
     /// the name it was made with.
-    pub(crate) fn api_key_rename(&self, v: &Value) -> Result<(), String> {
+    pub(crate) fn api_key_rename(&self, v: &Value) -> Result<(), SiteError> {
         let id = v["id"].as_str().unwrap_or("");
         let name = key_name(v)?;
         let _one = self.keys_lock.lock_ok();
@@ -396,12 +405,12 @@ impl State {
         let k = list
             .iter_mut()
             .find(|k| k["id"] == id)
-            .ok_or(format!("no API key {id:?}"))?;
+            .ok_or_else(|| no_key(id))?;
         if k["revoked"] == true {
-            return Err(format!("API key {id:?} is revoked"));
+            return Err(Code::Conflict.why(format!("API key {id:?} is revoked")));
         }
         if !key_holds(k, idn_common::epoch::secs()) {
-            return Err(format!("API key {id:?} has ended"));
+            return Err(Code::Conflict.why(format!("API key {id:?} has ended")));
         }
         k["name"] = json!(name);
         self.store_api_keys(&list)

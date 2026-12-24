@@ -20,6 +20,7 @@ mod drivers;
 mod enrol;
 pub mod frames;
 mod handsets;
+mod line;
 mod messages;
 mod people;
 mod presence;
@@ -32,6 +33,7 @@ mod talk;
 mod tick;
 pub use frames::{Budget, FRAME_QUEUE_MAX, FrameQueue};
 pub use handsets::CREDENTIAL_PREFIX;
+pub(crate) use messages::Sound;
 pub use people::PERSON_PREFIX;
 use publish::QueuedHost;
 pub use restart::SetAside;
@@ -199,6 +201,9 @@ pub enum Out {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Channel(u32),
+    /// One driver of a dispatch line, by key (§V.4; a dispatcher's): the driver and the
+    /// line's other dispatchers.
+    Driver(u32, String),
     /// Every channel the talker is in and may talk into (all-call, dispatch).
     All,
     /// A person (instant talk) or the other side of a call: their sessions.
@@ -206,8 +211,23 @@ pub enum Target {
     Call(u64),
 }
 
+impl Target {
+    /// The one channel it is in, for a channel or a driver of a line.
+    pub fn channel(&self) -> Option<u32> {
+        match self {
+            Target::Channel(c) | Target::Driver(c, _) => Some(*c),
+            _ => None,
+        }
+    }
+}
+
 struct Talk {
     target: Target,
+    /// In a dispatch line: the driver whose conversation it is in, fixed at its start.
+    /// None for an announcement, and outside a line.
+    conversation: Option<store::Conversation>,
+    /// Whether the talker had the dispatch permission when it started.
+    dispatch: bool,
     started: Instant,
     /// Half duplex: when the talk must end.
     until: Option<Instant>,
@@ -235,6 +255,23 @@ struct Talk {
     /// during it isn't reached. Empty for any other talk.
     reach: BTreeSet<u32>,
 }
+
+impl Talk {
+    /// Whether it is heard in `channel`: talked there, or an all-call that reaches it.
+    fn is_in(&self, channel: u32) -> bool {
+        self.target.channel() == Some(channel)
+            || (self.target == Target::All && self.reach.contains(&channel))
+    }
+
+    /// The driver's key, for a talk in a dispatch line's conversation.
+    fn conversation_key(&self) -> Option<&str> {
+        self.conversation.as_ref().map(|c| c.key.as_str())
+    }
+}
+
+/// What half duplex keeps to one talker at a time: a channel, or in a dispatch line one
+/// driver's conversation (by their key).
+type Floor = (u32, Option<String>);
 
 struct Session {
     who: Who,
@@ -315,11 +352,13 @@ struct Call {
 
 #[derive(Default)]
 struct State {
+    /// Voice stops ([`Hub::finish_recordings`]): no talk starts any more.
+    stopping: bool,
     sessions: BTreeMap<Sid, Session>,
     next_sid: Sid,
     channels: BTreeMap<u32, Channel>,
-    /// Half duplex: who has the floor of a channel.
-    floor: HashMap<u32, Sid>,
+    /// Half duplex: who has each floor.
+    floor: HashMap<Floor, Sid>,
     calls: BTreeMap<u64, Call>,
     next_call: u64,
     /// (spoken to, from) keys → when: instant talk to answer back into.
@@ -363,6 +402,16 @@ impl State {
             );
         }
         Some(o)
+    }
+
+    /// Whether `who` talking to `name` now answers instant talk just had from them.
+    fn answering(&self, who: &Who, name: &str) -> bool {
+        let me = who.key();
+        who.answers_to(me)
+            && self
+                .answerable
+                .get(&(me.to_owned(), name.to_owned()))
+                .is_some_and(|t| t.elapsed() < ANSWER_WINDOW)
     }
 
     /// The calls session `sid` is in.
@@ -522,14 +571,6 @@ fn listed(who: &Who, list: &[crate::model::Allowed]) -> Option<bool> {
         }
     }
     talk
-}
-
-/// Whether member `r` hears talk in `channel`: in a talkback channel only its program
-/// listener (voice-out of its IDN source) and administrators do.
-fn hears(channels: &BTreeMap<u32, Channel>, r: &Session, channel: u32) -> bool {
-    !channels.get(&channel).is_some_and(|c| c.talkback)
-        || (r.who.feed == Some(channel) && r.who.program == Program::Out)
-        || (r.who.admin && r.who.feed.is_none())
 }
 
 /// What `who` may do in `c`: (listen, talk), or none.

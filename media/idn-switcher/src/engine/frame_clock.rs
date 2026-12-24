@@ -1311,7 +1311,7 @@ pub(super) fn monitor_frame(
     let want: Vec<(u32, u32)> = if !active {
         Vec::new()
     } else if !m.solo.is_empty() {
-        m.solo.clone()
+        soloed(&m.solo, scenes, inputs)
     } else if m.preview {
         // The inputs the preview's scene carries the sound of (§S.12).
         s.preview

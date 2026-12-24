@@ -283,29 +283,78 @@ pub const ADMIT_MOST: Duration = Duration::from_secs(1);
 
 /// Connects over QUIC to `host:port`, sending `name` as the TLS server name (the site's,
 /// [`crate::tls::site_name`]: on a UDP port several sites share it picks the site). A
-/// door that had no room ends it with an error [`crate::busy::classify`] reads as busy.
+/// name with several addresses: each tried, those this machine has a route to first
+/// (`first_to_answer`). A door that had no room ends it with an error
+/// [`crate::busy::classify`] reads as busy.
 pub async fn connect_quic(
     hostport: &str,
     tls: rustls::ClientConfig,
     name: &str,
 ) -> io::Result<Link> {
-    let addr = tokio::net::lookup_host(hostport)
-        .await?
-        .next()
-        .ok_or_else(|| err(format!("{hostport}: no address")))?;
-    let bind: SocketAddr = if addr.is_ipv6() {
-        "[::]:0".parse().unwrap()
-    } else {
-        "0.0.0.0:0".parse().unwrap()
-    };
-    connect_quic_on(
-        quinn::Endpoint::client(bind)?,
-        addr,
-        tls,
-        CONNECT_TIMEOUT,
-        name,
-    )
+    let addrs = by_route(tokio::net::lookup_host(hostport).await?.collect(), |a| {
+        idn_common::net::local_addr_towards(a.ip()).is_some()
+    });
+    if addrs.is_empty() {
+        return Err(err(format!("{hostport}: no address")));
+    }
+    first_to_answer(addrs, |addr| {
+        let tls = tls.clone();
+        async move {
+            let bind: SocketAddr = if addr.is_ipv6() {
+                "[::]:0".parse().unwrap()
+            } else {
+                "0.0.0.0:0".parse().unwrap()
+            };
+            let ep = quinn::Endpoint::client(bind)?;
+            connect_quic_on(ep, addr, tls, CONNECT_TIMEOUT, name).await
+        }
+    })
     .await
+}
+
+/// How long one of a name's addresses gets before the next is tried beside it.
+const NEXT_ADDRESS: Duration = Duration::from_millis(300);
+
+/// A name's addresses with those `routed` first, else in the order given: a name often
+/// has an IPv6 address on a network without IPv6.
+fn by_route(mut addrs: Vec<SocketAddr>, routed: impl Fn(&SocketAddr) -> bool) -> Vec<SocketAddr> {
+    addrs.sort_by_cached_key(|a| !routed(a));
+    addrs
+}
+
+/// The first of `addrs` that `connect` reaches: the next is begun when one failed, or
+/// after [`NEXT_ADDRESS`] with no answer, the ones before still waited for (a lost packet
+/// answers with silence, and the caller may not wait long enough for one address after
+/// the other). A door that says it is busy ends it, as with one address; else the last
+/// error once all have failed.
+async fn first_to_answer<T, F>(
+    addrs: Vec<SocketAddr>,
+    mut connect: impl FnMut(SocketAddr) -> F,
+) -> io::Result<T>
+where
+    F: Future<Output = io::Result<T>>,
+{
+    let mut left = addrs.into_iter();
+    let mut tries = futures::stream::FuturesUnordered::new();
+    loop {
+        if let Some(a) = left.next() {
+            tries.push(connect(a));
+        }
+        let more = left.len() > 0;
+        tokio::select! {
+            r = tries.next() => match r {
+                Some(Ok(t)) => return Ok(t),
+                Some(Err(e)) => {
+                    let busy = crate::busy::classify(&e) == crate::busy::Attempt::Busy;
+                    if busy || (!more && tries.is_empty()) {
+                        return Err(e);
+                    }
+                }
+                None => return Err(err("no address")),
+            },
+            _ = tokio::time::sleep(NEXT_ADDRESS), if more => {}
+        }
+    }
 }
 
 /// Connects over QUIC to `addr` from a socket of the caller's: the one hole punching
@@ -791,8 +840,11 @@ impl Mux {
 #[cfg(test)]
 mod tests {
     use super::{
-        Counted, Counts, QUIC_IDLE_DEFAULT, quic_idle_from, quic_keep_alive, ws_host_port,
+        Counted, Counts, QUIC_IDLE_DEFAULT, by_route, first_to_answer, quic_idle_from,
+        quic_keep_alive, ws_host_port,
     };
+    use std::io;
+    use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -813,6 +865,40 @@ mod tests {
         a.read_exact(&mut got).await.unwrap();
         assert_eq!(counts.sent.load(Ordering::Relaxed), 1000);
         assert_eq!(counts.received.load(Ordering::Relaxed), 300);
+    }
+
+    /// A name's address that never answers, or fails at once, doesn't keep the next from
+    /// being reached; an address with a route is tried before one without.
+    #[tokio::test]
+    async fn every_address_of_a_name_is_tried() {
+        let v6: SocketAddr = "[2001:db8::1]:29206".parse().unwrap();
+        let v4: SocketAddr = "192.0.2.1:29206".parse().unwrap();
+        assert_eq!(by_route(vec![v6, v4], |a| a.is_ipv4()), [v4, v6]);
+        assert_eq!(by_route(vec![v6, v4], |_| false), [v6, v4]);
+        // The first silent.
+        let wait = Duration::from_secs(20);
+        let r = tokio::time::timeout(
+            wait,
+            first_to_answer(vec![v6, v4], |a| async move {
+                if a == v6 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(a)
+            }),
+        );
+        assert_eq!(r.await.unwrap().unwrap(), v4);
+        // The first refused, then all of them.
+        let r = first_to_answer(vec![v6, v4], |a| async move {
+            if a == v6 {
+                return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
+            }
+            Ok(a)
+        });
+        assert_eq!(r.await.unwrap(), v4);
+        let r = first_to_answer(vec![v6, v4], |a| async move {
+            Err::<(), _>(io::Error::other(format!("{a}: no")))
+        });
+        assert!(r.await.unwrap_err().to_string().starts_with("192.0.2.1"));
     }
 
     #[test]

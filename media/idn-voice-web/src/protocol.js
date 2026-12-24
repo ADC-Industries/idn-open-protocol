@@ -131,18 +131,24 @@ export function backoffMs(failures) {
 
 /**
  * The talk command's target fields, or a TypeError for a target the server could not
- * read (exactly one of: `channel` a number, `user` a text, `all` true, `call` a number).
+ * read (exactly one of: `channel` a number, `user` a text, `all` true, `call` a number;
+ * or `channel` and `user` together, one driver of a dispatch line).
  * @param {object} target
  */
 export function talkTarget(target) {
   if (!target || typeof target !== 'object') throw new TypeError('a talk needs a target');
   const keys = ['channel', 'user', 'all', 'call'].filter((k) => target[k] !== undefined && target[k] !== null);
+  const u32 = (x) => Number.isInteger(x) && x >= 0 && x <= 0xffffffff;
+  if (keys.length === 2 && keys[0] === 'channel' && keys[1] === 'user') {
+    const { channel, user } = target;
+    if (u32(channel) && typeof user === 'string' && user.length > 0) return { channel, user };
+    throw new TypeError("one driver of a dispatch line is { channel: a number, user: the driver's key }");
+  }
   if (keys.length !== 1) {
-    throw new TypeError('a talk target is exactly one of channel, user, all or call');
+    throw new TypeError('a talk target is exactly one of channel, user, all or call, or channel with user (a dispatch line)');
   }
   const k = keys[0];
   const v = target[k];
-  const u32 = (x) => Number.isInteger(x) && x >= 0 && x <= 0xffffffff;
   if (k === 'channel' && u32(v)) return { channel: v };
   if (k === 'call' && Number.isInteger(v) && v >= 0) return { call: v };
   if (k === 'user' && typeof v === 'string' && v.length > 0) return { user: v };

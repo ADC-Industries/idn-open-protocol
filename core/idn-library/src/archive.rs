@@ -40,7 +40,10 @@
 //! - **Deletes**: an archived item deleted goes into the trash as any item (no file to
 //!   move); once its days there are up its object is deleted. A delete the bucket refuses
 //!   (versions kept, a locked object) is tried [`ArchiveSettings::delete_tries`] times,
-//!   counted and said once, then left.
+//!   counted and said once, then left. The object of an item taken from a copy of a library
+//!   ([`Archived::from_copy`]) is never deleted, brought back or not: the library the copy
+//!   was made of may still have its item there. Nor is a file sent over an object that is
+//!   in the bucket already: it gets a key of its own.
 //!
 //! Events on the changes feed: `archived`, `restored` (the item's entry changed),
 //! `archive_progress`, `restore_progress` (`{"done", "total"}`, a recording's over all its
@@ -686,6 +689,10 @@ pub(crate) struct Jobs {
     /// Deletes the bucket refused that were left, and the tries of those still tried.
     pub(crate) delete_failed: u64,
     pub(crate) delete_tries: BTreeMap<String, u32>,
+    /// The key each item is being sent under, by item: from just before its first byte is
+    /// sent (nothing was there then, so what is there now is this library's own) until its
+    /// job ends. Kept past that only while the job waits for the bucket.
+    pub(crate) sending: BTreeMap<String, String>,
     /// Restores that failed lately (not for the bucket not answering), by item: when and
     /// why. An open of such an item says why rather than queueing it again at once.
     pub(crate) restore_failed: BTreeMap<String, (Instant, String)>,
@@ -704,6 +711,13 @@ impl Jobs {
         };
         self.wait_until = Some(Instant::now() + self.backoff);
         self.last_error = Some(why);
+    }
+
+    /// Whether what went wrong last is the bucket not answering.
+    fn outage(&self) -> bool {
+        self.last_error
+            .as_ref()
+            .is_some_and(|e| e.starts_with(BUCKET_UNREACHABLE))
     }
 
     /// Whether jobs wait for the bucket now.
@@ -840,6 +854,10 @@ impl fmt::Display for JobError {
     }
 }
 
+/// The most keys looked at for one an item can be archived under before one with a random
+/// part is taken.
+const KEYS_LOOKED_AT: usize = 20;
+
 /// How often a job's progress is told on the feed, at most.
 pub(crate) const PROGRESS_EVERY: Duration = Duration::from_secs(2);
 
@@ -930,6 +948,8 @@ impl LibraryServer {
             let mut j = self.archive.jobs.lock_ok();
             j.wait_until = None;
             j.backoff = Duration::ZERO;
+            // (Of the bucket before.)
+            j.sending.clear();
             // (The rule's first look a while after: not at every start.)
             j.rule_at.get_or_insert_with(Instant::now);
         }
@@ -1272,7 +1292,12 @@ impl LibraryServer {
             let why = last
                 .strip_prefix(BUCKET_UNREACHABLE)
                 .map_or(last.as_str(), |w| w.trim_start_matches(':').trim());
-            return format!("{BUCKET_UNREACHABLE}: its restore waits for the bucket ({why})");
+            // (None: the location works again, and the wait isn't over.)
+            let why = match why {
+                "" => String::new(),
+                why => format!(" ({why})"),
+            };
+            return format!("{BUCKET_UNREACHABLE}: its restore waits for the bucket{why}");
         }
         let (done, total) = match (j.running.as_ref() == Some(&job), j.progress) {
             (true, Some(p)) => p,
@@ -1469,9 +1494,12 @@ impl LibraryServer {
     pub fn archive_stop(&self) -> Value {
         let mut j = self.archive.jobs.lock_ok();
         j.stop_running.store(true, Ordering::Relaxed);
-        let dropped = j.queue.len();
-        j.queue.clear();
-        json!({"stopped": j.running.as_ref().map(|r| r.id.clone()), "dropped": dropped})
+        let dropped = std::mem::take(&mut j.queue);
+        // (Those that waited for the bucket won't go on: their keys let go of.)
+        for q in &dropped {
+            j.sending.remove(&q.id);
+        }
+        json!({"stopped": j.running.as_ref().map(|r| r.id.clone()), "dropped": dropped.len()})
     }
 
     /// Item `id` pinned (`on`: never archived by the rule) or not: the item now.
@@ -1536,8 +1564,36 @@ impl LibraryServer {
 
     /// Archives item `id` now (on the archive's thread): its file's SHA-256 checked
     /// against the index's, the file sent, the object's size checked, then the entry
-    /// marked and the file removed.
+    /// marked and the file removed. The key it was sent under is kept for the next try only
+    /// when the bucket didn't answer.
     pub(crate) fn archive_one(&self, id: &str, stop: &AtomicBool) -> Result<(), JobError> {
+        let bucket = self
+            .archive
+            .reader
+            .bucket()
+            .ok_or_else(|| JobError::Fail("no bucket set".into()))?;
+        let r = self.archive_to(id, &bucket, stop);
+        let mut j = self.archive.jobs.lock_ok();
+        // (Another bucket set meanwhile: what may be in the one before says nothing of it.)
+        let same = self
+            .archive
+            .reader
+            .bucket()
+            .is_some_and(|b| Arc::ptr_eq(&b, &bucket));
+        if !same || !matches!(r, Err(JobError::Wait(_))) {
+            j.sending.remove(id);
+        }
+        drop(j);
+        r
+    }
+
+    /// [`archive_one`](Self::archive_one)'s work, to `bucket`.
+    fn archive_to(
+        &self,
+        id: &str,
+        bucket: &Arc<dyn Bucket>,
+        stop: &AtomicBool,
+    ) -> Result<(), JobError> {
         let fail = |m: &str| JobError::Fail(m.to_owned());
         let set = self
             .archive
@@ -1545,34 +1601,22 @@ impl LibraryServer {
             .lock_ok()
             .clone()
             .ok_or_else(|| fail("no bucket set"))?;
-        let bucket = self
-            .archive
-            .reader
-            .bucket()
-            .ok_or_else(|| fail("no bucket set"))?;
         let busy = self.busy();
-        let name = self.name.lock_ok().clone();
-        let (file, want, key) = {
+        let (file, want) = {
             let ix = self.index.lock_ok();
             let e = ix.get(id).ok_or_else(|| fail("no such item"))?;
             if let Some(why) = self.archive_refusal(&ix, e, &busy, None) {
                 return Err(JobError::Fail(why));
             }
             let file = ix.full(&e.path).ok_or_else(|| fail("no such folder"))?;
-            // (Its own key, by its id. One that had this id before, given another in the
-            // trash since, may hold that key still: never sent over it.)
-            let recording = e.kind == crate::recording::KIND;
-            let mut key = set.key_for(&name, &e.path, &e.id, recording);
-            let mut n = 2;
-            while ix.holds_object(&key, &e.id) {
-                key = set.key_for(&name, &e.path, &format!("{}-{n}", e.id), recording);
-                n += 1;
-            }
-            (file, e.clone(), key)
+            (file, e.clone())
         };
+        // (Asked for now only to know that the bucket answers, before the file is read
+        // through; asked again, and claimed, once it is.)
+        self.free_key(&set, &want, &file, bucket.as_ref())?;
         // A recording: its sound files, each beside the others under its key.
         if want.kind == crate::recording::KIND {
-            return self.archive_recording(&want, &file, &key, &bucket, stop);
+            return self.archive_recording(&set, &want, &file, bucket, stop);
         }
         // The file as the index has it: its size and time, then its bytes.
         let m = std::fs::metadata(&file).map_err(|e| JobError::Fail(e.to_string()))?;
@@ -1590,6 +1634,7 @@ impl LibraryServer {
         {
             return Err(fail("its file isn't what the index has (another SHA-256)"));
         }
+        let key = self.claim_key(&set, &want, &file, bucket.as_ref())?;
         // Sent, its progress told now and then.
         let go_on = || !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed);
         let mut pace = Pace::sending(bucket.as_ref());
@@ -1659,9 +1704,97 @@ impl LibraryServer {
         Ok(())
     }
 
+    /// The key item `want` is archived under ([`free_key`](Self::free_key)), claimed for
+    /// its job: called just before its first byte is sent.
+    pub(crate) fn claim_key(
+        &self,
+        set: &ArchiveSettings,
+        want: &Entry,
+        file: &Path,
+        bucket: &dyn Bucket,
+    ) -> Result<String, JobError> {
+        let key = self.free_key(set, want, file, bucket)?;
+        self.archive
+            .jobs
+            .lock_ok()
+            .sending
+            .insert(want.id.clone(), key.clone());
+        Ok(key)
+    }
+
+    /// The key item `want` can be archived under now (its file, or a recording's folder:
+    /// `file`): the one its job began to send it under before it waited for the bucket;
+    /// else its own, by its id, unless there is something under it already; then one beside
+    /// it. One that had this id before, given another in the trash since, may hold that key
+    /// still; and so may another library this one's items were restored from a copy of, or
+    /// this one before it brought such an item back. None of those is ever sent over.
+    fn free_key(
+        &self,
+        set: &ArchiveSettings,
+        want: &Entry,
+        file: &Path,
+        bucket: &dyn Bucket,
+    ) -> Result<String, JobError> {
+        let name = self.name.lock_ok().clone();
+        let recording = want.kind == crate::recording::KIND;
+        let key_of = |id: &str| set.key_for(&name, &want.path, id, recording);
+        let sound: Vec<String> = if recording {
+            recordings::sound_files(file)
+                .into_iter()
+                .map(|(f, _)| f)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // (Begun by its job before the bucket was waited for: its own.)
+        let begun = self.archive.jobs.lock_ok().sending.get(&want.id).cloned();
+        if let Some(key) = begun
+            && !self.index.lock_ok().holds_object(&key, &want.id)
+        {
+            return Ok(key);
+        }
+        for n in 1..=KEYS_LOOKED_AT {
+            let key = if n == 1 {
+                key_of(&want.id)
+            } else {
+                key_of(&format!("{}-{n}", want.id))
+            };
+            if self.index.lock_ok().holds_object(&key, &want.id) {
+                continue;
+            }
+            let objects: Vec<String> = if recording {
+                sound.iter().map(|f| format!("{key}/{f}")).collect()
+            } else {
+                vec![key.clone()]
+            };
+            let mut taken = false;
+            for o in &objects {
+                match bucket.size(o) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
+                        taken = true;
+                        break;
+                    }
+                    Err(e) => match JobError::of(&e) {
+                        JobError::Wait(why) => return Err(JobError::Wait(why)),
+                        // (The bucket doesn't say what is there: a key nothing has.)
+                        JobError::Fail(_) => {
+                            return Ok(key_of(&format!("{}-{}", want.id, index::new_id())));
+                        }
+                    },
+                }
+            }
+            if !taken {
+                return Ok(key);
+            }
+        }
+        Ok(key_of(&format!("{}-{}", want.id, index::new_id())))
+    }
+
     /// Brings archived item `id` back now (on the archive's thread): fetched beside the
     /// library (carried on from an earlier try), its size and SHA-256 checked, put at its
-    /// place with its time, the entry no longer archived, the object deleted.
+    /// place with its time, the entry no longer archived, the object deleted when it is this
+    /// library's to delete ([`index::Index::may_delete_object`]).
     pub(crate) fn restore_one(&self, id: &str, stop: &AtomicBool) -> Result<(), JobError> {
         let fail = |m: &str| JobError::Fail(m.to_owned());
         let set = self
@@ -1754,6 +1887,10 @@ impl LibraryServer {
             return Err(JobError::Fail(e.to_string()));
         }
         crate::merge::move_file(&tmp, &place).map_err(|e| JobError::Fail(e.to_string()))?;
+        let ours = now
+            .archived
+            .as_ref()
+            .is_some_and(|a| ix.may_delete_object(a, &now.id));
         if let Some(e) = ix.items.get_mut(&now.id) {
             e.archived = None;
             e.rev += 1;
@@ -1766,7 +1903,7 @@ impl LibraryServer {
         let _ = std::fs::remove_dir(tmp.parent().unwrap_or(&self.dir));
         self.archive.reader.forget(&key);
         // The object is no longer needed: deleted (a refusal is counted, as the trash's).
-        if let Err(e) = bucket.remove(&key) {
+        if ours && let Err(e) = bucket.remove(&key) {
             self.delete_refused(&now.id, &key, &e, set.delete_tries, true);
         }
         Ok(())
@@ -1800,9 +1937,25 @@ impl LibraryServer {
         false
     }
 
+    /// The bucket's outage no longer said once its location is known to be past it: seen
+    /// working since by whatever uses it on this machine (`ok`), or given another address or
+    /// sign-in (`never_used`: a failure of the one before is forgotten). Nothing is asked of
+    /// the bucket, and a wait goes on.
+    fn forget_outage(&self) {
+        if !self.archive.jobs.lock_ok().outage() {
+            return;
+        }
+        let state = self.archive.reader.bucket().map(|b| b.state());
+        if state.is_some_and(|s| s == "ok" || s == "never_used") {
+            self.archive.jobs.lock_ok().last_error = None;
+        }
+    }
+
     /// The archived items in the trash past its days: their objects deleted (a
-    /// recording's each), then they leave the trash (a recording's small files too).
-    /// Stops at the first the bucket doesn't answer.
+    /// recording's each), then they leave the trash (a recording's small files too). An
+    /// object that isn't this library's to delete ([`index::Index::may_delete_object`]) is
+    /// left, and its item leaves the trash all the same. Stops at the first the bucket
+    /// doesn't answer.
     pub(crate) fn delete_due(&self) {
         let Some(bucket) = self.archive.reader.bucket() else {
             return;
@@ -1815,7 +1968,17 @@ impl LibraryServer {
             .map_or(3, |s| s.delete_tries);
         let due = self.index.lock_ok().archived_trash_due();
         for (id, a) in due {
-            let keys: Vec<String> = if a.files.is_empty() {
+            // (Asked at each one's turn: restored from the trash meanwhile, it is kept.)
+            let ours = {
+                let ix = self.index.lock_ok();
+                if !ix.trash.contains_key(&id) {
+                    continue;
+                }
+                ix.may_delete_object(&a, &id)
+            };
+            let keys: Vec<String> = if !ours {
+                Vec::new()
+            } else if a.files.is_empty() {
                 vec![a.key.clone()]
             } else {
                 a.files
@@ -1928,6 +2091,7 @@ fn worker(lib: Weak<LibraryServer>, stop: Arc<AtomicBool>) {
             std::thread::sleep(Duration::from_millis(500));
             continue;
         };
+        s.forget_outage();
         // The store first: while it doesn't answer, everything waits as for a bucket that
         // doesn't (the wait said in the status).
         let waiting = s.archive.jobs.lock_ok().waiting();
@@ -2002,7 +2166,9 @@ fn worker(lib: Weak<LibraryServer>, stop: Arc<AtomicBool>) {
                 j.last_error = None;
             }
             // Stopped: dropped, not tried again unless asked.
-            Err(_) if halt.load(Ordering::Relaxed) => {}
+            Err(_) if halt.load(Ordering::Relaxed) => {
+                j.sending.remove(&job.id);
+            }
             Err(JobError::Wait(e)) => {
                 // (Tried again first once the bucket answers.)
                 j.queue.push_front(job);

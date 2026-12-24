@@ -7,6 +7,8 @@ use idn_cloud::verify::{Only, Report};
 
 /// Voice's recordings, in the Site Manager's folder (`voice/rec`, §SM.12).
 const VOICE_RECORDINGS: [&str; 2] = ["voice", "rec"];
+/// Why Voice's recordings aren't copied while each is sent to a storage location.
+const VOICE_SENDS: &str = "nothing to copy: Voice sends its recordings to a storage location";
 
 /// This Site Manager as the runner sees it: nothing is wanted until its state is there
 /// ([`Cloud::begin`]), nor after.
@@ -42,12 +44,27 @@ impl Program for Here {
                 plan,
                 parts: s.parts,
             },
-            Planned::Broken(why) => Wanted::Broken(why),
+            Planned::Broken(why) => Wanted::Broken(why.text),
         }
     }
 
     fn folders(&self) -> Vec<Folder> {
         self.state().map(|s| s.folders_here()).unwrap_or_default()
+    }
+
+    /// Voice's recordings that wait to be sent to their storage location: they go there, and
+    /// leave the folder.
+    fn leave_out(&self, job: &str) -> Vec<String> {
+        let voice = self
+            .state()
+            .filter(|_| job == VOICE_JOB)
+            .and_then(|s| s.voice.lock_ok().clone());
+        voice
+            .map(|v| v.waiting_to_be_sent())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|id| format!("/{id}.vfr"))
+            .collect()
     }
 
     fn log(&self, line: &str) {
@@ -119,7 +136,14 @@ impl State {
             .iter()
             .fold(self.dir.clone(), |d, p| d.join(p));
         // (With Voice alone: a Site Manager without has none to say anything of.)
-        all.extend(Folder::of_program(VOICE_JOB, rec, &[]).filter(Folder::is_there));
+        let mut rec = Folder::of_program(VOICE_JOB, rec, &[]).filter(Folder::is_there);
+        let voice = self.voice.lock_ok().clone();
+        if let Some(f) = &mut rec
+            && voice.is_some_and(|v| !v.keeps_recordings())
+        {
+            f.note = VOICE_SENDS.to_owned();
+        }
+        all.extend(rec);
         all
     }
 }

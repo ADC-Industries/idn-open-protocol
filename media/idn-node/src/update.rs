@@ -17,6 +17,7 @@
 //! against the signed manifest, and hands it to the carrier: now, or at its next start.
 //! Neither carrier: every offer is refused, with why.
 
+use crate::refused::{Code, code_of};
 use idn_common::sync::{LockOk as _, RwLockOk as _};
 use idn_open_protocol::release::{self, Manifest};
 use idn_open_protocol::update as up;
@@ -41,7 +42,18 @@ pub const CARRIER_FILE: &str = "update-carrier.json";
 pub const NO_CARRIER: &str = "no carrier registered: the application that installed IDN updates it";
 
 fn bad(m: impl std::fmt::Display) -> io::Error {
-    io::Error::other(format!("update: {m}"))
+    refused(Code::Conflict, m)
+}
+
+/// A refusal of an update with `code` (the most are [`Code::Conflict`]: this machine doesn't
+/// take that one).
+fn refused(code: Code, m: impl std::fmt::Display) -> io::Error {
+    io::Error::other(code.why(format!("update: {m}")))
+}
+
+/// One at a time ([`up::take_busy`]).
+pub(crate) fn take_busy(state: &Path) -> io::Result<up::Busy> {
+    up::take_busy(state).map_err(|e| io::Error::other(Code::Busy.why(e.to_string())))
 }
 
 /// The report's `<update state=… version=… error=… progress=…/>`.
@@ -381,7 +393,11 @@ pub fn check_proof(
     let Some(by) = managed_by(state) else {
         return Err(bad(NO_CARRIER));
     };
-    let m = up::verify_proof(proof, &keys(state))?;
+    // (One that isn't signed by the carrier's key is another carrier's.)
+    let m = up::verify_proof(proof, &keys(state)).map_err(|e| match code_of(&e) {
+        Code::BadRequest => e,
+        _ => io::Error::new(e.kind(), Code::Conflict.why(e.to_string())),
+    })?;
     if m.product != by.product {
         return Err(bad(format!(
             "a release of {}: this machine's IDN is carried by {}",
@@ -389,7 +405,10 @@ pub fn check_proof(
         )));
     }
     if by.source == ManagedSource::Host && HOST_INSTALLER.get().is_none() {
-        return Err(bad("the program hosting this Node installs no releases"));
+        return Err(refused(
+            Code::Unsupported,
+            "the program hosting this Node installs no releases",
+        ));
     }
     if let Some(t) = track
         && !release::track_fits(&m.track, t)
@@ -463,9 +482,12 @@ pub fn pieces_from_site_manager(
     };
     let port = match e.attr("port") {
         None => idn_common::ports::SITE_MANAGER,
-        Some(p) => p
-            .parse::<u16>()
-            .map_err(|_| bad(format!("the offer's port {p:?} isn't a port")))?,
+        Some(p) => p.parse::<u16>().map_err(|_| {
+            refused(
+                Code::BadRequest,
+                format!("the offer's port {p:?} isn't a port"),
+            )
+        })?,
     };
     let base = format!(
         "https://{host}:{port}/release/{}/{}/{}",
@@ -478,10 +500,10 @@ pub fn pieces_from_site_manager(
         let url = piece_url(&base, offset, len, &token);
         match idn_web::httpc::request("GET", &url, &[], None, true, Duration::from_secs(60))? {
             (200, b) => Ok(b),
-            (s, b) => Err(bad(format!(
-                "{s} from the Site Manager: {}",
-                String::from_utf8_lossy(&b)
-            ))),
+            (s, b) => Err(refused(
+                Code::OutsideFailed,
+                format!("{s} from the Site Manager: {}", String::from_utf8_lossy(&b)),
+            )),
         }
     })
 }
@@ -548,6 +570,13 @@ pub fn fetching(state: &Path) -> Option<Progress> {
     FETCHING.lock_ok().get(state).cloned()
 }
 
+/// Where the update of the Node at `state` is: the one being fetched, or that failed before
+/// it was handed over, else as the files say. An earlier update's result stays in the files
+/// while a new one is fetched.
+pub fn progress_now(state: &Path) -> Option<Progress> {
+    fetching(state).or_else(|| from_files(state))
+}
+
 /// Forgets what [`fetching`] says for `state` (a rollback asked for).
 pub fn forget_fetching(state: &Path) {
     FETCHING.lock_ok().remove(state);
@@ -571,7 +600,7 @@ fn progress(state: &str, version: &str, error: &str, pc: u8) -> Progress {
 /// (The trust connection's and the link's offers each had a copy of this, which
 /// drifted.)
 pub fn run_offer(state: &Path, service: bool, offer: Offer, way: OfferWay) -> io::Result<()> {
-    let busy = up::take_busy(state)?;
+    let busy = take_busy(state)?;
     let state = state.to_owned();
     let Offer {
         manifest: m,
@@ -662,9 +691,12 @@ pub fn install(
     rollback: bool,
 ) -> io::Result<()> {
     if let Some(h) = host() {
-        let f = HOST_INSTALLER
-            .get()
-            .ok_or_else(|| bad("the program hosting this Node installs no releases"))?;
+        let f = HOST_INSTALLER.get().ok_or_else(|| {
+            refused(
+                Code::Unsupported,
+                "the program hosting this Node installs no releases",
+            )
+        })?;
         let at = up::begin_install(state, &m.version, package, proof, &host_mark(&h), rollback)?;
         return match f(m, &at) {
             Ok(()) => up::install_done(state, &m.version, rollback),
@@ -705,7 +737,7 @@ pub fn install(
         Err(e) => {
             let why = format!("{}'s install command: {e}", c.product);
             let _ = up::install_failed(state, &m.version, &why);
-            Err(bad(why))
+            Err(refused(Code::OutsideFailed, why))
         }
     }
 }
@@ -744,6 +776,7 @@ pub fn at_start(state: &Path, service: bool) {
             }
         ));
     }
+    up::sweep_downloads(state);
     let Some(s) = up::take_staged(state) else {
         return;
     };
@@ -936,7 +969,7 @@ mod tests {
         std::fs::create_dir_all(up::dir(&state)).unwrap();
         up::install_failed(&state, "1.5.0", "an earlier one").unwrap();
         let said = || {
-            let p = fetching(&state).or_else(|| from_files(&state)).unwrap();
+            let p = progress_now(&state).unwrap();
             (p.state, p.version)
         };
         assert_eq!(said(), ("failed".into(), "1.5.0".into()));

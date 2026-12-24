@@ -10,6 +10,11 @@ use serde_json::{Value, json};
 /// The Site Manager not reachable for this long is a problem (a restart of either isn't).
 pub const UNREACHABLE_AFTER: Duration = Duration::from_secs(15);
 
+/// The site removed this machine. A problem in the status like the others; its event, with
+/// `site` and `server`, comes once a revocation from the remembered sites
+/// (`NodeCore::say_revoked`), not from here.
+pub const SITE_REVOKED: &str = "site_revoked";
+
 /// What the watch knows of the machine each second.
 #[derive(Debug, Clone, Default)]
 pub struct Seen {
@@ -17,6 +22,9 @@ pub struct Seen {
     pub state: String,
     pub code_left: Option<u32>,
     pub error: String,
+    /// The active site this machine is or was a member of: its id and its address as set
+    /// (`None`: not a member yet).
+    pub member: Option<(String, String)>,
     /// Enrolled and not reaching the Site Manager, for so long.
     pub unreachable_for: Option<Duration>,
     /// Sites found on the network while no server is set.
@@ -34,16 +42,21 @@ pub fn problems_of(s: &Seen) -> BTreeMap<String, Value> {
         out.insert(name.to_owned(), problem(name, level, &text, f));
     };
     match s.state.as_str() {
+        // (Refused once it was a member: removed, by another word. Its event is the sites'
+        // own: `transitions`.)
+        "revoked" | "denied" if s.state == "revoked" || s.member.is_some() => {
+            let (site, server) = s.member.clone().unwrap_or_default();
+            put(
+                SITE_REVOKED,
+                "error",
+                "the site removed this machine".into(),
+                json!({"site": site, "server": server}),
+            )
+        }
         "denied" => put(
             "join_denied",
             "error",
             "the site denied this machine".into(),
-            json!({}),
-        ),
-        "revoked" => put(
-            "revoked",
-            "error",
-            "the site removed this machine".into(),
             json!({}),
         ),
         "code_expired" => put(
@@ -114,7 +127,7 @@ pub fn problems_of(s: &Seen) -> BTreeMap<String, Value> {
 /// The events between two rounds' problems: each new one as itself; each gone as itself
 /// with level `ok` and `over: true`. The clock's only once it had been locked (a clock
 /// starting up isn't a lock lost), and its end only after its start was said
-/// (`clock_said`, kept between rounds).
+/// (`clock_said`, kept between rounds). Never [`SITE_REVOKED`]: the remembered sites say it.
 pub fn transitions(
     before: &BTreeMap<String, Value>,
     now: &BTreeMap<String, Value>,
@@ -122,7 +135,7 @@ pub fn transitions(
     clock_said: &mut bool,
 ) -> Vec<(String, String, String, Value)> {
     let mut out = Vec::new();
-    for (k, p) in now {
+    for (k, p) in now.iter().filter(|(k, _)| *k != SITE_REVOKED) {
         // (A wrong join code: each try said, its tries left being new.)
         let again = k == "join_code_wrong" && before.get(k).is_some_and(|b| b != p);
         if (before.contains_key(k) && !again) || (k == "clock_unlocked" && !clock_was_locked) {
@@ -144,7 +157,10 @@ pub fn transitions(
             f,
         ));
     }
-    for k in before.keys().filter(|k| !now.contains_key(*k)) {
+    for k in before
+        .keys()
+        .filter(|k| !now.contains_key(*k) && *k != SITE_REVOKED)
+    {
         if k == "clock_unlocked" && !std::mem::take(clock_said) {
             continue;
         }
@@ -247,7 +263,7 @@ mod tests {
             ("denied", None, "join_denied"),
             ("code_expired", None, "join_code_expired"),
             ("wrong_code", Some(0), "join_code_burned"),
-            ("revoked", None, "revoked"),
+            ("revoked", None, SITE_REVOKED),
         ] {
             let p = problems_of(&Seen {
                 state: st.into(),
@@ -255,6 +271,21 @@ mod tests {
                 ..Default::default()
             });
             assert!(p.contains_key(want), "{st}");
+        }
+        // Removed by the site it was a member of, or refused by it since: one problem, with
+        // the site; its event isn't the watch's.
+        for st in ["revoked", "denied"] {
+            let p = problems_of(&Seen {
+                state: st.into(),
+                member: Some(("abcd".into(), "10.0.0.5".into())),
+                ..Default::default()
+            });
+            assert_eq!(p.keys().collect::<Vec<_>>(), [SITE_REVOKED], "{st}");
+            assert_eq!(p[SITE_REVOKED]["site"], "abcd");
+            assert_eq!(p[SITE_REVOKED]["server"], "10.0.0.5");
+            let mut said = false;
+            assert!(transitions(&BTreeMap::new(), &p, true, &mut said).is_empty());
+            assert!(transitions(&p, &BTreeMap::new(), true, &mut said).is_empty());
         }
         // A wrong code with tries left: `join_code_wrong`, with them (2026-11-19).
         let p = problems_of(&Seen {

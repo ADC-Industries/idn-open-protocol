@@ -196,6 +196,7 @@ fn on_the_device_clock(
             if force && pushed == 1000 {
                 inner.rate.as_mut().unwrap().2.set_through(true);
                 inner.watch.timed = timed;
+                inner.watch.moved = 0.0;
             }
             pushed += 1;
             next_push += Duration::from_micros(2000);
@@ -220,12 +221,7 @@ fn on_the_device_clock(
     }
     let late = shared.underruns.load(Ordering::Relaxed) - at_2s.unwrap();
     let st = stats.lock_ok().clone();
-    (
-        through_at.map(|t| t.duration_since(start)),
-        exact,
-        late,
-        st,
-    )
+    (through_at.map(|t| t.duration_since(start)), exact, late, st)
 }
 
 /// Passing through on the device's clock: the samples themselves, played on without
@@ -331,7 +327,10 @@ fn trusted_passing_through_starts_at_once_and_is_still_proven() {
     w.watch(&mut rate, true, 0.0, 1.2, s(1), true, true);
     assert!(!rate.is_through(), "over a millisecond off");
     w.watch(&mut rate, true, 0.0, 0.4, s(2), true, true);
-    assert!(rate.is_through(), "steady and within a millisecond: through");
+    assert!(
+        rate.is_through(),
+        "steady and within a millisecond: through"
+    );
     assert!(w.timed && w.calm.is_none() && w.fix.is_none());
     // Proven as ever: the third fix the same way, each within 5 minutes of the last,
     // ends it, for drift. One the other way (a source's sound wandering about its
@@ -344,16 +343,25 @@ fn trusted_passing_through_starts_at_once_and_is_still_proven() {
     assert!(relevel.is_some() && rate.is_through(), "one the other way");
     relevel = None;
     stands_still(&mut w, &mut rate, -1.5, 30, &mut relevel);
-    assert!(relevel.is_some() && rate.is_through(), "a second the same way");
+    assert!(
+        relevel.is_some() && rate.is_through(),
+        "a second the same way"
+    );
     relevel = None;
     stands_still(&mut w, &mut rate, 1.2, 40, &mut relevel);
-    assert!(relevel.is_some() && rate.is_through(), "the other way again");
+    assert!(
+        relevel.is_some() && rate.is_through(),
+        "the other way again"
+    );
     relevel = None;
     stands_still(&mut w, &mut rate, 1.2, 100, &mut relevel);
     assert!(relevel.is_some() && rate.is_through(), "a second that way");
     relevel = None;
     stands_still(&mut w, &mut rate, 1.2, 450, &mut relevel);
-    assert!(rate.is_through(), "over 5 minutes after the last: the first again");
+    assert!(
+        rate.is_through(),
+        "over 5 minutes after the last: the first again"
+    );
     relevel = None;
     stands_still(&mut w, &mut rate, 1.2, 500, &mut relevel);
     assert!(relevel.is_some() && rate.is_through());
@@ -366,7 +374,11 @@ fn trusted_passing_through_starts_at_once_and_is_still_proven() {
     let calm = w.calm_for.as_secs();
     for n in 21..21 + calm {
         assert_eq!(w.watch(&mut rate, true, 0.0, 0.25, s(n), true, true), None);
-        assert!(!rate.is_through(), "trusted again {} s after the drift", n - 20);
+        assert!(
+            !rate.is_through(),
+            "trusted again {} s after the drift",
+            n - 20
+        );
     }
     let drift = w.watch(&mut rate, true, 0.0, 0.25, s(21 + calm), true, true);
     assert!(drift.is_some_and(|d| d.abs() < 1e-6), "{drift:?}");
@@ -789,7 +801,10 @@ fn the_drift_is_measured_through_small_changes_of_the_level() {
 fn stands_still(w: &mut Watch, rate: &mut Rate, off: f64, from: u64, relevel: &mut Relevel) {
     let t0 = Instant::now();
     for n in 0..8 {
-        assert!(relevel.is_none(), "not before it has stood still (reading {n})");
+        assert!(
+            relevel.is_none(),
+            "not before it has stood still (reading {n})"
+        );
         w.hold(rate, off, t0 + Duration::from_secs(from + n), relevel);
     }
 }
@@ -887,7 +902,12 @@ fn a_target_walking_down_is_not_drift() {
         w.level(level);
         let mut relevel: Relevel = None;
         // (Set right at once each time: the offset is the step's, then none.)
-        w.hold(&mut rate, if stepped { 1.05 } else { 0.05 }, s(n), &mut relevel);
+        w.hold(
+            &mut rate,
+            if stepped { 1.05 } else { 0.05 },
+            s(n),
+            &mut relevel,
+        );
         assert_eq!(relevel.is_some(), stepped, "second {n}");
         assert!(rate.is_through(), "ended ({}) at second {n}", w.ended);
     }
@@ -920,13 +940,102 @@ fn a_target_walking_down_is_not_drift() {
         // reading) until the next.
         let since = (n % 50) as f64;
         let off = if n >= 50 { 1.0 - since * 0.02 } else { 0.0 };
-        measured = w.watch(&mut rate, true, if n >= 50 { -200.0 } else { 0.0 }, off, at, true, false);
+        measured = w.watch(
+            &mut rate,
+            true,
+            if n >= 50 { -200.0 } else { 0.0 },
+            off,
+            at,
+            true,
+            false,
+        );
         if measured.is_some() {
             break;
         }
     }
     let drift = measured.expect("the calm measured");
     assert!(drift.abs() < 10.0, "{drift} ppm read as drift");
+}
+
+/// The level's own change in sound without a quiet moment: after 5 s the lane filters it
+/// in, no fix against the clocks, and passes through again only once the level has stood
+/// still, trusted or by the calm. (Each step was a crossfaded cut at the front: a phase
+/// jump in a tone every few seconds while an adapting target came down.)
+#[test]
+fn a_level_change_in_steady_sound_is_filtered_in() {
+    let t0 = Instant::now();
+    let s = |secs: u64| t0 + Duration::from_secs(secs);
+    for trusted in [true, false] {
+        let mut rate = Rate::new(48000, 48000, 2, 96, 0.003).unwrap();
+        rate.allow_through(true);
+        rate.set_through(true);
+        let mut w = Watch::new();
+        w.level(60.0);
+        w.level(59.0);
+        w.level(59.0);
+        let mut relevel: Relevel = None;
+        w.hold(&mut rate, 1.05, s(2), &mut relevel);
+        let (off, since) = relevel.expect("asked for");
+        assert!(
+            !w.filter_own(&mut rate, off, since, s(6)),
+            "a quiet moment may come"
+        );
+        assert!(rate.is_through());
+        assert!(w.filter_own(&mut rate, off, since, s(7)));
+        assert!(!rate.is_through() && w.ended == "level");
+        assert!(!w.doubted && w.fix.is_none() && w.fixes == 0);
+        // The target still coming down 1 ms every 5 s: filtered all the way.
+        let mut level = 59.0;
+        for n in 8..60u64 {
+            if n % 5 == 0 {
+                level -= 1.0;
+            }
+            w.level(level);
+            w.watch(&mut rate, true, 0.0, 0.0, s(n), true, trusted);
+            assert!(
+                !rate.is_through(),
+                "trusted {trusted}: through at second {n}"
+            );
+        }
+        // Stood still (the last step was at second 55): through again.
+        let mut at = None;
+        for n in 60..90u64 {
+            w.level(level);
+            w.watch(&mut rate, true, 0.0, 0.0, s(n), true, trusted);
+            if rate.is_through() {
+                at = Some(n);
+                break;
+            }
+        }
+        let at = at.expect("through once the level stood still");
+        assert!((70..80).contains(&at), "trusted {trusted}: at second {at}");
+        assert!(!w.slewed);
+    }
+}
+
+/// An offset that is not the level's own is cut or padded as ever, and so is a change of
+/// the level larger than the filter would bring in soon.
+#[test]
+fn only_the_levels_small_changes_are_filtered_in() {
+    let t0 = Instant::now();
+    let mut rate = Rate::new(48000, 48000, 2, 96, 0.003).unwrap();
+    rate.allow_through(true);
+    rate.set_through(true);
+    let mut w = Watch::new();
+    let mut relevel: Relevel = None;
+    stands_still(&mut w, &mut rate, 1.5, 0, &mut relevel);
+    let (off, since) = relevel.expect("a fix");
+    let later = since + Duration::from_secs(9);
+    assert!(!w.filter_own(&mut rate, off, since, later), "the clocks'");
+    let mut w = Watch::new();
+    w.level(60.0);
+    w.level(52.0);
+    let mut relevel: Relevel = None;
+    w.hold(&mut rate, 8.0, t0, &mut relevel);
+    let (off, since) = relevel.expect("asked for");
+    let later = since + Duration::from_secs(9);
+    assert!(!w.filter_own(&mut rate, off, since, later), "8 ms at once");
+    assert!(rate.is_through() && w.ended.is_empty());
 }
 
 /// An adapting lane by time settling from a start guess of 60 ms (a tunnel's), 33 ms
@@ -1021,7 +1130,11 @@ fn first_settling(aged: bool) {
         st.target_ms
     );
     // (The start guess held the block's age too: the same cut either way.)
-    assert!((41.0..53.0).contains(&st.dropped_ms), "cut {} ms", st.dropped_ms);
+    assert!(
+        (41.0..53.0).contains(&st.dropped_ms),
+        "cut {} ms",
+        st.dropped_ms
+    );
     assert!(st.late_ms.abs() < 3.0, "{} ms late", st.late_ms);
 }
 
@@ -1032,8 +1145,14 @@ fn first_settling(aged: bool) {
 fn the_target_rises_at_the_second_late_second() {
     let (after_one, after_two, underruns) = late_seconds(2);
     assert_eq!(underruns, 0, "the 40 ms there are take a block 30 ms late");
-    assert!(after_one < 41.5, "one late second raised it to {after_one} ms");
-    assert!(after_two > 42.5, "two late seconds left it at {after_two} ms");
+    assert!(
+        after_one < 41.5,
+        "one late second raised it to {after_one} ms"
+    );
+    assert!(
+        after_two > 42.5,
+        "two late seconds left it at {after_two} ms"
+    );
 }
 
 /// A lane by time on 10 ms blocks with a 40 ms floor, one block 30 ms late at 2.2 s and

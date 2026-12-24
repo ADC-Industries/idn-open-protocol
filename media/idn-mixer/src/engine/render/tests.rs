@@ -757,6 +757,42 @@ fn no_export_while_the_desk_records_nor_the_other_way() {
     c.record_stop().unwrap();
 }
 
+/// A cancel given as an export begins stops it, and is not forgotten. While it runs, and
+/// while one waits, its recording is not renamed or deleted, with why; after it, it is.
+#[test]
+fn an_export_begun_is_cancelled_and_keeps_its_recording() {
+    let root = TempDir::new("mixer-offline-cancel");
+    let (dir, _) = recording(root.path(), "Sunday", 48_000);
+    let (second, _) = recording(root.path(), "Second", 48_000);
+    let c = offline(&root, &dir);
+    // (The export waits for the change under way, taken up but not begun.)
+    let turn = c.shared.editing.lock_ok();
+    let ask = json!({"recording": "Second", "what": "main", "name": "Early"});
+    let id = c.render(&ask).unwrap();
+    idn_common::testing::wait_for("taken up", Duration::from_secs(20), || {
+        c.render_state()["running"]["id"] == id["id"]
+    });
+    let waiting = c.render(&json!({"what": "main", "name": "Late"})).unwrap();
+    for e in [
+        c.recording_delete("Second").unwrap_err(),
+        c.recording_rename("Second", "Third").unwrap_err(),
+    ] {
+        assert!(e.contains("\"Early\"") && e.contains("runs"), "{e}");
+    }
+    let e = c.shared.render.not_wanted(&dir).unwrap_err();
+    assert!(e.contains("\"Late\"") && e.contains("waits"), "{e}");
+    c.render_cancel(waiting["id"].as_u64()).unwrap();
+    assert!(c.shared.render.not_wanted(&dir).is_ok());
+    c.render_cancel(None).unwrap();
+    drop(turn);
+    let last = ended(&c, &id);
+    assert_eq!(last["cancelled"], true, "{last}");
+    c.recording_delete("Second").unwrap();
+    assert!(!second.exists());
+    let e = c.render(&ask).unwrap_err();
+    assert!(e.contains("no recording"), "{e}");
+}
+
 /// The exports under way and waiting are kept in the state folder while there are any;
 /// those a crash cut short are told at the next start, each with its reason, what one had
 /// written left where it is and named, their ids not given again.

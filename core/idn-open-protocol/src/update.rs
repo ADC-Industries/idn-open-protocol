@@ -388,8 +388,12 @@ pub fn command_failed(state: &Path, version: &str, at: u64, code: Option<i32>) -
         return false;
     }
     let why = match code {
-        Some(c) => format!("the carrier's install command exited with {c} (see updates/carrier.log)"),
-        None => "the carrier's install command was ended by a signal (see updates/carrier.log)".into(),
+        Some(c) => {
+            format!("the carrier's install command exited with {c} (see updates/carrier.log)")
+        }
+        None => {
+            "the carrier's install command was ended by a signal (see updates/carrier.log)".into()
+        }
     };
     install_failed(state, version, &why).is_ok()
 }
@@ -585,9 +589,7 @@ pub fn previous(state: &Path) -> Option<Staged> {
     let mut all = installed(state);
     all.sort_by_key(|(_, at, _)| std::cmp::Reverse(*at));
     let (version, _, v) = all.into_iter().nth(1)?;
-    let package = kept_dir(state)
-        .join(&version)
-        .join(v["package"].as_str()?);
+    let package = kept_dir(state).join(&version).join(v["package"].as_str()?);
     package.is_file().then(|| Staged {
         version,
         package,
@@ -633,9 +635,51 @@ impl Default for FetchOptions {
 /// that can't be a folder's.
 pub fn download_dir(state: &Path, product: &str, version: &str) -> io::Result<PathBuf> {
     if !release::valid_product(product) || !release::safe_version(version) {
-        return Err(bad(format!("{product:?} {version:?} can't be a folder's name")));
+        return Err(bad(format!(
+            "{product:?} {version:?} can't be a folder's name"
+        )));
     }
     Ok(dir(state).join("download").join(product).join(version))
+}
+
+/// Removes what earlier downloads left (one cut off by a stop, a package whose install
+/// failed or that another offer took the place of), but the package staged for this
+/// start. At the Node's start, before [`take_staged`]; nothing while an update is being
+/// fetched or installed ([`take_busy`]).
+pub fn sweep_downloads(state: &Path) {
+    let Ok(_busy) = take_busy(state) else {
+        return;
+    };
+    // (Both as the system names them: the state folder may be given another way than when
+    // the package was staged.)
+    let Ok(root) = dir(state).join("download").canonicalize() else {
+        return;
+    };
+    let keep = load(&dir(state).join("staged.json"))
+        .and_then(|s| Path::new(s["package"].as_str()?).canonicalize().ok());
+    sweep_but(&root, keep.as_deref());
+}
+
+/// Removes everything in the folder `d` but the file `keep` and the folders it is in.
+fn sweep_but(d: &Path, keep: Option<&Path>) {
+    let Ok(entries) = std::fs::read_dir(d) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let (path, is_dir) = (e.path(), e.file_type().is_ok_and(|t| t.is_dir()));
+        let r = match keep.is_some_and(|k| k.starts_with(&path)) {
+            true if is_dir => {
+                sweep_but(&path, keep);
+                Ok(())
+            }
+            true => Ok(()),
+            false if is_dir => std::fs::remove_dir_all(&path),
+            false => std::fs::remove_file(&path),
+        };
+        if let Err(e) = r {
+            crate::log::log(&format!("update: {}: {e}", path.display()));
+        }
+    }
 }
 
 /// Fetches the package `p` (this system's, from the signed manifest of `product`'s

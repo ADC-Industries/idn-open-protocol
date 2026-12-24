@@ -355,12 +355,23 @@ impl Index {
             .collect()
     }
 
-    /// Whether an item but `id`, here or in the trash, is archived under `key`.
+    /// Whether an item but `id`, here, in the trash or kept aside, is archived under `key`.
+    /// (Kept aside: an archived recording of a copy, until its small files are here. Its
+    /// sound could be deleted with the trash's entry of it during a long restore.)
     pub(crate) fn holds_object(&self, key: &str, id: &str) -> bool {
         self.items
             .values()
             .chain(self.trash.values().map(|t| &t.entry))
+            .chain(self.gone.iter().map(|(e, ..)| e))
             .any(|e| e.id != id && e.archived.as_ref().is_some_and(|a| a.key == key))
+    }
+
+    /// Whether the object (a recording's: each of its objects) that `a` names, item `id`'s,
+    /// may be deleted once `id` needs it no more: not one of an item taken from a copy of a
+    /// library ([`Archived::from_copy`]), which may be the only copy another library has,
+    /// nor one another item, here, in the trash or kept aside, is archived under too.
+    pub(crate) fn may_delete_object(&self, a: &Archived, id: &str) -> bool {
+        !a.from_copy && !self.holds_object(&a.key, id)
     }
 
     /// An id no item here has or had lately.

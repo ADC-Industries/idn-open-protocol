@@ -371,4 +371,21 @@ fn an_idle_host_that_stopped_is_let_go_of() {
     assert!(!p.stopped());
     assert!(p.host.lock_ok().is_none());
     assert!(p.as_applied(&s));
+    // One thing said of it: that it stopped with nothing in use, not that it crashed.
+    assert_eq!(
+        p.last_crash().as_deref(),
+        Some("the plugin host stopped with no plugin in use; it starts again with the next one")
+    );
+    // Nor counted as a restart (the failure watch tells of each as a failed plugin host).
+    assert_eq!(*p.restarts.lock_ok(), 0);
+    assert!(p.crashes.lock_ok().is_empty());
+    // With a plugin in use it is a crash, with its own words, and counted.
+    p.in_use.store(true, Ordering::SeqCst);
+    let dead = Arc::new(Host::spawn(&p.program).unwrap());
+    assert_eq!(p.why_stopped(&dead), Stop::Crashed);
+    assert!(p.last_crash().unwrap().contains("crashed"));
+    idn_common::testing::wait_for("the host's end", Duration::from_secs(10), || !dead.alive());
+    *p.host.lock_ok() = Some(dead);
+    assert!(p.reap().is_ok());
+    assert_eq!(*p.restarts.lock_ok(), 1);
 }

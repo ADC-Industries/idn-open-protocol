@@ -450,6 +450,7 @@ impl SitesNow {
                     .with_attr("found", tf(x.found))
                     .with_attr("locked", tf(x.locked))
                     .with_attr("revoked", tf(x.revoked))
+                    .with_attr("damaged", tf(x.damaged))
                     .with_attr("joined", tf(x.joined))
                     .with_attr("last_active", &x.last_active.to_string())
                     .with_attr("via", x.via.name())
@@ -817,6 +818,7 @@ impl StatusParts {
                     found: true,
                     locked: true,
                     revoked: false,
+                    damaged: false,
                     joined: true,
                     last_active: 1_700_000_001,
                     via: SiteVia::Both,
@@ -992,7 +994,7 @@ mod tests {
                 r#"<sites auto_switch="off" switch_after="30" max="8">"#,
                 r#"<hold app="Player" reason="live"/><hold app="Recorder" reason=""/>"#,
                 r#"<site slot="site-1" id="0011223344556677" name="St Mark" server="10.0.0.5:29202" "#,
-                r#"last_address="10.0.0.5" active="true" found="true" locked="true" revoked="false" "#,
+                r#"last_address="10.0.0.5" active="true" found="true" locked="true" revoked="false" damaged="false" "#,
                 r#"joined="true" last_active="1700000001" via="both" link="connected"/></sites>"#,
                 r#"<site_link slot="site-1" state="connected" transport="quic" error="" "#,
                 r#"queued="3" queued_bytes="2048" dropped="1" limit_bytes="1048576"/>"#,

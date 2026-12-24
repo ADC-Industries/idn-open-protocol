@@ -91,12 +91,7 @@ impl State {
         body: &Value,
         resp: &Response,
     ) -> Option<String> {
-        let error = (!resp.status.starts_with('2')).then(|| {
-            serde_json::from_slice::<Value>(&resp.body)
-                .ok()
-                .and_then(|v| v["error"].as_str().map(str::to_owned))
-                .unwrap_or_else(|| String::from_utf8_lossy(&resp.body).into_owned())
-        });
+        let error = (!resp.status.starts_with('2')).then(|| web::refusal_of(resp).text);
         self.users
             .audit_store()
             .write(user, peer, client, cmd, body, error.as_deref());
@@ -191,6 +186,10 @@ impl Engine for State {
         self.may_run(&who.user, cmd, body)
     }
 
+    fn signed_in(&self, who: &Who) -> bool {
+        self.role_of(who).is_some()
+    }
+
     fn run_for(&self, who: &Who, cmd: &str, body: &Value) -> Result<Value, Refusal> {
         let resp = self.command(
             cmd,
@@ -209,7 +208,10 @@ impl Engine for State {
                     _ => Value::Null,
                 },
             ),
-            Some(why) => Err(Refusal::new(status_of(resp.status), why)),
+            Some(_) => Err(Refusal::coded(
+                status_of(resp.status),
+                web::refusal_of(&resp),
+            )),
         }
     }
 

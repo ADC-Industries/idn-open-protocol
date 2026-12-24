@@ -1336,6 +1336,28 @@ async fn set(addr: SocketAddr, admin: &str, body: Value) -> u16 {
         .0
 }
 
+/// A `dispatch` entry with an unknown field, or naming nobody, is refused and nothing
+/// is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dispatch_entry_must_name_someone() {
+    let (addr, _v) = server().await;
+    let ann = login(addr, "ann").await;
+    for (entry, said) in [
+        (json!({"person": "x"}), "person"),
+        (json!({"role": "desk", "tlak": false}), "tlak"),
+        (json!({}), "a user or a role"),
+        (json!({"talk": true}), "a user or a role"),
+        (json!({"user": " "}), "a user or a role"),
+    ] {
+        let body = json!({"dispatch": [{"role": "operator"}, entry]});
+        let (st, _, r) = http(addr, "POST", "/voice/api/settings", &ann, &body).await;
+        assert_eq!((st, &r["code"]), (400, &json!("bad_request")), "{r}");
+        assert!(r["error"].as_str().unwrap().contains(said), "{r}");
+    }
+    let (_, _, r) = http(addr, "GET", "/voice/api/settings", &ann, &json!({})).await;
+    assert_eq!(r["settings"]["dispatch"], json!([]), "{r}");
+}
+
 /// The site's channels end at its `max_channels`, those there already kept and changed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_site_has_as_many_channels_as_its_setting_says() {

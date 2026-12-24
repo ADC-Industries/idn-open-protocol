@@ -43,11 +43,14 @@ fn tried(sent: &io::Result<(u8, Vec<u8>)>, it: &Item) -> Tried {
         Ok((wire::ST_TIMEOUT, _)) => Tried::Again("the machine timed out".into()),
         Ok((wire::ST_ERROR, why)) => Tried::Refused(
             "error",
-            format!("not taken: {}", String::from_utf8_lossy(why)),
+            format!("not taken: {}", crate::machine_ops::machine_refusal(why)),
         ),
         Ok((st, why)) => Tried::Refused(
             "refused",
-            format!("refused ({st}): {}", String::from_utf8_lossy(why)),
+            format!(
+                "refused ({st}): {}",
+                crate::machine_ops::machine_refusal(why)
+            ),
         ),
         Err(e) => Tried::Again(format!("not taken: {e}")),
     }
@@ -86,9 +89,9 @@ impl SiteManager {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no such machine"));
         };
         if self.waiting_down(fp) >= MAX_WAITING_DOWN {
-            return Err(io::Error::new(
+            return Err(idn_common::code::Code::TooMany.io_as(
                 io::ErrorKind::WouldBlock,
-                format!("{MAX_WAITING_DOWN} messages already waiting for this machine"),
+                format_args!("{MAX_WAITING_DOWN} messages already waiting for this machine"),
             ));
         }
         Ok(m)

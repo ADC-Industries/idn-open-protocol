@@ -294,15 +294,12 @@ impl Authority {
         kind: &str,
     ) -> io::Result<(Vec<u8>, EnrolledDevice)> {
         idn_open_protocol::trust::pki::public_from_spki(spki)
-            .ok_or_else(|| err("not an Ed25519 key"))?;
+            .ok_or_else(|| Code::BadRequest.io_as(io::ErrorKind::Other, "not an Ed25519 key"))?;
         let fp = idn_open_protocol::trust::pki::fingerprint(spki);
         let name = display_name(name);
         if self.is_denied(&fp) {
             self.refused(name, fp);
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "this device was denied or revoked",
-            ));
+            return Err(denied());
         }
         let kind = match kind {
             k @ ("output" | "input" | "app") => k,
@@ -411,6 +408,11 @@ impl Sessions {
         let still = self.endpoints.values().any(|o| &o.info.fingerprint == fp);
         (!still).then(|| Element::new("gone").with_attr("fp", fp))
     }
+}
+
+/// A denied (or revoked) device asks for a certificate.
+pub(super) fn denied() -> io::Error {
+    Code::CodeRevoked.io("this device was denied or revoked")
 }
 
 fn enrolled(r: &Record, st: &Lists, up: &Sessions) -> EnrolledDevice {

@@ -16,10 +16,16 @@
 //!   was sent: a run ended at any point leaves each file's old or new version in
 //!   `current`. Where a destination was gone between the two moves of a file, the next run
 //!   gives the new one its name before anything else.
+//! - A file whose name changed only in its letters' case, in a destination that takes both
+//!   names for one ([`Place::ignores_case`]), isn't sent again: the copy is given the new
+//!   name there ([`rename_case`]). A folder there keeps the name it was made with.
 //! - A run cut short leaves a file half sent: in a folder one named `NAME.RANDOM.partial`
 //!   ([`on_its_way`]; a file of the source whose name only ends so is copied as any), in a
-//!   store an upload not ended, whose parts it keeps and charges for. Those nothing came to
-//!   for [`crate::Rules::leftover_hours`] are removed as a round begins ([`clear_leftovers`]).
+//!   store an upload not ended, whose parts it keeps and charges for. The next run of the
+//!   same copy removes its files at once (no other run of it goes on: a machine makes one
+//!   copy at a time, and a run ends once none of its files is on its way); those of every
+//!   copy nothing came to for [`crate::Rules::leftover_hours`] are removed as a round begins
+//!   ([`clear_leftovers`]).
 //! - Links and special files aren't copied; what the job leaves out ([`Filter`]) is
 //!   neither sent nor, when the destination has it, removed.
 //! - A file whose name a copy can't keep (not UTF-8, or with a `\` in it) is passed over
@@ -34,7 +40,9 @@ use crate::backup::HOLD_BACK_MIN_FILES;
 pub(crate) use filter::Filter;
 use idn_common::sync::LockOk as _;
 use idn_rclone::path::{join, under};
-use idn_rclone::place::{Entry, Place, PutAs, Trouble, on_its_way, replaced_by, told, trouble};
+use idn_rclone::place::{
+    Entry, Place, PutAs, Trouble, on_its_way, rename_case, replaced_by, told, trouble,
+};
 use idn_rclone::walk::{Found, walk};
 pub(crate) use idn_storage::Limiter;
 use serde_json::{Value, json};
@@ -288,21 +296,31 @@ pub(crate) fn sync(
         Ok(())
     })?;
     let exact = place.keeps_times();
+    let ignores_case = place.ignores_case();
     // (A file half written by a run that was cut short; or a whole one, the destination gone
-    // just before it took its name, the old one moved away already.)
+    // just before it took its name, the old one moved away already or itself on the way to a
+    // name in another case. That one is never removed: it may be the only copy.)
     for l in leftovers {
         let at = join(&current, &l.path);
-        if let Some(path) = replaced_by(&l.path)
-            && exact
-            && !there.contains_key(path)
-            && let Ok(n) = local.binary_search_by(|f| f.path.as_str().cmp(path))
-            && local[n].size == l.size
-            && l.modified.abs_diff(local[n].modified) <= 1
-            && place.rename(&at, &join(&current, path)).is_ok()
-        {
-            there.insert(path.to_owned(), (l.size, l.modified));
-        } else {
+        let taken = |path: &str| {
+            let lower = path.to_lowercase();
+            there.contains_key(path)
+                || (ignores_case && there.keys().any(|p| p.to_lowercase() == lower))
+        };
+        let Some(path) = replaced_by(&l.path).filter(|p| !taken(p)) else {
             let _ = place.remove(&at);
+            continue;
+        };
+        let wanted = exact
+            && local
+                .binary_search_by(|f| f.path.as_str().cmp(path))
+                .is_ok_and(|n| {
+                    local[n].size == l.size && l.modified.abs_diff(local[n].modified) <= 1
+                });
+        if !wanted {
+            let _ = place.rename(&at, &join(&removed, path));
+        } else if place.rename(&at, &join(&current, path)).is_ok() {
+            there.insert(path.to_owned(), (l.size, l.modified));
         }
     }
     if look(&progress) {
@@ -318,18 +336,33 @@ pub(crate) fn sync(
     held_back(source, &local, &there, filter, hold_back, &time_of)?;
     // (A file whose name changed only in its letters' case is one with its copy, where the
     // place takes the two for one: else the copy just sent would be moved away as gone.)
-    let folded: HashMap<String, String> = if place.ignores_case() {
+    let folded: HashMap<String, String> = if ignores_case {
         let each = there.keys();
         each.map(|p| (p.to_lowercase(), p.clone())).collect()
     } else {
         HashMap::new()
     };
-    // What is to be sent, and whether it replaces one there.
-    let mut todo: Vec<(&Entry, bool)> = Vec::new();
+    let here: HashSet<&str> = local.iter().map(|f| f.path.as_str()).collect();
+    // What is to be sent, and the name there of the one it replaces.
+    let mut todo: Vec<(&Entry, Option<String>)> = Vec::new();
+    // What is there under a name in another case: that name, and the one it is to have.
+    let mut cased: Vec<(String, String)> = Vec::new();
     for f in &local {
-        let had = there
-            .remove(&f.path)
-            .or_else(|| there.remove(folded.get(&f.path.to_lowercase())?));
+        // (Never one that is a file here itself.)
+        let twin = folded
+            .get(&f.path.to_lowercase())
+            .filter(|p| !here.contains(p.as_str()));
+        let at = twin.unwrap_or(&f.path);
+        let had = there.remove(at);
+        if had.is_some() && twin.is_some() {
+            sent.files.remove(at);
+            // (In the folder as it is named there: a move of a file doesn't rename that.)
+            let (dir, name) = (folder_of(at), &f.path[folder_of(&f.path).len()..]);
+            let new = format!("{dir}{name}");
+            if new != *at {
+                cased.push((at.clone(), new));
+            }
+        }
         let same = had.is_some_and(|(size, modified)| {
             size == f.size
                 && if exact {
@@ -342,7 +375,7 @@ pub(crate) fn sync(
                 }
         });
         if !same {
-            todo.push((f, had.is_some()));
+            todo.push((f, had.map(|_| at.clone())));
         } else if !exact && !sent.files.contains_key(&f.path) {
             sent.put(&f.path, f.size, f.modified);
         }
@@ -351,7 +384,7 @@ pub(crate) fn sync(
     // What kind of trouble the first of them is: whether it is the place's.
     let mut first = Trouble::Other;
     let send = |n: usize, flights: &Flights| {
-        let (f, had) = todo[n];
+        let (f, had) = &todo[n];
         let mut flight = Flight {
             path: f.path.clone(),
             size: f.size,
@@ -373,18 +406,18 @@ pub(crate) fn sync(
             }
             false
         };
-        let (to, from) = (join(&current, &f.path), under(source, &f.path));
+        let from = under(source, &f.path);
         let with = PutAs {
             modified: Some(f.modified),
             content_type: "application/octet-stream",
             // (What a restore from a store tells a file here from its copy by.)
             sum: true,
         };
-        if had {
-            let keep = join(&removed, &f.path);
+        if let Some(at) = had {
+            let (to, keep) = (join(&current, at), join(&removed, &f.path));
             place.replace(&to, &keep, &from, with, &mut moved)
         } else {
-            place.put(&to, &from, with, &mut moved)
+            place.put(&join(&current, &f.path), &from, with, &mut moved)
         }
     };
     let cut = at_once(
@@ -424,6 +457,34 @@ pub(crate) fn sync(
     if cut {
         sent.save();
         return Err(End::Cut);
+    }
+    // The names that changed only in their letters' case.
+    if errors.is_empty() {
+        let name_anew = |n: usize, flights: &Flights| {
+            let (old, new) = (join(&current, &cased[n].0), join(&current, &cased[n].1));
+            rename_case(place, &old, &new, &mut || flights.is_cut())
+        };
+        let cut = at_once(
+            place.at_once(),
+            cased.len(),
+            &mut progress,
+            look,
+            &name_anew,
+            &mut |n, named, _| match named {
+                Ok(()) => true,
+                Err(e) => {
+                    if errors.is_empty() {
+                        first = trouble(&e);
+                    }
+                    errors.push(format!("{}: {e}", cased[n].1));
+                    place.reach("").is_ok()
+                }
+            },
+        );
+        if cut {
+            sent.save();
+            return Err(End::Cut);
+        }
     }
     // What is no longer here, moved away: only when every file was looked at, and never
     // what the job leaves out.
@@ -481,6 +542,11 @@ pub(crate) fn sync(
             format!("{} (and {} more files failed)", errors[0], n - 1),
         ))),
     }
+}
+
+/// The folder of `path` with its `/`; "" at the top.
+fn folder_of(path: &str) -> &str {
+    &path[..path.rfind('/').map_or(0, |n| n + 1)]
 }
 
 /// Whether a run must leave the copy as it is: the error saying so when `source` has no
@@ -606,16 +672,24 @@ pub(crate) fn prune(place: &dyn Place, base: &str, keep_days: u32, stopped: &dyn
 /// `current` and `removed` of each machine's folder found there, and of `own` (this
 /// machine's, which a store doesn't list before a first file is whole). A file another machine
 /// is finishing just now isn't old, whatever time it carries ([`Place::clear_unfinished`]).
-/// Nothing else under `folder` is looked at. Ended early when `stopped` says so. How many went; the first
-/// folder that couldn't be cleared is the error, after the others.
+/// Nothing else under `folder` is looked at. `others`: not in `own` either, whose next runs
+/// clear them, and only in `current`, for a place where each look costs a listing through
+/// rclone (which sends nothing half into `removed`). Ended early when `stopped` says so. How
+/// many went; the first folder that couldn't be cleared is the error, after the others.
 pub(crate) fn clear_leftovers(
     place: &dyn Place,
     folder: &str,
     own: &[String],
+    others: bool,
     before: u64,
     stopped: &dyn Fn() -> bool,
 ) -> io::Result<usize> {
     let mut bases: BTreeSet<String> = own.iter().cloned().collect();
+    let parts: &[&str] = if others {
+        &["current"]
+    } else {
+        &["current", "removed"]
+    };
     for job in place.folders(folder)? {
         if stopped() {
             return Ok(0);
@@ -623,9 +697,12 @@ pub(crate) fn clear_leftovers(
         let job = join(folder, &job);
         bases.extend(place.folders(&job)?.iter().map(|m| join(&job, m)));
     }
+    if others {
+        bases.retain(|b| !own.contains(b));
+    }
     let (mut cleared, mut failed) = (0, None);
     for base in &bases {
-        for part in ["current", "removed"] {
+        for part in parts {
             if stopped() {
                 return Ok(cleared);
             }

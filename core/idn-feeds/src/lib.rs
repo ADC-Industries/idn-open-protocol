@@ -429,6 +429,32 @@ fn unescape(s: &str) -> String {
     out
 }
 
+/// Where the start tag that begins `rest` ends: its first `>` outside a quoted attribute
+/// value (XML allows one inside). A quote never closed is none: the first `>` then.
+fn tag_end(rest: &str) -> Option<usize> {
+    // (Bytes: `>`, `=` and the quotes are ASCII, so where one is is a character's
+    // boundary.)
+    let b = rest.as_bytes();
+    let (mut i, mut after_eq) = (0, false);
+    while i < b.len() {
+        match b[i] {
+            b'>' => return Some(i),
+            q @ (b'"' | b'\'') if after_eq => {
+                let Some(n) = b[i + 1..].iter().position(|c| *c == q) else {
+                    return rest.find('>');
+                };
+                i += n + 1;
+                after_eq = false;
+            }
+            b'=' => after_eq = true,
+            c if c.is_ascii_whitespace() => {}
+            _ => after_eq = false,
+        }
+        i += 1;
+    }
+    None
+}
+
 /// A small XML reader: elements, text, CDATA, attributes; comments, declarations and
 /// processing instructions skipped. Enough for feeds and simple data files.
 fn xml_tree(text: &str) -> Result<Element, String> {
@@ -461,7 +487,7 @@ fn xml_tree(text: &str) -> Result<Element, String> {
                 stack.last_mut().unwrap().children.push(done);
             }
         } else {
-            let end = rest.find('>').ok_or("XML: an unclosed tag")?;
+            let end = tag_end(rest).ok_or("XML: an unclosed tag")?;
             let tag = &rest[1..end];
             rest = &rest[end + 1..];
             let selfclosing = tag.ends_with('/');
@@ -712,6 +738,28 @@ mod tests {
             (rows[1]["name"].as_str(), rows[1]["id"].as_str()),
             ("Be Thou My Vision", "8")
         );
+    }
+
+    /// A `>` inside a quoted attribute doesn't end its tag; a quote that is none (outside a
+    /// value, never closed) hides no tag's end.
+    #[test]
+    fn a_bracket_in_an_attribute_stays_in_it() {
+        let text = r#"<rows><row title="a > b" by='x/>"y'><n>1</n></row>
+            <row title = "c" by="d>"/></rows>"#;
+        let rows = parse(text, Format::Xml, "x").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["title"], "a > b");
+        assert_eq!(rows[0]["by"], "x/>\"y");
+        assert_eq!(rows[0]["n"], "1");
+        assert_eq!((&*rows[1]["title"], &*rows[1]["by"]), ("c", "d>"));
+        for loose in [
+            "<rows><row it's><n>1</n></row><row><n>2</n></row></rows>",
+            "<rows><row a=\"1><n>1</n></row><row><n>2</n></row></rows>",
+        ] {
+            let rows = parse(loose, Format::Xml, "x").unwrap();
+            assert_eq!(rows.len(), 2, "{loose}");
+            assert_eq!(rows[1]["n"], "2");
+        }
     }
 
     #[test]

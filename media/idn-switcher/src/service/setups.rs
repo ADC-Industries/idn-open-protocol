@@ -74,8 +74,6 @@ impl Service {
             Some(m) => m.clone(),
             None => self.audio_offsets_now(),
         };
-        self.replaying
-            .store(true, std::sync::atomic::Ordering::Relaxed);
         // The mixes go (made again from the setup).
         for (id, _) in self.sw.mix_names() {
             let _ = self.command_inner("remove_mix", &json!({"mix": id}));
@@ -124,7 +122,10 @@ impl Service {
                 ));
                 // (Its scenes' layers are kept by `restore_scenes`, as its input isn't
                 // here.)
-                self.unrestored.lock_ok().push(x.clone());
+                self.unrestored.lock_ok().push(Unmade {
+                    saved: x.clone(),
+                    error: e,
+                });
             }
         }
         self.restore_globals();
@@ -148,8 +149,6 @@ impl Service {
         }
         *self.show.lock_ok() = crate::show::Runner::new(show);
         self.show_errors.lock_ok().clear();
-        self.replaying
-            .store(false, std::sync::atomic::Ordering::Relaxed);
         *self.undo.lock_ok() = UndoLog::default();
         self.save_sources();
         self.show_changed();
@@ -232,15 +231,12 @@ impl Service {
         }
         #[cfg(feature = "ffmpeg")]
         if x["list"].is_object() {
-            let (addr, player) = self.media.open_list(&x["list"])?;
+            let (addr, made, player) = self.media.open_list(&x["list"])?;
             let id = self
                 .sw
                 .add_input_as(label, Source::Network(addr), &uid)
                 .map_err(|e| e.to_string())?;
-            self.media
-                .lists
-                .lock_ok()
-                .insert(id, (x["list"].clone(), player));
+            self.media.lists.lock_ok().insert(id, (made, player));
             return Ok(Some(id));
         }
         if x["ptz"].is_object() || x["virtual"].is_object() {
@@ -255,7 +251,11 @@ impl Service {
                 .sw
                 .add_input_as(label, Source::Title, &uid)
                 .map_err(|e| e.to_string())?;
-            self.sw.set_title(id, t)?;
+            if let Err(e) = self.sw.set_title(id, t) {
+                // (Not left here empty, to be saved in its place.)
+                let _ = self.sw.remove_input(id);
+                return Err(e);
+            }
             return Ok(Some(id));
         }
         if x["slideshow"].is_object() {
@@ -849,11 +849,7 @@ impl Service {
         } else {
             self.inverse(&step.cmd, &body)
         };
-        self.replaying
-            .store(true, std::sync::atomic::Ordering::Relaxed);
         let r = self.run_step(&step.cmd, &body);
-        self.replaying
-            .store(false, std::sync::atomic::Ordering::Relaxed);
         let back = |list: &mut Vec<Step>, s: Step| list.push(s);
         match r {
             Ok(out) => {
@@ -919,25 +915,41 @@ impl Service {
                 self.save_sources();
                 if let Some(id) = id {
                     let (picture, sound) = delays_from(&body["delay"]);
-                    self.sw.input_delays(id, picture, sound)?;
+                    // (It is here: an error now would have it made again at the next undo.)
+                    let _ = self.sw.input_delays(id, picture, sound);
                 }
                 Ok(json!({"id": id}))
+            }
+            // (The scene's layers as they were: one may be of an input removed since.)
+            "scene_items" => {
+                let id = body["id"]
+                    .as_u64()
+                    .and_then(|i| u32::try_from(i).ok())
+                    .ok_or("id: a scene's")?;
+                let items = crate::scene::items_from_json(&body["items"])?;
+                self.sw.scene_items_back(id, items)?;
+                self.save_scenes();
+                Ok(json!({}))
             }
             "restore_scene" => {
                 let uid = uid_in(body).map_or_else(new_uid, str::to_owned);
                 let label = body["label"].as_str().unwrap_or("Scene");
+                let items = crate::scene::items_from_json(&body["items"])?;
                 let id = self
                     .sw
                     .add_input_as(label, Source::Scene, &uid)
                     .map_err(|e| e.to_string())?;
-                let items = crate::scene::items_from_json(&body["items"])?;
-                self.sw.scene_items(id, items)?;
+                if let Err(e) = self.sw.scene_items_back(id, items) {
+                    // (Not left empty: each try of the undo would add another.)
+                    let _ = self.sw.remove_input(id);
+                    return Err(e);
+                }
                 self.save_scenes();
                 let (picture, sound) = delays_from(&body["delay"]);
-                self.sw.input_delays(id, picture, sound)?;
+                let _ = self.sw.input_delays(id, picture, sound);
                 Ok(json!({"id": id}))
             }
-            _ => self.command(cmd, body),
+            _ => self.run_command(cmd, body, false),
         }
     }
 }

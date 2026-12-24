@@ -3,6 +3,7 @@
 //! leaving it.
 
 use super::*;
+use idn_common::code::{Code, Refusal};
 
 /// The outbox's note of the site its items were queued for.
 const OUTBOX_SITE: &str = "outbox.site";
@@ -334,9 +335,11 @@ impl LinkClient {
             _ => e,
         })?;
         if status != wire::ST_OK {
-            return Err(io::Error::new(
+            // (With the Site Manager's own code.)
+            let no = Refusal::read(&answer, Code::NotAllowed);
+            return Err(no.code.io_as(
                 io::ErrorKind::PermissionDenied,
-                format!("joining refused: {}", String::from_utf8_lossy(&answer)),
+                format_args!("joining refused: {no}"),
             ));
         }
         let a: serde_json::Value = serde_json::from_slice(&answer).map_err(err)?;

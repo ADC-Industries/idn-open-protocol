@@ -96,6 +96,21 @@ pub struct Message {
     /// The handset's id, when a handset sent it (`handset` is its name then).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handset_id: Option<String>,
+    /// In a dispatch line (§V.4): the driver's key whose conversation it is in, and their
+    /// name; none for one to the whole line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_name: Option<String>,
+}
+
+/// The driver a dispatch line's conversation is with (§V.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conversation {
+    /// Their key, as `talkers` gives it.
+    pub key: String,
+    /// Their name when it was said.
+    pub name: String,
 }
 
 /// A recording's waveform: a (lowest, highest) pair of signed bytes (full scale ±127) for
@@ -165,6 +180,12 @@ pub struct Transmission {
     /// last whole packet, where `end_ms` is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut_short: bool,
+    /// In a dispatch line (§V.4): the driver's key whose conversation it is in, and their
+    /// name as it was then; none for an announcement to the whole line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_name: Option<String>,
 }
 
 /// One time a person listened to a recording, as the site's program reported it.
@@ -282,13 +303,15 @@ pub struct Note {
 }
 
 /// Who a message is from: `from` the name shown (a handset's driver's), `from_id` their
-/// key, `handset` the handset's name and `handset_id` its id.
+/// key, `handset` the handset's name and `handset_id` its id; `conversation` whose it is, in a
+/// dispatch line.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Sender<'a> {
     pub from: &'a str,
     pub from_id: Option<&'a str>,
     pub handset: Option<&'a str>,
     pub handset_id: Option<&'a str>,
+    pub conversation: Option<&'a Conversation>,
 }
 
 /// What [`Store::remove_unprotected`] did.
@@ -333,6 +356,19 @@ impl Transmission {
     /// Who talked ([`crate::hub::Who::key`]).
     pub fn from_key(&self) -> &str {
         self.from_id.as_deref().unwrap_or(&self.from)
+    }
+
+    /// As a channel's members are given it: without its waveform (up to 200 kB each; a
+    /// long list passed the 4 MiB a message may have), where it lies in the site's bucket
+    /// and who protected it, which are the administrators'.
+    pub fn for_members(self) -> Transmission {
+        Transmission {
+            peaks: None,
+            object: None,
+            object_bytes: None,
+            protected_by: None,
+            ..self
+        }
     }
 }
 
@@ -722,6 +758,7 @@ impl Store {
             from_id,
             handset,
             handset_id,
+            conversation,
         } = *by;
         let mut m = Message {
             seq: 0,
@@ -732,6 +769,8 @@ impl Store {
             handset: handset.map(str::to_owned),
             from_id: from_id.map(str::to_owned),
             handset_id: handset_id.map(str::to_owned),
+            conversation: conversation.map(|c| c.key.clone()),
+            conversation_name: conversation.map(|c| c.name.clone()),
         };
         let entry = Entry::Message(m.clone());
         let size = entry.size();
@@ -761,6 +800,33 @@ impl Store {
             .into_iter()
             .filter_map(|(_, v)| serde_json::from_slice(&v).ok())
             .collect();
+        out.reverse();
+        Ok(out)
+    }
+
+    /// A conversation's last `n` messages that match `keep`, oldest first.
+    pub fn history_where(
+        &self,
+        conv: &str,
+        n: usize,
+        keep: impl Fn(&Message) -> bool,
+    ) -> io::Result<Vec<Message>> {
+        let _ = self.flush();
+        let mut lo = conv.as_bytes().to_vec();
+        lo.push(0);
+        let mut hi = conv.as_bytes().to_vec();
+        hi.push(1);
+        let mut out = Vec::new();
+        self.kv.read(|r| {
+            r.scan(MESSAGES, lo.as_slice()..hi.as_slice(), true, |_, v| {
+                if let Ok(m) = serde_json::from_slice::<Message>(&v)
+                    && keep(&m)
+                {
+                    out.push(m);
+                }
+                Ok(out.len() < n)
+            })
+        })?;
         out.reverse();
         Ok(out)
     }
@@ -1528,6 +1594,7 @@ mod tests {
                 jitter_max_ms: None,
                 latency: None,
                 talkback: false,
+                dispatch_line: false,
             })
             .unwrap();
         assert_eq!(c.id, 1);
@@ -1550,6 +1617,13 @@ mod tests {
         assert_eq!(
             h.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
             ["m2", "m3", "m4"]
+        );
+        let odd = |m: &Message| m.text.ends_with(['1', '3']);
+        let h = s.history_where(&in_channel(1), 1, odd).unwrap();
+        assert_eq!((h.len(), h[0].text.as_str()), (1, "m3"));
+        assert_eq!(
+            s.history_where(&in_channel(1), 9, odd).unwrap()[0].text,
+            "m1"
         );
         assert_eq!(s.history(&direct("ann", "bob"), 10).unwrap().len(), 1);
         let id = s.next_transmission().unwrap();

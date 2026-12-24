@@ -34,7 +34,8 @@
 //! attached, a folder emptied: a machine holding nothing is sent no plan, and a folder
 //! that isn't there is no job): kept, its last finished run with it, said failing once
 //! (`no_files`), until its files are back and a run finishes. It goes overdue as any
-//! other.
+//! other. A machine that says it holds files and makes no copy has no plan it can use yet
+//! ([`without_plan`]): its copies are as they were.
 
 use super::*;
 use std::collections::BTreeSet;
@@ -280,9 +281,10 @@ pub(super) struct Said {
 const FAILED: &str = "cloud_backup_failed";
 const OVERDUE: &str = "cloud_backup_overdue";
 
-/// Whether a machine's answer says nothing of its copies while the location can't be used
-/// here: it holds files the settings copy (`s`) and makes no copy, having no plan (none can
-/// be sent it), not having lost its files.
+/// Whether a machine's answer says nothing of its copies: it holds files the settings copy
+/// (`s`) and makes no copy, having no plan it can use (none can be sent it while the location
+/// can't be used here; the first after that is still on its way, the answer older than it;
+/// the plan's location hasn't reached it), not having lost its files.
 fn without_plan(answer: &Value, s: &Settings) -> bool {
     answer["backup"].is_null() && machines::needs_plan(&answer["has"], s) == Some(true)
 }
@@ -379,17 +381,19 @@ fn untold_parts(status: &Value) -> Vec<String> {
 }
 
 /// The copies of `rec` let go of that a machine can't make for now for want of a program's
-/// word (`untold`: a machine's fingerprint and the part, whose jobs are `PART-PROGRAM`):
-/// the machine says so itself in its status, which is not "its files are gone". What is at
-/// the destination stays.
+/// word (`untold`: a machine's fingerprint and the part, whose jobs are `PART-PROGRAM`),
+/// or Voice's ([`VOICE_JOB`] itself), once its recordings go to a storage location: the
+/// machine says so itself in its status, which is not "its files are gone". What is at the
+/// destination stays.
 fn let_go_untold(rec: &mut Record, untold: &[(String, String)]) -> Vec<Said> {
     let mut said = Vec::new();
     let of = |s: &Seen| {
         untold.iter().any(|(fp, part)| {
             *fp == s.fingerprint
-                && s.job
-                    .strip_prefix(part.as_str())
-                    .is_some_and(|rest| rest.starts_with('-'))
+                && (part == VOICE_JOB && s.job == VOICE_JOB
+                    || s.job
+                        .strip_prefix(part.as_str())
+                        .is_some_and(|rest| rest.starts_with('-')))
         })
     };
     let gone: Vec<String> = rec
@@ -400,12 +404,11 @@ fn let_go_untold(rec: &mut Record, untold: &[(String, String)]) -> Vec<Said> {
         .collect();
     for f in gone {
         if let Some(s) = rec.copies.remove(&f) {
-            let_go(
-                &s,
-                &f,
-                "no program on its machine has said where these files are",
-                &mut said,
-            );
+            let why = match s.job.as_str() {
+                VOICE_JOB => "Voice sends its recordings to a storage location",
+                _ => "no program on its machine has said where these files are",
+            };
+            let_go(&s, &f, why, &mut said);
         }
     }
     said
@@ -655,7 +658,8 @@ impl State {
         // (The copy here is known once it followed the settings: none before that is not
         // "none made". Nor is one that can't be started without its location.)
         let followed = self.cloud.runner.followed();
-        let here = observed(&self.cloud.runner.status(), &own, &host);
+        let status = self.cloud.runner.status();
+        let here = observed(&status, &own, &host);
         let (said, changed, to_log) = {
             let mut c = self.cloud.running.lock_ok();
             if c.stopped {
@@ -663,8 +667,13 @@ impl State {
             }
             let logged = std::mem::replace(&mut c.no_location, no_location.is_some());
             let to_log = no_location.filter(|_| !logged);
-            // (Machines' parts no program there has told the folders of.)
-            let mut untold: Vec<(String, String)> = Vec::new();
+            // (Machines' parts no program there has told the folders of; here, Voice's
+            // recordings once they go to a storage location.)
+            let mut untold: Vec<(String, String)> = untold_parts(&status)
+                .into_iter()
+                .filter(|p| p == VOICE_JOB)
+                .map(|p| (own.clone(), p))
+                .collect();
             let mut known: Vec<(String, Vec<Observed>)> = Vec::new();
             if followed && (broken.is_none() || !here.is_empty()) {
                 known.push((own.clone(), here));
@@ -683,7 +692,9 @@ impl State {
                 if copy_held(&m.answer) {
                     continue;
                 }
-                if broken.is_some() && without_plan(&m.answer, s) {
+                // (Nor one with files and no plan to copy them by, if it is to have one.)
+                let to_have = broken.is_some() || wanted.machines.contains_key(fp);
+                if to_have && without_plan(&m.answer, s) {
                     continue;
                 }
                 let name = devices
@@ -734,6 +745,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cloud::settings::NO_LOCATION;
 
     #[test]
     fn a_library_with_no_files_is_not_a_copy_made() {
@@ -792,6 +804,33 @@ mod tests {
         // Another machine's are kept.
         assert!(let_go_untold(&mut rec, &[("other".to_owned(), "library".to_owned())]).is_empty());
         assert_eq!(rec.copies.len(), 2);
+    }
+
+    /// Voice's recordings, copied before, sent to a storage location since: their copy is
+    /// let go of, a failure said of it ended.
+    #[test]
+    fn voices_recordings_sent_to_a_location_are_let_go_not_failing() {
+        let status = json!({"jobs": [{"name": VOICE_JOB, "folder": "",
+            "note": "nothing to copy: Voice sends its recordings to a storage location"}]});
+        let untold: Vec<(String, String)> = untold_parts(&status)
+            .into_iter()
+            .map(|p| (FP.to_owned(), p))
+            .collect();
+        let mut rec = Record::default();
+        for job in [VOICE_JOB, "recordings-desk"] {
+            let s = Seen::from_json(&json!({"job": job, "machine": "Stage PC",
+                "fingerprint": FP, "last_ok": 5, "failing": true}));
+            rec.copies.insert(format!("IDN/{job}/Stage PC (3fa9c1)"), s);
+        }
+        let said = let_go_untold(&mut rec, &untold);
+        assert_eq!(said.len(), 1);
+        assert!(
+            said[0].text.contains("storage location"),
+            "{}",
+            said[0].text
+        );
+        let left: Vec<&str> = rec.copies.values().map(|s| s.job.as_str()).collect();
+        assert_eq!(left, ["recordings-desk"]);
     }
 
     #[test]
@@ -1133,8 +1172,8 @@ mod tests {
         assert!(rec.copies.is_empty());
     }
 
-    /// A machine that holds files and makes no copy has no plan: none can be sent it while
-    /// the location can't be used here, and its files aren't gone.
+    /// A machine that holds files and makes no copy has no plan it can use (none sent yet, or
+    /// its location not there): its files aren't gone.
     #[test]
     fn a_machine_without_a_plan_has_not_lost_its_files() {
         let s = Settings::default();

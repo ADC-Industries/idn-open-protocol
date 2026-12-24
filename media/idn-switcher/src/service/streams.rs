@@ -100,12 +100,10 @@ impl Streams {
     #[cfg(feature = "ffmpeg")]
     pub(super) fn dest_json(&self, d: &idn_ffmpeg::gateway::DestinationStatus) -> Value {
         use idn_ffmpeg::gateway::State;
-        let (state, error) = match &d.state {
-            State::Connecting => ("connecting", String::new()),
-            State::Live => ("live", String::new()),
-            State::Retrying(e) => ("retrying", e.clone()),
-            State::Failed(e) => ("failed", e.clone()),
-            State::Done => ("done", String::new()),
+        let state = state_name(&d.state);
+        let error = match &d.state {
+            State::Retrying(e) | State::Failed(e) => e.clone(),
+            _ => String::new(),
         };
         let (level, why) = health(d);
         // The platform's answer typed (§S.37): `auth_expired`; and the encoder not keeping
@@ -196,6 +194,31 @@ impl Streams {
         }
     }
 
+    /// Whether the saved destination `dest`, or a stream to its address `url`, runs now: not
+    /// one that ended or failed.
+    pub(super) fn is_running(&self, dest: &str, url: Option<&str>) -> bool {
+        #[cfg(feature = "ffmpeg")]
+        {
+            let runs: Vec<u64> = self
+                .statuses()
+                .iter()
+                .filter(|(d, _, _)| !matches!(state_name(&d.state), "failed" | "done"))
+                .map(|(d, _, _)| d.id)
+                .collect();
+            let of = |map: &Mutex<std::collections::BTreeMap<u64, String>>, what: &str| {
+                map.lock_ok()
+                    .iter()
+                    .any(|(id, w)| w == what && runs.contains(id))
+            };
+            of(&self.saved, dest) || url.is_some_and(|u| of(&self.urls, u))
+        }
+        #[cfg(not(feature = "ffmpeg"))]
+        {
+            let _ = (dest, url);
+            false
+        }
+    }
+
     /// Whether an encoder skips pictures now (§S.37: the switcher overloaded).
     pub(super) fn skipping(&self) -> bool {
         #[cfg(feature = "ffmpeg")]
@@ -220,6 +243,7 @@ impl Streams {
     ) {
         use idn_ffmpeg::gateway::State;
         let mut seen = self.seen.lock_ok();
+        let mut moved = false;
         seen.retain(|id, _| ds.iter().any(|d| d.0.id == *id));
         for (d, _, _) in ds {
             let name = self.name_of(d.id, &d.target);
@@ -228,11 +252,12 @@ impl Streams {
                 _ => "",
             };
             let reason = super::problems::stream_reason(err);
-            let failed = matches!(d.state, State::Failed(_));
-            let (dropped0, skipped0, reason0, failed0) =
+            let state = state_name(&d.state);
+            let (dropped0, skipped0, reason0, state0) =
                 seen.get(&d.id)
                     .cloned()
-                    .unwrap_or((d.dropped, d.skipped_pictures, None, false));
+                    .unwrap_or((d.dropped, d.skipped_pictures, None, ""));
+            moved |= state != state0;
             let f = |extra: Value| {
                 let mut v = json!({"destination": d.id, "name": name});
                 if let (Some(m), Value::Object(x)) = (v.as_object_mut(), extra) {
@@ -248,7 +273,7 @@ impl Streams {
                     f(json!({"error": err})),
                 );
             }
-            if failed && !failed0 {
+            if state == "failed" && state0 != "failed" {
                 self.events.emit(
                     "stream_failed",
                     "error",
@@ -269,7 +294,12 @@ impl Streams {
                              "dropped_total": d.dropped, "skipped_total": d.skipped_pictures})),
                 );
             }
-            seen.insert(d.id, (d.dropped, d.skipped_pictures, reason, failed));
+            seen.insert(d.id, (d.dropped, d.skipped_pictures, reason, state));
+        }
+        drop(seen);
+        // (One that went live or failed on its own moves the version, as a command does.)
+        if moved {
+            *self.version.lock_ok() += 1;
         }
     }
 
@@ -361,14 +391,14 @@ impl Streams {
             a.push_back(json!({"at": at, "level": level, "text": text}));
         }
         *self.version.lock_ok() += 1;
-        if let Some(n) = &self.node {
+        if let Some(n) = self.node.get() {
             let _ = n.alert(level, text);
         }
     }
 
     /// The folders a recording may be written in (§S.17a): as [`Media::roots`].
     fn roots(&self) -> Vec<std::path::PathBuf> {
-        allowed_roots(&self.roots, self.node.as_deref())
+        allowed_roots(&self.roots, self.node.get().map(|n| &**n))
     }
 
     pub(super) fn add(&self, sw: &Switcher, v: &Value) -> Result<Value, String> {
@@ -376,19 +406,16 @@ impl Streams {
         known_fields("stream_add", v, STREAM_ADD_FIELDS, STREAM_ADD_HINTS)?;
         #[cfg(feature = "ffmpeg")]
         {
-            use idn_ffmpeg::gateway::{Container, Destination};
+            use idn_ffmpeg::gateway::Destination;
+            // (A file made for a recording that then can't start goes again.)
+            let mut file = None;
             let dest = if let Some(u) = v["url"].as_str() {
                 stream_destination(u).ok_or("url: rtmp://, rtmps:// or srt://")?
             } else if let Some(f) = v["file"].as_str() {
-                let c = if f.ends_with(".mkv") {
-                    Container::Mkv
-                } else {
-                    Container::Mp4
-                };
-                Destination::File(
-                    recording_path(f, self.recordings.as_deref(), &self.roots())?,
-                    c,
-                )
+                let made = recording_path(f, self.recordings.as_deref(), &self.roots())?;
+                let path = made.path().to_path_buf();
+                file = Some(made);
+                Destination::File(path, container_of(f))
             } else {
                 return Err("give url or file".into());
             };
@@ -407,7 +434,11 @@ impl Streams {
                 if !matches!(dest, Destination::File(..)) {
                     return Err("tracks: for a file recording".into());
                 }
-                return self.add_tracks(sw, dest, &tracks, v);
+                let done = self.add_tracks(sw, dest, &tracks, v)?;
+                if let Some(f) = file {
+                    f.keep();
+                }
+                return Ok(done);
             }
             // A stream: its rate follows the upload unless `adaptive` is false, sent from
             // `via` if given; a `backup` ingest beside it, from `backup_via` (§S.30).
@@ -439,23 +470,23 @@ impl Streams {
                 None => None,
             };
             let id = self.add_one(sw, dest, opts, v)?;
+            if let Some(f) = file {
+                f.keep();
+            }
             if let Some(url) = v["url"].as_str() {
                 self.urls.lock_ok().insert(id, url.to_owned());
             }
             let mut reply = json!({"id": id});
             // What the stream sends, recorded as its encoder makes it (G4 part 3).
-            if let Some((r, path)) = record {
-                let c = if r.ends_with(".mkv") {
-                    Container::Mkv
-                } else {
-                    Container::Mp4
-                };
+            if let Some((r, file)) = record {
+                let (path, c) = (file.path().to_path_buf(), container_of(&r));
                 let made = self
                     .gateways()
                     .into_iter()
                     .find_map(|g| g.record(id, path.clone(), c).ok());
                 match made {
                     Some(rec) => {
+                        file.keep();
                         self.records.lock_ok().insert(rec, id);
                         reply["recording"] = json!(rec);
                     }
@@ -507,6 +538,7 @@ impl Streams {
         }
         self.names.lock_ok().remove(&id);
         self.urls.lock_ok().remove(&id);
+        self.saved.lock_ok().remove(&id);
         for b in backups {
             self.remove(b);
         }
@@ -560,6 +592,9 @@ impl Streams {
         // refuses more, too late for that.)
         if tracks.len() > 7 {
             return Err("at most 7 input tracks".into());
+        }
+        if let Some(t) = tracks.iter().find(|t| sw.label_of(**t).is_none()) {
+            return Err(format!("tracks: no input {t}"));
         }
         let gateway = Arc::new(Gateway::new(self.ff.clone()));
         // The program's sound, at the switcher's rate.
@@ -656,6 +691,10 @@ impl Streams {
         v: &Value,
     ) -> Result<u64, String> {
         use idn_ffmpeg::gateway::Gateway;
+        // (Before its file or connection is opened.)
+        if !sw.mix_names().iter().any(|(m, _)| *m == mix) {
+            return Err(format!("no mix {mix}"));
+        }
         let gateway = Arc::new(Gateway::new(self.ff.clone()));
         // A mix's sound is at the switcher's rate.
         gateway.set_rate(sw.rate());
@@ -753,23 +792,27 @@ impl Streams {
     pub(super) fn iso_add(&self, sw: &Switcher, v: &Value) -> Result<Value, String> {
         #[cfg(feature = "ffmpeg")]
         {
-            use idn_ffmpeg::gateway::{Container, Destination, Gateway};
+            use idn_ffmpeg::gateway::{Destination, Gateway};
             // (Out of range is an error, not another input.)
             let input = u32::try_from(v["input"].as_u64().ok_or("input: an input id")?)
                 .map_err(|_| "input: no such input")?;
             let f = v["file"].as_str().ok_or("file: a .mp4 or .mkv path")?;
-            let c = if f.ends_with(".mkv") {
-                Container::Mkv
-            } else {
-                Container::Mp4
-            };
+            // (Before its file is made.)
+            if sw.label_of(input).is_none() {
+                return Err("input: no such input".into());
+            }
             // The file written (" (2)" after a name already taken; in the recordings
             // folder without one of its own; only in the allowed folders, §S.17a).
-            let path = recording_path(f, self.recordings.as_deref(), &self.roots())?;
+            let made = recording_path(f, self.recordings.as_deref(), &self.roots())?;
+            let path = made.path().to_path_buf();
             let file = path.to_string_lossy().into_owned();
             let gateway = Arc::new(Gateway::new(self.ff.clone()));
             let dest = gateway
-                .add_with(Destination::File(path, c), site_settings(sw), false)
+                .add_with(
+                    Destination::File(path, container_of(f)),
+                    site_settings(sw),
+                    false,
+                )
                 .map_err(|e| e.to_string())?;
             let (split_s, split_mb) = (
                 v["split_s"].as_u64().unwrap_or(0),
@@ -786,6 +829,7 @@ impl Streams {
                     return Err(e);
                 }
             };
+            made.keep();
             self.isos.lock_ok().insert(
                 dest,
                 Iso {
@@ -805,6 +849,19 @@ impl Streams {
             let _ = (sw, v);
             Err("built without FFmpeg: no recordings".into())
         }
+    }
+}
+
+/// A destination's state, as the API says it.
+#[cfg(feature = "ffmpeg")]
+fn state_name(s: &idn_ffmpeg::gateway::State) -> &'static str {
+    use idn_ffmpeg::gateway::State;
+    match s {
+        State::Connecting => "connecting",
+        State::Live => "live",
+        State::Retrying(_) => "retrying",
+        State::Failed(_) => "failed",
+        State::Done => "done",
     }
 }
 
@@ -831,11 +888,8 @@ fn settings_of(
     mut st: idn_ffmpeg::gateway::StreamSettings,
     v: &Value,
 ) -> Result<idn_ffmpeg::gateway::StreamSettings, String> {
-    if let Some(sz) = v["size"].as_str().filter(|s| !s.is_empty()) {
-        let (w, h) = idn_common::text::parse_size(sz)
-            .filter(|(w, h)| (16..=8192).contains(w) && (16..=8192).contains(h))
-            .ok_or("size: WxH, as 1280x720")?;
-        st.size = Some((w, h));
+    if let Some(size) = stream_size(v)? {
+        st.size = Some(size);
     }
     if let Some(c) = v["codec"].as_str().filter(|s| !s.is_empty()) {
         st.codec =

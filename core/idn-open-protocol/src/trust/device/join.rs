@@ -115,7 +115,9 @@ impl Enrollment {
             }
             None if e.creds().is_some() => e.set(TrustState::Enrolled { connected: false }),
             None if *e.state.lock_ok() == TrustState::Revoked => {}
-            None => e.set(TrustState::Error("no site certificate in its folder".into())),
+            None => e.set(TrustState::Error(
+                "no site certificate in its folder".into(),
+            )),
         }
         Ok(e)
     }
@@ -162,7 +164,9 @@ impl Enrollment {
             ));
         }
         if self.creds().is_some() {
-            return Err(err("already in the site"));
+            return Err(io::Error::other(
+                idn_common::code::Code::InSite.why("already in the site"),
+            ));
         }
         *self.typed_code.lock_ok() = Some(code);
         // Until the site answers: no earlier answer shown as this code's.
@@ -202,7 +206,9 @@ impl Enrollment {
             Err(e) if tried && !e.get_ref().is_some_and(|i| i.is::<CodeTyped>()) => {
                 Err(io::Error::new(
                     e.kind(),
-                    format!("the join ended while the site checked the code ({e}): type the code again"),
+                    format!(
+                        "the join ended while the site checked the code ({e}): type the code again"
+                    ),
                 ))
             }
             r => r,

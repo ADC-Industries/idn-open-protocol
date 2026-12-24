@@ -52,6 +52,28 @@ fn samples_are_wanted_by_taps_that_want_them_and_by_receivers() {
     }
 }
 
+/// Decoded pictures are needed for a tap only while it wants some: an idle recorder kept a
+/// file player decoding for nothing.
+#[test]
+fn an_idle_tap_needs_no_decoded_pictures() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("File")).unwrap();
+    assert!(!out.needs_pictures(), "nothing takes it");
+    let recording = Arc::new(AtomicBool::new(false));
+    let r = recording.clone();
+    let idle = out.tap_while(move || r.load(Ordering::Relaxed), |_| {});
+    assert!(!out.needs_pictures(), "a recorder with nothing to record");
+    recording.store(true, Ordering::Relaxed);
+    assert!(out.needs_pictures(), "a recorder recording");
+    drop(idle);
+    let _tap = out.tap(|_| {});
+    assert!(out.needs_pictures(), "a plain tap");
+}
+
 /// A receiver on this machine taking pictures through the ring wants them only there
 /// (`samples_wanted_off_ring` false), and a picture filled straight into the ring
 /// (`send_planes_filled`) reaches it with its samples.

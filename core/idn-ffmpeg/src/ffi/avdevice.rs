@@ -191,6 +191,12 @@ impl FileDecoder {
         FileDecoder::open_threads(s, device, 4)
     }
 
+    /// What the video in `f` (one of its pictures) is, for a log line.
+    pub fn video_format(&self, f: &Frame) -> String {
+        // SAFETY: the decoder's own context, open while it lives.
+        unsafe { super::decoder::video_format(self.ctx, f) }
+    }
+
     /// Whether it was opened with a hardware device.
     pub fn uses_device(&self) -> bool {
         self.device

@@ -281,6 +281,91 @@ fn recordings_move_between_places() {
     c.record_stop().unwrap();
 }
 
+/// A name is one recording's, whichever place each is in: a new one asked for with a name
+/// the other place has gets the next.
+#[test]
+fn a_name_taken_in_the_other_place_is_not_given_again() {
+    let (lib, folder) = (
+        TempDir::new("mixer-name-lib"),
+        TempDir::new("mixer-name-folder"),
+    );
+    let c = desk("Name test", Some(lib.path()), folder.path());
+    assert_eq!(take(&c, "Take"), "Take");
+    c.desk(&json!({"recordings_place": "folder"})).unwrap();
+    let live = c.record_start(Some(vec![1, 2]), Some("Take")).unwrap();
+    assert_eq!(live, "Take (2)");
+    // (The one being made is the one its name finds.)
+    assert_eq!(c.recording_dir(&live).unwrap(), folder.join(&live));
+    c.record_stop().unwrap();
+}
+
+/// A desk that closes while it records ends the recording as a stop does: with its settings
+/// as it stopped.
+#[test]
+fn a_desk_closed_while_it_records_keeps_its_end_settings() {
+    let folder = TempDir::new("mixer-rec-closed");
+    let c = desk("Closed test", None, folder.path());
+    let t = c.record_start(Some(vec![1, 2]), Some("Take")).unwrap();
+    c.set_fader(1, -3.0).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    drop(c);
+    let dir = folder.join(&t);
+    let end: Value =
+        serde_json::from_slice(&std::fs::read(dir.join(crate::record::DESK_END)).unwrap()).unwrap();
+    assert_eq!(end["channels"][0]["fader"], json!(-3.0));
+    assert!(!dir.join(idn_library::recording::LOCK).exists());
+}
+
+/// The mixes and edits a desk keeps for a recording are that one's by its id: they stay
+/// with it when it is renamed, and a later recording of its name has none of them. They go
+/// with it when it is deleted, but not while a copy of it is there.
+#[test]
+fn local_mixes_are_one_recordings_not_a_names() {
+    use crate::record::moves::Version;
+    let folder = TempDir::new("mixer-rec-id");
+    let state = TempDir::new("mixer-rec-id-state");
+    let c = Console::start(ConsoleConfig {
+        name: "Id test".into(),
+        channels: 2,
+        inputs: 2,
+        mdns: Some(false),
+        recordings: Some(folder.path().to_owned()),
+        state_dir: Some(state.path().to_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mixes = |name: &str| {
+        c.recordings()
+            .into_iter()
+            .find(|r| r["name"] == name)
+            .map(|r| r["mixes"].clone())
+    };
+    let mine = json!([{"name": "mine", "store": "local"}]);
+    take(&c, "Take");
+    let local = c.local_versions(folder.join("Take"));
+    Version::new("mine", 48_000).save(&local).unwrap();
+    assert_eq!(mixes("Take"), Some(mine.clone()));
+    // Taken away by another program, and its name given again.
+    let away = folder.join("Away");
+    std::fs::rename(folder.join("Take"), &away).unwrap();
+    take(&c, "Take");
+    assert_eq!(mixes("Take"), Some(json!([])));
+    assert_eq!(mixes("Away"), Some(mine.clone()));
+    c.recording_rename("Away", "Sunday").unwrap();
+    assert_eq!(mixes("Sunday"), Some(mine.clone()));
+    // A copy made by hand has them too: deleting one leaves them to the other.
+    let copy = folder.join("Copy");
+    std::fs::create_dir(&copy).unwrap();
+    for e in std::fs::read_dir(folder.join("Sunday")).unwrap() {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), copy.join(e.file_name())).unwrap();
+    }
+    c.recording_delete("Copy").unwrap();
+    assert_eq!(mixes("Sunday"), Some(mine));
+    c.recording_delete("Sunday").unwrap();
+    assert!(!local.exists());
+}
+
 /// What a move or a deletion cut short left in the recordings' folder is no recording and
 /// is taken away as a desk starts; the recordings stay.
 #[test]

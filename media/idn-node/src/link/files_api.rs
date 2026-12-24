@@ -4,7 +4,8 @@
 use idn_link::files::{self as lf, Refused};
 use std::io;
 
-use super::local_api::{Api, err};
+use super::local_api::Api;
+use crate::refused::{Code, axum as err};
 use axum::Json;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -13,6 +14,10 @@ use axum::response::{IntoResponse, Response};
 #[derive(serde::Deserialize)]
 pub(super) struct NameQuery {
     name: String,
+}
+
+fn no_such_file() -> Response {
+    err(StatusCode::NOT_FOUND, Code::NotFound.why("no such file"))
 }
 
 /// `POST /files?name=`: the body streamed into `files/out/` and offered to the Site
@@ -34,17 +39,24 @@ pub(super) async fn api_post(
         .await
     {
         Ok(id) => Json(serde_json::json!({ "id": id })).into_response(),
-        Err(e @ Refused::TooLarge(_)) => err(StatusCode::PAYLOAD_TOO_LARGE, e),
-        Err(e @ Refused::NoRoom) => err(StatusCode::INSUFFICIENT_STORAGE, e),
+        Err(e @ Refused::TooLarge(_)) => err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Code::TooLarge.why(e.to_string()),
+        ),
+        Err(e @ Refused::NoRoom) => err(
+            StatusCode::INSUFFICIENT_STORAGE,
+            Code::NoRoom.why(e.to_string()),
+        ),
         Err(Refused::Io(e)) => {
-            let code = match e.kind() {
+            // (The body broke off: the caller's.)
+            if e.kind() == io::ErrorKind::Other && e.to_string().starts_with("the upload:") {
+                return err(StatusCode::BAD_REQUEST, Code::BadRequest.why(e.to_string()));
+            }
+            let status = match e.kind() {
                 io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
-                io::ErrorKind::Other if e.to_string().starts_with("the upload:") => {
-                    StatusCode::BAD_REQUEST
-                }
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            err(code, e)
+            err(status, e)
         }
     }
 }
@@ -54,7 +66,10 @@ pub(super) async fn api_list(State(api): State<Api>) -> Response {
     let files = api.node.files().clone();
     match tokio::task::spawn_blocking(move || files.list()).await {
         Ok(l) => Json(l).into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Code::Internal.why(e.to_string()),
+        ),
     }
 }
 
@@ -70,7 +85,7 @@ pub(super) async fn api_get(
         .unwrap_or_else(|e| Err(io::Error::other(e)));
     match opened {
         Ok(Some((file, info))) => lf::http_file(file, &info, &h).await,
-        Ok(None) => err(StatusCode::NOT_FOUND, "no such file"),
+        Ok(None) => no_such_file(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -78,11 +93,11 @@ pub(super) async fn api_get(
 /// `DELETE /files/{id}`: a file the Site Manager sent, deleted.
 pub(super) async fn api_delete(State(api): State<Api>, UrlPath(id): UrlPath<String>) -> Response {
     if !lf::valid_id(&id) {
-        return err(StatusCode::NOT_FOUND, "no such file");
+        return no_such_file();
     }
     match api.node.files().delete(&id) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => err(StatusCode::NOT_FOUND, "no such file"),
+        Ok(false) => no_such_file(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

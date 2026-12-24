@@ -16,6 +16,12 @@ impl Service {
     /// Runs the command `cmd` (§S.8) with its JSON body (`POST /api/v1/<cmd>`'s): what it answers
     /// beside `ok`, or why not.
     pub fn command(&self, cmd: &str, v: &Value) -> Result<Value, String> {
+        self.run_command(cmd, v, true)
+    }
+
+    /// [`command`](Self::command); `edit`: an edit someone makes, its way back kept (not a
+    /// step of an undo).
+    pub(super) fn run_command(&self, cmd: &str, v: &Value, edit: bool) -> Result<Value, String> {
         // A starter (G6, §S.32): its titles, timers and show added to what is here.
         if cmd == "starter" {
             return self.starter(v["name"].as_str().unwrap_or(""));
@@ -25,8 +31,7 @@ impl Service {
         }
         let entry = entry(cmd);
         // An edit of the setup: its way back, taken before it happens (§S.28).
-        let record = entry.is_some_and(|e| e.undoable)
-            && !self.replaying.load(std::sync::atomic::Ordering::Relaxed);
+        let record = edit && entry.is_some_and(|e| e.undoable);
         let inverse = if record { self.inverse(cmd, v) } else { None };
         // (An error can quote the address it was given: not its password.)
         let r = self.command_inner(cmd, v).map_err(|e| hide_in_text(&e, v));

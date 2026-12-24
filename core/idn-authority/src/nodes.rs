@@ -77,7 +77,7 @@ impl Authority {
             }
         })?;
         if report.name != idn_open_protocol::node::report::ELEMENT {
-            return Err(io::Error::new(
+            return Err(Code::MachineRefused.io_as(
                 io::ErrorKind::InvalidData,
                 "the machine's answer isn't its report",
             ));
@@ -268,7 +268,8 @@ impl Authority {
         msg: Element,
         timeout: Duration,
     ) -> io::Result<Element> {
-        let stopping = || io::Error::new(io::ErrorKind::NotConnected, "the site is stopping");
+        let stopping =
+            || Code::NotRunning.io_as(io::ErrorKind::NotConnected, "the site is stopping");
         if self.closing() {
             return Err(stopping());
         }
@@ -375,63 +376,12 @@ impl Authority {
         std::fs::read_to_string(self.0.dir.join("reports").join(fingerprint).join(name))
     }
 
-    /// Keeps an alert the Site Manager raises itself (N5, idn-site-manager.md §SM.7.2: a machine's
-    /// clock or link, a stream's loss), with the machines' own: about the machine
-    /// `fingerprint` ("" for the site), from `app`, at `level` (`warning`, `ok`, …).
-    pub fn add_alert(
-        &self,
-        fingerprint: &str,
-        app: &str,
-        level: &str,
-        text: &str,
-    ) -> io::Result<()> {
-        let at = idn_common::epoch::secs();
-        keep_alert(
-            &self.0.dir,
-            fingerprint,
-            &Element::new("idn_node_alert")
-                .with_attr("at", &at.to_string())
-                .with_attr("app", app)
-                .with_attr("level", level)
-                .with_text(text),
-        )
-    }
-
-    /// The machines' alerts (idn-site-manager.md §SM.7.1), newest first (the last 1000): when (Unix
-    /// seconds), the machine's fingerprint, the program, the level, the text.
-    pub fn alerts(&self) -> Vec<(u64, String, String, String, String)> {
-        read_alerts(&self.0.dir)
-    }
-
-    /// The alerts with the typed events they carry (§N.41), newest first (the last 1000).
-    pub fn alert_entries(&self) -> Vec<AlertEntry> {
-        read_alert_entries(&self.0.dir)
-    }
-
-    /// Keeps a typed event the Site Manager raises itself (§N.41: a version mismatch, a
-    /// join denied), with the machines' own: as [`add_alert`](Self::add_alert), carrying
-    /// the event's name and fields.
-    pub fn add_event(
-        &self,
-        fingerprint: &str,
-        app: &str,
-        level: &str,
-        event: &str,
-        text: &str,
-        detail: &serde_json::Value,
-    ) -> io::Result<()> {
-        let at = idn_common::epoch::secs();
-        keep_alert(
-            &self.0.dir,
-            fingerprint,
-            &Element::new("idn_node_alert")
-                .with_attr("at", &at.to_string())
-                .with_attr("app", app)
-                .with_attr("level", level)
-                .with_attr("event", event)
-                .with_attr("detail", &detail.to_string())
-                .with_text(text),
-        )
+    /// Sets who takes the machines' alerts (idn-site-manager.md §SM.7.1), on the connections'
+    /// own threads: one machine's one at a time in the order they come (while one is taken,
+    /// the newest 1000 after it wait), several machines' at once. Those that came before are
+    /// given first, the newest 1000 of them.
+    pub fn set_alerts(&self, f: impl Fn(MachineAlert) + Send + Sync + 'static) {
+        self.0.alerts.set(Arc::new(f));
     }
 
     /// The IDN Node `fingerprint`'s transmitters' levels for the matrix's meters
@@ -459,9 +409,9 @@ impl Authority {
         // Refused by the machine: the caller's request (InvalidInput, a 400 on the APIs),
         // not this side's failure.
         if r.attr("ok") != Some("true") {
-            return Err(io::Error::new(
+            return Err(Code::sent(r.attr("code"), Code::MachineRefused).io_as(
                 io::ErrorKind::InvalidInput,
-                r.attr("error").unwrap_or("the Node refused").to_owned(),
+                r.attr("error").unwrap_or("the Node refused"),
             ));
         }
         let t = idn_open_protocol::localtime::now();

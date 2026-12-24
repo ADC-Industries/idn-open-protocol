@@ -80,7 +80,8 @@ pub struct Health {
     pub since: u64,
     /// The last time a test or a use worked.
     pub last_ok: Option<u64>,
-    /// When a feature that failed tries again, as it said.
+    /// When a feature that failed tries again, as it said; `None`: nothing waits to (a try runs
+    /// now, or none comes by itself). Not kept over a restart: the feature says it anew.
     pub next_retry: Option<u64>,
     /// What went wrong, for people ("" nothing), with no secret in it; and which it is, for
     /// programs: `not_mounted`, `not_reached`, `refused`, `not_there`, `bad_path`,
@@ -178,22 +179,21 @@ pub fn of_error(e: &io::Error) -> Option<(State, &'static str)> {
     })
 }
 
-/// The name of the event an outage begins with, and the one it ends with.
+/// The name of the event an outage begins with, and ends with (then with `"over": true`).
 pub const FAILED: &str = "storage_location_failed";
-pub const WORKING: &str = "storage_location_working";
 
 /// An outage of a location began or ended: to be told of as the program tells its events.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
-    /// [`FAILED`] or [`WORKING`].
+    /// [`FAILED`].
     pub name: &'static str,
     /// `error`, or `ok` for the end of one.
     pub level: &'static str,
     /// For people.
     pub text: String,
     /// `{"id" (the location's), "name", "kind", "state", "code", "error", "since", "last_ok",
-    /// "used_by": [name, …]}`; [`WORKING`] has `"over": true` too, and in `since` when the
-    /// outage began.
+    /// "used_by": [name, …]}`; the end of an outage has `"over": true` too, and in `since`
+    /// when the outage began.
     pub fields: Value,
 }
 
@@ -207,7 +207,7 @@ impl Event {
         if began.is_some() {
             fields["over"] = json!(true);
             return Event {
-                name: WORKING,
+                name: FAILED,
                 level: "ok",
                 text: format!("Storage location {name} works again"),
                 fields,
@@ -255,7 +255,10 @@ impl Registry {
             .into_iter()
             .flatten()
             .map(|(id, v)| {
-                let health = Health::from_json(v);
+                let health = Health {
+                    next_retry: None,
+                    ..Health::from_json(v)
+                };
                 let k = Known {
                     told: v["told"].as_u64(),
                     space_at: v["space_at"].as_u64().unwrap_or(0),
@@ -460,7 +463,11 @@ mod tests {
         assert_eq!(r.of("a").code, "not_reached");
         r.retry_at("a", Some(9));
         assert_eq!(r.of("a").next_retry, Some(9));
+        // (In the file from the next failure on; the program that would try ended.)
+        assert!(!r.failed("a", refused, "no", false));
         let r = Registry::load(&f);
+        assert_eq!(r.of("a").next_retry, None);
+        assert_eq!(r.of("a").state, State::Refused);
         assert!(!r.failed("a", refused, "no", false));
         assert!(r.of("a").last_ok.is_some());
         assert!(r.ok("a").is_some());

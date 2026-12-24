@@ -18,8 +18,9 @@ pub(crate) struct Look {
 /// A fresh start's level set right: cut or silence added where the sound is quiet,
 /// so it isn't heard; after 5 s without a quiet moment, at the front, crossfaded.
 /// By time only while passing through: the drift left is set right this way, as
-/// there's no ratio to trim. Gives the ms cut; what passing through set right is added
-/// to `through_fixed_ms`, for the stats once the ring is let go.
+/// there's no ratio to trim (a change of the level alone that finds no quiet moment is
+/// filtered in instead: [`Watch::filter_own`]). Gives the ms cut; what passing through
+/// set right is added to `through_fixed_ms`, for the stats once the ring is let go.
 pub(crate) fn relevel_step(
     shared: &Shared,
     inner: &mut Inner,
@@ -65,7 +66,14 @@ pub(crate) fn relevel_step(
         if !done {
             *quiet_looked = Some(since);
         }
-        if !done && now.duration_since(since) >= Duration::from_secs(5) {
+        if !done && watch.filter_own(rate, off, since, now) {
+            // (The level's own change in steady sound: the servo brings it in.)
+            *relevel = None;
+            *quiet_looked = None;
+            servo.resync();
+            return dropped;
+        }
+        if !done && now.duration_since(since) >= QUIET_WAIT {
             if off > 0.0 {
                 let cut = (n * rw).min(ring.len());
                 let cut = cut_front(ring, cut, rw, fade);

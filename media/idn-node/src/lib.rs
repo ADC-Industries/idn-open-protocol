@@ -24,6 +24,8 @@ pub mod panel;
 pub mod panel_state;
 /// The `idn-node` program as a call ([`program::main_at`]).
 pub mod program;
+/// How the doors say no: a refusal with its code.
+mod refused;
 /// The machine's routers, run in the Node's process (§N.29).
 mod routers;
 #[doc(hidden)]

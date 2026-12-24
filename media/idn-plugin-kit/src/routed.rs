@@ -7,9 +7,8 @@ use crate::frame::AudioFrame;
 use crate::settings::RoutedSettings;
 use crate::{info, warn};
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::audio::{Lane, LaneConfig, Mixer};
+use idn_open_protocol::audio::{Follow, LaneConfig, Mixer, RoutedLanes};
 use idn_open_protocol::node::routing::{AudioReceiver, Router, RouterConfig, RouterEvent};
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -154,12 +153,9 @@ fn run(
         "routed audio {name:?}: {channels} channel(s), {latency_ms} ms buffer, offered on the IDN Node"
     ));
     let mixer = Mixer::new(RATE, channels, crate::host().name);
-    let lanes: Arc<Mutex<BTreeMap<String, Lane>>> = Arc::default();
+    let lanes: Arc<Mutex<RoutedLanes>> = Arc::default();
     // Each route's lane lock to the Node, for its status and the Site Manager's.
-    {
-        let lanes = lanes.clone();
-        rx.lanes_from(move |tx| lanes.lock_ok().get(tx).map(Lane::stats));
-    }
+    RoutedLanes::report_to(&lanes, &rx);
     let _router = {
         let (lanes, mixer, latency) = (lanes.clone(), mixer.clone(), latency.clone());
         let cfg = RouterConfig {
@@ -168,33 +164,22 @@ fn run(
         };
         match Router::start(node, rx, cfg, move |ev| match ev {
             RouterEvent::Block(b) => {
-                let mut l = lanes.lock_ok();
                 // The receiver's own, unless the site sets it (§A.12); never under the
                 // low-latency 30 ms, which a host's 21 ms audio ticks need.
+                let mut l = lanes.lock_ok();
                 let want = b
                     .latency_ms
                     .map_or(latency.load(Ordering::Relaxed), |ms| ms.max(LOW_LATENCY_MS));
-                let lane = l.entry(b.tx.to_owned()).or_insert_with(|| {
-                    mixer.lane(&LaneConfig {
+                l.play(&b, Follow::Held(want), || {
+                    Some(mixer.lane(&LaneConfig {
                         latency_ms: want,
                         max_correction_ppm: 1000.0,
                         ..Default::default()
-                    })
+                    }))
                 });
-                lane.follow_latency(want);
-                let at = idn_open_protocol::audio::site_time(
-                    b.audio.header.timestamp,
-                    b.audio.header.metadata.as_deref(),
-                );
-                lane.push_timed(
-                    b.audio.header.sample_rate,
-                    &b.audio.channels,
-                    Some(b.map),
-                    at,
-                );
             }
             RouterEvent::Gone(tx) => {
-                lanes.lock_ok().remove(tx);
+                lanes.lock_ok().gone(tx);
             }
             // Identify (not announced: this router leaves `identify` off) and later events.
             _ => {}
@@ -219,7 +204,7 @@ fn run(
     while !stop.load(Ordering::Relaxed) {
         let want_ms = latency.load(Ordering::Relaxed);
         if want_ms != playing_ms {
-            for lane in lanes.lock_ok().values() {
+            for (_, lane) in lanes.lock_ok().iter() {
                 lane.set_latency(want_ms);
             }
             info(&format!("routed audio {name:?}: {want_ms} ms buffer"));
@@ -227,7 +212,7 @@ fn run(
         }
         if Instant::now() >= next_note {
             let l = lanes.lock_ok();
-            let underruns: u64 = l.values().map(|x| x.stats().underruns).sum();
+            let underruns: u64 = l.iter().map(|(_, x)| x.stats().underruns).sum();
             if underruns != noted {
                 let detail: Vec<String> = l
                     .iter()

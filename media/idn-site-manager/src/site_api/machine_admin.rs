@@ -7,6 +7,8 @@
 use super::ApiError;
 use super::messages::off_workers;
 use crate::link::server::{RemoteAccess, SiteManager};
+use crate::updates::To;
+use idn_common::code::Code;
 use std::collections::BTreeMap;
 
 /// `PUT /api/machines/{fp}/tags` (admins): the machine's tags, changed by `by`
@@ -45,34 +47,62 @@ pub(crate) async fn machine_pin(
     off_workers(sm, move |sm| sm.updates().set_pin(&fp, pinned, &by)).await
 }
 
-/// What an update offer asks: a kept release, to which machines (`all`, a tag, a
-/// machine), and when (`now`, `restart`).
+/// What an update offer asks: a kept release, to which machines, when (`now`,
+/// `restart`), and whether one machine gets it first.
 pub(crate) struct OfferAsk {
     /// The product of the release.
     pub product: String,
     /// Its version.
     pub version: String,
     /// The machines it is offered to.
-    pub scope: String,
+    pub to: To,
     /// When they install it.
     pub when: String,
+    /// One machine first, the rest once its install is done.
+    pub staged: bool,
 }
 
-/// `POST /api/updates {product, version, scope?, when?}` (admins): the release offered by
-/// `by` (a machine on the LAN is sent it there, waiting on its answer; on its link when
-/// the LAN gives none): `{machines, via: {machine: lan | link}, unanswered, refused:
-/// [{machine, why}]}`.
+/// `POST /api/updates {product, version, to?, when?, staged?}` (admins): the release sent
+/// by `by` ([`Updates::send`](crate::updates::Updates::send); a machine on the LAN is sent
+/// it there, waiting on its answer; on its link when the LAN gives none): `{machines, via:
+/// {machine: lan | link}, held, unanswered, refused: [{machine, why}], job}`.
 pub(crate) async fn updates_offer(
     sm: &SiteManager,
     ask: OfferAsk,
     by: String,
 ) -> Result<serde_json::Value, ApiError> {
-    let o = off_workers(sm, move |sm| {
-        sm.updates()
-            .offer(&ask.product, &ask.version, &ask.scope, &ask.when, &by)
+    if !matches!(ask.when.as_str(), "now" | "restart") {
+        return Err(ApiError::BadRequest("when is now or restart".into()));
+    }
+    let (o, job) = off_workers(sm, move |sm| {
+        Ok(sm.updates().send(
+            &ask.product,
+            &ask.version,
+            &ask.to,
+            &ask.when,
+            ask.staged,
+            &by,
+        ))
     })
-    .await?;
-    Ok(offer_answer(&o))
+    .await?
+    .map_err(|e| match e.code {
+        Code::Busy => ApiError::Conflict(e.into()),
+        Code::Internal => ApiError::Internal(e.into()),
+        _ => ApiError::BadRequest(e.into()),
+    })?;
+    let mut v = offer_answer(&o);
+    v["job"] = job;
+    Ok(v)
+}
+
+/// `POST /api/updates/stop` (admins): the staged update under way stopped by `by`, audited
+/// `update.stop`; `Conflict` when none is.
+pub(crate) async fn updates_stop(sm: &SiteManager, by: &str) -> Result<(), ApiError> {
+    if !off_workers(sm, |sm| Ok(sm.updates().stop())).await? {
+        return Err(ApiError::Conflict("no staged update is under way".into()));
+    }
+    sm.audit(by, "", "update.stop", serde_json::json!({}));
+    Ok(())
 }
 
 /// An offer's answer: the machines it went to (and which way; `held`: those of them

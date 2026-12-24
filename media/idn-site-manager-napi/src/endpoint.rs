@@ -2,9 +2,10 @@
 //! (the sidecar's mode), on a Tokio runtime of its own, with its state folder, its site
 //! CA and a loopback port for the machines' WebSocket link.
 
-use crate::js_err;
 use crate::stream::{NativeStream, StreamOptions};
+use crate::{js_err, js_fault};
 use axum::body::Body;
+use idn_common::code::{Code, code_of, said_as};
 use idn_common::sync::LockOk as _;
 use idn_site_manager::link::server::{
     Config, Door, FilesSet, InboxSet, LinkSet, Listen, OffSite, SidecarOptions, SiteManager,
@@ -150,9 +151,30 @@ pub(crate) struct Inner {
     /// Held by `start()` until its engine is running or stopped again, and by `close()`
     /// while it closes: a close waits for a start in progress.
     lifecycle: tokio::sync::Mutex<()>,
-    /// The first `close()`'s answer once it has finished (whether the database closed):
-    /// a later `close()` waits for it and answers the same.
-    close_done: tokio::sync::watch::Sender<Option<bool>>,
+    /// The first `close()`'s answer once it has finished: a later `close()` waits for it
+    /// and answers the same.
+    close_done: tokio::sync::watch::Sender<Option<CloseAnswer>>,
+}
+
+/// How a `close()` went.
+#[derive(Clone, Default)]
+struct CloseAnswer {
+    /// Whether every database closed.
+    closed: bool,
+    /// What didn't stop in its time and was cut (`engine`, `server`), or wasn't sent to the
+    /// store (`files`).
+    late: Vec<&'static str>,
+}
+
+impl CloseAnswer {
+    /// `{closed, late?}` (`late` only when something was).
+    fn json(&self) -> serde_json::Value {
+        let mut v = serde_json::json!({ "closed": self.closed });
+        if !self.late.is_empty() {
+            v["late"] = serde_json::json!(self.late);
+        }
+        v
+    }
 }
 
 /// A running engine.
@@ -203,8 +225,9 @@ impl Inner {
     ) -> napi::Result<T> {
         // (The handle not held while it runs: a close meanwhile lets the runtime go.)
         let task = self.handle()?.spawn(f);
-        task.await
-            .map_err(|e| js_err(format_args!("the endpoint stopped meanwhile ({e})")))?
+        task.await.map_err(|e| {
+            js_err(Code::NotRunning.why(format!("the endpoint stopped meanwhile ({e})")))
+        })?
     }
 
     /// Spawns `f` on the endpoint's runtime, not waited for (nothing once it is closed).
@@ -255,18 +278,18 @@ pub(crate) fn quic_public_option(v: Option<serde_json::Value>) -> napi::Result<V
             .into_iter()
             .map(|e| match e {
                 serde_json::Value::String(s) => Ok(s),
-                other => Err(js_err(format_args!(
+                other => Err(js_err(format!(
                     "quicPublic: {other}: each entry a host:port text"
                 ))),
             })
             .collect::<napi::Result<Vec<String>>>()?,
         Some(other) => {
-            return Err(js_err(format_args!(
+            return Err(js_err(format!(
                 "quicPublic: {other}: an array of host:port addresses"
             )));
         }
     };
-    idn_nat::punch::public_list(&list).map_err(|e| js_err(format_args!("quicPublic: {e}")))
+    idn_nat::punch::public_list(&list).map_err(|e| js_err(format!("quicPublic: {e}")))
 }
 
 /// An option that is an object of limits (`inbox`, `files`, `linkLimits`): `None` when
@@ -278,7 +301,7 @@ fn limits_object(
     match v {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(v @ serde_json::Value::Object(_)) => Ok(Some(v)),
-        Some(other) => Err(js_err(format_args!("{option}: {other}: an object"))),
+        Some(other) => Err(js_err(format!("{option}: {other}: an object"))),
     }
 }
 
@@ -292,7 +315,7 @@ fn trusted_proxies(given: Option<&[String]>) -> napi::Result<idn_web::TrustedPro
     for a in given.iter().map(|a| a.trim()).filter(|a| !a.is_empty()) {
         let ip = a
             .parse::<std::net::IpAddr>()
-            .map_err(|_| js_err(format_args!("trustProxy: {a:?}: an IP address")))?;
+            .map_err(|_| js_err(format!("trustProxy: {a:?}: an IP address")))?;
         addrs.push(ip);
     }
     Ok(idn_web::TrustedProxies {
@@ -311,7 +334,7 @@ pub(crate) fn pg_config(st: &StoreOptions) -> napi::Result<idn_store::PgConfig> 
     }
     let schema = st.schema.as_deref().map_or("idn", str::trim);
     let mut pg = idn_store::PgConfig::new(st.url.trim(), schema)
-        .map_err(|e| js_err(format_args!("store.schema: {e}")))?
+        .map_err(|e| js_err(format!("store.schema: {e}")))?
         .migrate(st.migrate.unwrap_or(false));
     if let Some(ca) = st.ca.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         pg = pg.ca(std::path::Path::new(ca));
@@ -323,7 +346,7 @@ pub(crate) fn pg_config(st: &StoreOptions) -> napi::Result<idn_store::PgConfig> 
         idn_common::hex::unhex(v)
             .and_then(|b| <[u8; 32]>::try_from(b).ok())
             .map(Some)
-            .ok_or_else(|| js_err(format_args!("store.{what}: 32 bytes as 64 hex digits")))
+            .ok_or_else(|| js_err(format!("store.{what}: 32 bytes as 64 hex digits")))
     };
     Ok(match (key("key", &st.key)?, key("keyOld", &st.key_old)?) {
         (Some(k), old) => pg.files_key(k, old),
@@ -343,13 +366,13 @@ impl Drop for Inner {
 }
 
 fn not_running(phase: u8) -> napi::Error {
-    js_err(match phase {
+    js_err(Code::NotRunning.why(match phase {
         NEW => "the endpoint isn't started (start() first)",
         STARTING => "the endpoint is starting",
         CLOSING | CLOSED => "the endpoint is closed",
         FAILED => "the endpoint failed to start; close() it and make another",
         _ => "the endpoint isn't running",
-    })
+    }))
 }
 
 /// A Site Manager as the application's own endpoint, in process.
@@ -370,13 +393,13 @@ impl NativeEndpoint {
         let addr = |what: &str, v: &str| -> napi::Result<SocketAddr> {
             v.trim()
                 .parse()
-                .map_err(|e| js_err(format_args!("{what}: {v:?}: {e} (an ip:port)")))
+                .map_err(|e| js_err(format!("{what}: {v:?}: {e} (an ip:port)")))
         };
         let link = addr("link", o.link.as_deref().unwrap_or("127.0.0.1:0"))?;
         // The link's port is for the application to forward to on this host, never a
         // listener others reach (§J.6).
         if !link.ip().to_canonical().is_loopback() {
-            return Err(js_err(format_args!(
+            return Err(js_err(format!(
                 "link: {link}: a loopback address only (127.0.0.1 or [::1], with a port)"
             )));
         }
@@ -401,19 +424,19 @@ impl NativeEndpoint {
         let inbox = limits_object("inbox", o.inbox)?
             .map(serde_json::from_value::<InboxSet>)
             .transpose()
-            .map_err(|e| js_err(format_args!("inbox: {e}")))?;
+            .map_err(|e| js_err(format!("inbox: {e}")))?;
         let files = limits_object("files", o.files)?
             .map(serde_json::from_value::<FilesSet>)
             .transpose()
-            .map_err(|e| js_err(format_args!("files: {e}")))?;
+            .map_err(|e| js_err(format!("files: {e}")))?;
         let link_limits = limits_object("linkLimits", o.link_limits)?
             .map(serde_json::from_value::<LinkSet>)
             .transpose()
-            .map_err(|e| js_err(format_args!("linkLimits: {e}")))?;
+            .map_err(|e| js_err(format!("linkLimits: {e}")))?;
         let voice_recordings = limits_object("voiceRecordings", o.voice_recordings)?
             .map(serde_json::from_value::<VoiceRecordingsSet>)
             .transpose()
-            .map_err(|e| js_err(format_args!("voiceRecordings: {e}")))?;
+            .map_err(|e| js_err(format!("voiceRecordings: {e}")))?;
         let mut config = Config {
             data_dir: PathBuf::from(&o.data_dir),
             door: quic.map_or(Door::None, Door::Own),
@@ -453,7 +476,7 @@ impl NativeEndpoint {
             ..Config::default()
         };
         if let Some(f) = config.storage_folders.iter().find(|f| !f.is_absolute()) {
-            return Err(js_err(format_args!(
+            return Err(js_err(format!(
                 "storageFolders: {}: a full path",
                 f.display()
             )));
@@ -484,7 +507,7 @@ impl NativeEndpoint {
                 .map_err(|e| {
                     let e = e.to_string();
                     let e = e.strip_prefix("voice_recordings.").unwrap_or(&e);
-                    js_err(format_args!("voiceRecordings.{e}"))
+                    js_err(format!("voiceRecordings.{e}"))
                 })?;
         }
         let trust = trusted_proxies(o.trust_proxy.as_deref())?;
@@ -532,7 +555,7 @@ impl NativeEndpoint {
         {
             return Err(match p {
                 CLOSING | CLOSED => not_running(p),
-                _ => js_err("start() once per endpoint"),
+                _ => js_err(Code::Conflict.why("start() once per endpoint")),
             });
         }
         let _starting = inner.lifecycle.lock().await;
@@ -599,7 +622,9 @@ impl NativeEndpoint {
                     Some(running) => {
                         stop_engine(&inner, running).await;
                         drop(inner.door_use.lock_ok().take());
-                        Err(js_err("the endpoint was closed while it started"))
+                        Err(js_err(
+                            Code::NotRunning.why("the endpoint was closed while it started"),
+                        ))
                     }
                 }
             }
@@ -640,7 +665,7 @@ impl NativeEndpoint {
             (_, Some(t)) => (Body::from(t), Some("text/plain; charset=utf-8")),
             (Some(serde_json::Value::Null) | None, None) => (Body::empty(), None),
             (Some(v), None) => (
-                Body::from(serde_json::to_vec(&v).map_err(js_err)?),
+                Body::from(serde_json::to_vec(&v).map_err(js_fault)?),
                 Some("application/json"),
             ),
         };
@@ -659,11 +684,11 @@ impl NativeEndpoint {
         body: serde_json::Value,
     ) -> napi::Result<serde_json::Value> {
         if path != "/api/storage" && !path.starts_with("/api/storage/") {
-            return Err(js_err(format_args!("{path:?}: not the storage locations'")));
+            return Err(js_err(format!("{path:?}: not the storage locations'")));
         }
         let (api, key) = self.inner.api()?;
         let api = api.layer(axum::Extension(idn_site_manager::link::http::HostCall));
-        let body = Body::from(serde_json::to_vec(&body).map_err(js_err)?);
+        let body = Body::from(serde_json::to_vec(&body).map_err(js_fault)?);
         self.inner
             .on_runtime(async move {
                 call(api, &key, &method, &path, body, Some("application/json")).await
@@ -718,9 +743,14 @@ impl NativeEndpoint {
         let (api, key) = self.inner.api()?;
         self.inner
             .on_runtime(async move {
-                let f = tokio::fs::File::open(&file)
-                    .await
-                    .map_err(|e| js_err(format_args!("{file}: {e}")))?;
+                let f = tokio::fs::File::open(&file).await.map_err(|e| {
+                    // (The caller's own file: not there is "not found".)
+                    let code = match e.kind() {
+                        std::io::ErrorKind::NotFound => Code::NotFound,
+                        _ => code_of(&e),
+                    };
+                    js_err(code.why(format!("{file}: {e}")))
+                })?;
                 let body = Body::from_stream(tokio_util::io::ReaderStream::new(f));
                 call(
                     api,
@@ -758,11 +788,17 @@ impl NativeEndpoint {
     }
 
     /// Stops cleanly (the sidecar's SIGTERM, §SC.7): no new links or streams, the store's
-    /// commit in progress finished, every link closed, the link server stopped (open
+    /// commit in progress finished, every link closed, Voice's recordings finished, with
+    /// `store` the state folder's last changes sent to it, the link server stopped (open
     /// connections cut after 4 s), then the endpoint's runtime and the databases closed.
     /// Well within 10 s. Resolves to `{closed}`: whether every database the endpoint opened
     /// in its data dir (its store, its broker's, Voice's) was closed to the end by then;
-    /// with `closed: true` an endpoint can be opened on the same data dir at once.
+    /// with `closed: true` an endpoint can be opened on the same data dir at once. `late`
+    /// too when something ran past its 4 s and was cut: `engine` (its own stop: links
+    /// may not have been told, work in progress not finished, the folder's last changes not
+    /// sent to the `store`), `server` (the loopback server's connections); and `files` when
+    /// the engine stopped but the state folder's last changes didn't all reach the `store`
+    /// (it failed, or not in time): the folder has them, a start on an empty one wouldn't.
     /// A `start()` in progress finishes first (its engine stopped again, the start
     /// rejected); a second `close()` waits for the first and resolves the same.
     #[napi]
@@ -776,14 +812,15 @@ impl NativeEndpoint {
             .is_ok();
         if !first {
             let mut done = inner.close_done.subscribe();
-            let closed = *done.wait_for(Option::is_some).await.map_err(js_err)?;
-            return Ok(serde_json::json!({ "closed": closed.unwrap_or(false) }));
+            let answer = done.wait_for(Option::is_some).await.map_err(js_fault)?;
+            return Ok(answer.clone().unwrap_or_default().json());
         }
         let _closing = inner.lifecycle.lock().await;
         let running = inner.running.lock_ok().take();
-        if let Some(running) = running {
-            stop_engine(&inner, running).await;
-        }
+        let late = match running {
+            Some(running) => stop_engine(&inner, running).await,
+            None => Vec::new(),
+        };
         // The process's door no longer used by it (`closeDoor()` may close it now).
         drop(inner.door_use.lock_ok().take());
         // The runtime last: what is still running on it (a link's task, a stream, a disk
@@ -816,19 +853,28 @@ impl NativeEndpoint {
             false
         });
         inner.phase.store(CLOSED, Ordering::Release);
-        inner.close_done.send_replace(Some(closed));
+        let answer = CloseAnswer { closed, late };
+        inner.close_done.send_replace(Some(answer.clone()));
         if !closed {
             inner.log(
                 "idn endpoint: closed with the database still open: it is checked at the next start",
             );
         }
-        Ok(serde_json::json!({ "closed": closed }))
+        Ok(answer.json())
     }
 }
 
+/// The most a close waits for the engine's own stop, and then for its link server's.
+const STOP_MOST: Duration = Duration::from_secs(4);
+
+/// What `late` says when the state folder's last changes didn't all reach the store.
+const FILES: &str = "files";
+
 /// Stops a running engine cleanly (the sidecar's SIGTERM, §SC.7): the engine's own stop,
-/// then the link server's, each 4 s at most. The runtime is left to the caller.
-async fn stop_engine(inner: &Inner, running: Running) {
+/// then the link server's, each 4 s at most. The runtime is left to the caller. What ran
+/// past its time (`engine`, `server`) or didn't reach the store (`files`), each said in the
+/// log.
+async fn stop_engine(inner: &Inner, running: Running) -> Vec<&'static str> {
     let Running {
         sm,
         api,
@@ -839,16 +885,32 @@ async fn stop_engine(inner: &Inner, running: Running) {
     drop(api);
     let stopped = inner
         .on_runtime(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(4), sm.shutdown()).await;
+            let mut late = Vec::new();
+            match tokio::time::timeout(STOP_MOST, sm.shutdown()).await {
+                Ok(true) => {}
+                // (Said in the log by the engine, with why.)
+                Ok(false) => late.push(FILES),
+                Err(_) => late.push("engine"),
+            }
             let _ = stop_http.send(true);
-            let _ = tokio::time::timeout(Duration::from_secs(4), served).await;
+            if tokio::time::timeout(STOP_MOST, served).await.is_err() {
+                late.push("server");
+            }
             drop(sm);
-            Ok(())
+            Ok(late)
         })
         .await;
-    if let Err(e) = stopped {
+    let late = stopped.unwrap_or_else(|e| {
         inner.log(&format!("idn endpoint: closing: {e}"));
+        Vec::new()
+    });
+    for what in late.iter().filter(|w| **w != FILES) {
+        inner.log(&format!(
+            "idn endpoint: closing: the {what} didn't stop within {} s: cut",
+            STOP_MOST.as_secs()
+        ));
     }
+    late
 }
 
 fn info(inner: &Inner) -> serde_json::Value {
@@ -881,7 +943,7 @@ async fn start_engine(
     let name = config.log_name.clone().unwrap_or_default();
     let listener = tokio::net::TcpListener::bind(link)
         .await
-        .map_err(|e| idn_common::err::other(format_args!("the link's port {link}: {e}")))?;
+        .map_err(|e| said_as(&e, format_args!("the link's port {link}: {e}")))?;
     let link = listener.local_addr()?;
     // The volume holds the site CA and token secrets: this user's alone (as the sidecar).
     match idn_common::fsutil::private_dir(&config.data_dir) {
@@ -1024,7 +1086,7 @@ async fn call_raw(
     use tower::ServiceExt as _;
     let voice = path.starts_with("/voice/api/");
     if !path.starts_with("/api/") && !voice {
-        return Err(js_err(format_args!(
+        return Err(js_err(format!(
             "{path:?}: the API's paths start /api/ (Voice's /voice/api/)"
         )));
     }
@@ -1032,16 +1094,16 @@ async fn call_raw(
         return Err(js_err("the event stream is openStream(), not a request"));
     }
     let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
-        .map_err(|e| js_err(format_args!("{method:?}: {e}")))?;
+        .map_err(|e| js_err(format!("{method:?}: {e}")))?;
     let mut req = Request::builder()
         .method(method)
         .uri(path)
         .header(header::AUTHORIZATION, format!("Bearer {key}"));
     for (name, value) in headers {
         let name = header::HeaderName::from_bytes(name.trim().as_bytes())
-            .map_err(|e| js_err(format_args!("header {name:?}: {e}")))?;
+            .map_err(|e| js_err(format!("header {name:?}: {e}")))?;
         let value = header::HeaderValue::from_str(value)
-            .map_err(|e| js_err(format_args!("header {name}: {e}")))?;
+            .map_err(|e| js_err(format!("header {name}: {e}")))?;
         req = req.header(name, value);
     }
     if voice {
@@ -1051,7 +1113,7 @@ async fn call_raw(
     }
     let mut req = req
         .body(body)
-        .map_err(|e| js_err(format_args!("{path:?}: {e}")))?;
+        .map_err(|e| js_err(format!("{path:?}: {e}")))?;
     if voice {
         // Voice's handlers take the caller's address: this process, on loopback.
         req.extensions_mut()
@@ -1079,6 +1141,6 @@ async fn call_raw(
     // Larger than any answer the API gives (a machine's logs are the largest).
     let bytes = axum::body::to_bytes(resp.into_body(), 256 << 20)
         .await
-        .map_err(js_err)?;
+        .map_err(js_fault)?;
     Ok((status, answered, bytes.to_vec()))
 }

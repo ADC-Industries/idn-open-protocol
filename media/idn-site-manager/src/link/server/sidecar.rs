@@ -18,7 +18,8 @@ mod snapshot;
 pub use pump::{DEFAULT_WINDOW, EventPump, MAX_WINDOW, PumpHandle, blocking};
 
 pub use snapshot::{
-    backup_copy, move_redb_into, renew_after_restore, renew_after_restore_store, restore_snapshot,
+    SnapshotOptions, backup_copy, move_redb_into, renew_after_restore, renew_after_restore_store,
+    restore_snapshot,
 };
 
 // The site's journal (`crate::journal`, the one event log) and its own values.
@@ -41,10 +42,20 @@ const SETTLE_WITHIN: Duration = Duration::from_millis(1500);
 const STOP_UNMAP_WITHIN: Duration = Duration::from_secs(1);
 /// How long a stop waits for Voice to end.
 const STOP_VOICE_WITHIN: Duration = Duration::from_secs(2);
+/// The most a stop waits for one answer of a Postgres database: less than Voice has, so
+/// that what Voice couldn't write is in its folder by then.
+const STOP_STORE_ANSWER: Duration = Duration::from_secs(1);
 /// The most a stop waits for the closed links' `Offline` events and the journal's queue
 /// to be written (they were dropped), and how often it looks.
 const JOURNAL_DRAIN_WITHIN: Duration = Duration::from_secs(1);
 const JOURNAL_DRAIN_EVERY: Duration = Duration::from_millis(10);
+/// By when, from a stop's beginning, the state folder's last changes are in the store (on
+/// Postgres): inside the 4 s its callers give the whole stop, so what wasn't sent is said
+/// before they cut it. The steps before wait no longer than this either.
+const STOP_FILES_BY: Duration = Duration::from_millis(3500);
+/// How long after that the last sync's own word is waited for (it ends by itself at the
+/// file it is at; not when the database doesn't answer).
+const STOP_FILES_WORD: Duration = Duration::from_millis(200);
 
 /// How the Site Manager runs as an application's endpoint ([`Config::endpoint`]).
 #[derive(Debug, Clone)]
@@ -250,6 +261,16 @@ impl SiteManager {
         }
     }
 
+    /// Whether machine `fp` is gone from the site: revoked, denied or left, on the list, in
+    /// its record or at the site CA, whichever was marked first. One never seen isn't.
+    pub(super) fn gone_from_site(&self, fp: &str) -> bool {
+        let a = &self.0.authority;
+        a.is_denied(fp)
+            || (a.ever_enrolled(fp) && !a.has_active_certificate(fp))
+            || self.listed_revoked(fp).unwrap_or(false)
+            || self.machine(fp).is_some_and(|m| m.revoked || m.left)
+    }
+
     /// Called by the store holding its commit lock, before it commits: while stopping,
     /// every batch waiting is answered with an error and nothing more is committed (the
     /// machine sends them again once it is back; nothing it had acknowledged is lost).
@@ -259,9 +280,8 @@ impl SiteManager {
             return false;
         }
         for (_, _, tx) in std::mem::take(&mut *self.0.store_waiting.lock_ok()) {
-            let _ = tx.send(Err(io::Error::other(
-                "the Site Manager is stopping; send it again once it is back",
-            )));
+            let _ = tx.send(Err(idn_common::code::Code::NotRunning
+                .io("the Site Manager is stopping; send it again once it is back")));
         }
         true
     }
@@ -283,12 +303,25 @@ impl SiteManager {
     /// Stops cleanly (SIGTERM): no new links or streams, the store's commit in progress
     /// finished and no other begun, every machine's link closed (each sends again what
     /// wasn't acknowledged once it is back), and the journal's events (their `Offline`
-    /// too) written, 1 s at most. The caller then stops its HTTP server. Within
-    /// 3 s (two settles of 1.5 s at most; the binary's stop waits 4 s): the router's
+    /// too) written, 1 s at most. Then, with everything that writes files finished (Voice's
+    /// recordings), what changed in the state folder is sent to the store it opened a last
+    /// time (on Postgres). The caller then stops its HTTP server. Within 4 s (two settles of
+    /// 1.5 s at most, the rest until 3.5 s from the beginning): the router's
     /// forward of the QUIC port is given back meanwhile, in 1 s at most (idn-link.md §L.4.4), so it
     /// never cuts the links' close or the store settling short.
-    pub async fn shutdown(&self) {
+    ///
+    /// Whether the store has the folder's files as they are now: `false` (said in the log)
+    /// when they couldn't be sent, or not in that time. `true` where the folder is the store
+    /// (redb) or the store is the host's, which sends them itself.
+    pub async fn shutdown(&self) -> bool {
+        let files_by = std::time::Instant::now() + STOP_FILES_BY;
+        let left = || files_by.saturating_duration_since(std::time::Instant::now());
         self.0.life.stopping.store(true, Ordering::Relaxed);
+        // The databases it opened itself close by then (a host's own aren't its to close).
+        if self.0.store_kept.lock_ok().is_some() {
+            self.0.store.closing(files_by, STOP_STORE_ANSWER);
+            self.broker().store_closing(files_by, STOP_STORE_ANSWER);
+        }
         // The port mapping's keeper woken, to see the stop (a door of its own: a shared
         // door's is the process's), and the held commands' waits.
         if let Some(p) = self.own_port() {
@@ -323,26 +356,37 @@ impl SiteManager {
         // Voice stopped with the rest, so its store is let go before this returns: ended
         // on a thread of its own (its runtime can't end on one of this runtime's).
         let voice = self.0.voice.lock_ok().take();
+        let mut voice_ended = true;
         if let Some(v) = voice {
             self.set_voice_found(None);
+            if let Some(s) = crate::files::voice_store_of(&self.0.cfg.data_dir.join("voice")) {
+                s.closing(files_by, STOP_STORE_ANSWER);
+            }
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
                 drop(v);
                 let _ = tx.send(());
             });
-            let _ = tokio::time::timeout(STOP_VOICE_WITHIN, rx).await;
+            voice_ended = tokio::time::timeout(STOP_VOICE_WITHIN.min(left()), rx)
+                .await
+                .is_ok();
         }
         // The closed links' `Offline` and every event still queued written to the journal
         // before its task ends: the application's stream resumes from it.
-        self.journal_drained(JOURNAL_DRAIN_WITHIN).await;
+        self.journal_drained(JOURNAL_DRAIN_WITHIN.min(left())).await;
         // The audit's lines waiting committed and its writer closed (off the runtime's
         // workers): a line written from now on goes to the folder's file, not lost when
         // the program ends.
         let me = self.clone();
-        let _ = tokio::task::spawn_blocking(move || me.audit_close()).await;
+        let _ = tokio::time::timeout(
+            left(),
+            tokio::task::spawn_blocking(move || me.audit_close()),
+        )
+        .await;
         // Its tasks for its life ended and the QUIC endpoint closed: nothing holds it
         // but its callers (a tenant removed lets go of its UDP port and its database).
         self.end_tasks();
+        let files_sent = self.files_sent_last(files_by, voice_ended).await;
         // The store it opened for its folder no longer registered (one it was given is
         // its host's, let go by the host): a stop cut short lets it go as the Site
         // Manager itself is dropped.
@@ -350,6 +394,53 @@ impl SiteManager {
         self.log(&format!(
             "site manager: stopping; {closed} machine links closed"
         ));
+        files_sent
+    }
+
+    /// The last of what changed in the state folder sent to the store by `until`, when this
+    /// Site Manager opened it and it keeps the folder's files; whether all of it was, and
+    /// said once when not. On a thread of its own: a database that doesn't answer holds up
+    /// that thread (and the store with it), not the stop.
+    async fn files_sent_last(&self, until: std::time::Instant, voice_ended: bool) -> bool {
+        // (Not registered any more: stopped before.)
+        if !self.0.store.is_postgres() || self.0.store_kept.lock_ok().is_none() {
+            return true;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (dir, store) = (self.0.cfg.data_dir.clone(), self.0.store.clone());
+        let started = std::thread::Builder::new()
+            .name("idn-sm-files".into())
+            .spawn(move || {
+                let sent = store.files_sync_last(&dir, until);
+                // (Let go before the word is given: the stop goes on to close it.)
+                drop(store);
+                let _ = tx.send(sent);
+            });
+        let word = until.saturating_duration_since(std::time::Instant::now()) + STOP_FILES_WORD;
+        let sent = match started {
+            Err(e) => Err(e),
+            Ok(_) => match tokio::time::timeout(word, rx).await {
+                Ok(Ok(sent)) => sent,
+                Ok(Err(_)) => Err(idn_common::err::other("the sync ended without a word")),
+                Err(_) => Err(idn_common::err::other(
+                    "the database hasn't answered in time",
+                )),
+            },
+        };
+        match sent {
+            Ok(_) if voice_ended => true,
+            Ok(_) => {
+                self.log(
+                    "site manager: stopping: Voice hadn't ended when the state folder's last \
+                     changes were sent to the store: its last recordings may be missing there",
+                );
+                false
+            }
+            Err(e) => {
+                self.log(&crate::files::not_sent(&e));
+                false
+            }
+        }
     }
 
     /// Waits (`within` at most) until every machine link has ended (its `Offline` said)
@@ -581,7 +672,9 @@ mod tests {
         .unwrap();
         let from = sm.journal_last().unwrap();
         let fps: Vec<String> = (0..20u32).map(|i| format!("{i:064x}")).collect();
+        // (An `offline` is told only of a machine that was `online`.)
         for fp in &fps {
+            sm.emit(Event::Online(fp.clone()));
             sm.emit(Event::Offline(fp.clone()));
         }
         sm.shutdown().await;
@@ -592,6 +685,151 @@ mod tests {
             .filter_map(|e| e["fingerprint"].as_str())
             .collect();
         assert_eq!(offline, fps, "every one written, in order");
+    }
+
+    /// A machine revoked while its connection is still to be journalled: `revoked` is the last
+    /// word, with no `online` after it and no `offline` beside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_of_a_revoked_machines_link_comes_after_its_revoke() {
+        let d = idn_common::testing::TempDir::new("idn-sm-revoke-order");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let from = sm.journal_last().unwrap();
+        let fp = "ab".repeat(32);
+        let me = (sm.clone(), fp.clone());
+        tokio::task::spawn_blocking(move || {
+            let (sm, fp) = me;
+            sm.emit(Event::Online(fp.clone()));
+            sm.machine_revoked(&fp);
+            // (A link put in just before the revoke says so only now.)
+            sm.emit(Event::Online(fp.clone()));
+            sm.emit(Event::Offline(fp));
+        })
+        .await
+        .unwrap();
+        sm.shutdown().await;
+        let written = sm.journal_after(from, 100).unwrap();
+        let told: Vec<&str> = written
+            .iter()
+            .filter(|e| e["fingerprint"] == fp.as_str())
+            .filter_map(|e| e["event"].as_str())
+            .collect();
+        assert!(
+            matches!(told[..], ["revoked"] | ["online", "revoked"]),
+            "{told:?}"
+        );
+    }
+
+    /// An endpoint in folder `dir` on a Postgres schema of its own; the test database's
+    /// address with it.
+    #[cfg(feature = "postgres")]
+    async fn on_postgres(dir: &std::path::Path) -> Option<(SiteManager, idn_store::PgConfig)> {
+        let url = idn_common::testing::need_value("postgres", "IDN_TEST_POSTGRES")?;
+        let schema = format!("idn_sm_test_{}", idn_open_protocol::random::token_hex(6));
+        let cfg = idn_store::PgConfig::new(&url, &schema)
+            .unwrap()
+            .migrate(true);
+        let sm = SiteManager::start(Config {
+            data_dir: dir.to_owned(),
+            store: StoreAt {
+                at: Some(idn_store::Backend::Postgres(cfg.clone())),
+                schema: None,
+            },
+            endpoint: Some(SidecarOptions {
+                revocations_first: false,
+                voice: false,
+                voice_https: Some(None),
+            }),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        Some((sm, cfg))
+    }
+
+    /// A file finished just before the stop is whole in the store after it: a start on an
+    /// empty folder has it, though no sync came between.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_finished_just_before_the_stop_is_in_the_store() {
+        let d = idn_common::testing::TempDir::new("idn-sm-stop-files");
+        let Some((sm, cfg)) = on_postgres(d.path()).await else {
+            return;
+        };
+        let file = d.join("voice/rec/1.vfr");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"half").unwrap();
+        // (A sync that caught it half written.)
+        sm.files_changed();
+        std::fs::write(&file, b"half and half, whole").unwrap();
+        assert!(sm.shutdown().await);
+        let probe = sm.closed_probe();
+        drop(sm);
+        tokio::task::spawn_blocking(move || {
+            idn_common::testing::wait_for("the store closed", Duration::from_secs(10), || {
+                probe.is_closed()
+            });
+            let s = idn_store::Store::open_postgres(&cfg).unwrap();
+            let empty = idn_common::testing::TempDir::new("idn-sm-stop-files-new");
+            s.files_start(empty.path()).unwrap();
+            let got = std::fs::read(empty.join("voice/rec/1.vfr")).unwrap();
+            let _ = s.drop_schema();
+            assert_eq!(got, b"half and half, whole");
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The store gone at the stop, or taking nothing: the stop says the files weren't sent,
+    /// within its time.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_with_the_store_gone_or_stuck_says_so_in_time() {
+        let most = Duration::from_secs(4);
+        let d = idn_common::testing::TempDir::new("idn-sm-stop-gone");
+        let Some((sm, _)) = on_postgres(d.path()).await else {
+            return;
+        };
+        sm.0.store.drop_schema().unwrap();
+        let sent = tokio::time::timeout(most, sm.shutdown()).await;
+        assert_eq!(sent.ok(), Some(false), "gone");
+        drop(sm);
+
+        let d = idn_common::testing::TempDir::new("idn-sm-stop-stuck");
+        let (sm, _) = on_postgres(d.path()).await.unwrap();
+        // Its one writer held by a write that doesn't end.
+        let store = sm.0.store.clone();
+        let (held, is_held) = std::sync::mpsc::channel::<()>();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let holding = std::thread::spawn(move || {
+            store
+                .write(|_| {
+                    held.send(()).unwrap();
+                    let _ = gone.recv();
+                    Ok(())
+                })
+                .unwrap();
+            let _ = store.drop_schema();
+        });
+        is_held.recv().unwrap();
+        let sent = tokio::time::timeout(most, sm.shutdown()).await;
+        go.send(()).unwrap();
+        tokio::task::spawn_blocking(move || holding.join().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(sent.ok(), Some(false), "stuck");
     }
 
     /// A link-only Site Manager (a sidecar, a tenant) withdraws the administrator's tokens

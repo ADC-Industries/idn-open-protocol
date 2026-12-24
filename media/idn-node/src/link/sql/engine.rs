@@ -1,6 +1,7 @@
 //! Running the queries: the outbox, the workers, and the engine that schedules and answers.
 
 use super::*;
+use crate::refused::{Code, Refusal};
 
 // ---------------------------------------------------------------------------------------
 // Running the queries.
@@ -546,7 +547,7 @@ impl Engine {
     /// A request (`sql.query`: `{"query": name, "params": {…}}`): the answer's payload, or
     /// why not. An answer over the size limit goes as messages of the query's type (mode
     /// `answer`, with the request's id) and the answer says how many.
-    pub fn request(&self, request_id: &str, body: &Json) -> Result<Json, String> {
+    pub fn request(&self, request_id: &str, body: &Json) -> Result<Json, Refusal> {
         let name = body
             .get("query")
             .and_then(|q| q.as_str())
@@ -556,12 +557,14 @@ impl Engine {
             .query
             .iter()
             .find(|q| q.name == name)
-            .ok_or_else(|| format!("no query \"{name}\""))?;
+            .ok_or_else(|| Code::NotFound.why(format!("no query \"{name}\"")))?;
         if q.kind != Kind::Request {
-            return Err(format!("\"{name}\" runs on its schedule, not on request"));
+            return Err(
+                Code::BadRequest.why(format!("\"{name}\" runs on its schedule, not on request"))
+            );
         }
         if let Some(why) = self.bad.get(name) {
-            return Err(why.clone());
+            return Err(Code::Internal.why(why.clone()));
         }
         let given = body.get("params").cloned().unwrap_or(Json::Null);
         let mut params = Vec::new();
@@ -571,7 +574,7 @@ impl Engine {
                 .cloned()
                 .ok_or_else(|| format!("missing parameter \"{p}\""))?;
             if v.is_array() || v.is_object() {
-                return Err(format!("parameter \"{p}\" must be a single value"));
+                return Err(format!("parameter \"{p}\" must be a single value").into());
             }
             params.push(v);
         }
@@ -583,7 +586,7 @@ impl Engine {
             Ok(t) => t,
             Err(f) => {
                 self.failed(q, f.clone());
-                return Err(format!("{}: {f}", f.state()));
+                return Err(f.code().why(format!("{}: {f}", f.state())));
             }
         };
         let rows = t.rows.len();
@@ -634,7 +637,7 @@ impl Engine {
             );
             m["request"] = Json::String(request_id.to_owned());
             if !self.emit(q, m) {
-                return Err("the outbox didn't take the answer".into());
+                return Err(Code::Internal.why("the outbox didn't take the answer"));
             }
         }
         let mut head = envelope(
@@ -662,7 +665,7 @@ impl Engine {
     /// past the limits are left out and the answer says `cut`. Guarded as every query is:
     /// one SELECT or WITH, rolled back, the connection's lock timeout, its own identity.
     /// At most the connection's `run_per_minute` a minute.
-    pub fn run_now(&self, body: &Json) -> Result<Json, String> {
+    pub fn run_now(&self, body: &Json) -> Result<Json, Refusal> {
         let max_rows = body
             .get("max_rows")
             .and_then(Json::as_u64)
@@ -675,7 +678,9 @@ impl Engine {
             .clamp(1, RUN_TIMEOUT_MOST);
         let scalar = |name: &str, v: &Json| {
             if v.is_array() || v.is_object() {
-                Err(format!("parameter {name} must be a single value"))
+                Err(Refusal::from(format!(
+                    "parameter {name} must be a single value"
+                )))
             } else {
                 Ok(v.clone())
             }
@@ -690,13 +695,14 @@ impl Engine {
                 .query
                 .iter()
                 .find(|q| q.name == name)
-                .ok_or_else(|| format!("no query \"{name}\""))?;
+                .ok_or_else(|| Code::NotFound.why(format!("no query \"{name}\"")))?;
             if let Some(why) = self.bad.get(name) {
-                return Err(why.clone());
+                return Err(Code::Internal.why(why.clone()));
             }
             let params = if q.kind == Kind::Cursor {
                 // Where its cursor stands; read, never written.
-                let cur = load_cursor(&self.dir.join(cursor_file(&q.name)), q)?;
+                let cur = load_cursor(&self.dir.join(cursor_file(&q.name)), q)
+                    .map_err(|e| Code::Internal.why(e))?;
                 said.insert("cursor".into(), Json::Array(cur.clone()));
                 q.params
                     .iter()
@@ -717,7 +723,9 @@ impl Engine {
                 params
             };
             said.insert("query".into(), Json::String(q.name.clone()));
-            let job = self.job(q, params).map_err(|f| f.to_string())?;
+            let job = self
+                .job(q, params)
+                .map_err(|f| f.code().why(f.to_string()))?;
             (q.connection.clone(), job)
         } else {
             let name = body
@@ -726,18 +734,20 @@ impl Engine {
                 .ok_or("`connection` names the connection (or `query` a query to try)")?;
             let c = self
                 .connection(name)
-                .ok_or_else(|| format!("no connection \"{name}\""))?;
+                .ok_or_else(|| Code::NotFound.why(format!("no connection \"{name}\"")))?;
             if !c.allow_run {
-                return Err(format!(
+                return Err(Code::NotAllowed.why(format!(
                     "connection \"{name}\" doesn't allow it (allow_run, in the machine's own file)"
-                ));
+                )));
             }
             let sql = body
                 .get("sql")
                 .and_then(Json::as_str)
                 .ok_or("`sql` is the statement")?;
             if sql.len() > RUN_SQL_MOST {
-                return Err(format!("the SQL is over {} KiB", RUN_SQL_MOST / 1024));
+                return Err(
+                    Code::TooLarge.why(format!("the SQL is over {} KiB", RUN_SQL_MOST / 1024))
+                );
             }
             read_only(sql)?;
             let mut params = Vec::new();
@@ -756,11 +766,12 @@ impl Engine {
                 return Err(format!(
                     "the SQL has {marks} `?` but {} parameter(s) are given",
                     params.len()
-                ));
+                )
+                .into());
             }
             let job = self
                 .job_on(name, sql, false, timeout_s, params)
-                .map_err(|f| f.to_string())?;
+                .map_err(|f| f.code().why(f.to_string()))?;
             (name.to_owned(), job)
         };
         let per_minute = self
@@ -774,9 +785,9 @@ impl Engine {
             per_minute,
             std::time::Instant::now(),
         ) {
-            return Err(format!(
+            return Err(Code::Busy.why(format!(
                 "at most {per_minute} a minute on connection \"{connection}\" (run_per_minute)"
-            ));
+            )));
         }
         job.max_rows = max_rows;
         job.cut = true;
@@ -785,7 +796,7 @@ impl Engine {
         let mut t = self
             .run
             .run(&connection, Lane::Request, &job)
-            .map_err(|f| format!("{}: {f}", f.state()))?;
+            .map_err(|f| f.code().why(format!("{}: {f}", f.state())))?;
         let ms = t0.elapsed().as_millis() as u64;
         // Within the answer's size: rows from the end left out.
         let mut cut = t.cut;

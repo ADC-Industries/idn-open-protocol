@@ -16,7 +16,8 @@
 //! (K.3). The table is kept in `netaudio-pool.xml` in the Node's folder.
 
 use super::netaudio_do::{
-    Target, ask, find_device, next_id, subscribe_request, target_of, unsubscribe_request,
+    Target, ask, device_said, find_device, next_id, subscribe_request, target_of,
+    unsubscribe_request,
 };
 use super::*;
 use idn_aoip_device::control;
@@ -154,9 +155,9 @@ impl Pool {
         e
     }
 
-    fn save(&self, path: &std::path::Path) -> Result<(), String> {
+    fn save(&self, path: &std::path::Path) -> Result<(), Refusal> {
         idn_common::fsutil::write_atomic(path, self.element().to_xml().as_bytes())
-            .map_err(|e| format!("the pool's table: {e}"))
+            .map_err(|e| Code::Internal.why(format!("the pool's table: {e}")))
     }
 }
 
@@ -222,13 +223,15 @@ impl NodeCore {
 
     /// `<netaudio_do op="pool_in|pool_out|pool_sweep" …/>`: what was done, and for
     /// `pool_in` the channel and source to route from.
-    pub(super) fn netaudio_pool(&self, d: &Element) -> Result<Vec<(String, String)>, String> {
+    pub(super) fn netaudio_pool(&self, d: &Element) -> Result<Vec<(String, String)>, Refusal> {
         let s = self.settings();
         if !s.netaudio.on {
-            return Err("the network audio device isn't on here".into());
+            return Err(Code::NotRunning.why("the network audio device isn't on here"));
         }
         if s.netaudio.read_only {
-            return Err("this machine's network audio is read only (its setting)".into());
+            return Err(
+                Code::NotAllowed.why("this machine's network audio is read only (its setting)")
+            );
         }
         let _turn = TURN.lock_ok();
         let path = self.site_file(FILE);
@@ -237,7 +240,10 @@ impl NodeCore {
         let own = doc
             .children_named("device")
             .find(|e| e.attr("this") == Some("true"))
-            .ok_or("this machine's network audio device isn't in its own list yet")?;
+            .ok_or_else(|| {
+                Code::NotRunning
+                    .why("this machine's network audio device isn't in its own list yet")
+            })?;
         let own_t = target_of(own)?;
         let own_name = own.attr("name").unwrap_or("").to_owned();
         let a = |k: &str| d.attr(k).unwrap_or("").trim().to_owned();
@@ -252,7 +258,7 @@ impl NodeCore {
             "pool_in" => self.pool_in(&a, &s, &w, &mut pool)?,
             "pool_out" => self.pool_out(&a, &s, &w, &mut pool)?,
             "pool_sweep" => self.pool_sweep(&a, &w, &mut pool)?,
-            other => return Err(format!("{other:?}: not a pool change")),
+            other => return Err(format!("{other:?}: not a pool change").into()),
         };
         Ok(out)
     }
@@ -265,7 +271,7 @@ impl NodeCore {
         s: &Settings,
         w: &PoolWork<'_>,
         pool: &mut Pool,
-    ) -> Result<Vec<(String, String)>, String> {
+    ) -> Result<Vec<(String, String)>, Refusal> {
         let PoolWork {
             doc,
             own,
@@ -275,24 +281,21 @@ impl NodeCore {
         } = *w;
         let (src, _) = find_device(doc, &a("device"))?;
         if src.attr("this") == Some("true") {
-            return Err(
-                "that is this machine's own network audio device: its sound is IDN's already"
-                    .into(),
-            );
+            return Err(Code::NotAllowed.why(
+                "that is this machine's own network audio device: its sound is IDN's already",
+            ));
         }
         // The desk in the device's channels takes its inputs as its own strips: none
         // for the pool (a strip changed and later went silent).
         if s.netaudio.desk {
-            return Err(
-                "the desk works in this machine's network audio device: its inputs are the desk's"
-                    .into(),
-            );
+            return Err(Code::InUse.why(
+                "the desk works in this machine's network audio device: its inputs are the desk's",
+            ));
         }
         // Its inputs not read yet: one looks free that isn't.
         if !inputs_read(own) {
-            return Err(
-                "this machine's network audio device isn't read yet: try again in a minute".into(),
-            );
+            return Err(Code::NotRunning
+                .why("this machine's network audio device isn't read yet: try again in a minute"));
         }
         let src_name = src.attr("name").unwrap_or("").to_owned();
         let channel = a("tx_channel");
@@ -302,7 +305,7 @@ impl NodeCore {
                 c.attr("name") == Some(channel.as_str()) || c.attr("n") == Some(channel.as_str())
             });
         if channel.is_empty() || !offered {
-            return Err(format!("{src_name} has no output {channel:?}"));
+            return Err(Code::NotFound.why(format!("{src_name} has no output {channel:?}")));
         }
         // The pool's entry for it, while it is still so on the device (or too new for
         // its list to show; moved by hand, the other sound was used);
@@ -340,15 +343,15 @@ impl NodeCore {
             let k = (1..=own_t.rx)
                 .find(|&k| subscribed(own, k).is_none() && !pool.ins.iter().any(|i| i.k == k))
                 .ok_or_else(|| {
-                    format!(
+                    Code::InUse.why(format!(
                         "all {} of this machine's network audio inputs are in use",
                         own_t.rx
-                    )
+                    ))
                 })?;
             let id = next_id();
             let (req, opcode) = subscribe_request(own_t, id, k, &channel, &src_name)?;
             let reply = ask(self.netaudio_interface(), own_t.arc, &req)?;
-            control::write_ok(&reply, id, opcode)?;
+            control::write_ok(&reply, id, opcode).map_err(device_said)?;
             pool.ins.retain(|i| i.k != k);
             pool.ins.push(In {
                 k,
@@ -377,7 +380,7 @@ impl NodeCore {
         s: &Settings,
         w: &PoolWork<'_>,
         pool: &mut Pool,
-    ) -> Result<Vec<(String, String)>, String> {
+    ) -> Result<Vec<(String, String)>, Refusal> {
         let PoolWork {
             doc,
             own,
@@ -395,25 +398,23 @@ impl NodeCore {
         let tx = a("tx");
         let tx_ch = a("tx_ch")
             .parse::<u16>()
-            .map_err(|_| "tx_ch: the transmitter's channel, from 0".to_owned())?;
+            .map_err(|_| "tx_ch: the transmitter's channel, from 0")?;
         if tx.is_empty() {
             return Err("which IDN transmitter?".into());
         }
         if dst.attr("this") == Some("true") {
-            return Err("that is this machine's own network audio device".into());
+            return Err(Code::NotAllowed.why("that is this machine's own network audio device"));
         }
         // The desk in the device's channels writes its outputs (IDN's routes to it
         // wait): none for the pool.
         if s.netaudio.desk {
-            return Err(
-                "the desk works in this machine's network audio device: its outputs are the desk's"
-                    .into(),
-            );
+            return Err(Code::InUse.why(
+                "the desk works in this machine's network audio device: its outputs are the desk's",
+            ));
         }
         if !outputs_read(own) {
-            return Err(
-                "this machine's network audio device isn't read yet: try again in a minute".into(),
-            );
+            return Err(Code::NotRunning
+                .why("this machine's network audio device isn't read yet: try again in a minute"));
         }
         let routes = self.routes.lock_ok().routes(AOIP_NAME);
         // The pool's output for it, while its IDN route is still the pool's;
@@ -450,7 +451,7 @@ impl NodeCore {
         let name = tx_name(own, k);
         let sent = subscribe_request(&t, id, ch, &name, own_name).and_then(|(req, opcode)| {
             let reply = ask(self.netaudio_interface(), t.arc, &req)?;
-            control::write_ok(&reply, id, opcode)
+            control::write_ok(&reply, id, opcode).map_err(device_said)
         });
         if let Err(e) = sent {
             if reused.is_none() && self.pool_let_go_out(pool, k) {
@@ -482,7 +483,7 @@ impl NodeCore {
         a: &impl Fn(&str) -> String,
         w: &PoolWork<'_>,
         pool: &mut Pool,
-    ) -> Result<Vec<(String, String)>, String> {
+    ) -> Result<Vec<(String, String)>, Refusal> {
         let PoolWork {
             own, own_t, path, ..
         } = *w;
@@ -512,13 +513,13 @@ impl NodeCore {
                 let id = next_id();
                 let done = unsubscribe_request(own_t, id, i.k).and_then(|(req, opcode)| {
                     let reply = ask(self.netaudio_interface(), own_t.arc, &req)?;
-                    control::write_ok(&reply, id, opcode)
+                    control::write_ok(&reply, id, opcode).map_err(device_said)
                 });
                 if let Err(e) = done {
                     failed.push(format!("input {}: {e}", i.k));
                     // Not answering: the rest wait for the next sweep (
                     // 2 s each, the clicks held behind them).
-                    if e.contains("no answer") {
+                    if e.code == Code::Timeout {
                         break;
                     }
                     continue;
@@ -553,7 +554,7 @@ impl NodeCore {
             ));
         }
         if !failed.is_empty() && freed.is_empty() {
-            return Err(format!("not let go: {}", failed.join("; ")));
+            return Err(Code::OutsideFailed.why(format!("not let go: {}", failed.join("; "))));
         }
         Ok(vec![("did".into(), format!("{} let go", freed.len()))])
     }
@@ -567,7 +568,7 @@ impl NodeCore {
         routes: &[idn_open_protocol::node::routing::Route],
         tx: &str,
         tx_ch: u16,
-    ) -> Result<u16, String> {
+    ) -> Result<u16, Refusal> {
         let PoolWork {
             doc,
             own,
@@ -594,10 +595,10 @@ impl NodeCore {
                     && !used_by_device(k)
             })
             .ok_or_else(|| {
-                format!(
+                Code::InUse.why(format!(
                     "all {} of this machine's network audio outputs are in use",
                     own_t.tx
-                )
+                ))
             })?;
         self.apply_routes(
             &[RouteChange {
@@ -606,8 +607,7 @@ impl NodeCore {
                 to: Some((tx.to_owned(), tx_ch)),
             }],
             true,
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         pool.outs.push(Out {
             k,
             tx: tx.to_owned(),

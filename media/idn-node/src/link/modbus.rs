@@ -20,6 +20,8 @@
 //! max = 1000
 //! ```
 
+use crate::link::modules::Outage;
+use crate::refused::Code;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -213,7 +215,8 @@ pub async fn read_point(c: &mut Client, p: &Point) -> Answer<serde_json::Value> 
 }
 
 /// Polls a device's points until `stop`, sending each on change (and at least every 10
-/// minutes); unreachable, its points go `bad` once, and it is tried again every 5 s.
+/// minutes); unreachable, its points go `bad` once (told again until the outbox took them),
+/// and it is tried again every 5 s.
 pub fn start(node: crate::link::client::LinkClient, dev: Device, stop: Arc<AtomicBool>) {
     crate::link::client::runtime().spawn(poll(node, dev, stop));
 }
@@ -232,35 +235,44 @@ async fn sleep_or_stop(stop: &AtomicBool, d: Duration) -> bool {
     }
 }
 
+/// Every point of `dev` told `bad`, unless this outage's were taken already.
+async fn tell_bad(node: &crate::link::client::LinkClient, dev: &Device, outage: &mut Outage) {
+    use crate::link::client::Value;
+    if !outage.untold() {
+        return;
+    }
+    let bad: Vec<Value> = dev
+        .points
+        .iter()
+        .map(|p| Value {
+            name: format!("{}/{}", dev.name, p.name),
+            value: serde_json::Value::Null,
+            time_ms: 0,
+            quality: "bad".into(),
+        })
+        .collect();
+    let n = node.clone();
+    let r = tokio::task::spawn_blocking(move || n.send_values(&bad)).await;
+    outage.told(matches!(r, Ok(Ok(_))));
+}
+
 async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<AtomicBool>) {
     use crate::link::client::Value;
     let mut client: Option<Client> = None;
     let mut last: Vec<Option<(serde_json::Value, Instant)>> = vec![None; dev.points.len()];
     let mut due: Vec<Instant> = vec![Instant::now(); dev.points.len()];
-    let mut down = false;
+    let mut outage = Outage::default();
     let name = |p: &Point| format!("{}/{}", dev.name, p.name);
     while !stop.load(Ordering::Relaxed) && !node.stopped() {
         if client.is_none() {
             match Client::connect(&dev.address, dev.unit).await {
                 Ok(c) => client = Some(c),
                 Err(e) => {
-                    if !down {
+                    if outage.failed() {
                         idn_open_protocol::log::log(&format!("modbus {}: {e}", dev.name));
-                        let bad: Vec<Value> = dev
-                            .points
-                            .iter()
-                            .map(|p| Value {
-                                name: name(p),
-                                value: serde_json::Value::Null,
-                                time_ms: 0,
-                                quality: "bad".into(),
-                            })
-                            .collect();
-                        let n = node.clone();
-                        let _ = tokio::task::spawn_blocking(move || n.send_values(&bad)).await;
                         last.iter_mut().for_each(|l| *l = None);
-                        down = true;
                     }
+                    tell_bad(&node, &dev, &mut outage).await;
                     if sleep_or_stop(&stop, Duration::from_secs(5)).await {
                         return;
                     }
@@ -285,7 +297,7 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
                 Ok(Ok(v)) => {
                     // (Up once it answers: connecting alone said nothing about the device
                     // behind a gateway.)
-                    down = false;
+                    outage.answered();
                     let fresh = match &last[i] {
                         None => true,
                         Some((old, at)) => *old != v || at.elapsed() >= Duration::from_secs(600),
@@ -337,23 +349,11 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
         // connected, timed out, connected again for good, its last values still "good").
         if failed {
             client = None;
-            if !down {
+            if outage.failed() {
                 idn_open_protocol::log::log(&format!("modbus {}: no answer", dev.name));
-                let bad: Vec<Value> = dev
-                    .points
-                    .iter()
-                    .map(|p| Value {
-                        name: name(p),
-                        value: serde_json::Value::Null,
-                        time_ms: 0,
-                        quality: "bad".into(),
-                    })
-                    .collect();
-                let n = node.clone();
-                let _ = tokio::task::spawn_blocking(move || n.send_values(&bad)).await;
                 last.iter_mut().for_each(|l| *l = None);
-                down = true;
             }
+            tell_bad(&node, &dev, &mut outage).await;
             if sleep_or_stop(&stop, Duration::from_secs(5)).await {
                 return;
             }
@@ -383,18 +383,23 @@ pub async fn write(devices: &[Device], body: &serde_json::Value) -> io::Result<S
             .unwrap_or("")
             .to_owned()
     };
-    let refuse = |m: String| io::Error::new(io::ErrorKind::PermissionDenied, m);
+    let refused =
+        |code: Code, m: String| io::Error::new(io::ErrorKind::PermissionDenied, code.why(m));
+    let refuse = |m: String| refused(Code::BadRequest, m);
     let dev = devices
         .iter()
         .find(|d| d.name == s("device"))
-        .ok_or_else(|| refuse(format!("no device \"{}\"", s("device"))))?;
+        .ok_or_else(|| refused(Code::NotFound, format!("no device \"{}\"", s("device"))))?;
     let p = dev
         .points
         .iter()
         .find(|p| p.name == s("point"))
-        .ok_or_else(|| refuse(format!("no point \"{}\"", s("point"))))?;
+        .ok_or_else(|| refused(Code::NotFound, format!("no point \"{}\"", s("point"))))?;
     if !p.writable {
-        return Err(refuse(format!("{}/{} isn't writable", dev.name, p.name)));
+        return Err(refused(
+            Code::NotAllowed,
+            format!("{}/{} isn't writable", dev.name, p.name),
+        ));
     }
     let v = body
         .get("value")
@@ -430,7 +435,7 @@ pub async fn write(devices: &[Device], body: &serde_json::Value) -> io::Result<S
             ));
         }
     };
-    done.map_err(io::Error::other)?;
+    done.map_err(|e| io::Error::other(Code::OutsideFailed.why(e.to_string())))?;
     Ok(format!("{}/{} = {v}", dev.name, p.name))
 }
 

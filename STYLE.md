@@ -17,12 +17,18 @@ don't write another.
   person (`io::Error::other(format!(...))`, or the kind that fits).
 - **`Result<T, String>`** only where what a person typed or chose is checked (a setting,
   a PIN, a feed's text, a panel request), the `String` being the message shown to them.
+- **A refusal another program may act on** has a code of the one list
+  (`idn_common::code::Code`): a `code::Refusal {code, text}`, or an `io::Error` with one
+  inside ("Why something was refused" below). A `String` becomes one by `?`, as
+  `bad_request`.
 - A program's own code may turn an `io::Error` into its message (`.map_err(|e|
   e.to_string())`) where it answers a person; the library doesn't.
-- **Over HTTP** every error answer is JSON `{"ok": false, "error": "<sentence>"}`
-  (`web::Response::json_err`, or the program's one helper on axum): 401 not logged in,
-  403 not allowed, 400 bad input, 404 nothing such, 423 locked, 429 too many tries, 5xx
-  a failure. Never a plain-text error body (refactor 2026-12-02).
+- **Over HTTP** every error answer is JSON `{"ok": false, "error": "<sentence>", "code":
+  "<word>"}` (`web::Response::json_err`, whose code is the status's; `json_coded` for one of
+  its own; or the program's one helper on axum; no word but `idn_common::code::Code`'s is
+  sent there): 401 not logged in, 403 not allowed, 400 bad input, 404 nothing such, 423
+  locked, 429 too many tries, 5xx a failure. Never a plain-text error body (refactor
+  2026-12-02).
 
 ## Environment variables
 
@@ -52,6 +58,13 @@ Use these; don't write another. Below the library, in `idn_common`:
   as people compare it). Never a `format!("{b:02x}")` loop.
 - **`io::Error`s**: `err::other`, `err::invalid_data`, `err::invalid_input` (anything that
   prints). A module that adds a prefix wraps one in a one-line `fn bad`.
+- **Why something was refused**: `code::Code`, the closed list of words an answer carries
+  beside its text. `Code::NotFound.why("no such file")` is a `code::Refusal` (what a
+  function behind a door gives; a plain text turned into one is `bad_request`),
+  `Code::NotFound.io(…)` an `io::Error` with the code in it (`io_as(kind, …)` where the
+  callers go by another kind), `code::code_of(&e)` reads it back (an error without one: the
+  code that goes with its kind), `code::said_as(&e, …)` says it another way. Over a machine
+  link: `Refusal::wire` and `Refusal::read`, which takes plain words too.
 - **Time since 1970**: `epoch::secs()`, `epoch::millis()`, `epoch::now()`; a day number
   as a date: `epoch::civil_from_days`.
 - **Saved files**: `fsutil::write` (whole or not at all, on disk), `write_private`,

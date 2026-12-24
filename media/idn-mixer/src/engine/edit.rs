@@ -643,7 +643,7 @@ impl Console {
     fn edit_folder(&self, here: &Here, store: Store) -> PathBuf {
         match store {
             Store::Library => here.dir.clone(),
-            Store::Local => self.local_versions(&here.name),
+            Store::Local => self.local_versions(&here.dir),
         }
     }
 
@@ -935,7 +935,7 @@ impl Console {
             return Ok(None);
         };
         let ground = Loaded::read(dir)?;
-        let local = self.local_versions(recording);
+        let local = self.local_versions(dir);
         let list = [local.as_path(), dir]
             .into_iter()
             .find_map(|at| EditList::load(at, n).transpose())

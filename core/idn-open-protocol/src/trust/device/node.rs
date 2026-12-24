@@ -1,6 +1,7 @@
 //! A membership held by the IDN Node (§N.5): its requests, its identity, its events' thread.
 
 use super::*;
+use idn_common::code::Code;
 
 impl Enrollment {
     /// The machine's membership as its IDN Node holds it (spec/extensions/idn-node.md
@@ -229,9 +230,10 @@ impl Enrollment {
         match proto::recv_into(&mut tls, &mut Vec::new(), proto::MAX_PLAIN)? {
             Some(m) if m.name == "idn_stream_result" && m.attr("ok") == Some("true") => {}
             Some(m) if m.name == "idn_stream_result" => {
-                return Err(io::Error::new(
+                // (With the authority's own code.)
+                return Err(Code::sent(m.attr("code"), Code::MachineRefused).io_as(
                     io::ErrorKind::ConnectionRefused,
-                    m.attr("error").unwrap_or("refused").to_owned(),
+                    m.attr("error").unwrap_or("refused"),
                 ));
             }
             _ => return Err(err("the authority didn't take the stream")),

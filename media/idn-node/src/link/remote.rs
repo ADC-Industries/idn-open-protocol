@@ -39,6 +39,7 @@
 use crate::link::client::{Command, LinkClient};
 use crate::link::input::{self, Event, Injector};
 use crate::link::screen::{self, ScreenParams};
+use crate::refused::{Code, Refusal, link_payload};
 use idn_common::sync::LockOk as _;
 use idn_link::wire;
 use idn_open_protocol::trust::{
@@ -532,7 +533,7 @@ impl Remote {
 
     /// Asks the person at the machine whether `user` may view (or control) its screen:
     /// `Ok(())` once allowed, else why not.
-    async fn ask(&self, session: &str, user: &str, control: bool) -> Result<(), String> {
+    async fn ask(&self, session: &str, user: &str, control: bool) -> Result<(), Refusal> {
         // The Node in the person's own session, no worker: the question shown from here.
         if self.worker().is_none() && self.interactive() {
             idn_open_protocol::log::log(&format!(
@@ -550,18 +551,16 @@ impl Remote {
         if !crate::link::session::active_console_session()
             .is_some_and(crate::link::session::user_logged_on)
         {
-            return Err(
+            return Err(Code::NotRunning.why(
                 "nobody is logged on at this machine to ask (the site's unattended \
-                 support is off)"
-                    .into(),
-            );
+                 support is off)",
+            ));
         }
         let Some(worker) = self.worker() else {
-            return Err(
+            return Err(Code::NotRunning.why(
                 "nobody to ask: the desktop helper isn't running on this machine (the site's \
-                 unattended support is off)"
-                    .into(),
-            );
+                 unattended support is off)",
+            ));
         };
         idn_open_protocol::log::log(&format!(
             "remote: asking the person at the machine to allow {user} to {}",
@@ -618,12 +617,11 @@ impl Remote {
                 if size > MAX_REMOTE_PAYLOAD {
                     (
                         wire::ST_ERROR,
-                        format!(
+                        link_payload(Code::TooLarge.why(format!(
                             "the answer is too large for remote support ({} KiB; at most {} KiB)",
                             size.div_ceil(1024),
                             MAX_REMOTE_PAYLOAD >> 10
-                        )
-                        .into_bytes(),
+                        ))),
                     )
                 } else {
                     (wire::ST_OK, answer)
@@ -635,9 +633,9 @@ impl Remote {
                     io::ErrorKind::Unsupported | io::ErrorKind::ConnectionRefused
                 ) =>
             {
-                (wire::ST_REFUSED, e.to_string().into_bytes())
+                (wire::ST_REFUSED, link_payload(e))
             }
-            Err(e) => (wire::ST_ERROR, e.to_string().into_bytes()),
+            Err(e) => (wire::ST_ERROR, link_payload(e)),
         })
     }
 
@@ -647,7 +645,7 @@ impl Remote {
         } else {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "remote support is off on this machine",
+                Code::NotAllowed.why("remote support is off on this machine"),
             ))
         }
     }
@@ -678,7 +676,9 @@ impl Remote {
                 .await
                 .unwrap_or((
                     wire::ST_UNKNOWN,
-                    format!("{kind:?} isn't a remote-support request").into_bytes(),
+                    link_payload(
+                        Code::BadRequest.why(format!("{kind:?} isn't a remote-support request")),
+                    ),
                 ));
             let reply = trust_answer(&id, status, &answer);
             let _ = tokio::task::spawn_blocking(move || e.send_to_authority(&reply)).await;
@@ -686,10 +686,9 @@ impl Remote {
     }
 
     async fn start(self: &Arc<Self>, payload: &[u8], via: Uplink) -> io::Result<serde_json::Value> {
-        let b: StartBody =
-            serde_json::from_slice(payload).map_err(idn_common::err::invalid_data)?;
+        let b: StartBody = serde_json::from_slice(payload).map_err(bad_request)?;
         if b.session.is_empty() {
-            return Err(idn_common::err::invalid_data("no session id"));
+            return Err(bad_request("no session id"));
         }
         let session = b.session.clone();
         // One start a session: a start sent again (a held command resent after the link
@@ -700,7 +699,7 @@ impl Remote {
             if running || !self.starting.lock_ok().insert(session.clone()) {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    "this session is starting or running already",
+                    Code::Busy.why("this session is starting or running already"),
                 ));
             }
         }
@@ -716,6 +715,8 @@ impl Remote {
         // Stopped meanwhile.
         let stopped_early = || self.cancelled.lock_ok().contains(&session);
         let early = "stopped before it started";
+        let stopped =
+            || io::Error::new(io::ErrorKind::ConnectionRefused, Code::Conflict.why(early));
         let user = if b.user.is_empty() {
             "someone".to_owned()
         } else {
@@ -731,7 +732,7 @@ impl Remote {
         let mut notify = b.notify;
         if !via.unattended(self) {
             if let Err(why) = self.ask(&session, &user, b.control).await {
-                self.refused(&via, &session, &user, b.control, &why);
+                self.refused(&via, &session, &user, b.control, &why.text);
                 return Err(io::Error::new(io::ErrorKind::ConnectionRefused, why));
             }
             // (Turned off meanwhile: refused all the same.)
@@ -743,7 +744,7 @@ impl Remote {
         }
         if stopped_early() {
             self.refused(&via, &session, &user, b.control, early);
-            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, early));
+            return Err(stopped());
         }
         let fps = b.fps.unwrap_or(15).clamp(1, 60);
         let bitrate = b.bitrate.unwrap_or(4_000_000);
@@ -801,7 +802,7 @@ impl Remote {
         let refused = {
             let mut sessions = self.sessions.lock_ok();
             let refused = if stopped_early() {
-                Some(io::Error::new(io::ErrorKind::ConnectionRefused, early))
+                Some(stopped())
             } else {
                 self.check_enabled().err()
             };
@@ -883,7 +884,9 @@ impl Remote {
             })?;
         size_rx
             .recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(|_| io::Error::other("the screen capture didn't open in time"))
+            .map_err(|_| {
+                io::Error::other(Code::Timeout.why("the screen capture didn't open in time"))
+            })
     }
 
     /// Opens the session's stream (by `via`, the way its start came) and writes each
@@ -932,7 +935,7 @@ impl Remote {
     }
 
     fn stop(&self, payload: &[u8]) -> io::Result<serde_json::Value> {
-        let b: StopBody = serde_json::from_slice(payload).map_err(idn_common::err::invalid_data)?;
+        let b: StopBody = serde_json::from_slice(payload).map_err(bad_request)?;
         if let Some(h) = self.sessions.lock_ok().get_mut(&b.session) {
             h.end();
         }
@@ -970,11 +973,10 @@ impl Remote {
 
     async fn input(&self, payload: &[u8]) -> io::Result<serde_json::Value> {
         self.check_enabled()?;
-        let b: InputBody =
-            serde_json::from_slice(payload).map_err(idn_common::err::invalid_data)?;
+        let b: InputBody = serde_json::from_slice(payload).map_err(bad_request)?;
         for e in &b.events {
             if let Event::ClipboardSet { text } = e {
-                check_remote_text("the clipboard", text).map_err(idn_common::err::invalid_data)?;
+                check_remote_text("the clipboard", text).map_err(too_large)?;
             }
         }
         // Only for a session this machine is showing (its banner on, its start audited).
@@ -987,7 +989,7 @@ impl Remote {
             Some(h) if h.stop.load(Ordering::Relaxed) => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "no such screen session",
+                    Code::NotFound.why("no such screen session"),
                 ));
             }
             // A worker's session waiting for the next worker ([`Remote::detach_worker`]):
@@ -995,20 +997,20 @@ impl Remote {
             Some(h) if h.params.is_some() && worker.is_none() => {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
-                    "the desktop helper is reconnecting",
+                    Code::NotRunning.why("the desktop helper is reconnecting"),
                 ));
             }
             Some(h) if h.controlling => h.want_key.store(true, Ordering::Relaxed),
             Some(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "this screen session is view-only",
+                    Code::NotAllowed.why("this screen session is view-only"),
                 ));
             }
             None => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "no such screen session",
+                    Code::NotFound.why("no such screen session"),
                 ));
             }
         }
@@ -1032,7 +1034,7 @@ impl Remote {
         if !live {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "no such screen session",
+                Code::NotFound.why("no such screen session"),
             ));
         }
         let h = held.entry(b.session.clone()).or_default();
@@ -1051,8 +1053,8 @@ impl Remote {
     }
 
     fn chat(&self, payload: &[u8]) -> io::Result<serde_json::Value> {
-        let b: ChatBody = serde_json::from_slice(payload).map_err(idn_common::err::invalid_data)?;
-        check_remote_text("the chat message", &b.text).map_err(idn_common::err::invalid_data)?;
+        let b: ChatBody = serde_json::from_slice(payload).map_err(bad_request)?;
+        check_remote_text("the chat message", &b.text).map_err(too_large)?;
         let from = if b.from.is_empty() {
             "support"
         } else {
@@ -1077,7 +1079,7 @@ impl Remote {
     ///
     /// [`set_trust_source`]: Remote::set_trust_source
     pub fn chat_reply(&self, text: &str) -> io::Result<()> {
-        check_remote_text("the chat reply", text).map_err(idn_common::err::invalid_data)?;
+        check_remote_text("the chat reply", text).map_err(too_large)?;
         let v = serde_json::json!({ "user": "station", "text": text, "to_station": false });
         let last = self.last_way.lock_ok().clone();
         let via = match last {
@@ -1154,14 +1156,29 @@ impl Remote {
     }
 }
 
+/// A request that doesn't read.
+fn bad_request(e: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        Code::BadRequest.why(e.to_string()),
+    )
+}
+
+/// A text over what remote support carries.
+fn too_large(e: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        Code::TooLarge.why(e.to_string()),
+    )
+}
+
 /// The answer to `remote.input` with the station's clipboard when one was read: refused
 /// when it is over [`MAX_REMOTE_TEXT`](idn_open_protocol::trust::MAX_REMOTE_TEXT) as it
 /// travels (a larger answer would close the trust connection), whichever way it goes.
 fn clipboard_answer(clipboard: Option<String>) -> io::Result<serde_json::Value> {
     match clipboard {
         Some(t) => {
-            check_remote_text("the machine's clipboard", &t)
-                .map_err(idn_common::err::invalid_data)?;
+            check_remote_text("the machine's clipboard", &t).map_err(too_large)?;
             Ok(serde_json::json!({ "clipboard": t }))
         }
         None => Ok(serde_json::json!({})),
@@ -1183,7 +1200,7 @@ pub fn trust_answer(id: &str, status: u8, payload: &[u8]) -> idn_open_protocol::
 
 /// Asks the person at the machine from the Node's own process (it runs in their session):
 /// `Ok(())` once allowed within [`ASK_WAIT`], else why not.
-async fn ask_here(user: &str, control: bool) -> Result<(), String> {
+async fn ask_here(user: &str, control: bool) -> Result<(), Refusal> {
     let (tx, rx) = tokio::sync::oneshot::channel::<(bool, String)>();
     let q = idn_input::ask::Question::ask(
         idn_input::ask::remote_text(user, control),
@@ -1196,15 +1213,15 @@ async fn ask_here(user: &str, control: bool) -> Result<(), String> {
     let r = tokio::time::timeout(ASK_WAIT + Duration::from_secs(5), rx).await;
     match r {
         Ok(Ok((true, _))) => Ok(()),
-        Ok(Ok((false, why))) if !why.is_empty() => Err(why),
-        Ok(Ok((false, _))) => Err("refused by the person at the machine".into()),
-        Ok(Err(_)) => Err("the question went away unanswered".into()),
+        Ok(Ok((false, why))) if !why.is_empty() => Err(Code::MachineRefused.why(why)),
+        Ok(Ok((false, _))) => Err(Code::MachineRefused.why("refused by the person at the machine")),
+        Ok(Err(_)) => Err(Code::Timeout.why("the question went away unanswered")),
         Err(_) => {
             q.close();
-            Err(format!(
+            Err(Code::Timeout.why(format!(
                 "no answer from the person at the machine in {} s",
                 ASK_WAIT.as_secs()
-            ))
+            )))
         }
     }
 }

@@ -23,7 +23,7 @@
 
 use idn_common::sync::LockOk as _;
 mod list;
-pub use list::{ListConfig, ListItem, ListPlayer, ListStatus};
+pub use list::{ListConfig, ListItem, ListPlayer, ListStatus, Skipped};
 
 use crate::Ffmpeg;
 use crate::ffi::{

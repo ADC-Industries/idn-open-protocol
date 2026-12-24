@@ -100,6 +100,7 @@ fn the_password_gate() {
         .handle(&req(r#"{"password":"nope"}"#, None), &|_| {})
         .unwrap();
     assert_eq!(r.status, "403 Forbidden");
+    assert_eq!(refusal_of(&r).code, Code::NotSignedIn);
     let r = g
         .handle(&req(r#"{"password":"open sesame"}"#, None), &|_| {})
         .unwrap();
@@ -163,6 +164,27 @@ fn json_strings_escape() {
         json_str("a\"b\\c\n</script>"),
         "\"a\\\"b\\\\c\\n\\u003c/script>\""
     );
+}
+
+/// A refusal's JSON holds its code: its status's, FFmpeg's own, or the one given; read
+/// back as the refusal it is.
+#[test]
+fn a_refusal_says_its_code() {
+    let body = |r: &Response| -> serde_json::Value { serde_json::from_slice(&r.body).unwrap() };
+    let r = Response::json_err("404 Not Found", "no such page");
+    assert_eq!(
+        body(&r),
+        serde_json::json!({"ok": false, "error": "no such page", "code": "not_found"})
+    );
+    let gone = idn_common::ffmpeg::Program::Ffmpeg.missing().to_string();
+    let r = Response::json_err("400 Bad Request", &gone);
+    assert_eq!(body(&r)["code"], "ffmpeg_not_found");
+    let no = Code::MachineOffline.why("the machine isn't connected");
+    let r = Response::json_coded("400 Bad Request", &no);
+    assert_eq!(body(&r)["code"], "machine_offline");
+    assert_eq!(refusal_of(&r), no);
+    let r = Response::text("503 Service Unavailable", "starting");
+    assert_eq!(refusal_of(&r), Code::NotRunning.why("starting"));
 }
 
 /// A body given a piece at a time goes out whole under the length said; a piece that

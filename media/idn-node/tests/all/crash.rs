@@ -5,9 +5,9 @@
 use crate::common;
 use common::{free_port, join_request};
 
+use idn_authority::{Authority, AuthorityConfig};
 use idn_common::testing::{TempDir, wait_for};
 use idn_open_protocol::node::Node;
-use idn_authority::{Authority, AuthorityConfig};
 use idn_open_protocol::xml::Element;
 use std::process::{Child, Command};
 use std::time::Duration;
@@ -40,6 +40,15 @@ fn crash_reports_and_logs_reach_the_site_manager() {
         passphrase: None,
     })
     .unwrap();
+    // The machines' alerts, as the application takes them.
+    let alerts = std::sync::Arc::new(std::sync::Mutex::new(
+        Vec::<idn_authority::MachineAlert>::new(),
+    ));
+    authority.set_alerts({
+        let alerts = alerts.clone();
+        move |a| alerts.lock().unwrap().push(a)
+    });
+    let taken = || alerts.lock().unwrap().clone();
     let ds = authority.discovery_server(0).unwrap();
     // A program of this machine with a log, and a crash (a thread's panic, through the
     // crash hook).
@@ -121,10 +130,9 @@ fn crash_reports_and_logs_reach_the_site_manager() {
     assert!(report.1.starts_with("crash-crashy-"), "{report:?}");
     // The alert too, with the program's name.
     let alert = || {
-        authority
-            .alerts()
+        taken()
             .into_iter()
-            .find(|a| a.1 == fp && a.4.starts_with("YouTube"))
+            .find(|a| a.fingerprint == fp && a.text.starts_with("YouTube"))
     };
     wait_for(
         "the alert at the Site Manager",
@@ -133,14 +141,18 @@ fn crash_reports_and_logs_reach_the_site_manager() {
     );
     let alert = alert().unwrap();
     assert_eq!(
-        (alert.2.as_str(), alert.3.as_str(), alert.4.as_str()),
-        ("crashy", "warning", "YouTube: the upload can't keep up")
+        (
+            alert.app.as_str(),
+            alert.level.as_str(),
+            alert.event.as_str(),
+            alert.text.as_str()
+        ),
+        ("crashy", "warning", "", "YouTube: the upload can't keep up")
     );
-    assert!(alert.0 > 1_700_000_000, "a time: {alert:?}");
+    assert!(alert.at > 1_700_000_000, "a time: {alert:?}");
     // The typed events: once per input, with their fields and the program's name.
     let lost = || -> Vec<_> {
-        authority
-            .alert_entries()
+        taken()
             .into_iter()
             .filter(|a| a.fingerprint == fp && a.event == "lost")
             .collect()
@@ -152,13 +164,8 @@ fn crash_reports_and_logs_reach_the_site_manager() {
     );
     let events = lost();
     std::thread::sleep(Duration::from_millis(500));
-    let again = authority
-        .alert_entries()
-        .into_iter()
-        .filter(|a| a.fingerprint == fp && a.event == "lost")
-        .count();
-    assert_eq!(again, 2, "each once: {events:?}");
-    let d: serde_json::Value = serde_json::from_str(&events[0].detail).unwrap();
+    assert_eq!(lost().len(), 2, "each once: {events:?}");
+    let d = &events[0].detail;
     assert_eq!(d["app"], "crashy");
     assert!(d["input"] == 1 || d["input"] == 2, "{d}");
     let text = authority.crash_report(&fp, &report.1).unwrap();

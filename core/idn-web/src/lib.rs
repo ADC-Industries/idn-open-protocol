@@ -25,6 +25,7 @@ pub use headers::{
 };
 pub(crate) use hosts::panel_cert;
 pub use hosts::{lan_host_ok, loopback_host, self_signed};
+pub use idn_common::code::Code;
 pub use idn_open_protocol::access::{guard, limits};
 pub use limits::{LoginLimits, LoginRefused, LoginVerdict, Logins, PasswordChecks, PinLock};
 pub use server::{Gate, Server, serve};
@@ -33,6 +34,7 @@ pub use sessions::{
     hash_password, set_site_password, verify_password,
 };
 
+use idn_common::code::Refusal;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
@@ -240,16 +242,26 @@ impl Response {
     }
 
     /// An error as JSON, `{"ok": false, "error": e}`, with `status`: what every panel's
-    /// API answers a refused or failed request with. A missing FFmpeg program has its
-    /// `"code"` beside it ([`idn_common::ffmpeg::NOT_FOUND`]).
+    /// API answers a refused or failed request with. Beside it the `"code"` its status says
+    /// ([`Code::of_answer`]; a missing FFmpeg program its own):
+    /// [`json_refused`](Self::json_refused) where another one is right.
     pub fn json_err(status: &'static str, e: &str) -> Self {
-        let code = idn_common::ffmpeg::code_of(e)
-            .map_or_else(String::new, |c| format!(r#","code":{}"#, json_str(c)));
+        let code = Code::of_answer(status_number(status), e);
+        Response::json_refused(status, code, e)
+    }
+
+    /// An error as JSON, `{"ok": false, "error": e, "code": code}`, with `status`.
+    pub fn json_refused(status: &'static str, code: Code, e: &str) -> Self {
         Response::new(
             status,
             "application/json",
-            format!(r#"{{"ok":false,"error":{}{code}}}"#, json_str(e)),
+            format!(r#"{{"ok":false,"error":{},"code":"{code}"}}"#, json_str(e)),
         )
+    }
+
+    /// [`json_refused`](Self::json_refused) with the code and the text of `e`.
+    pub fn json_coded(status: &'static str, e: &Refusal) -> Self {
+        Response::json_refused(status, e.code, &e.text)
     }
 
     /// Plain text: for an answer that is text, not for an error (those are
@@ -321,6 +333,21 @@ Connection: close\r\n",
         }
         w.flush()
     }
+}
+
+/// The number of a status line (`404 Not Found`); 500 when it has none.
+fn status_number(status: &str) -> u16 {
+    status.get(..3).and_then(|n| n.parse().ok()).unwrap_or(500)
+}
+
+/// The refusal an answer that isn't 2xx says: the `error` and the `code` of its JSON; the
+/// whole body and its status's code where it has none.
+pub fn refusal_of(resp: &Response) -> Refusal {
+    let said = String::from_utf8_lossy(&resp.body);
+    Refusal::read(
+        &resp.body,
+        Code::of_answer(status_number(resp.status), &said),
+    )
 }
 
 /// The request handler.

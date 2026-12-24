@@ -7,9 +7,10 @@
 //!   file that came into the copy only later is left out.
 //! - **How** ([`Mode`]): merged into what is here (a file missing here is fetched; one
 //!   that is here with other content is kept, and the copy's comes in beside it under
-//!   another name), or in place of what is here (what the copy doesn't have, or has
-//!   otherwise, is first put aside by the caller: a library's trash; then the copy's
-//!   files are put in their places).
+//!   another name; one here whose name differs from the copy's only in its letters' case
+//!   is the same file, where the place takes the two for one), or in place of what is here
+//!   (what the copy doesn't have, or has otherwise, is first put aside by the caller: a
+//!   library's trash; then the copy's files are put in their places).
 //! - Before anything is changed, [`look`] says what a restore would do ([`Preview`]):
 //!   what is here, what would be fetched, what differs. The program in front asks the
 //!   person with it.
@@ -549,6 +550,14 @@ fn todo(
         ..Default::default()
     };
     t.preview.here_files = local.len() as u64;
+    // The files here whose names the copy may have in another case only (a place that takes
+    // the two for one, before the copy that names it anew): by their names in small letters.
+    let cased: HashMap<String, String> = if place.ignores_case() {
+        let new = local.keys().filter(|p| !copy.contains_key(*p));
+        new.map(|p| (p.to_lowercase(), p.clone())).collect()
+    } else {
+        HashMap::new()
+    };
     for (path, v) in copy {
         t.preview.copy_files += 1;
         t.preview.copy_bytes += v.size;
@@ -556,6 +565,17 @@ fn todo(
             t.preview.missing += 1;
             t.preview.missing_bytes += v.size;
             t.unheld.push((path, e));
+            continue;
+        }
+        // (The same file only: another one comes in under its own name, as any.)
+        if !local.contains_key(&path)
+            && let Some(name) = cased.get(&path.to_lowercase())
+            && let Some(h) = local.get(name).copied()
+            && compared.same(&under(target, name), &h, &v)?
+        {
+            local.remove(name);
+            t.preview.same += 1;
+            t.same.push((name.clone(), v));
             continue;
         }
         match local.remove(&path) {
@@ -800,7 +820,9 @@ enum Miss {
 }
 
 /// [`fetch`] from the copy at `base`, tried again when it was cut; a copy that went away is
-/// waited for as `patience` says.
+/// waited for as `patience` says. `moved` is told how many bytes of the file are here and how
+/// many of them came now: none of either before its first, and when it was cut (it is
+/// fetched from its beginning again). An error from it is a stop.
 #[allow(clippy::too_many_arguments)]
 fn fetch_patiently(
     place: &dyn Place,
@@ -808,13 +830,21 @@ fn fetch_patiently(
     from: &str,
     to: &Path,
     modified: u64,
-    moved: &mut dyn FnMut(usize) -> io::Result<()>,
+    moved: &mut dyn FnMut(u64, usize) -> io::Result<()>,
     stopped: &dyn Fn() -> bool,
     patience: Patience,
 ) -> Result<(), Miss> {
     let mut tries = 1;
+    if moved(0, 0).is_err() {
+        return Err(Miss::Stopped);
+    }
     loop {
-        let e = match fetch(place, from, to, modified, moved) {
+        let mut here = 0u64;
+        let got = fetch(place, from, to, modified, &mut |n| {
+            here += n as u64;
+            moved(here, n)
+        });
+        let e = match got {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(Miss::Stopped),
             // (Of this machine or this file, whatever the destination does.)
@@ -828,26 +858,65 @@ fn fetch_patiently(
             }
             Err(e) => e,
         };
-        let mut cut_off = matches!(trouble(&e), Trouble::NotReached | Trouble::NotMounted);
-        let began = Instant::now();
-        let mut wait = patience.first;
-        while let Err(gone) = copy_there(place, base) {
-            cut_off = true;
-            if began.elapsed() >= patience.total {
-                return Err(Miss::Gone(gone));
-            }
-            if !pause(wait, stopped) {
-                return Err(Miss::Stopped);
-            }
-            wait = (wait * 2).min(patience.most);
-        }
-        if !cut_off || tries >= FETCH_TRIES {
-            return Err(Miss::File(e));
-        }
-        tries += 1;
-        if !pause(patience.first, stopped) {
+        if moved(0, 0).is_err() {
             return Err(Miss::Stopped);
         }
+        once_more(place, base, e, &mut tries, stopped, patience)?;
+    }
+}
+
+/// After `e`, met with one file of the copy at `base`: a copy that went away is waited for
+/// as `patience` says. `Ok`: that file is to be tried again (`tries`: how often it was).
+fn once_more(
+    place: &dyn Place,
+    base: &str,
+    e: io::Error,
+    tries: &mut u32,
+    stopped: &dyn Fn() -> bool,
+    patience: Patience,
+) -> Result<(), Miss> {
+    let mut cut_off = matches!(trouble(&e), Trouble::NotReached | Trouble::NotMounted);
+    let began = Instant::now();
+    let mut wait = patience.first;
+    while let Err(gone) = copy_there(place, base) {
+        cut_off = true;
+        if began.elapsed() >= patience.total {
+            return Err(Miss::Gone(gone));
+        }
+        if !pause(wait, stopped) {
+            return Err(Miss::Stopped);
+        }
+        wait = (wait * 2).min(patience.most);
+    }
+    if !cut_off || *tries >= FETCH_TRIES {
+        return Err(Miss::File(e));
+    }
+    *tries += 1;
+    if pause(patience.first, stopped) {
+        Ok(())
+    } else {
+        Err(Miss::Stopped)
+    }
+}
+
+/// [`came_beside`], asked again when the copy didn't answer, as a fetch is
+/// ([`once_more`]).
+fn came_beside_patiently(
+    compared: &Compared,
+    target: &Path,
+    rel: &str,
+    v: &Version,
+    patience: Patience,
+) -> Result<bool, Miss> {
+    let mut tries = 1;
+    loop {
+        let e = match came_beside(compared, target, rel, v) {
+            Ok(came) => return Ok(came),
+            Err(e) if trouble(&e) == Trouble::Stopped => return Err(Miss::Stopped),
+            Err(e) => e,
+        };
+        let (place, base) = (compared.place, compared.base);
+        once_more(place, base, e, &mut tries, compared.stopped, patience)?;
     }
 }
 
@@ -874,6 +943,9 @@ pub struct Done {
     pub beside: Vec<(String, String)>,
     /// Files that couldn't be fetched or put aside: `path: why`.
     pub failed: Vec<String>,
+    /// Archived recordings of the copy that couldn't be listed, another one being at their
+    /// place: `path: why` ([`Host::left`]).
+    pub left: Vec<String>,
     /// It was stopped before the end.
     pub stopped: bool,
     /// Files of the copy it meant to fetch and didn't (stopped, or failed): how many.
@@ -930,6 +1002,12 @@ pub trait Host {
         HashMap::new()
     }
 
+    /// What of the copy's index [`Host::expect`] left out for what is at its place here:
+    /// `path: why` ([`Done::left`]).
+    fn left(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Where a file coming to `path` here is in the order they are fetched in: by this
     /// text, those with the same as they were. (A library's recording comes with its
     /// manifest first: a folder without one is no recording.)
@@ -951,6 +1029,11 @@ pub trait Host {
 
     /// The side files asked for are in place (those that could be fetched).
     fn side_files_done(&self) {}
+
+    /// The file coming to `path` here is on its way, `here` bytes of it so far (0: begun, or
+    /// begun again); `None`: it is no more, and didn't come. After its first piece, told at
+    /// most twice a second.
+    fn arriving(&self, _path: &str, _here: Option<u64>) {}
 
     /// A file was put in place (its path here).
     fn fetched(&self, _path: &str) {}
@@ -1035,14 +1118,48 @@ fn free_among(host: &dyn Host, path: &str, taken: &HashSet<String>) -> String {
         .unwrap_or(first)
 }
 
+/// How often at most a [`Host`] is told how much of a file is here ([`Host::arriving`]).
+const SAY_EVERY: Duration = Duration::from_millis(500);
+
+/// A step of a restore's fetches, as it is told of them.
+pub(crate) struct Step<'a> {
+    /// The file (its path here).
+    pub file: &'a str,
+    /// The bytes that came now.
+    pub came: usize,
+    /// While it is on its way: its bytes here so far, and its size.
+    pub now: Option<(u64, u64)>,
+}
+
+impl<'a> Step<'a> {
+    /// `came` bytes more of `file`, `here` in all now, of `size`.
+    fn on_its_way(file: &'a str, came: usize, here: u64, size: u64) -> Step<'a> {
+        Step {
+            file,
+            came,
+            now: Some((here, size.max(here))),
+        }
+    }
+
+    /// `file` is in, or was left.
+    fn over(file: &'a str) -> Step<'a> {
+        Step {
+            file,
+            came: 0,
+            now: None,
+        }
+    }
+}
+
 /// The copy at `base` of `place` restored into `target` ([`Mode`]), as of the end of the
 /// day `as_of` (`None`: as the copy is now), for `host`.
 ///
-/// `moved(bytes)` is told each piece fetched (a caller waits there to hold a speed); an
-/// error from it stops the restore (`stopped`), as does `stopped()` between files. A
-/// file that can't be fetched or put aside is named in `failed` and the others go on. A
-/// destination that goes away is waited for ([`OUTAGE`]); one that stays away ends the
-/// restore, said once in `failed`, what wasn't fetched still owed.
+/// `moved` is told each piece fetched (a caller waits there to hold a speed), and when a file
+/// begins and ends ([`Step`]); an error from it stops the restore (`stopped`), as does
+/// `stopped()` between files. A file that can't be fetched or put aside is named in
+/// `failed` and the others go on. A destination that goes away is waited for ([`OUTAGE`]);
+/// one that stays away ends the restore, said once in `failed`, what wasn't fetched still
+/// owed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn restore(
     place: &dyn Place,
@@ -1052,7 +1169,7 @@ pub(crate) fn restore(
     mode: Mode,
     as_of: Option<&str>,
     host: &dyn Host,
-    moved: &mut dyn FnMut(&str, usize) -> io::Result<()>,
+    moved: &mut dyn FnMut(&Step<'_>) -> io::Result<()>,
     stopped: &dyn Fn() -> bool,
     owed_file: Option<&Path>,
 ) -> io::Result<Done> {
@@ -1071,7 +1188,7 @@ fn restore_with(
     mode: Mode,
     as_of: Option<&str>,
     host: &dyn Host,
-    moved: &mut dyn FnMut(&str, usize) -> io::Result<()>,
+    moved: &mut dyn FnMut(&Step<'_>) -> io::Result<()>,
     stopped: &dyn Fn() -> bool,
     owed_file: Option<&Path>,
     patience: Patience,
@@ -1178,7 +1295,7 @@ fn restore_with(
             Mode::Replace if under(target, &path).exists() => {}
             Mode::Replace => jobs.push((path.clone(), path, v)),
             // (Run again: the copy's file already came in beside the one here.)
-            Mode::Merge => match came_beside(&compared, target, &path, &v) {
+            Mode::Merge => match came_beside_patiently(&compared, target, &path, &v, patience) {
                 Ok(true) => {
                     owed.remove(&path);
                 }
@@ -1187,11 +1304,16 @@ fn restore_with(
                     taken.insert(name.clone());
                     jobs.push((path, name, v));
                 }
-                Err(e) if trouble(&e) == Trouble::Stopped => {
+                Err(Miss::Stopped) => {
                     done.stopped = true;
                     return Ok(done);
                 }
-                Err(e) => done.failed.push(format!("{path}: {e}")),
+                // (Nothing was changed here yet: all still owed.)
+                Err(Miss::Gone(e)) => {
+                    done.failed.push(gone_text(&e));
+                    return Ok(done);
+                }
+                Err(Miss::File(e)) => done.failed.push(format!("{path}: {e}")),
             },
         }
     }
@@ -1200,6 +1322,7 @@ fn restore_with(
         .map(|(path, name, _)| (path.clone(), name.clone()))
         .collect();
     let known = host.expect(index.as_ref(), &pairs, mode);
+    done.left = host.left();
     jobs.sort_by_cached_key(|(_, name, _)| host.order(name));
     let files: Vec<(String, u64)> = jobs.iter().map(|(_, n, v)| (n.clone(), v.size)).collect();
     host.coming(&files);
@@ -1227,16 +1350,29 @@ fn restore_with(
         // (Its own time when known; else the copy's, which on a remote that keeps none
         // is when it got the file: a later look then takes it for the same file.)
         let at = known.get(&name).copied().unwrap_or(v.modified);
+        let mut said_at: Option<Instant> = None;
         let got = fetch_patiently(
             place,
             base,
             &from,
             &to,
             at,
-            &mut |n| moved(&name, n),
+            &mut |here, came| {
+                // (Its beginning and its first piece always: a slow one's next may be long.)
+                if here == came as u64 || said_at.is_none_or(|t| t.elapsed() >= SAY_EVERY) {
+                    said_at = Some(Instant::now());
+                    host.arriving(&name, Some(here));
+                }
+                moved(&Step::on_its_way(&name, came, here, v.size))
+            },
             stopped,
             patience,
         );
+        // (A stop is seen before the next file.)
+        let _ = moved(&Step::over(&name));
+        if got.is_err() {
+            host.arriving(&name, None);
+        }
         match got {
             Ok(()) => {
                 owed.remove(&path);
@@ -1287,7 +1423,7 @@ fn fetch_side(
     side: &BTreeMap<String, Version>,
     owed: &mut BTreeSet<String>,
     done: &mut Done,
-    moved: &mut dyn FnMut(&str, usize) -> io::Result<()>,
+    moved: &mut dyn FnMut(&Step<'_>) -> io::Result<()>,
     stopped: &dyn Fn() -> bool,
     patience: Patience,
 ) {
@@ -1314,11 +1450,12 @@ fn fetch_side(
                     &join(base, &v.at),
                     &to,
                     v.modified,
-                    &mut |n| moved(name, n),
+                    &mut |here, came| moved(&Step::on_its_way(name, came, here, v.size)),
                     stopped,
                     patience,
                 )
             });
+        let _ = moved(&Step::over(name));
         match got {
             Ok(()) => {
                 owed.remove(path);
@@ -1418,8 +1555,9 @@ pub fn owed_rules(file: &Path) -> Vec<String> {
 
 impl Done {
     /// `{"fetched", "bytes", "side_files", "archived", "aside", "beside": [[here, came in
-    /// as], …], "failed": [..], "stopped", "owed", "before": Preview::to_json}`; at most 50 of
-    /// each list (all counted in `beside_count` and `failed_count`). `archived`: as
+    /// as], …], "failed": [..], "left": [..], "stopped", "owed", "before":
+    /// Preview::to_json}`; at most 50 of each list (all counted in `beside_count`,
+    /// `failed_count` and `left_count`). `archived`: as
     /// [`Preview::archived`], the items left where they are.
     pub fn to_json(&self) -> Value {
         let some = |l: &[String]| l.iter().take(50).cloned().collect::<Vec<_>>();
@@ -1429,6 +1567,7 @@ impl Done {
             "beside": self.beside.iter().take(50).map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
             "beside_count": self.beside.len(),
             "failed": some(&self.failed), "failed_count": self.failed.len(),
+            "left": some(&self.left), "left_count": self.left.len(),
             "stopped": self.stopped, "owed": self.owed, "before": self.preview.to_json()})
     }
 }
@@ -1467,8 +1606,10 @@ impl Ask {
 pub struct Progress {
     /// Bytes fetched so far (those of the file on its way included).
     pub bytes: u64,
-    /// The file on its way (its path here).
+    /// The file on its way, or the last one that was (its path here).
     pub file: String,
+    /// While one is on its way: its bytes here so far, and its size.
+    pub now: Option<(u64, u64)>,
 }
 
 /// `location` opened for reading by `storage`, and `f` run with it and the limiter its reads
@@ -1552,13 +1693,14 @@ pub fn run(
             ask.mode,
             ask.as_of.as_deref(),
             host,
-            &mut |file, n| {
-                at.bytes += n as u64;
-                if at.file != file {
-                    at.file = file.to_owned();
+            &mut |s| {
+                at.bytes += s.came as u64;
+                if at.file != s.file {
+                    at.file = s.file.to_owned();
                 }
+                at.now = s.now;
                 progress(&at);
-                if !wait_unless_stopped(limit.owe(n as u64), stop) {
+                if !wait_unless_stopped(limit.owe(s.came as u64), stop) {
                     return Err(cut());
                 }
                 Ok(())

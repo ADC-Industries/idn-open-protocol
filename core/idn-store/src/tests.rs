@@ -296,6 +296,8 @@ fn redb_does_all_the_store_does() {
     assert!(s.read(|r| r.is_empty(MADE)).unwrap());
     // Nothing for files on redb: the folder is the store.
     assert_eq!(s.files_sync(d.path()).unwrap(), 0);
+    let now = std::time::Instant::now();
+    assert_eq!(s.files_sync_last(d.path(), now).unwrap(), 0);
     assert!(!s.restored().unwrap());
     s.clear_restored().unwrap();
 }
@@ -709,6 +711,141 @@ fn postgres_keeps_the_state_folders_files() {
     s.clear_restored().unwrap();
     assert!(!s.restored().unwrap());
     drop_schema(&s);
+}
+
+/// A file caught while it is being written is whole in the store after the next sync, and
+/// after the last one of a stop at the latest; the thread that syncs now and then ends with
+/// that one. With no time left nothing is sent, and it is said.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_has_the_files_whole_after_the_last_sync() {
+    use std::io::Write as _;
+    use std::time::{Duration, Instant};
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    let s = Store::open_postgres(&cfg).unwrap();
+    let a = TempDir::new("kv-pg-last-a");
+    std::fs::create_dir_all(a.join("voice/rec")).unwrap();
+    std::fs::write(a.join("users.json"), b"{}").unwrap();
+    s.files_start(a.path()).unwrap();
+    // (Its stop's channel ends the thread; the pass itself is asked for below.)
+    s.files_sync_every(a.path().to_path_buf(), Duration::from_secs(3600));
+    let in_store = |s: &Store| file_rows(s)["voice/rec/1.vfr"].clone();
+    let mut f = std::fs::File::create(a.join("voice/rec/1.vfr")).unwrap();
+    f.write_all(b"half").unwrap();
+    assert_eq!(s.files_sync(a.path()).unwrap(), 1);
+    assert_eq!(in_store(&s), b"half");
+    f.write_all(b" and half").unwrap();
+    assert_eq!(
+        s.files_sync(a.path()).unwrap(),
+        1,
+        "the next sync corrects it"
+    );
+    f.write_all(b", whole").unwrap();
+    drop(f);
+    // No time: nothing sent.
+    let e = s.files_sync_last(a.path(), Instant::now()).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+    assert_eq!(in_store(&s), b"half and half");
+    let until = Instant::now() + Duration::from_secs(30);
+    assert_eq!(s.files_sync_last(a.path(), until).unwrap(), 1);
+    assert_eq!(in_store(&s), b"half and half, whole");
+    // One made now and then that was about to begin sends nothing more.
+    std::fs::write(a.join("voice/rec/2.vfr"), b"half").unwrap();
+    let Kept::Pg(p) = &s.0.kept else {
+        unreachable!()
+    };
+    assert_eq!(files::sync_now_and_then(p, a.path()).unwrap(), 0);
+    assert!(p.files_stop.lock().unwrap().is_empty());
+    drop_schema(&s);
+}
+
+/// A file whose mode alone changed is sent with the new one, and a restore gives it back; a
+/// file that can't be read is named, the others sent all the same.
+#[cfg(all(feature = "postgres", unix))]
+#[test]
+fn postgres_keeps_modes_and_names_unreadable_files() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    let set = |p: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let s = Store::open_postgres(&cfg).unwrap();
+    let a = TempDir::new("kv-pg-modes-a");
+    std::fs::write(a.join("ca.key"), b"key").unwrap();
+    set(&a.join("ca.key"), 0o644);
+    assert_eq!(s.files_start(a.path()).unwrap(), 1);
+    set(&a.join("ca.key"), 0o600);
+    assert_eq!(s.files_sync(a.path()).unwrap(), 1);
+    assert_eq!(s.files_sync(a.path()).unwrap(), 0);
+    let b = TempDir::new("kv-pg-modes-b");
+    assert_eq!(s.files_start(b.path()).unwrap(), 1);
+    assert_eq!(mode(&b.join("ca.key")), 0o600);
+    // A restore: the same data in the folder, its mode as it was kept.
+    set(&b.join("ca.key"), 0o644);
+    if let Kept::Pg(p) = &s.0.kept {
+        p.mark_restored().unwrap();
+    }
+    s.files_start(b.path()).unwrap();
+    assert_eq!(mode(&b.join("ca.key")), 0o600);
+    s.clear_restored().unwrap();
+
+    std::fs::write(a.join("closed.txt"), b"x").unwrap();
+    std::fs::write(a.join("open.txt"), b"y").unwrap();
+    set(&a.join("closed.txt"), 0);
+    if std::fs::read(a.join("closed.txt")).is_ok() {
+        idn_common::testing::skip("a user whose access is checked", "this one reads any file");
+    } else {
+        assert_eq!(s.files_sync(a.path()).unwrap(), 1, "the other one");
+        let u = s.files_unread();
+        assert_eq!(u.len(), 1, "{u:?}");
+        assert_eq!(u[0].0, "closed.txt");
+        set(&a.join("closed.txt"), 0o600);
+        assert_eq!(s.files_sync(a.path()).unwrap(), 1);
+        assert!(s.files_unread().is_empty());
+    }
+    drop_schema(&s);
+}
+
+/// A connection ended by the server while idle (the server started again) is no error for
+/// the next statement that only reads: made anew, and asked once more.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_asks_again_when_an_idle_connection_went() {
+    let (Some(cfg), Some(other)) = (test_postgres(), test_postgres()) else {
+        return;
+    };
+    let s = Store::open_postgres(&cfg).unwrap();
+    let ender = Store::open_postgres(&other).unwrap();
+    s.set_note("site.name", "Hall").unwrap();
+    let (Kept::Pg(p), Kept::Pg(e)) = (&s.0.kept, &ender.0.kept) else {
+        panic!("postgres expected")
+    };
+    let end = || {
+        let pid: i32 = p
+            .on_writer(|c| c.query_one("SELECT pg_backend_pid()", &[])?.try_get(0))
+            .unwrap();
+        let ended: bool = e
+            .on_writer(move |c| {
+                c.query_one("SELECT pg_terminate_backend($1)", &[&pid])?
+                    .try_get(0)
+            })
+            .unwrap();
+        assert!(ended);
+    };
+    end();
+    assert_eq!(
+        s.notes("site.").unwrap(),
+        [("site.name".to_owned(), "Hall".to_owned())]
+    );
+    end();
+    assert!(!s.restored().unwrap());
+    drop_schema(&s);
+    drop_schema(&ender);
 }
 
 /// A file over the cap (256 MB in a deployment, a few bytes here) stays in the state

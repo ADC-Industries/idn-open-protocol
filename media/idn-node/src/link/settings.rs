@@ -29,8 +29,9 @@ use crate::server::{
 use idn_common::err::invalid_input as invalid;
 use idn_common::sync::LockOk as _;
 
-/// Held through each read-modify-write of the machine's own files and its secrets in this
-/// process (two API calls at once lost one's change).
+/// Held through every change of the machine's own files and its secrets in this process: two
+/// API calls at once lost one's change, as did a file set while it was switched on or off.
+/// ([`put`] and [`remove_file`] are called with it held.)
 static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A settings file's name made a path, if the name is allowed.
@@ -261,7 +262,7 @@ fn json_table(name: &str, json: &Json) -> io::Result<toml::Table> {
 /// as given; its other keys are written as `t` has them, or, `keep_rest`, kept as the
 /// file has them; a document there that doesn't read is refused before the Node takes
 /// anything. Everything checked before anything is written. Returns the text written
-/// (the settings document's without its secrets).
+/// (the settings document's without its secrets). Called with [`CHANGING`] held.
 fn put(
     state: &Path,
     name: &str,
@@ -281,7 +282,8 @@ fn put(
             Some(x) => x.to_owned(),
             None => toml::to_string(&t).map_err(|e| invalid(e.to_string()))?,
         };
-        idn_common::fsutil::write_atomic(&path, text.as_bytes())?;
+        // (Private: it may hold a password, `[mqtt]`'s for one.)
+        idn_common::fsutil::write_private(&path, text.as_bytes())?;
         return Ok(text);
     }
     read_node_document(state)?;
@@ -317,7 +319,9 @@ pub fn write(
     json: &Json,
     node: Option<&dyn SiteStore>,
 ) -> io::Result<String> {
-    put(state, name, json_table(name, json)?, None, node, false)
+    let t = json_table(name, json)?;
+    let _one_at_a_time = CHANGING.lock_ok();
+    put(state, name, t, None, node, false)
 }
 
 /// Writes a file of the machine's own from its TOML, as given (comments kept), once it
@@ -331,6 +335,7 @@ pub fn write_text(
     node: Option<&dyn SiteStore>,
 ) -> io::Result<String> {
     let t: toml::Table = toml::from_str(text).map_err(|e| invalid(format!("not valid: {e}")))?;
+    let _one_at_a_time = CHANGING.lock_ok();
     put(state, name, t, Some(text), node, false)
 }
 
@@ -348,7 +353,9 @@ pub fn set_node(state: &Path, json: &Json, node: Option<&dyn SiteStore>) -> io::
              [[service]] and [[forward]] are set with PUT /settings/files/node (the whole document)"
         )));
     }
-    put(state, "node", json_table("node", json)?, None, node, true)
+    let t = json_table("node", json)?;
+    let _one_at_a_time = CHANGING.lock_ok();
+    put(state, "node", t, None, node, true)
 }
 
 /// The modules a settings file holds that have `enabled` (§N.47): its `[health]`,
@@ -413,6 +420,12 @@ pub fn set_enabled(state: &Path, name: &str, on: bool) -> io::Result<usize> {
 /// document keeps the Node's settings: only its other keys go (refused while it doesn't
 /// read).
 pub fn remove(state: &Path, name: &str) -> io::Result<bool> {
+    let _one_at_a_time = CHANGING.lock_ok();
+    remove_file(state, name)
+}
+
+/// [`remove`], with [`CHANGING`] held.
+fn remove_file(state: &Path, name: &str) -> io::Result<bool> {
     let path = file_path(state, name).ok_or_else(|| invalid("no such file"))?;
     if name == "node" {
         let _one_at_a_time = DOCUMENT.lock_ok();
@@ -546,7 +559,7 @@ pub fn restore(
 fn remove_others(state: &Path, files: &Map<String, Json>) -> io::Result<()> {
     for f in list(state).into_iter().filter(|f| f.local) {
         if !files.contains_key(&f.name) {
-            remove(state, &f.name)?;
+            remove_file(state, &f.name)?;
         }
     }
     Ok(())

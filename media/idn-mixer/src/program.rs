@@ -88,7 +88,7 @@ usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port
   open). It takes no inputs and sends nothing to the
   network but the output endpoints it is given. Its own state folder (--state; default:
   offline in the desk's), and its own ports beside a live desk (API 29226, network
-  29227). In a site, its network port takes the site's tokens.
+  29227) unless --port and --lan-port give others. In a site, its network port takes the site's tokens.
   --iem-port: the UDP port phones take the IEM flow on (§M.26; default 29224, the
   network desk's 29225; taken, another free one, as GET /api/v1/iem says); --no-iem-net:
   no Opus flow for phones (the IEM source for wired listeners stays).
@@ -166,6 +166,7 @@ fn parse_args() -> Option<Args> {
         osc: None,
         osc_allow: Vec::new(),
     };
+    let (mut port, mut lan_port) = (None, None);
     let cfg = &mut a.cfg;
     // (Bad or missing values print the usage and stop; `--version` answers.)
     let mut it = idn_open_protocol::cli::Args::new(USAGE);
@@ -178,7 +179,7 @@ fn parse_args() -> Option<Args> {
             }
             "--inputs" => cfg.inputs = it.value(&arg),
             "--outputs" => cfg.outputs = it.value(&arg),
-            "--port" => a.port = it.value(&arg),
+            "--port" => port = Some(it.value(&arg)),
             "--latency" => {
                 // Asked for: held, not adapted.
                 cfg.latency_ms = it.value(&arg);
@@ -290,7 +291,7 @@ fn parse_args() -> Option<Args> {
                 list_cards();
                 return None;
             }
-            "--lan-port" => a.lan_port = it.value(&arg),
+            "--lan-port" => lan_port = Some(it.value(&arg)),
             "--no-lan" => a.no_lan = true,
             "--lan-password" => {
                 a.lan_password = Some(
@@ -336,16 +337,21 @@ fn parse_args() -> Option<Args> {
         }
     }
     one_clock(&a.cfg);
-    // An offline desk beside a live one: ports of its own unless given.
-    if a.offline.is_some() {
-        if a.port == idn_common::ports::DESK {
-            a.port = idn_common::ports::OFFLINE_DESK;
-        }
-        if a.lan_port == idn_common::ports::DESK_LAN {
-            a.lan_port = idn_common::ports::OFFLINE_DESK_LAN;
-        }
-    }
+    (a.port, a.lan_port) = ports(port, lan_port, a.offline.is_some());
     Some(a)
+}
+
+/// The API's port on this machine and the network's: those given, whichever they are (an
+/// offline desk given the live desk's own port took another without a word), else the live
+/// desk's, or an offline desk's own beside it.
+fn ports(port: Option<u16>, lan_port: Option<u16>, offline: bool) -> (u16, u16) {
+    use idn_common::ports::{DESK, DESK_LAN, OFFLINE_DESK, OFFLINE_DESK_LAN};
+    let (own, own_lan) = if offline {
+        (OFFLINE_DESK, OFFLINE_DESK_LAN)
+    } else {
+        (DESK, DESK_LAN)
+    };
+    (port.unwrap_or(own), lan_port.unwrap_or(own_lan))
 }
 
 /// `--list-midi`: the MIDI ports a surface can be on.

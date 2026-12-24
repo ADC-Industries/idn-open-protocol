@@ -13,8 +13,9 @@
 //! - Commands: `{"id", "cmd": "route", "body": {…}}` as `POST /api/v1/route`; one refused
 //!   for the role (403) also gets a `denied` event on this channel.
 //! - Typed events as they happen (`{"type": "event", "event", …}`, idn-node.md §N.41):
-//!   the Site Manager's own (a machine needing attention, a version mismatch, a join
-//!   denied, a code expired or burned) and the machines' (passed on by their Nodes).
+//!   the site's journal's (`crate::journal`): the Site Manager's own (a machine online or
+//!   offline, one needing attention, a version that doesn't work here, a join denied, a
+//!   code expired or burned) and the machines' (passed on by their Nodes).
 
 use super::*;
 

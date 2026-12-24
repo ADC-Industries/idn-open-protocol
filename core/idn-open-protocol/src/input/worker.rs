@@ -35,7 +35,14 @@ impl Worker {
         let mut udp_session = None;
         let (mut udp_ids, mut quic_ids) = (None, None);
         let udp = if want(Transport::Udp) {
-            let u = trx::UdpUnicast::start(0, 0, limits, sender_ip.clone(), sink.clone())?;
+            let u = trx::UdpUnicast::start(
+                0,
+                0,
+                limits,
+                sender_ip.clone(),
+                sink.clone(),
+                queue.media_lost.clone(),
+            )?;
             log(format!(
                 "UDP unicast on ports {} / {} (ids {} / {})",
                 u.video.0, u.audio.0, u.video.1, u.audio.1
@@ -257,7 +264,7 @@ impl Worker {
             lost_at: None,
             next_fast: Instant::now(),
             last_report: Instant::now(),
-            report_base: [0; 5],
+            report_base: [0; 7],
             next_ping: Instant::now(),
             ping_id: 0,
             started: Instant::now(),
@@ -269,6 +276,7 @@ impl Worker {
             next_gpu: None,
             #[cfg(feature = "gpu")]
             uploads: None,
+            decoding: Default::default(),
             codec_meta: VecDeque::new(),
             ahead: Ahead::new(),
             dec_color: None,
@@ -699,6 +707,7 @@ impl Worker {
                 return Some("secure QUIC media with a wrong session token".into());
             }
             Incoming::Media(k, via, Err(e), _) => {
+                self.queue.media_lost.add(k, 1);
                 self.emit(InputEvent::Error(format!("{via}: bad {k:?} message: {e}")));
                 return None;
             }

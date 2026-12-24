@@ -146,6 +146,7 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         .route(idn_link::transport::WS_PATH, get(link))
         .route("/api/tokens", post(mint).get(tokens))
         .route("/api/tokens/{id}", delete(withdraw))
+        .route("/api/waiting", get(waiting))
         .route("/api/tokens/{id}/admit", post(admit))
         .route("/api/tokens/{id}/refuse", post(refuse))
         .route("/api/machines", get(machines))
@@ -187,6 +188,7 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         )
         .route("/api/releases/{product}/{version}", delete(release_delete))
         .route("/api/updates", get(updates_get).post(updates_offer))
+        .route("/api/updates/stop", post(updates_stop))
         .route("/api/machines/{fp}/rollback", post(machine_rollback))
         .route("/api/machines/{fp}/pin", post(machine_pin))
         .route("/api/machines/{fp}/logs", post(machine_logs))
@@ -541,17 +543,17 @@ pub(crate) fn hidden_for_viewer(v: &mut serde_json::Value) {
 /// it (named "IDN_API_KEY" there, §SM.3).
 pub const LINK_KEY_CALLER: &str = "key:link";
 
-/// An error answer: `{"ok": false, "error": why}` as JSON with `status`, the one error
+/// An error answer: `{"ok": false, "error": why, "code"}` as JSON with `status`, the one error
 /// format of every IDN program's HTTP API (the shared `idn_web::axum`).
 /// Every refusal and failure of the Site Manager's API goes through it; a success
 /// without a body stays an empty 204.
 pub(crate) use idn_web::axum::err;
 
 /// An operation's refusal or failure ([`crate::site_api::ApiError`]) in the one error
-/// format, with the same status the LAN API answers it with.
+/// format, with the code and the status the LAN API answers it with.
 pub(crate) fn api_err(e: &crate::site_api::ApiError) -> Response {
     let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    err(status, e.message())
+    idn_web::axum::refused(status, e.code(), e.message())
 }
 
 /// Not allowed: 401.

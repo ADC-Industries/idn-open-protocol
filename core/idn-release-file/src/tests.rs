@@ -529,3 +529,21 @@ fn a_store_takes_uploads_in_order() {
     let small = store.clone().max_size(5);
     assert!(small.upload_piece(0, b"123456").is_err());
 }
+
+/// Uploads left half checked by a crash go at the start, whichever process left them; the
+/// one coming in and the releases stay.
+#[test]
+fn uploads_a_crash_left_are_swept() {
+    let dir = TempDir::new("release-store-sweep");
+    let store = Store::new(dir.join("releases"));
+    assert_eq!(store.sweep_uploads(), 0, "no folder yet");
+    store.upload_piece(0, b"abc").unwrap();
+    let mine = format!("upload.{}.0.part", std::process::id());
+    let stays = [Store::UPLOAD, "upload.x.1.part", "app-1.0.0.idnrelease"];
+    for n in [mine.as_str(), "upload.1.7.part", stays[1], stays[2]] {
+        std::fs::write(store.dir().join(n), b"x").unwrap();
+    }
+    assert_eq!(store.sweep_uploads(), 2);
+    assert!(stays.iter().all(|n| store.dir().join(n).exists()));
+    assert_eq!(std::fs::read_dir(store.dir()).unwrap().count(), 3);
+}

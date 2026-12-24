@@ -52,7 +52,7 @@ test('two endpoints in one process stay apart', { timeout: 90000 }, async (t) =>
   const ib2 = await sb.waitFor((x) => x.msg === 'item' && x.id === sentB2.id, 20000, "B's second item");
   await sb.stream.ack([ib2.seq]);
   assert.equal((await b.health()).ok, true);
-  await assert.rejects(a.health(), /closed/);
+  await assert.rejects(a.health(), (e) => e.code === 'not_running' && e.message === 'the endpoint is closed');
 
   await mb.stop();
   sb.stream.close();

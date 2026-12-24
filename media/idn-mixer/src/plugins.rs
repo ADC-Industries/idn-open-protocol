@@ -13,9 +13,9 @@ use idn_plugin_host::Host;
 use idn_plugin_host::protocol::{ChainAudio, Running};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long building a chain may take (a big plugin loads its samples).
 const BUILD: Duration = Duration::from_secs(30);
@@ -88,6 +88,17 @@ pub fn strip_name(chain: u32) -> String {
         Some(k) => bus_strip_name(k),
         None => format!("chain {chain}"),
     }
+}
+
+/// Why a plugin host stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// It crashed in one plugin.
+    Blamed,
+    /// It crashed, not tied to one plugin.
+    Crashed,
+    /// It ended while no plugin was in use.
+    Idle,
 }
 
 /// Why the plugins are off after repeated crashes (crashes not put down to one plugin).
@@ -303,6 +314,9 @@ pub struct Plugins {
     /// What the host was in when it last crashed, in words (the state's
     /// `plugins.last_crash`).
     last_crash: Mutex<Option<String>>,
+    /// Whether the last apply wanted any plugin: a host that stops while none is wanted
+    /// is said as that, not as a crash.
+    in_use: AtomicBool,
 }
 
 /// A signature of what is to be built (to tell when it changed).
@@ -384,6 +398,7 @@ impl Plugins {
             blame: Mutex::default(),
             notes: Mutex::default(),
             last_crash: Mutex::new(None),
+            in_use: AtomicBool::new(false),
         }
     }
 
@@ -407,9 +422,10 @@ impl Plugins {
         self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// A host that stopped (crashed) let go of, its crash put down to a plugin if it can be
-    /// (that plugin blamed: set aside at the next build) or else counted: three in a
-    /// minute and the plugins stay off ([`GIVEN_UP`]). Done first in an apply, while what
+    /// A host that stopped let go of. With no plugin in use that is all: no failure, and no
+    /// restart counted (nothing is started until the next plugin). Else it crashed: put down
+    /// to a plugin if it can be (that plugin blamed: set aside at the next build) or else
+    /// counted: three in a minute and the plugins stay off ([`GIVEN_UP`]). Done first in an apply, while what
     /// was built in it is still known.
     fn reap(&self) -> Result<(), String> {
         self.reap_locked(&mut self.host.lock_ok())
@@ -423,8 +439,12 @@ impl Plugins {
         let Some(dead) = h.take() else {
             return Ok(());
         };
+        let why = self.why_stopped(&dead);
+        if why == Stop::Idle {
+            return Ok(());
+        }
         *self.restarts.lock_ok() += 1;
-        if self.crash_blamed(&dead) {
+        if why == Stop::Blamed {
             return Ok(());
         }
         let mut c = self.crashes.lock_ok();
@@ -448,8 +468,8 @@ impl Plugins {
 
     /// Reads what the stopped host `dead` was in (its chains' notes in the shared memory)
     /// and puts the crash down to a plugin if it can; says what it found in the log and in
-    /// `last_crash`. Whether a plugin was blamed.
-    fn crash_blamed(&self, dead: &Host) -> bool {
+    /// `last_crash`.
+    fn why_stopped(&self, dead: &Host) -> Stop {
         let running = dead.running_plugins();
         let (said, blamed) = {
             let built = self.built.lock_ok();
@@ -462,21 +482,33 @@ impl Plugins {
             );
             (said.join("; "), blamed)
         };
-        let text = match &blamed {
-            Some((chain, b)) => format!(
-                "the plugin host crashed while {}'s plugin {} processed sound: that plugin is bypassed (loaded, not run) until it is removed, replaced, or bypassed and back; the other plugins start again",
-                strip_name(*chain),
-                b.name
+        let (why, text) = match &blamed {
+            Some((chain, b)) => (
+                Stop::Blamed,
+                format!(
+                    "the plugin host crashed while {}'s plugin {} processed sound: that plugin is bypassed (loaded, not run) until it is removed, replaced, or bypassed and back; the other plugins start again",
+                    strip_name(*chain),
+                    b.name
+                ),
             ),
-            None if said.is_empty() => {
+            None if said.is_empty() && !self.in_use.load(Ordering::SeqCst) => (
+                Stop::Idle,
+                "the plugin host stopped with no plugin in use; it starts again with the next one"
+                    .to_owned(),
+            ),
+            None if said.is_empty() => (
+                Stop::Crashed,
                 "the plugin host crashed with no plugin noted as running (not tied to a plugin)"
-                    .to_owned()
-            }
-            None => format!("the plugin host crashed in: {said} (not tied to one plugin)"),
+                    .to_owned(),
+            ),
+            None => (
+                Stop::Crashed,
+                format!("the plugin host crashed in: {said} (not tied to one plugin)"),
+            ),
         };
         idn_open_protocol::log::log(&format!("mixer: {text}"));
         *self.last_crash.lock_ok() = Some(text);
-        blamed.is_some()
+        why
     }
 
     /// What the host was in when it last crashed, in words.
@@ -647,6 +679,8 @@ impl Plugins {
         // plugin blamed now is built bypassed already.
         let reaped = self.reap();
         let mut want = wanted(s);
+        // (After `reap`: a host that stopped is described by what it had in use.)
+        self.in_use.store(!want.is_empty(), Ordering::SeqCst);
         *self.applied.lock_ok() = None;
         let (asked, began) = (want.clone(), self.epoch.load(Ordering::SeqCst));
         *self.notes.lock_ok() = self.blame.lock_ok().apply_to(&mut want);
@@ -1136,8 +1170,10 @@ impl Plugins {
     }
 
     /// Reads the state of plugins whose parameters changed (all of them with `all`):
-    /// those whose state is new.
-    pub fn refresh(&self, all: bool) -> Vec<ReadState> {
+    /// those whose state is new. `within`: the longest it takes over all of them; those not
+    /// answered by then are left as they are (`None`: each has its time to answer).
+    pub fn refresh(&self, all: bool, within: Option<Duration>) -> Vec<ReadState> {
+        let end = within.and_then(|w| Instant::now().checked_add(w));
         let todo: Vec<(u32, usize)> = if all {
             self.built
                 .lock_ok()
@@ -1154,9 +1190,15 @@ impl Plugins {
         };
         let mut out = Vec::new();
         for (chain, index) in todo {
+            let left = end.map_or(QUICK, |e| {
+                e.saturating_duration_since(Instant::now()).min(QUICK)
+            });
+            if left.is_zero() {
+                break;
+            }
             let Ok(r) = h.request(
                 json!({"cmd": "state", "chain": chain, "index": index}),
-                QUICK,
+                left,
             ) else {
                 continue;
             };

@@ -440,23 +440,40 @@ export interface ItemMessage {
   payload_b64?: string;
 }
 
-/** The site's journal events this version names (the list is open: newer ones may come). */
+/**
+ * The site's journal events this version names (the list is open: newer ones may come, and a
+ * machine's programs have their own, passed on with `app`). One name for each thing that
+ * happens; an outage's end is its event again with `over: true`.
+ */
 export type KnownEvent =
-  | 'joined' | 'recovered' | 'revoked' | 'revocations_applied' | 'online' | 'offline'
-  | 'dead_letter' | 'linked' | 'version' | 'request' | 'join_requested' | 'join_code_burned'
-  | 'clock_unlocked' | 'probe_link' | 'audit' | 'note' | 'compat_changed'
-  | 'storage_location_failed' | 'storage_location_working';
+  // Machines: `online` with a machine's first connection (LAN or link), `offline` with its last.
+  | 'online' | 'offline' | 'joined' | 'left' | 'revoked' | 'linked' | 'recovered'
+  | 'revocations_applied' | 'compat_changed'
+  // Joining and pairing.
+  | 'join_requested' | 'join_cancelled' | 'join_withdrawn' | 'join_denied' | 'join_refused'
+  | 'join_code_used' | 'join_code_expired' | 'join_code_burned' | 'join_code_wrong'
+  | 'join_waiting' | 'join_waiting_ended' | 'key_requested' | 'key_request_cancelled'
+  // Messages of the machines.
+  | 'request' | 'dead_letter' | 'inbox_full'
+  // What is wrong (and, with `over`, right again).
+  | 'site_link_slow' | 'site_link_tested' | 'clock_unlocked' | 'clock_offset' | 'link_down'
+  | 'link_slow' | 'stream_loss' | 'service_failed' | 'update_failed' | 'update_rolled_back'
+  | 'site_backup_failed' | 'cloud_backup_failed' | 'cloud_backup_overdue'
+  | 'cloud_backup_restored' | 'cloud_backup_restore_failed' | 'cloud_backup_verified'
+  | 'cloud_backup_verify_failed' | 'storage_location_failed'
+  // An entry without a name of its own (a program's plain alert, with `app`).
+  | 'note';
 
 /**
  * A machine's version compatibility changed (`Machine.compat.status`), told once per change:
  * never at a link whose status is the same as before. A machine's first link is told only
- * when its status isn't `ok` (`from` is then `unknown`). Its `level` is `warning` unless
- * `to` is `ok`.
+ * when its status is neither `ok` nor `unknown` (`from` is then `unknown`). Its `level` is
+ * `warning` unless `to` is `ok`.
  */
 export interface CompatChangedEvent extends EventMessage {
   event: 'compat_changed';
   fingerprint: string;
-  machine: string;
+  machine: string | null;
   name: string;
   tags: Tags;
   /** The status before, and now. */
@@ -465,6 +482,10 @@ export interface CompatChangedEvent extends EventMessage {
   /** Its version now, and before (null: none given). */
   version: string | null;
   previous_version: string | null;
+  /** This Site Manager's version, and the machine versions it works with. */
+  engine: string;
+  min: string;
+  max: string;
   /** What to show a person, unless `to` is `ok`. */
   reason: string | null;
 }
@@ -481,7 +502,7 @@ export interface EventMessage {
   n: number;
   /** The journal entry's id. */
   id: string;
-  /** An id the event came with (an audit entry's, an alert's; a join request's number), when it had one. */
+  /** An id the event came with (an audit entry's, an alert's; a join request's or a storage location's), when it had one. */
   ref?: string | number;
   event: KnownEvent | (string & {});
   time_ms: number;
@@ -489,7 +510,7 @@ export interface EventMessage {
   type: 'event';
   /** A `request` event's kind (the machine's item type), and a dead letter's. */
   item_type?: string;
-  level: 'info' | 'warning' | 'error' | (string & {});
+  level: 'ok' | 'info' | 'warning' | 'error' | (string & {});
   /** One line for people. */
   text: string;
   /** Seconds since the epoch. */
@@ -505,6 +526,7 @@ export interface ClosingMessage {
 export interface ErrorMessage {
   msg: 'error';
   error: string;
+  code: RefusalCode | (string & {});
 }
 
 /** Voice's notices on the stream (`VoiceMessage.type`). */
@@ -530,8 +552,10 @@ export interface VoiceMessage {
    * null, text, count}` (a handset's or a person's, the other null); `voice.sos_ack`:
    * `{event, id, handset, person, from, by, time_ms}`; `voice.talk_start`,
    * `voice.talk_end`: `{event, from, key, target: {channel, channel_id} | {all} | {user} |
-   * {call}, handset?, why (end), time_ms}`; `voice.message`: a MESSAGE `{seq, conv, from, text, time_ms, handset?,
-   * from_id?}`; `voice.presence`: `{users, handsets, people, time_ms}`, each
+   * {call}, handset?, why (end), time_ms}`, and in a dispatch line `conversation` and
+   * `conversation_name` (the driver's key and name, null for an announcement; `target` has
+   * the `user` a dispatcher named too); `voice.message`: a MESSAGE `{seq, conv, from, text,
+   * time_ms, handset?, from_id?, conversation?, conversation_name?}`; `voice.presence`: `{users, handsets, people, time_ms}`, each
    * handset and person with `dispatch` (whether they have that permission).
    */
   body: Record<string, unknown>;
@@ -560,11 +584,110 @@ export declare class EventStream implements AsyncIterable<StreamMessage> {
   close(): void;
 }
 
+/**
+ * Why a call was refused or failed, for the application to act on. One list for every door;
+ * a later version may add to it, so a word this version doesn't name is shown by its message.
+ */
+export type RefusalCode =
+  | 'not_signed_in' | 'not_allowed' | 'needs_approval' | 'site_locked' | 'not_found'
+  | 'bad_request' | 'machine_offline' | 'machine_refused' | 'timeout' | 'code_wrong'
+  | 'code_used' | 'code_expired' | 'code_revoked' | 'no_link' | 'no_site' | 'in_site'
+  | 'in_use' | 'conflict' | 'busy' | 'too_many' | 'too_large' | 'no_room' | 'not_running'
+  | 'unsupported' | 'outside_failed' | 'archived' | 'ffmpeg_not_found' | 'internal';
+
+/** What every method here rejects with or throws: a refusal, or a failure of its own. */
 export declare class IdnError extends Error {
-  /** The HTTP status the sidecar would have answered (400, 403, 404, 409, 500, 503, …). */
+  code: RefusalCode | (string & {});
+  /**
+   * The HTTP status the sidecar would have answered (400, 403, 404, 409, 500, 503, …); 0 for
+   * an error of the binding's own (an option refused, the endpoint not running).
+   */
   status: number;
+  /** The answer's body; null for the binding's own. */
   body: unknown;
 }
+
+/**
+ * Something that waits for a person's answer (`waiting()`): a machine that asked to join on
+ * the LAN (`lan`), one that asked with a waiting enrolment token (`token`: admitMachine() or
+ * refuseMachine() by its `id`), or a program that asked for a key through a machine
+ * (`program`).
+ */
+export type Waiting = WaitingLan | WaitingToken | WaitingProgram;
+
+export interface WaitingLan {
+  kind: 'lan';
+  id: number;
+  /** The machine's name. */
+  name: string;
+  fingerprint: string;
+  /** Seconds since the epoch. */
+  asked_at: number;
+  /** What it says it is. */
+  device: string;
+  /** The code shown on both sides. */
+  code: string;
+  address: string;
+  /** It asked with a join code. */
+  by_code: boolean;
+}
+
+export interface WaitingToken {
+  kind: 'token';
+  /** The enrolment token's id. */
+  id: string;
+  name: string;
+  fingerprint: string | null;
+  asked_at: number;
+  /** The tags the token gives it. */
+  tags: Tags;
+}
+
+export interface WaitingProgram {
+  kind: 'program';
+  id: number;
+  /** The program's name. */
+  name: string;
+  /** The machine it came through: its fingerprint, and its name in `via`. */
+  fingerprint: string;
+  asked_at: number;
+  via: string;
+  /** The site's pairing code was typed there. */
+  code_ok: boolean;
+}
+
+/** One of a machine's monitors (`monitors()`). */
+export interface Monitor {
+  /** What a screen session's `monitor` takes. */
+  index: number;
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  primary: boolean;
+}
+
+/** A screen session started (`startScreen()`). */
+export interface ScreenStarted {
+  session: string;
+  width: number;
+  height: number;
+  /** For its WebSocket, once. */
+  ticket: string;
+  /** The WebSocket's path, the ticket in it. */
+  ws: string;
+}
+
+/** A large file kept (`files()`). */
+export interface KeptFile {
+  id: string;
+  name: string;
+  size: number;
+  sha256: string;
+}
+
+/** The machines an update goes to. */
+export type UpdateTo = 'all' | `machine:${string}` | `tag:${string}=${string}` | string[];
 
 export interface Token {
   token: string;
@@ -905,27 +1028,83 @@ export declare class Endpoint {
   stream(opts?: StreamOptions): EventStream;
   events(opts?: { after?: number; limit?: number }): Promise<{ stream: string; events_reset: boolean; events: EventMessage[] }>;
 
-  mintToken(opts?: { name?: string; tags?: Tags; hours?: number }): Promise<Token>;
+  /** `waiting`: the machine that joins with it waits until admitMachine() or refuseMachine(). */
+  mintToken(opts?: { name?: string; tags?: Tags; hours?: number; waiting?: boolean }): Promise<Token>;
   tokens(): Promise<Array<Omit<Token, 'token'> & { created_ms: number; used_by: string | null }>>;
+  /** A machine that asks with it from then on is told `code_revoked`. */
   withdrawToken(id: string): Promise<null>;
+  /** Everything that waits for a person's answer, the longest waiting first. */
+  waiting(): Promise<Waiting[]>;
+  /** The machine waiting on enrolment token `id` let in (within seconds while it runs). */
+  admitMachine(id: string): Promise<null>;
+  /** That machine refused; the token is spent. */
+  refuseMachine(id: string): Promise<null>;
 
   machines(): Promise<Machine[]>;
   revokeMachine(fingerprint: string): Promise<null>;
   setTags(fingerprint: string, tags: Tags): Promise<null>;
   machineLogs(fingerprint: string): Promise<unknown>;
+  /** One of its services (`switcher`, `desk`, …) off, then on. */
+  restartService(fingerprint: string, service: string): Promise<unknown>;
+  /** Its name on its screens, `seconds` 1 to 60 (default 10). */
+  identify(fingerprint: string, seconds?: number): Promise<unknown>;
+  /**
+   * A test of its link, answered at once; the result is in the machine's
+   * `link.online.bandwidth.test` and a `site_link_tested` event. `busy` while one runs.
+   */
+  linkTest(
+    fingerprint: string,
+    opts?: { needUpKbps?: number; needDownKbps?: number },
+  ): Promise<{ ok: true; started_ms: number; max_bytes: number; max_ms: number; need_up_kbps: number; need_down_kbps: number }>;
+  /** Its latest values, by name. */
+  machineValues(fingerprint: string): Promise<Record<string, unknown>>;
+  /** A message to the person at the machine. */
+  chat(fingerprint: string, text: string): Promise<null>;
   rollback(fingerprint: string): Promise<null>;
   pin(fingerprint: string, pinned: boolean): Promise<null>;
 
   applyRevocations(fingerprints: string[]): Promise<{ ok: true; added: number; already: number; links_open: boolean }>;
   revocations(): Promise<unknown[]>;
 
-  command(fingerprint: string, type: string, payload?: unknown, opts?: { timeoutS?: number }): Promise<{ status: number; ok: boolean; payload: string }>;
+  command(fingerprint: string, type: string, payload?: unknown, opts?: { timeoutS?: number }): Promise<{ status: number; ok: boolean; payload: string; error?: string; code?: RefusalCode | (string & {}) }>;
   heldCommands(): Promise<unknown[]>;
   cancelCommand(id: string): Promise<null>;
+  /**
+   * A machine's `request` event answered by its request's id: `status` 0 is done; `payload`,
+   * or `payloadB64` for bytes. `not_found` when it isn't waiting any more.
+   */
+  answerRequest(id: string, answer?: { status?: number; payload?: unknown; payloadB64?: string }): Promise<null>;
+  /** Published on the machine's own MQTT broker, kept for it while it is away. */
+  sendDown(
+    fingerprint: string,
+    topic: string,
+    payload?: unknown,
+    opts?: { retain?: boolean; qos?: 0 | 1 | 2 },
+  ): Promise<{ id: string }>;
   /** Items waiting to go down to one machine (operators). */
   waitingDown(fingerprint: string): Promise<WaitingDown[]>;
   /** One waiting item dropped before it goes down (admins); rejects when it isn't waiting. */
   dropDown(fingerprint: string, id: string): Promise<null>;
+
+  /** The large files kept (idn-link.md §L.9.2). */
+  files(): Promise<Array<KeptFile & { from: string | null; time_ms: number }>>;
+  /**
+   * A kept file's bytes, whole or `start` to `end` (both counted in). Held in memory, 256 MiB
+   * at most: ask for a larger one in parts.
+   */
+  getFile(id: string, opts?: { start?: number; end?: number }): Promise<Buffer>;
+  /** The file at path `file` kept as `id`, streamed from disk. */
+  putFile(id: string, file: string, opts?: { name?: string }): Promise<KeptFile>;
+  removeFile(id: string): Promise<null>;
+  /** The kept file `file` (its id) offered to one machine, which fetches it. */
+  offerFile(fingerprint: string, file: string, opts?: { name?: string }): Promise<{ id: string }>;
+
+  /** The screen sessions open now. */
+  screens(): Promise<Array<{ session: string; fp: string; machine: string | null; user: string; control: boolean; started_ms: number; via: string }>>;
+  /** `machine_refused` when the person there says no, or nobody is there to ask. */
+  startScreen(fingerprint: string, options?: { control?: boolean; notify?: boolean; [option: string]: unknown }): Promise<ScreenStarted>;
+  monitors(fingerprint: string): Promise<{ monitors: Monitor[] }>;
+  stopScreen(session: string): Promise<null>;
 
   inbox(opts?: { after?: number; limit?: number }): Promise<unknown[]>;
   inboxDone(seq: number): Promise<null>;
@@ -965,12 +1144,61 @@ export declare class Endpoint {
   releases(): Promise<unknown[]>;
   addRelease(file: string): Promise<unknown>;
   removeRelease(product: string, version: string): Promise<null>;
-  updates(): Promise<{ pinned: string[] }>;
-  offerUpdate(opts: { product: string; version: string; scope?: string; when?: string }): Promise<{ machines: unknown }>;
+  /** The machines left on their version, and the update sent last (null: none). */
+  updates(): Promise<{ pinned: string[]; job: Record<string, unknown> | null }>;
+  /**
+   * A release sent to machines (`to`, default `'all'`). `staged` (the default): one machine
+   * first, the others once it is well; `false`: all at once. `busy` while another is under way.
+   * An option it doesn't know is refused (`bad_request`).
+   */
+  offerUpdate(opts: {
+    product: string;
+    version: string;
+    to?: UpdateTo;
+    when?: 'now' | 'restart';
+    staged?: boolean;
+  }): Promise<{
+    machines: string[];
+    via: Record<string, 'lan' | 'link'>;
+    held: string[];
+    unanswered: string[];
+    refused: Array<{ machine: string; why: string }>;
+    job: Record<string, unknown> | null;
+  }>;
+  /** Stops the staged update under way: the machines not sent it yet aren't. `conflict`: none is. */
+  stopUpdate(): Promise<null>;
+  /** The carrying applications' release keys. */
+  releaseKeys(): Promise<{ keys: Array<{ product: string; key: string }> }>;
+  /** All of them set anew (`key`: 64 hex digits); empty: none. */
+  setReleaseKeys(keys: Array<{ product: string; key: string }>): Promise<null>;
 
   health(): Promise<Health>;
   site(): Promise<Record<string, unknown>>;
-  snapshot(dir: string): Promise<Record<string, unknown>>;
+  /** Those given are changed. */
+  setSite(change: {
+    /** Days a message no application has taken is held. */
+    holdDays?: number;
+    /** Screen sessions start without asking the person at the machine. */
+    remoteUnattended?: boolean;
+    /** What the site needs of a machine's link. */
+    linkNeed?: { up_kbps?: number; down_kbps?: number; rtt_ms?: number; loss_pct?: number };
+  }): Promise<null>;
+  users(): Promise<Array<{ name: string; role: 'viewer' | 'operator' | 'admin' }>>;
+  /** Made (its password needed), or what is given changed. */
+  setUser(user: { name: string; password?: string; role?: 'viewer' | 'operator' | 'admin' }): Promise<null>;
+  removeUser(name: string): Promise<null>;
+  /** What makes the site reachable from off site, tokens left out. */
+  remoteAccess(): Promise<Record<string, unknown>>;
+  /** The whole setting; a DDNS or tunnel token left out stays. */
+  setRemoteAccess(setting: Record<string, unknown>): Promise<null>;
+  /** How the site is reached from off site now. */
+  reach(): Promise<Record<string, unknown>>;
+  /**
+   * A consistent copy of the state folder, into a new folder directly inside one of
+   * `snapshotDirs`. It holds neither the site's backups nor logs. Voice's recordings that are
+   * on this machine's disk are in it unless `voiceRecordings` is false: they can be large.
+   */
+  snapshot(dir: string, opts?: { voiceRecordings?: boolean }): Promise<Record<string, unknown>>;
   audit(opts?: { after?: number; n?: number }): Promise<unknown[]>;
 
   /** Where phones find Voice (`voice` option); `{ enabled: false }` without it. */
@@ -995,8 +1223,13 @@ export declare class Endpoint {
   /**
    * Stops cleanly within 10 s; `closed`: whether every database the endpoint opened in its
    * data dir (its store, its broker's, Voice's) was closed by then. With `closed: true` an
-   * endpoint can be opened on the same data dir at once. A start() in progress finishes
-   * first (and rejects); a second close() resolves as the first.
+   * endpoint can be opened on the same data dir at once. `late` is there only when
+   * something ran past its 4 s and was cut (each said in the log too): `engine` (its own
+   * stop: work in progress may not have been finished), `server` (the connections of the
+   * loopback server); or when, with `store`, the state folder's last changes didn't all
+   * reach it (`files`: the database failed or took too long): the folder has them, but an
+   * endpoint opened on an empty folder over that store would not. A start() in progress finishes first (and rejects); a second close()
+   * resolves as the first.
    *
    * The sockets handed over with handleUpgrade() are closed by the time it resolves:
    * each is ended, what was still buffered for its client is written (1 s at most), and
@@ -1009,13 +1242,14 @@ export declare class Endpoint {
    * memory. The endpoint object itself (and its streams) keep only a little until they are
    * collected.
    */
-  close(): Promise<{ closed: boolean }>;
+  close(): Promise<{ closed: boolean; late?: ('engine' | 'server' | 'files')[] }>;
 }
 
 /**
  * Puts a snapshot back into a closed endpoint's state folder (sidecar §SC.4.2): `replace`
- * empties the folder first, else it must be empty. The database gets a new stream id and
- * every unused enrolment token is voided. Resolves to the number of files copied.
+ * empties the folder first (the site's backups in `backups/` stay), else it must be empty.
+ * The database gets a new stream id and every unused enrolment token is voided. Resolves to
+ * the number of files copied.
  *
  * Rejects, the folder left as it is, while an endpoint on that folder runs, in this
  * process or another, whatever its store (close() it first).

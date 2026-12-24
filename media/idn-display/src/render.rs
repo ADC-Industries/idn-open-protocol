@@ -933,9 +933,70 @@ pub struct ThumbRead {
     until: std::time::Instant,
 }
 
+/// How often draws that fail are logged, at most.
+const DRAW_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A screen's draws that fail: the first logged at once, then one line a minute with how
+/// many more (a lost GPU fails every picture's), and how long none has worked.
+pub struct DrawErrors {
+    log: idn_open_protocol::log::Throttle,
+    since: Option<std::time::Instant>,
+}
+
+impl Default for DrawErrors {
+    fn default() -> Self {
+        DrawErrors {
+            log: idn_open_protocol::log::Throttle::new(DRAW_LOG_EVERY),
+            since: None,
+        }
+    }
+}
+
+impl DrawErrors {
+    /// A draw at `now` and what came of it: `None` when it worked, else how long none has.
+    pub fn drawn(
+        &mut self,
+        r: &Result<(), String>,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        let Err(e) = r else {
+            self.since = None;
+            return None;
+        };
+        self.say(e);
+        Some(now.saturating_duration_since(*self.since.get_or_insert(now)))
+    }
+
+    /// Whether the line was logged, not held back.
+    fn say(&mut self, e: &str) -> bool {
+        self.log
+            .log(&format!("idn-display: {e}"), "draws that failed")
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Renderer;
+    use super::{DrawErrors, Renderer};
+
+    #[test]
+    fn failed_draws_are_logged_once_and_timed() {
+        use std::time::{Duration, Instant};
+        let (mut d, t) = (DrawErrors::default(), Instant::now());
+        let bad = Err("the screen: Timeout".to_owned());
+        assert_eq!(d.drawn(&bad, t), Some(Duration::ZERO));
+        for k in 1..=60 {
+            let at = Duration::from_millis(16) * k;
+            assert_eq!(d.drawn(&bad, t + at), Some(at));
+        }
+        assert!(!d.say("the screen: Timeout"), "held back");
+        // One that works: the next failure is timed from itself.
+        assert_eq!(d.drawn(&Ok(()), t + Duration::from_secs(2)), None);
+        assert_eq!(
+            d.drawn(&bad, t + Duration::from_secs(3)),
+            Some(Duration::ZERO)
+        );
+        assert!(DrawErrors::default().say("the first"));
+    }
 
     /// The shader's sums, done here, against the library's conversion (to RGBA on the
     /// CPU): the same to within a step, for both matrices and both ranges.

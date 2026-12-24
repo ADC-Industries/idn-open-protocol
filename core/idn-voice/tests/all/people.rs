@@ -35,7 +35,7 @@ async fn first_message(addr: SocketAddr, first: Value) -> crate::voice::Ws {
 }
 
 /// A person's connection, signed in by its first message.
-async fn person(addr: SocketAddr, credential: &str) -> Client {
+pub(crate) async fn person(addr: SocketAddr, credential: &str) -> Client {
     let ws = first_message(addr, json!({"t": "auth", "credential": credential})).await;
     let mut c = Client {
         ws,

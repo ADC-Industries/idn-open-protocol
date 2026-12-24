@@ -8,7 +8,7 @@
 //! line (what it is: `kind`, when, the build, its files with their sizes), then each file's
 //! bytes in that order.
 
-use idn_common::err::invalid_data;
+use idn_common::code::Code;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
@@ -18,6 +18,11 @@ const MAGIC: &[u8] = b"IDNBACKUP/1\n";
 pub const MIN_PASSPHRASE: usize = 8;
 /// A backup's largest size (its files together).
 pub const MAX_SIZE: u64 = 512 << 20;
+
+/// What is wrong with a backup, or with what it was asked of.
+fn invalid_data(why: impl std::fmt::Display) -> io::Error {
+    Code::BadRequest.io_as(io::ErrorKind::InvalidData, why)
+}
 
 fn key(passphrase: &str, salt: &[u8]) -> io::Result<LessSafeKey> {
     let mut k = [0u8; 32];
@@ -216,7 +221,12 @@ pub fn open(data: &[u8], passphrase: &str) -> io::Result<(Manifest, Files)> {
             Aad::from(MAGIC),
             &mut buf,
         )
-        .map_err(|_| invalid_data("wrong passphrase, or the backup is damaged"))?;
+        .map_err(|_| {
+            Code::CodeWrong.io_as(
+                io::ErrorKind::InvalidData,
+                "wrong passphrase, or the backup is damaged",
+            )
+        })?;
     let nl = plain
         .iter()
         .position(|&b| b == b'\n')
@@ -506,7 +516,8 @@ mod tests {
             !b.windows(16).any(|w| w == b"secret key bytes"),
             "encrypted"
         );
-        assert!(open(&b, "wrong passphrase").is_err());
+        let e = open(&b, "wrong passphrase").unwrap_err();
+        assert_eq!(idn_common::code::code_of(&e), Code::CodeWrong);
         let (m, files) = open(&b, "volunteers!").unwrap();
         assert_eq!(m.kind, "site-manager");
         assert_eq!(

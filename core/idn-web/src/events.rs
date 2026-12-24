@@ -11,7 +11,7 @@
 //! ([`Sequencer`]: per WebSocket; over HTTP the headers `X-IDN-Client`, `X-IDN-Control`,
 //! `X-IDN-Seq`, per client).
 
-use super::WebSocket;
+use super::{Code, Refusal, WebSocket};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tungstenite::Message;
@@ -160,7 +160,8 @@ fn run_kept(
             Ok(Message::Text(t)) => {
                 let reply = match serde_json::from_str::<Value>(t.as_str()) {
                     Ok(v) => on_message(v),
-                    Err(e) => Some(json!({"type": "error", "error": format!("bad JSON: {e}")})),
+                    Err(e) => Some(json!({"type": "error", "error": format!("bad JSON: {e}"),
+                        "code": Code::BadRequest})),
                 };
                 if let Some(r) = reply
                     && ws.send(Message::text(r.to_string())).is_err()
@@ -169,7 +170,8 @@ fn run_kept(
                 }
             }
             Ok(Message::Binary(_)) => {
-                let e = json!({"type": "error", "error": "JSON text messages only"});
+                let e = json!({"type": "error", "error": "JSON text messages only",
+                    "code": Code::BadRequest});
                 if ws.send(Message::text(e.to_string())).is_err() {
                     return;
                 }
@@ -248,10 +250,8 @@ impl Cadence {
 /// The reply to a message that isn't a command (no `cmd`), so a client waiting on its id
 /// isn't left waiting.
 pub fn not_a_command(v: &Value) -> Value {
-    with_id(
-        json!({"type": "reply", "ok": false, "error": "not a command: {\"id\", \"cmd\", \"body\"}"}),
-        v["id"].clone(),
-    )
+    let no = Code::BadRequest.why("not a command: {\"id\", \"cmd\", \"body\"}");
+    reply(v["id"].clone(), Err(no))
 }
 
 /// The last sequence number applied per control (one client's, or per client over HTTP):
@@ -361,11 +361,14 @@ pub fn command_of(v: &Value) -> Option<(String, Value, Value)> {
 
 /// The reply to command `id`: `ok` and what the command answered (`result`: as the HTTP
 /// API's reply holds it beside `ok`; apart here, so a command's own `id` doesn't meet the
-/// message's), or its error.
-pub fn reply(id: Value, r: Result<Value, String>) -> Value {
+/// message's), or its error and that error's code.
+pub fn reply(id: Value, r: Result<Value, Refusal>) -> Value {
     match r {
         Ok(result) => with_id(json!({"type": "reply", "ok": true, "result": result}), id),
-        Err(e) => with_id(json!({"type": "reply", "ok": false, "error": e}), id),
+        Err(e) => with_id(
+            json!({"type": "reply", "ok": false, "error": e.text, "code": e.code}),
+            id,
+        ),
     }
 }
 
@@ -488,13 +491,12 @@ pub fn run_as_requests_with(
                     continue;
                 }
                 if !resp.status.starts_with('2') {
-                    // The answer's sentence (errors are `{"ok": false, "error": …}`), else
-                    // its text.
-                    let why = serde_json::from_slice::<Value>(&resp.body)
-                        .ok()
-                        .and_then(|b| b["error"].as_str().map(str::to_owned))
-                        .unwrap_or_else(|| String::from_utf8_lossy(&resp.body).into_owned());
-                    out.push(json!({"type": "error", "topic": t.name, "error": why}).to_string());
+                    let no = super::refusal_of(&resp);
+                    out.push(
+                        json!({"type": "error", "topic": t.name, "error": no.text,
+                            "code": no.code})
+                        .to_string(),
+                    );
                     // The session ended (logged out, expired, the password changed): the
                     // channel ends too; the client opens it again after a
                     // login. A 403 is "logged in, not allowed this" (idn-site-manager.md §SM.3.7): that topic's
@@ -526,26 +528,26 @@ pub fn run_as_requests_with(
                         "type": "token",
                         "ok": false,
                         "error": "this channel has nothing to check a token by",
+                        "code": Code::NotSignedIn,
                     }));
                 };
                 let r = handle(like("GET", topic.path, Vec::new()));
                 if r.status.starts_with("401") {
                     *token.borrow_mut() = before;
-                    let why = serde_json::from_slice::<Value>(&r.body)
-                        .ok()
-                        .and_then(|b| b["error"].as_str().map(str::to_owned))
-                        .unwrap_or_else(|| "the token wasn't taken".into());
-                    return Some(json!({"type": "token", "ok": false, "error": why}));
+                    let mut no = super::refusal_of(&r);
+                    if no.text.is_empty() {
+                        no.text = "the token wasn't taken".into();
+                    }
+                    return Some(json!({"type": "token", "ok": false, "error": no.text,
+                        "code": no.code}));
                 }
                 // Every topic sent again, as this caller now sees it.
                 last.borrow_mut().clear();
                 return Some(json!({"type": "token", "ok": true}));
             }
             if awaiting && token.borrow().is_none() {
-                return Some(with_id(
-                    json!({"type": "reply", "ok": false, "error": "not logged in: send {\"token\": …} first"}),
-                    v["id"].clone(),
-                ));
+                let no = Code::NotSignedIn.why("not logged in: send {\"token\": …} first");
+                return Some(reply(v["id"].clone(), Err(no)));
             }
             for (k, on) in [("subscribe", true), ("unsubscribe", false)] {
                 if let Some(l) = v[k].as_array() {
@@ -580,10 +582,7 @@ pub fn run_as_requests_with(
                 if let Some((c, _)) = &numbered {
                     seq.revert(c);
                 }
-                let e = answer["error"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| String::from_utf8_lossy(&resp.body).into_owned());
+                let e = super::refusal_of(&resp);
                 if resp.status.starts_with("403") {
                     denied.borrow_mut().push(super::problems::denied(&cmd, &e));
                 }
@@ -606,8 +605,8 @@ mod tests {
             json!({"type": "reply", "id": 3, "ok": true, "result": {}})
         );
         assert_eq!(
-            reply(Value::Null, Err("no".into())),
-            json!({"type": "reply", "ok": false, "error": "no"})
+            reply(Value::Null, Err(Code::NotFound.why("no preset"))),
+            json!({"type": "reply", "ok": false, "error": "no preset", "code": "not_found"})
         );
         assert_eq!(
             skipped(Value::Null),
@@ -615,6 +614,7 @@ mod tests {
         );
         assert_eq!(not_a_command(&json!({"id": "a"}))["id"], "a");
         assert!(not_a_command(&json!({})).get("id").is_none());
+        assert_eq!(not_a_command(&json!({}))["code"], "bad_request");
     }
 
     /// A topic looked at far more often than its period (a client sending every 15 ms) is

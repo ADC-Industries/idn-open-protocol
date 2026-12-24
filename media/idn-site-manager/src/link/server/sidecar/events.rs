@@ -4,6 +4,7 @@
 //! back after either side restarted carries on where it was.
 
 use super::*;
+use crate::journal::Way;
 
 impl SiteManager {
     /// This volume's stream id: a stream's event numbers belong to it
@@ -218,6 +219,9 @@ impl SiteManager {
                 o.insert("item_id".into(), id);
             }
         }
+        if let Some(name) = d["fingerprint"].as_str().map(|fp| self.name_of(fp)) {
+            d["name"] = name.into();
+        }
         d["event"] = "dead_letter".into();
         self.journal(d);
     }
@@ -227,17 +231,57 @@ impl SiteManager {
     pub(super) async fn journal_events(self, mut rx: tokio::sync::mpsc::UnboundedReceiver<Event>) {
         while let Some(e) = rx.recv().await {
             let me = self.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let v = me.event_json(&e);
-                me.journal(v)
-            })
-            .await;
+            let _ = tokio::task::spawn_blocking(move || me.journal_event(&e)).await;
             // (Written: a stop waiting for the queue to drain sees it.)
             self.0
                 .life
                 .journal_queued
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// One of the Site Manager's events into the journal: a machine's link beginning or
+    /// ending only as its first connection or its last
+    /// ([`Journal::connected`](crate::journal::Journal::connected)), and never of a machine
+    /// gone from the site meanwhile.
+    fn journal_event(&self, e: &Event) {
+        let v = self.event_json(e);
+        let journal = &self.0.journal;
+        match e {
+            Event::Online(fp) => {
+                journal.connected(fp, Way::Link, true, || !self.gone_from_site(fp), || v);
+            }
+            Event::Offline(fp) => {
+                journal.connected(fp, Way::Link, false, || !self.gone_from_site(fp), || v);
+            }
+            Event::Revoked(fp) => {
+                journal.gone(fp);
+                journal.put(v);
+            }
+            Event::Enrolled(..) | Event::Stored(_) => journal.put(v),
+        }
+    }
+
+    /// The task that tells, once their time is over, the machines connected before this start
+    /// that haven't come back ([`Journal::not_back`](crate::journal::Journal::not_back)).
+    pub(in crate::link::server) fn keep_telling_who_isnt_back(&self) {
+        let me = self.clone();
+        self.keep_task(tokio::spawn(async move {
+            tokio::time::sleep(me.0.journal.back_in()).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let away = me.0.journal.not_back(
+                    |fp| !me.gone_from_site(fp),
+                    |fp| me.event_json(&Event::Offline(fp.to_owned())),
+                );
+                for fp in away {
+                    me.log(&format!(
+                        "site manager: {} hasn't come back since the start: offline",
+                        me.name_of(&fp).unwrap_or(fp)
+                    ));
+                }
+            })
+            .await;
+        }));
     }
 
     fn event_json(&self, e: &Event) -> serde_json::Value {
@@ -249,45 +293,21 @@ impl SiteManager {
             Event::Stored(_) => ("stored", ""),
         };
         let m = self.machine(fp);
-        // Its name by the machine list's one rule (`crate::machines::name_now`): its Node's
-        // as it reports on the LAN, else its record's, else as enrolled; every event about
-        // a machine names it so (a renamed machine's events mixed its names).
-        let name = if fp.is_empty() {
-            None
-        } else {
-            let a = &self.0.authority;
-            let reported = a
-                .node_reports()
-                .into_iter()
-                .find(|r| r.fingerprint == fp)
-                .and_then(|r| r.report.attr("name").map(str::to_owned));
-            let enrolled = a
-                .devices()
-                .into_iter()
-                .find(|d| d.fingerprint == fp)
-                .map(|d| d.name)
-                .unwrap_or_default();
-            Some(
-                crate::machines::name_now(
-                    reported.as_deref(),
-                    m.as_ref().map(|m| m.name.as_str()),
-                    &enrolled,
-                )
-                .to_owned(),
-            )
-            .filter(|n| !n.is_empty())
-        };
-        let mut v = serde_json::json!({
-            "event": what,
-            "fingerprint": fp,
-            "machine": m.as_ref().map(|m| m.topic.clone()),
-            "name": name,
-            "tags": m.as_ref().map(|m| m.tags.clone()),
-            "version": m.as_ref().map(|m| m.version.clone()),
-        });
+        // Its name by the machine list's one rule: every event about a machine names it so
+        // (a renamed machine's events mixed its names).
+        let name = crate::machines::name_on_site(
+            &self.0.authority,
+            fp,
+            m.as_ref().map(|m| m.name.as_str()),
+        );
+        let topic = m.as_ref().map(|m| m.topic.as_str());
+        let mut v = crate::journal::machine_event(what, fp, &name, topic);
+        v["tags"] = serde_json::json!(m.as_ref().map(|m| &m.tags));
+        v["version"] = serde_json::json!(m.as_ref().map(|m| &m.version));
         // How it joined: `code`, `approval` or `token` (§SM.4.1).
         if let Event::Enrolled(_, method) = e {
             v["method"] = (*method).into();
+            v["kind"] = self.device_kind(fp).into();
         }
         if let Event::Online(_) = e
             && let Some((_, o, _)) = self.0.online.lock_ok().get(fp)
@@ -297,7 +317,7 @@ impl SiteManager {
             v["clock_offset_ms"] = o.clock_offset_ms.into();
         }
         // Every link says whether the machine's version works with this Site Manager, so
-        // the application can clear a warning a `version` event raised.
+        // the application can clear a warning a `compat_changed` event raised.
         if let Event::Online(_) = e
             && let Some(m) = &m
         {

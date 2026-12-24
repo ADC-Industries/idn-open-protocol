@@ -210,10 +210,16 @@ fn used_on(
     all
 }
 
+/// What a storage place's own error is as a refusal, `before` said first: its code with
+/// what went wrong at the place itself ([`idn_storage::code_of`]).
+pub(crate) fn place_error(e: &io::Error, before: &str) -> SiteError {
+    idn_storage::code_of(e).why(format!("{before}{e}"))
+}
+
 /// The settings of the location `l`'s place, sign-in too, once `v` (a change's fields) is made
 /// to it. Of one whose sign-in can't be opened here, only what is shown of it and what `v`
 /// gives is there.
-pub(crate) fn remote_after(l: &Listed, v: &Value) -> Result<Value, String> {
+pub(crate) fn remote_after(l: &Listed, v: &Value) -> Result<Value, SiteError> {
     if let Ok(old) = &l.location {
         return Ok(old.changed(v)?.remote.to_json());
     }
@@ -237,7 +243,7 @@ pub(crate) fn remote_after(l: &Listed, v: &Value) -> Result<Value, String> {
 
 /// Whether the change `v` of the location `l` makes it another place, with other files in it:
 /// not a new sign-in, nor another way to the same place.
-pub(crate) fn moves(l: &Listed, v: &Value) -> Result<bool, String> {
+pub(crate) fn moves(l: &Listed, v: &Value) -> Result<bool, SiteError> {
     if v["remote"].is_null() {
         return Ok(false);
     }
@@ -528,7 +534,7 @@ impl SiteStorage {
         machine: &str,
         hash: String,
         whole: bool,
-        answer: &Result<Value, String>,
+        answer: &Result<Value, SiteError>,
     ) -> bool {
         let mut r = self.running.lock_ok();
         let m = r.machines.entry(machine.to_owned()).or_default();
@@ -578,7 +584,7 @@ impl SiteStorage {
             // (What it said before stays: it is still the last that is known.)
             Err(e) => {
                 m.sent.clear();
-                m.error = e.clone();
+                m.error = e.text.clone();
                 false
             }
         }
@@ -672,6 +678,11 @@ fn signed_in(v: &Value, token: &str) -> Value {
 /// The text field `k` of `v`; "" when it isn't there.
 fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("").trim()
+}
+
+/// No storage location has that id.
+fn no_location(id: &str) -> SiteError {
+    Code::NotFound.why(format!("no storage location {id:?}"))
 }
 
 impl State {
@@ -786,20 +797,22 @@ impl State {
         item: Value,
         hash: String,
         wait: Duration,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, SiteError> {
         let whole = item.get("locations").is_some();
         let answer = match link.request(fp, LINK_STORAGE, item.to_string().into_bytes(), wait) {
-            Ok((st, body)) if st == idn_link::wire::ST_OK => {
-                serde_json::from_slice(&body).map_err(|e| format!("its answer: {e}"))
-            }
+            Ok((st, body)) if st == idn_link::wire::ST_OK => serde_json::from_slice(&body)
+                .map_err(|e| Code::MachineRefused.why(format!("its answer: {e}"))),
             // (A program that has no storage locations. From one that uses some, it is
             // only stopping.)
-            Ok((st, _)) if st == idn_link::wire::ST_UNKNOWN => match self.storage.uses_none(fp) {
-                true => Ok(json!({"wants": []})),
-                false => Err("nothing there answers for its storage locations now".into()),
-            },
-            Ok((_, body)) => Err(String::from_utf8_lossy(&body).into_owned()),
-            Err(e) => Err(e.to_string()),
+            Ok((st, _)) if st == idn_link::wire::ST_UNKNOWN => {
+                match self.storage.uses_none(fp) {
+                    true => Ok(json!({"wants": []})),
+                    false => Err(Code::MachineOffline
+                        .why("nothing there answers for its storage locations now")),
+                }
+            }
+            Ok((_, body)) => Err(machine_ops::machine_refusal(&body)),
+            Err(e) => Err(e.into()),
         };
         if self.storage.answered(fp, hash, whole, &answer) {
             self.storage_machines_kept();
@@ -830,7 +843,7 @@ impl State {
     // The commands.
 
     /// The `storage.…` command `cmd` with the body `v`: its answer, or why not.
-    pub(super) fn storage_command(&self, cmd: &str, v: &Value) -> Result<Value, String> {
+    pub(super) fn storage_command(&self, cmd: &str, v: &Value) -> Result<Value, SiteError> {
         match cmd {
             "storage.locations" => Ok(self.storage_state()),
             "storage.location_add" => self.storage_add(v),
@@ -841,26 +854,26 @@ impl State {
             "storage.live" => self.storage_live(v),
             "storage.drive_start" => self.storage_drive_start(v),
             "storage.drive_finish" => self.storage_drive_finish(v),
-            other => Err(format!("{other}: not a storage command")),
+            other => Err(Code::NotFound.why(format!("{other}: not a storage command"))),
         }
     }
 
     /// An error unless `machine` is this one or a machine of the site.
-    fn storage_known(&self, machine: &str) -> Result<(), String> {
+    fn storage_known(&self, machine: &str) -> Result<(), SiteError> {
         if machine == SITE_MANAGER || self.storage_machines().contains_key(machine) {
             Ok(())
         } else {
-            Err(format!(
+            Err(Code::NotFound.why(format!(
                 "machine: no machine of the site has the fingerprint {machine:?} (this one: \
-                 {SITE_MANAGER})"
-            ))
+                     {SITE_MANAGER})"
+            )))
         }
     }
 
     /// `storage.location_add {name, remote, scope?, machine?, limit?, id?}` → `{ok, id,
     /// location}`. `id`: only for a location entered again whose id the site's settings still
     /// name (a site restored without a recovery file); refused when one here has it.
-    fn storage_add(&self, v: &Value) -> Result<Value, String> {
+    fn storage_add(&self, v: &Value) -> Result<Value, SiteError> {
         let l = Location::from_call(v, SITE_MANAGER)?;
         if let Scope::Machine(m) = &l.scope {
             self.storage_known(m)?;
@@ -871,7 +884,7 @@ impl State {
             .here
             .locations()
             .add(l)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| place_error(&e, ""))?;
         self.log(&format!("storage: location {name} added"));
         Ok(json!({"ok": true, "id": id, "location": shown}))
     }
@@ -879,14 +892,16 @@ impl State {
     /// `storage.location_change {id, name?, remote?, scope?, machine?, limit?, force?,
     /// moved?}` → `{ok, location}`: the fields given; a sign-in left out stays. Refused as
     /// [`State::storage_may_change`] says.
-    fn storage_change(&self, v: &Value) -> Result<Value, String> {
+    fn storage_change(&self, v: &Value) -> Result<Value, SiteError> {
         if let Some(m) = v["machine"].as_str() {
             self.storage_known(m)?;
         }
         self.storage_may_change(v)?;
         let list = self.storage.here.locations();
         let before = list.listed(text(v, "id")).and_then(|l| l.location.ok());
-        let l = list.change(text(v, "id"), v).map_err(|e| e.to_string())?;
+        let l = list
+            .change(text(v, "id"), v)
+            .map_err(|e| place_error(&e, ""))?;
         if before.is_none_or(|b| b.remote != l.remote) {
             self.storage.forget_failures(&l.id);
         }
@@ -898,7 +913,7 @@ impl State {
     /// use from who uses it: from a machine by another scope (`force`: all the same; from a
     /// feature here never), or from all of them by another place (`moved`: the files are there
     /// already, or may be left behind). A new sign-in alone is no such change.
-    fn storage_may_change(&self, v: &Value) -> Result<(), String> {
+    fn storage_may_change(&self, v: &Value) -> Result<(), SiteError> {
         let id = text(v, "id");
         let Some(l) = self.storage.here.locations().listed(id) else {
             return Ok(()); // (The change itself says so.)
@@ -911,31 +926,31 @@ impl State {
         };
         let scope = scope_after(&l, v);
         if !here.is_empty() && !is_for(&scope, SITE_MANAGER) {
-            return Err(format!(
+            return Err(Code::InUse.why(format!(
                 "scope: {} is in use here by: {}; give these another location first",
                 l.name,
                 here.join(", ")
-            ));
+            )));
         }
         let lose = there.iter().filter(|(fp, _)| !is_for(&scope, fp));
         let lose: Vec<&str> = lose.map(|(_, u)| u.as_str()).collect();
         if !lose.is_empty() && !says(v, "force") {
-            return Err(format!(
+            return Err(Code::InUse.why(format!(
                 "scope: {} is in use by: {}; it would be gone there (\"force\": true: all the \
-                 same)",
+                     same)",
                 l.name,
                 lose.join(", ")
-            ));
+            )));
         }
         let mut users = here;
         users.extend(there.into_iter().map(|(_, u)| u));
         if !users.is_empty() && !says(v, "moved") && moves(&l, v)? {
-            return Err(format!(
+            return Err(Code::InUse.why(format!(
                 "remote: {} is in use by: {}, and this is another place (\"moved\": true: the \
-                 files were moved there, or may be left behind)",
+                     files were moved there, or may be left behind)",
                 l.name,
                 users.join(", ")
-            ));
+            )));
         }
         Ok(())
     }
@@ -943,7 +958,7 @@ impl State {
     /// `storage.location_remove {id, force?}`: refused while a feature here or on a machine
     /// uses it, or a machine it is for has never said what it uses. `force`: whatever the
     /// machines use.
-    fn storage_remove(&self, v: &Value) -> Result<Value, String> {
+    fn storage_remove(&self, v: &Value) -> Result<Value, SiteError> {
         let id = text(v, "id");
         let listed = self.storage.here.locations().listed(id);
         let mut there = match &listed {
@@ -963,7 +978,7 @@ impl State {
                 true => "",
                 false => " (\"force\": true: removed whatever the machines use)",
             };
-            format!("{e}{how}")
+            idn_storage::code_of(&e).why(format!("{e}{how}"))
         })?;
         self.log(&format!(
             "storage: location {} removed{whatever}",
@@ -974,16 +989,16 @@ impl State {
 
     /// `storage.drive_start {client_id?, client_secret?}` → `{ok, url}`: Google's consent
     /// page for a Drive's sign-in, to open in the person's browser.
-    fn storage_drive_start(&self, v: &Value) -> Result<Value, String> {
+    fn storage_drive_start(&self, v: &Value) -> Result<Value, SiteError> {
         // (One at a time: rclone waits on one port for it.)
         let before = self.storage.running.lock_ok().sign_in.take();
         drop(before);
         let si = idn_rclone::drive::SignIn::start(text(v, "client_id"), text(v, "client_secret"))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| place_error(&e, ""))?;
         let url = si.consent_url().to_owned();
         let mut r = self.storage.running.lock_ok();
         if r.stopped {
-            return Err("the Site Manager is stopping".into());
+            return Err(Code::NotRunning.why("the Site Manager is stopping"));
         }
         r.sign_in = Some((std::time::Instant::now(), si));
         Ok(json!({"ok": true, "url": url}))
@@ -995,7 +1010,7 @@ impl State {
     /// when none is given; `shared_drive`: the ID of a shared drive it is in; none: the
     /// person's own Drive), or the location `id`, a Drive, is signed in to again, keeping
     /// what isn't given.
-    fn storage_drive_finish(&self, v: &Value) -> Result<Value, String> {
+    fn storage_drive_finish(&self, v: &Value) -> Result<Value, SiteError> {
         let id = text(v, "id");
         // (Looked at first: a sign-in finished is used up.)
         if id.is_empty() && text(v, "name").is_empty() {
@@ -1003,9 +1018,9 @@ impl State {
         }
         if !id.is_empty() {
             let l = self.storage.here.locations().listed(id);
-            let l = l.ok_or_else(|| format!("no storage location {id:?}"))?;
+            let l = l.ok_or_else(|| no_location(id))?;
             if l.kind != "drive" {
-                return Err(format!("id: {} is no Google Drive", l.name));
+                return Err(format!("id: {} is no Google Drive", l.name).into());
             }
         }
         if !id.is_empty() {
@@ -1019,15 +1034,15 @@ impl State {
             .take()
             .filter(|(at, _)| at.elapsed() < SIGN_IN_LIFE)
             .map(|(_, si)| si)
-            .ok_or("no sign-in under way (start it again)")?;
+            .ok_or_else(|| Code::Conflict.why("no sign-in under way (start it again)"))?;
         let token = si
             .finish(v["url"].as_str().unwrap_or(""))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| place_error(&e, ""))?;
         self.storage_signed_in(v, &token)
     }
 
     /// The location of [`State::storage_drive_finish`]'s fields `v` with the sign-in `token`.
-    fn storage_signed_in(&self, v: &Value, token: &str) -> Result<Value, String> {
+    fn storage_signed_in(&self, v: &Value, token: &str) -> Result<Value, SiteError> {
         let mut given = signed_in(v, token);
         let id = text(v, "id");
         if id.is_empty() {
@@ -1063,42 +1078,45 @@ impl State {
     /// location there, a site's here). One of the site's is tested only on a machine that uses
     /// it: no other is sent its sign-in. `ok`: it worked. Waits for the end, a minute or so at
     /// most.
-    fn storage_test(&self, v: &Value) -> Result<Value, String> {
+    fn storage_test(&self, v: &Value) -> Result<Value, SiteError> {
         let id = text(v, "id");
         let l = self
             .storage
             .here
             .locations()
             .listed(id)
-            .ok_or_else(|| format!("no storage location {id:?}"))?;
+            .ok_or_else(|| no_location(id))?;
         let machine = match (text(v, "machine"), &l.scope) {
             ("", Scope::Machine(m)) => m.clone(),
             ("", Scope::Site) => SITE_MANAGER.to_owned(),
             (m, Scope::Machine(its)) if m != its => {
-                return Err(format!("machine: {} is another machine's", l.name));
+                return Err(Code::Conflict.why(format!("machine: {} is another machine's", l.name)));
             }
             (m, _) => m.to_owned(),
         };
         self.storage_known(&machine)?;
         let health = if machine == SITE_MANAGER {
-            self.storage.here.test(id).map_err(|e| e.to_string())?
+            self.storage
+                .here
+                .test(id)
+                .map_err(|e| place_error(&e, ""))?
         } else {
             let link = self
                 .link_side
                 .lock_ok()
                 .clone()
                 .filter(|l| l.online(&machine))
-                .ok_or("the machine isn't connected")?;
+                .ok_or_else(|| Code::MachineOffline.why("the machine isn't connected"))?;
             let (mut item, hash) = self.storage_item(&machine, &self.cloud_plan_goes());
             let has = |list: &str, of: fn(&Value) -> &Value| {
                 let list = item[list].as_array().into_iter().flatten();
                 list.map(of).any(|i| i == id)
             };
             if !has("locations", |l| &l["id"]) && !has("keep", |i| i) {
-                return Err(format!(
+                return Err(Code::Conflict.why(format!(
                     "machine: nothing there uses {}, so its sign-in isn't sent there",
                     l.name
-                ));
+                )));
             }
             item["test"] = json!(id);
             let answer = self.storage_ask(link.as_ref(), &machine, item, hash, TEST_WAIT)?;
@@ -1106,7 +1124,7 @@ impl State {
             its.filter(|l| l["id"] == id)
                 .map(|l| Health::from_json(&l["health"]))
                 .next()
-                .ok_or("the machine doesn't have the location")?
+                .ok_or_else(|| Code::Conflict.why("the machine doesn't have the location"))?
         };
         Ok(json!({"ok": health.state == Works::Ok, "machine": machine,
             "health": health.to_json()}))
@@ -1114,11 +1132,11 @@ impl State {
 
     /// `storage.recovery_export {passphrase}` → `{ok, name, data}`: every location with its
     /// sign-in, encrypted with the passphrase, as a file to keep (`data`: base64).
-    fn storage_recovery(&self, v: &Value) -> Result<Value, String> {
+    fn storage_recovery(&self, v: &Value) -> Result<Value, SiteError> {
         // (As typed: a passphrase may begin or end with a space.)
         let pass = v["passphrase"].as_str().unwrap_or("");
         let b = idn_storage::recovery::export(self.storage.here.locations(), pass)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| place_error(&e, ""))?;
         self.log("storage: a recovery file made");
         let t = idn_open_protocol::localtime::now();
         let name = format!(
@@ -1131,7 +1149,7 @@ impl State {
     /// `storage.live {mode, limit?, lift_after_s?, machine?}` → `{ok, live}`: transfers
     /// paused, slowed or going on, on `machine` or the whole site. A machine follows within
     /// seconds.
-    fn storage_live(&self, v: &Value) -> Result<Value, String> {
+    fn storage_live(&self, v: &Value) -> Result<Value, SiteError> {
         let rule = LiveRule::from_json(v)?;
         let machine = Some(text(v, "machine")).filter(|m| !m.is_empty());
         if let Some(m) = machine {

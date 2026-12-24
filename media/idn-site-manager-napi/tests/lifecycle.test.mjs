@@ -164,7 +164,11 @@ test('a link address that is not loopback is refused', async (t) => {
     link,
   });
   for (const link of ['0.0.0.0:29210', '192.168.1.5:29210', '[::]:29210']) {
-    assert.throws(() => new idn.Endpoint(options(link)), /loopback/, link);
+    assert.throws(
+      () => new idn.Endpoint(options(link)),
+      (e) => e instanceof idn.IdnError && e.code === 'bad_request' && e.status === 0 && /^link: .*loopback/.test(e.message),
+      link,
+    );
     await assert.rejects(idn.Endpoint.open(options(link)), /loopback/, link);
   }
   // Not an address at all.

@@ -228,7 +228,7 @@ fn the_monitor_hears_as_streamed_preview_and_solo() {
         .add_input("Quiet", Source::Network(format!("127.0.0.1:{}", b.port())))
         .unwrap();
     // Loud's scene on program, Quiet's on preview (both received: in use).
-    let (_, _) = (scene_of(&sw, ia), scene_of(&sw, ib));
+    let (_, quiet) = (scene_of(&sw, ia), scene_of(&sw, ib));
     // The peak heard over the next 0.6 s (after 0.4 s to settle).
     let mut from = 0u64;
     let mut heard = |sw: &Switcher| {
@@ -264,8 +264,13 @@ fn the_monitor_hears_as_streamed_preview_and_solo() {
     let p = heard(&sw);
     assert!(near(p, 0.5), "solo: {p}");
     assert_eq!(sw.state()["monitor"]["solo"], serde_json::json!([ia]));
-    // Back to the stream, 6 dB down; then muted. The stream itself is untouched.
+    // A scene soloed: the sound of what it shows.
     sw.monitor_solo(ia, false).unwrap();
+    sw.monitor_solo(quiet, true).unwrap();
+    let p = heard(&sw);
+    assert!(near(p, 0.1), "a scene's solo: {p}");
+    sw.monitor_solo(quiet, false).unwrap();
+    // Back to the stream, 6 dB down; then muted. The stream itself is untouched.
     sw.monitor(Some(false), None, Some(-6.0), None, None)
         .unwrap();
     let p = heard(&sw);

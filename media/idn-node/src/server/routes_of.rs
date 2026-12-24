@@ -339,7 +339,7 @@ impl NodeCore {
         let m = rq.m;
         match RouteChange::parse(m).and_then(|c| self.apply_routes(&[c], false)) {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("bad", &e.to_string()),
+            Err(e) => rq.refused(e),
         }
     }
 
@@ -354,7 +354,7 @@ impl NodeCore {
             .and_then(|all| self.apply_routes(&all, false))
         {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("bad", &e.to_string()),
+            Err(e) => rq.refused(e),
         }
     }
 
@@ -363,7 +363,7 @@ impl NodeCore {
     pub(super) fn req_receiver_floor(&self, rq: &Req<'_>) -> Element {
         let m = rq.m;
         if self.site_locked() {
-            rq.error("locked", "this machine is locked by its site")
+            rq.error(Code::SiteLocked, "this machine is locked by its site")
         } else {
             self.set_receiver_floor(
                 m.attr("receiver").unwrap_or(""),
@@ -380,7 +380,7 @@ impl NodeCore {
             .and_then(|ms| self.set_receiver_latency(m.attr("receiver").unwrap_or(""), ms, false))
         {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("bad", &e.to_string()),
+            Err(e) => rq.refused(e),
         }
     }
 }

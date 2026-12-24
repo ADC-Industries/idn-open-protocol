@@ -240,7 +240,10 @@ fn a_lanes_lock_in_plain_words() {
     };
     assert_eq!(now.lock_state().state(), "correcting 4.3 ppm");
     assert_eq!(now.lock_state().why_stopped(), "");
-    assert_eq!(LaneStats::default().lock_state().state(), "correcting 0.0 ppm");
+    assert_eq!(
+        LaneStats::default().lock_state().state(),
+        "correcting 0.0 ppm"
+    );
     let tiny = LaneStats {
         correction_ppm: -0.01,
         ..Default::default()
@@ -249,6 +252,7 @@ fn a_lanes_lock_in_plain_words() {
     for (name, words) in [
         ("jump", "a jump in time"),
         ("measure", "the site clock came or went"),
+        ("level", "the latency held changed"),
         ("other", ""),
     ] {
         let l = LaneLock {

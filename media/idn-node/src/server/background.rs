@@ -66,7 +66,10 @@ impl NodeCore {
             None => e.send_to_authority(&crate::link::remote::trust_answer(
                 m.attr("id").unwrap_or("0"),
                 crate::link::wire::ST_ERROR,
-                b"remote support isn't running in this machine's IDN Node",
+                &crate::refused::link_payload(
+                    crate::refused::Code::NotRunning
+                        .why("remote support isn't running in this machine's IDN Node"),
+                ),
             )),
         }
         true
@@ -439,6 +442,9 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
                 _ => {}
             }
             let seen = super::problems::Seen {
+                member: matches!(st.as_str(), "revoked" | "denied")
+                    .then(|| core.member_of())
+                    .flatten(),
                 state: st,
                 code_left: id.attr("code_left").and_then(|v| v.parse().ok()),
                 error: id.attr("error").unwrap_or("").to_owned(),
@@ -451,23 +457,42 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
             core.watch_problems(&seen, clock_was_locked, &mut clock_said);
             clock_was_locked |= now.locked;
         }
-        // (Of the site in the identity just sent: programs take the options as that
-        // site's. Switched since it was read: at the next look, the new identity first.)
-        let now = core.enrollment().and_then(|e| {
-            let ca = b64(&e.creds()?.anchor.ca_der);
-            if id.attr("ca") != Some(ca.as_str()) {
-                return None;
-            }
-            let (site, options) = e.site_options()?;
-            Some(SiteNow {
-                site,
-                options,
-                directory: directory_element(&e, "").to_xml(),
-            })
-        });
-        for x in site_told.news(now) {
+        // (Of the site in the identity just sent. Switched since it was read: at the next
+        // look, the new identity first.)
+        for x in site_told.news(core.site_now(&id)) {
             let _ = core.events.send(x);
         }
+    }
+}
+
+impl NodeCore {
+    /// The site as programs are told of it, while it is the one in the identity `id` they
+    /// were given: `None` in no site, or once another is the active one (they take the
+    /// options as that identity's site's).
+    fn site_now(&self, id: &Element) -> Option<SiteNow> {
+        let e = self.enrollment()?;
+        let ca = b64(&e.creds()?.anchor.ca_der);
+        if id.attr("ca") != Some(ca.as_str()) {
+            return None;
+        }
+        let (site, options) = e.site_options()?;
+        Some(SiteNow {
+            site,
+            options,
+            directory: directory_element(&e, "").to_xml(),
+        })
+    }
+
+    /// Everything programs are told as it changes, as it is now: the identity, the clock,
+    /// then the site's options and directory (an empty directory in no site).
+    pub(super) fn told_now(&self) -> Vec<String> {
+        let id = self.identity();
+        let mut out = vec![id.to_xml(), self.clock_element().to_xml()];
+        match self.site_now(&id) {
+            None => out.push(Element::new("idn_directory_result").to_xml()),
+            now => out.extend(SiteTold::default().news(now)),
+        }
+        out
     }
 }
 

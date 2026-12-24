@@ -87,6 +87,7 @@ fn receivers_cannot_fill_the_senders_memory_with_metadata() {
             link: None,
             frame_streams: false,
             adapt_floor: None,
+            loss_pct: super::LOSS_PCT,
             regions: false,
             mc: Default::default(),
             codec: None,
@@ -156,6 +157,7 @@ fn silent_and_excess_connections_are_dropped() {
             link: None,
             frame_streams: false,
             adapt_floor: None,
+            loss_pct: super::LOSS_PCT,
             regions: false,
             mc: Default::default(),
             codec: None,
@@ -238,9 +240,10 @@ fn a_busy_encoder_drops_pictures_not_audio_blocks() {
     let q = FrameQueue::default();
     let mut dropped = 0;
     for i in 0..10 {
-        dropped += q.push(Arc::new(frame(true, i * 10))).unwrap();
+        dropped += q.push(Arc::new(frame(true, i * 10))).unwrap().pictures;
         for k in 1..4 {
-            dropped += q.push(Arc::new(frame(false, i * 10 + k))).unwrap();
+            let d = q.push(Arc::new(frame(false, i * 10 + k))).unwrap();
+            assert_eq!((d.pictures, d.sounds), (0, 0));
         }
     }
     let mut audio = 0;
@@ -249,6 +252,26 @@ fn a_busy_encoder_drops_pictures_not_audio_blocks() {
     }
     assert_eq!(audio, 30, "every audio block is still there");
     assert_eq!(dropped, 8, "all but the two newest pictures");
+}
+
+/// A block of sound a full queue drops counts as sound, not as a skipped picture: the
+/// receiver's quality went down for it.
+#[test]
+fn a_dropped_block_of_sound_is_no_skipped_picture() {
+    let sound = |tc: i64| MediaFrame {
+        audio: crate::samples::Samples::share(vec![vec![0.0; 480]]),
+        sample_rate: 48_000,
+        timecode: tc,
+        ..Default::default()
+    };
+    let q = FrameQueue::default();
+    let (mut pictures, mut sounds) = (0, 0);
+    for n in 0..FrameQueue::MAX as i64 + 5 {
+        let d = q.push(Arc::new(sound(n))).unwrap();
+        pictures += d.pictures;
+        sounds += d.sounds;
+    }
+    assert_eq!((pictures, sounds), (0, 5));
 }
 
 /// The sound of a picture a receiver's queue drops still goes through this machine's
@@ -355,10 +378,12 @@ fn a_receiver_far_behind_on_hx_restarts_on_a_keyframe() {
         ..Default::default()
     };
     let q = FrameQueue::default();
-    let mut dropped = 0;
+    let (mut pictures_dropped, mut sounds_dropped) = (0, 0);
     // Nobody reads: the 65th frame finds the queue full.
     for n in 0..70 {
-        dropped += q.push(Arc::new(hx(n, n % 30 == 0))).unwrap();
+        let d = q.push(Arc::new(hx(n, n % 30 == 0))).unwrap();
+        pictures_dropped += d.pictures;
+        sounds_dropped += d.sounds;
     }
     let mut got = Vec::new();
     while let Some(f) = q.recv_timeout(std::time::Duration::ZERO) {
@@ -375,7 +400,7 @@ fn a_receiver_far_behind_on_hx_restarts_on_a_keyframe() {
     assert_eq!(pictures.len(), 10);
     assert!(pictures.windows(2).all(|w| w[1].0 == w[0].0 + 1));
     assert_eq!(got.len(), FrameQueue::MAX);
-    assert_eq!(dropped, 60 + 6);
+    assert_eq!((pictures_dropped, sounds_dropped), (60, 6));
 }
 
 /// Far behind on HX with the newest keyframe at the very front of the full queue: no
@@ -472,11 +497,70 @@ fn adaptation_steps_down_to_the_floor_and_back_up() {
         a.adjust(20, 0, 0);
     }
     assert_eq!(a.quality(), 92);
-    // Losses at the receiver count as trouble too.
+    // A second of losses at the receiver counts as trouble too.
     a.adjust(20, 1, 0);
     assert_eq!(a.quality(), 88);
     // A floor above the output's quality is clamped to it.
     assert_eq!(Adapt::new(40, 50).quality(), 40);
+}
+
+/// Losses on the way count by their share of a second's messages; a message alone never.
+#[test]
+fn a_few_losses_on_the_way_are_no_trouble() {
+    let r = |v_rx, v_lost, v_held, a_rx, a_lost| crate::ext::ReceiverReport {
+        v_rx,
+        v_lost,
+        v_held,
+        a_rx,
+        a_lost,
+        ..Default::default()
+    };
+    let from = r(600, 5, 2, 10_000, 7);
+    let of = |now, pct| Adapt::losses(&from, &now, pct);
+    let pct = super::LOSS_PCT;
+    assert_eq!(of(r(659, 6, 2, 11_000, 8), pct), (false, false), "one each");
+    assert_eq!(of(r(658, 7, 2, 10_998, 9), pct), (true, false), "2 of 60");
+    assert_eq!(of(r(660, 5, 2, 10_990, 17), pct), (false, true), "1 %");
+    assert_eq!(of(r(658, 7, 2, 10_990, 17), 5.0), (false, false), "set");
+    // Held back at the receiver: not lost on the way.
+    assert_eq!(of(r(660, 25, 22, 11_000, 7), pct), (false, false));
+}
+
+/// A receiver's reports, as they come: only the second with several pictures lost counts.
+#[test]
+fn reports_of_single_losses_leave_the_quality() {
+    use crate::frame::{Frame, kind};
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let sender = sender_with("HOST (LOSSES)", None);
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+    let mut send = |xml: &str| {
+        c.write_all(&Frame::text(kind::CONTROL, 0, xml).encode())
+            .unwrap()
+    };
+    send(r#"<ndi_version text="3" video="7" audio="5" x_idn_ext="stats/1"/>"#);
+    // (Pictures received, lost.)
+    for (v_rx, v_lost) in [(60, 0), (119, 1), (179, 1), (238, 2), (295, 5), (354, 6)] {
+        let r = crate::ext::ReceiverReport {
+            v_rx,
+            v_lost,
+            ..Default::default()
+        };
+        send(&r.to_xml());
+    }
+    let end = Instant::now() + Duration::from_secs(5);
+    let lossy = loop {
+        let shared = sender.clients.lock_ok().first().map(|c| c.shared.clone());
+        if let Some(c) = shared
+            && c.report.lock_ok().as_ref().is_some_and(|r| r.v_rx == 354)
+        {
+            break c.lossy.load(Ordering::Relaxed);
+        }
+        assert!(Instant::now() < end, "the reports arrive");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(lossy, 1);
 }
 
 #[test]
@@ -794,6 +878,8 @@ fn an_hx_cut_asks_the_shared_encoder_for_a_keyframe() {
         subscribers: Default::default(),
         keyframe: AtomicBool::new(false),
         passing: AtomicBool::new(false),
+        #[cfg(feature = "gpu")]
+        gpu: Default::default(),
     };
     let q = Arc::new(FrameQueue::default());
     slot.subscribers.lock_ok().push(q.clone());
@@ -1099,4 +1185,158 @@ fn a_whole_picture_follows_one_sent_outside_the_regions() {
         "whole after the 16-bit picture"
     );
     assert!(update(&picture(60, 120, 7, false), true), "updates again");
+}
+
+/// A sender for the tests below, sending `codec` if given.
+fn sender_with(name: &str, codec: Option<crate::codec::CodecOutput>) -> super::Sender {
+    super::Sender::start(
+        0,
+        super::SenderConfig {
+            name: name.into(),
+            quality: 90,
+            capabilities: Vec::new(),
+            multicast: false,
+            hx: false,
+            target_mbps: None,
+            color: Default::default(),
+            secure: None,
+            link: None,
+            frame_streams: false,
+            adapt_floor: None,
+            loss_pct: super::LOSS_PCT,
+            regions: false,
+            mc: Default::default(),
+            codec,
+            route: None,
+            identify: false,
+        },
+    )
+    .unwrap()
+}
+
+/// A receiver's control connection is given up on data left unacknowledged, as an input's
+/// is: with the media on UDP, one that lost power stayed counted and was sent pictures for
+/// about 15 minutes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_receiver_that_vanished_is_given_up() {
+    use crate::frame::{Frame, kind};
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let sender = sender_with("HOST (VANISH)", None);
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+    let hello = r#"<ndi_version text="3" video="7" audio="5"/>"#;
+    c.write_all(&Frame::text(kind::CONTROL, 0, hello).encode())
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let writer = loop {
+        let w = sender
+            .clients
+            .lock_ok()
+            .first()
+            .and_then(|c| c.shared.writer.lock_ok().clone());
+        match w {
+            Some(w) => break w,
+            None => assert!(Instant::now() < end, "no session"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let w = writer.lock_ok();
+    assert_eq!(
+        socket2::SockRef::from(&*w).tcp_user_timeout().unwrap(),
+        Some(crate::transport::CONTROL_USER_TIMEOUT)
+    );
+}
+
+/// A hardware encoder of one codec, HEVC, that never opens.
+struct HevcOnly;
+impl crate::codec::EncoderFactory for HevcOnly {
+    fn codecs(&self) -> Vec<crate::codec::Codec> {
+        vec![crate::codec::Codec::Hevc]
+    }
+    fn open(
+        &self,
+        _: &crate::codec::EncoderConfig,
+    ) -> std::io::Result<Box<dyn crate::codec::VideoEncoder>> {
+        Err(std::io::Error::other("not in this test"))
+    }
+}
+
+/// Once a source of compressed pictures has gone over to plain ones, its codec is no longer
+/// chosen for receivers, nor joined where it still runs: this machine may have no encoder
+/// for it.
+#[test]
+fn the_codec_of_a_source_gone_plain_is_not_chosen() {
+    use super::hub::CODED_KEPT;
+    use super::{EncKey, EncSlot};
+    use crate::codec::{Codec, CodecOutput, CodedPicture};
+    use std::sync::atomic::AtomicBool;
+    let sender = sender_with("HOST (PLAIN)", Some(CodecOutput::new(Arc::new(HevcOnly))));
+    let hub = sender.codec_hub.as_ref().unwrap();
+    let picture = |n: u64| MediaFrame {
+        width: 16,
+        height: 16,
+        content_id: Some(n),
+        ..Default::default()
+    };
+    let coded = || CodedPicture {
+        codec: Codec::H264,
+        keyframe: true,
+        data: vec![1],
+        extra: Vec::new(),
+    };
+    let mut n = 0;
+    let mut send = |compressed: bool| {
+        n += 1;
+        let f = picture(n);
+        if compressed {
+            sender.note_coded(&f, coded());
+        }
+        sender.send(f);
+    };
+    assert_eq!(hub.passing(), None);
+    send(true);
+    // A few plain ones between compressed ones change nothing; sound doesn't count.
+    for _ in 0..3 {
+        (0..CODED_KEPT - 1).for_each(|_| send(false));
+        (0..2 * CODED_KEPT).for_each(|_| sender.send(MediaFrame::default()));
+        assert_eq!(hub.passing(), Some(Codec::H264));
+        send(true);
+    }
+    (0..CODED_KEPT).for_each(|_| send(false));
+    assert_eq!(hub.passing(), None);
+
+    // Its receivers' shared encoder still runs: no other receiver joins it, as one of a
+    // codec encoded here is joined.
+    for codec in [Codec::H264, Codec::Hevc] {
+        hub.slots.lock_ok().push(Arc::new(EncSlot {
+            key: EncKey {
+                codec,
+                size: None,
+                low: false,
+                every: None,
+                only: false,
+            },
+            input: Arc::default(),
+            subscribers: std::sync::Mutex::new(vec![Arc::default()]),
+            keyframe: AtomicBool::new(false),
+            passing: AtomicBool::new(false),
+            #[cfg(feature = "gpu")]
+            gpu: Default::default(),
+        }));
+    }
+    assert_eq!(hub.running(None, false, None), [(Codec::Hevc, 1)]);
+}
+
+/// An encoder that misses the GPU's pictures asks for samples for itself; the output's
+/// others go on taking theirs from the GPU.
+#[cfg(feature = "gpu")]
+#[test]
+fn an_encoder_missing_the_gpu_leaves_the_others_on_it() {
+    let (hardware, cpu) = (super::GpuUse::default(), super::GpuUse::default());
+    assert!(hardware.may_try() && !hardware.ready(), "not tried yet");
+    hardware.took();
+    cpu.missed();
+    assert!(hardware.may_try() && hardware.ready());
+    assert!(!cpu.may_try() && !cpu.ready());
 }

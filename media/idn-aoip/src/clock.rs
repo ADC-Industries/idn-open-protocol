@@ -59,9 +59,7 @@ impl SiteClock {
             .spawn(move || {
                 let mut last_usable = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
-                    if let Some(m) = idn_open_protocol::node::clock::status()
-                        .filter(|c| c.usable())
-                        .and_then(|c| c.mapping)
+                    if let Some(m) = idn_open_protocol::node::clock::usable_mapping()
                     {
                         last_usable = Instant::now();
                         if let Ok(mut w) = me.mapping.write() {
@@ -91,10 +89,7 @@ impl SiteClock {
     pub fn wait_usable(&self) -> Result<(), String> {
         let until = Instant::now() + Duration::from_secs(30);
         loop {
-            if let Some(m) = idn_open_protocol::node::clock::status()
-                .filter(|c| c.usable())
-                .and_then(|c| c.mapping)
-            {
+            if let Some(m) = idn_open_protocol::node::clock::usable_mapping() {
                 if let Ok(mut w) = self.mapping.write() {
                     *w = Some(m);
                 }

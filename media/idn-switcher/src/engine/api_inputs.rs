@@ -70,34 +70,37 @@ impl Switcher {
             );
         }
         let input_cfg = match &source {
-            Source::Network(name) => Some(InputConfig {
-                receiver_name: sh.cfg.name.clone(),
-                secure: sh.cfg.secure.clone(),
-                discovery_server: sh.cfg.discovery_server.clone(),
-                codec: sh.cfg.codec.clone(),
-                // Small until it's used (§S.3).
-                max_size: Some((640, 360)),
-                // SpeedHQ as coefficients, reconstructed on the GPU (perf queue 2b);
-                // `IDN_SWITCHER_COEFS=0` decodes on the CPU as before.
-                coefficients: cfg!(feature = "gpu") && sh.cfg.gpu && gpu_pictures(),
-                // Its own file players and lists: their pictures as they are, not
-                // through a video encode and decode (a 4K60 file).
-                // `IDN_SWITCHER_LOCAL=0` receives them over the network as before.
-                local: idn_common::switches::on("IDN_SWITCHER_LOCAL"),
-                // No more pictures than the program uses: a 4K60 SpeedHQ camera on a
-                // 2160p30 program had every picture decoded.
-                picture_rate: Some(sh.cfg.fps),
-                // An HDR program (R.24 stage 2): HDR and 10-bit sources decoded with
-                // their extra precision (the others still as coefficients).
-                precise_hdr: (sh.cfg.hdr != idn_open_protocol::color::Transfer::Sdr)
-                    .then_some(sh.cfg.hdr),
-                // What it is, in its health reports: the source lists the switcher among
-                // who listens (idn-routing.md §A.16).
-                kind: Some(idn_open_protocol::node::routing::ReceiverKind::Switcher),
-                // The compositor's GPU (set as it connects: `connection`): a source on this
-                // machine's pictures there, and a compressed one's decoded there (§E.27).
-                ..InputConfig::new(name)
-            }),
+            Source::Network(name) => {
+                let (secure, discovery_server) = sh.site();
+                Some(InputConfig {
+                    receiver_name: sh.cfg.name.clone(),
+                    secure,
+                    discovery_server,
+                    codec: sh.cfg.codec.clone(),
+                    // Small until it's used (§S.3).
+                    max_size: Some((640, 360)),
+                    // SpeedHQ as coefficients, reconstructed on the GPU (perf queue 2b);
+                    // `IDN_SWITCHER_COEFS=0` decodes on the CPU as before.
+                    coefficients: cfg!(feature = "gpu") && sh.cfg.gpu && gpu_pictures(),
+                    // Its own file players and lists: their pictures as they are, not
+                    // through a video encode and decode (a 4K60 file).
+                    // `IDN_SWITCHER_LOCAL=0` receives them over the network as before.
+                    local: idn_common::switches::on("IDN_SWITCHER_LOCAL"),
+                    // No more pictures than the program uses: a 4K60 SpeedHQ camera on a
+                    // 2160p30 program had every picture decoded.
+                    picture_rate: Some(sh.cfg.fps),
+                    // An HDR program (R.24 stage 2): HDR and 10-bit sources decoded with
+                    // their extra precision (the others still as coefficients).
+                    precise_hdr: (sh.cfg.hdr != idn_open_protocol::color::Transfer::Sdr)
+                        .then_some(sh.cfg.hdr),
+                    // What it is, in its health reports: the source lists the switcher among
+                    // who listens (idn-routing.md §A.16).
+                    kind: Some(idn_open_protocol::node::routing::ReceiverKind::Switcher),
+                    // The compositor's GPU (set as it connects: `connection`): a source on this
+                    // machine's pictures there, and a compressed one's decoded there (§E.27).
+                    ..InputConfig::new(name)
+                })
+            }
             Source::Colour(_)
             | Source::Still { .. }
             | Source::Feed
@@ -122,6 +125,7 @@ impl Switcher {
                 used_at: Mutex::new(None),
                 use_changed: Condvar::new(),
                 active: AtomicBool::new(false),
+                reopen: AtomicBool::new(false),
                 stop: AtomicBool::new(false),
                 thread: Mutex::new(None),
             },
@@ -154,6 +158,8 @@ impl Switcher {
                 filters: Mutex::new(None),
                 #[cfg(feature = "gpu")]
                 gpu_filters: sh.comp.gpu_filters.clone(),
+                #[cfg(feature = "gpu")]
+                reads: Arc::default(),
                 fitted: Mutex::new(None),
                 fitted_420: Mutex::new(None),
                 tile: Mutex::new(None),
@@ -656,7 +662,7 @@ impl Switcher {
         // A LUT file only from the folders titles' data files may be in (
         // any path was read, a device or a network share among them); a name
         // without a folder of its own is looked for in each.
-        let dirs = &self.shared.cfg.data_access.dirs;
+        let dirs = &self.shared.data_access().dirs;
         for it in &mut items {
             if let crate::filter::Filter::Lut { file, .. } = &mut it.filter {
                 let p = std::path::Path::new(file.as_str());

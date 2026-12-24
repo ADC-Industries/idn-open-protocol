@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+mod check;
 mod coming;
 mod from_copy;
 mod items;
@@ -136,6 +137,9 @@ pub struct LibraryServer {
     /// Items a restore is bringing back, listed before their files are here (locked after
     /// the index).
     coming: Mutex<coming::ComingItems>,
+    /// The check of the files against their items (no other lock is taken while it is
+    /// held).
+    check: Mutex<check::Check>,
 }
 
 /// The folders a library is open on in this program: one at a time (an
@@ -453,6 +457,7 @@ impl LibraryServer {
             playback,
             transcripts: crate::transcripts::Transcripts::new(),
             coming: Mutex::default(),
+            check: Mutex::default(),
         });
         // (Held by the instance from now on: its `Drop` lets go.)
         holding.0 = None;
@@ -886,12 +891,17 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
         // One file hashed at a time, outside the lock (one that couldn't be read is left
         // a while, the others hashed meanwhile: no spinning on it).
         failed.retain(|_, at: &mut Instant| at.elapsed() < HASH_RETRY);
-        let next = s
-            .index
-            .lock_ok()
-            .unhashed()
-            .into_iter()
-            .find(|(id, _)| !failed.contains_key(id));
+        // (While the library's files are checked against their items, the SHA-256s to be
+        // checked after a move wait for that: found wrong one at a time, a file is given a
+        // new id before the item it is has been taken from another.)
+        let checking = s.checking();
+        let next = {
+            let ix = s.index.lock_ok();
+            ix.unhashed().into_iter().find(|(id, _)| {
+                !failed.contains_key(id)
+                    && !(checking && ix.items.get(id).is_some_and(|e| e.sha256.is_some()))
+            })
+        };
         if let Some((id, path)) = next {
             let file = s.index.lock_ok().full(&path).unwrap_or_default();
             let at = std::fs::metadata(&file)
@@ -1065,6 +1075,10 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
             s.saved(&s.index.lock_ok());
         }
         s.save_facts();
+        // Then the check of the files, when asked for: one file at a time.
+        let Some(s) = check::step(s, &lib, &stop) else {
+            continue;
+        };
         drop(s);
         std::thread::sleep(Duration::from_millis(500));
     }

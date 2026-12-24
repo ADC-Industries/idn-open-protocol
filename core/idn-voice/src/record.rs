@@ -1,8 +1,11 @@
 //! Recordings (§V.7): each transmission's Opus frames as they were sent, in a file of its
 //! own (`rec/ID.vfr`): each frame its time from the start (ms, u32 LE), its length (u16
-//! LE) and its bytes. A file no entry names is moved aside at a start ([`set_aside`]),
-//! never deleted there.
+//! LE) and its bytes. Beside it, until its entry is written in the store, a note of whose
+//! talk it is (`rec/ID.talk`: the entry as far as it is known, JSON), so that a file whose
+//! entry never reached the store is listed at the next start ([`rebuilt`]). A file with
+//! neither is moved aside there ([`set_aside`]), never deleted.
 
+use crate::store::Transmission;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -17,6 +20,25 @@ pub fn path(dir: &Path, id: u64) -> PathBuf {
     dir.join("rec").join(format!("{id}.vfr"))
 }
 
+/// The note beside transmission `id`'s file, until its entry is written.
+fn note_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join("rec").join(format!("{id}.talk"))
+}
+
+/// Writes `t`'s note, whole or not at all. (Not synced: it is for a stop that can't reach
+/// the store, not for a power cut.)
+fn write_note(dir: &Path, t: &Transmission) -> io::Result<()> {
+    let to = note_path(dir, t.id);
+    let part = to.with_extension("talk.tmp");
+    std::fs::write(&part, serde_json::to_vec(t)?)?;
+    std::fs::rename(&part, to)
+}
+
+/// Removes recording `id`'s note: its entry is written, or it is gone.
+pub(crate) fn remove_note(dir: &Path, id: u64) {
+    let _ = std::fs::remove_file(note_path(dir, id));
+}
+
 /// The most one recording holds (about 30 minutes of speech): a talker streaming large
 /// packets wrote gigabytes a minute.
 const MAX_BYTES: u64 = 16 << 20;
@@ -27,8 +49,8 @@ const MAX_BYTES: u64 = 16 << 20;
 pub const WRITER_QUEUE: usize = 8192;
 
 enum Msg {
-    /// A recording's file to make.
-    Open(u64),
+    /// A recording's file to make, and its note.
+    Open(Box<Transmission>),
     /// One frame for each of the files `ids` (a talk's recordings: the same frames).
     Frame {
         ids: Arc<[u64]>,
@@ -37,6 +59,8 @@ enum Msg {
     },
     /// A recording's end: its file closed, what it holds sent back.
     Finish(u64, SyncSender<Written>),
+    /// Every file still open given what waits for it, its note completed.
+    Settle(SyncSender<()>),
 }
 
 /// What a recording's file holds once closed.
@@ -99,15 +123,16 @@ impl Writer {
         self.cut_short.load(Ordering::Relaxed)
     }
 
-    /// A talk's recordings begin: transmissions `ids`, one file each, given the same
-    /// frames (an all-call into several recorded channels: one each, as each channel's
-    /// replay lists its own). Never waits: an id whose file can't be queued (the queue
-    /// full) is left out; `None` when none could be.
-    pub fn begin(&self, ids: &[u64]) -> Option<Recorder> {
-        let taken: Vec<u64> = ids
+    /// A talk's recordings begin: transmissions `talks` (as they are known now: kept as
+    /// each file's note), one file each, given the same frames (an all-call into several
+    /// recorded channels: one each, as each channel's replay lists its own). Never waits:
+    /// one whose file can't be queued (the queue full) is left out; `None` when none could
+    /// be.
+    pub fn begin(&self, talks: &[Transmission]) -> Option<Recorder> {
+        let taken: Vec<u64> = talks
             .iter()
-            .copied()
-            .filter(|id| self.tx.try_send(Msg::Open(*id)).is_ok())
+            .filter(|t| self.tx.try_send(Msg::Open(Box::new((*t).clone()))).is_ok())
+            .map(|t| t.id)
             .collect();
         (!taken.is_empty()).then(|| Recorder {
             tx: self.tx.clone(),
@@ -116,6 +141,16 @@ impl Writer {
             frames: 0,
             bytes: 0,
         })
+    }
+
+    /// At a stop, the talks ended: every file not closed yet holds all its frames, and its
+    /// note says so, when this returns. Its entry may wait for a store that doesn't answer,
+    /// and the program end before it is written. Waits for the disk.
+    pub fn settle(&self) {
+        let (tx, rx) = sync_channel(1);
+        if self.tx.send(Msg::Settle(tx)).is_ok() {
+            let _ = rx.recv();
+        }
     }
 }
 
@@ -236,11 +271,19 @@ struct Rec<F> {
     /// The file's whole frames' bytes.
     len: u64,
     written: Written,
+    /// Its entry as far as it is known; no frames in it until the talk has ended.
+    note: Transmission,
+}
+
+/// Where a frame at `ms` ends, ms from the talk's start.
+fn frame_end(ms: u32, data: &[u8]) -> u32 {
+    ms.saturating_add(crate::ogg::packet_samples(data).unwrap_or(0).div_ceil(48))
 }
 
 impl<F: Cut> Rec<F> {
-    fn new(file: Option<F>) -> Rec<F> {
+    fn new(file: Option<F>, note: Transmission) -> Rec<F> {
         Rec {
+            note,
             written: Written {
                 cut_short: file.is_none(),
                 ..Written::default()
@@ -261,8 +304,7 @@ impl<F: Cut> Rec<F> {
         self.buf
             .extend_from_slice(&(data.len() as u16).to_le_bytes());
         self.buf.extend_from_slice(data);
-        let long = crate::ogg::packet_samples(data).unwrap_or(0).div_ceil(48);
-        self.ends.push((self.buf.len(), ms.saturating_add(long)));
+        self.ends.push((self.buf.len(), frame_end(ms, data)));
         if self.buf.len() >= FILE_BUFFER {
             return self.flush();
         }
@@ -303,12 +345,29 @@ impl<F: Cut> Rec<F> {
         self.ends.clear();
         result
     }
+
+    /// The talk ended, its frames all given: what waits given to the file, and the note
+    /// completed with what the file holds.
+    fn settle(&mut self, dir: &Path) -> io::Result<()> {
+        let result = self.flush();
+        let w = self.written;
+        // (Noted already, nothing more came.)
+        if w.frames > 0 && (self.note.frames, self.note.cut_short) != (w.frames, w.cut_short) {
+            self.note.frames = w.frames;
+            self.note.end_ms = self.note.start_ms + i64::from(w.end_ms);
+            self.note.cut_short = w.cut_short;
+            // (One that can't be written leaves the talk's first note: listed all the
+            // same, as cut short.)
+            let _ = write_note(dir, &self.note);
+        }
+        result
+    }
 }
 
 /// The writer's thread: every recording's file, until the queue's senders are all gone.
 /// A file still open then (a talk the hub never ended, the hub dropped) keeps what it was
-/// given: with no entry, it is set aside at the next start. A recording the disk doesn't
-/// take whole is said once and counted in `cut_short`.
+/// given: with no entry, it is listed from its note at the next start. A recording the disk
+/// doesn't take whole is said once and counted in `cut_short`.
 fn write_all<F: Cut>(
     dir: &Path,
     rx: Receiver<Msg>,
@@ -326,14 +385,28 @@ fn write_all<F: Cut>(
     };
     while let Ok(m) = rx.recv() {
         match m {
-            Msg::Open(id) => {
+            Msg::Open(t) => {
+                let id = t.id;
                 let p = path(dir, id);
                 let file = p
                     .parent()
                     .map_or(Ok(()), std::fs::create_dir_all)
                     .and_then(|()| make(&p));
                 let file = file.map_err(|e| failed(id, e)).ok();
-                open.insert(id, Rec::new(file));
+                // (Without its note the recording is as good, but for a stop that can't
+                // reach the store.)
+                if file.is_some() {
+                    let _ = write_note(dir, &t);
+                }
+                open.insert(id, Rec::new(file, *t));
+            }
+            Msg::Settle(done) => {
+                for (id, rec) in &mut open {
+                    if let Err(e) = rec.settle(dir) {
+                        failed(*id, e);
+                    }
+                }
+                let _ = done.send(());
             }
             Msg::Frame { ids, ms, data } => {
                 for id in ids.iter() {
@@ -349,14 +422,14 @@ fn write_all<F: Cut>(
                 // be made or written: a file it couldn't make counted frames all the
                 // same, and a recording was listed with none.)
                 let written = open.remove(&id).map_or(Written::default(), |mut rec| {
-                    if let Err(e) = rec.flush() {
+                    if let Err(e) = rec.settle(dir) {
                         failed(id, e);
                     }
                     rec.written
                 });
                 // (Nothing in it: gone.)
                 if written.frames == 0 {
-                    let _ = std::fs::remove_file(path(dir, id));
+                    remove(dir, id);
                 }
                 let _ = done.send(written);
             }
@@ -364,7 +437,7 @@ fn write_all<F: Cut>(
     }
     // (Talks the hub never ended: what waits of each is given to its file.)
     for (id, mut rec) in open {
-        if let Err(e) = rec.flush() {
+        if let Err(e) = rec.settle(dir) {
             failed(id, e);
         }
     }
@@ -376,16 +449,50 @@ pub const UNLISTED: &str = "unlisted";
 
 /// The numbers of the recordings' files in `dir`'s `rec/`, with their sizes.
 pub fn files(dir: &Path) -> Vec<(u64, u64)> {
+    numbered(dir, ".vfr")
+}
+
+/// The files `rec/NUMBER` + `end`: their numbers and sizes.
+fn numbered(dir: &Path, end: &str) -> Vec<(u64, u64)> {
     let Ok(rd) = std::fs::read_dir(dir.join("rec")) else {
         return Vec::new();
     };
     rd.filter_map(Result::ok)
         .filter_map(|e| {
             let name = e.file_name();
-            let id = name.to_str()?.strip_suffix(".vfr")?.parse::<u64>().ok()?;
+            let id = name.to_str()?.strip_suffix(end)?.parse::<u64>().ok()?;
             Some((id, e.metadata().ok()?.len()))
         })
         .collect()
+}
+
+/// Removes the notes whose recording has no file.
+pub(crate) fn remove_lone_notes(dir: &Path) {
+    for (id, _) in numbered(dir, ".talk") {
+        if !path(dir, id).exists() {
+            remove_note(dir, id);
+        }
+    }
+}
+
+/// The entry of recording `id`, which the store doesn't have, from its note and what its
+/// file holds: it ends where its sound does, and is marked cut short when the talk's end
+/// was never noted (a crash). `None`: no note, or no whole frame in the file.
+pub(crate) fn rebuilt(dir: &Path, id: u64) -> Option<Transmission> {
+    let note: Transmission =
+        serde_json::from_slice(&std::fs::read(note_path(dir, id)).ok()?).ok()?;
+    let (mut frames, mut end) = (0u32, 0u32);
+    for f in Frames::open(dir, id).ok()? {
+        let (ms, data) = f.ok()?;
+        frames += 1;
+        end = frame_end(ms, &data);
+    }
+    (note.id == id && frames > 0).then(|| Transmission {
+        end_ms: note.start_ms + i64::from(end),
+        cut_short: note.cut_short || note.frames != frames,
+        frames,
+        ..note
+    })
 }
 
 /// A day's folder name, `YYYY-MM-DD` (UTC), of `ms` since 1970.
@@ -394,9 +501,33 @@ fn day(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Whether a file set aside before from recording `id` holds `data` (or begins with it: a
+/// copy taken while it was recorded).
+fn is_aside(dir: &Path, id: u64, data: &[u8]) -> bool {
+    let of_id = |name: &str| {
+        name.strip_suffix(".vfr")
+            .and_then(|n| n.split('-').next())
+            .is_some_and(|n| n == id.to_string())
+    };
+    unlisted_days(dir)
+        .into_iter()
+        .filter_map(|(_, folder)| std::fs::read_dir(folder).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_str().is_some_and(of_id))
+        .any(|e| std::fs::read(e.path()).is_ok_and(|b| b.starts_with(data)))
+}
+
 /// Moves recording `id`'s file into [`UNLISTED`]'s folder of the day `now_ms` is in; one
-/// of that number there already stays (this one's name gets a number of its own).
-pub fn set_aside(dir: &Path, id: u64, now_ms: i64) -> io::Result<PathBuf> {
+/// of that number there already stays (this one's name gets a number of its own). `None`:
+/// the same sound was set aside before and has come back (written again from a copy of the
+/// folder that still had it here): the file is removed, the one there stays the only one.
+pub fn set_aside(dir: &Path, id: u64, now_ms: i64) -> io::Result<Option<PathBuf>> {
+    remove_note(dir, id);
+    if std::fs::read(path(dir, id)).is_ok_and(|b| is_aside(dir, id, &b)) {
+        std::fs::remove_file(path(dir, id))?;
+        return Ok(None);
+    }
     let folder = dir.join("rec").join(UNLISTED).join(day(now_ms));
     std::fs::create_dir_all(&folder)?;
     let mut to = folder.join(format!("{id}.vfr"));
@@ -406,7 +537,7 @@ pub fn set_aside(dir: &Path, id: u64, now_ms: i64) -> io::Result<PathBuf> {
         n += 1;
     }
     std::fs::rename(path(dir, id), &to)?;
-    Ok(to)
+    Ok(Some(to))
 }
 
 /// [`UNLISTED`]'s day folders.
@@ -510,7 +641,10 @@ impl Iterator for Frames {
     }
 }
 
+/// Removes recording `id`'s file, and its note if there is one (first: a file alone is
+/// never listed again).
 pub fn remove(dir: &Path, id: u64) {
+    remove_note(dir, id);
     let _ = std::fs::remove_file(path(dir, id));
 }
 
@@ -520,6 +654,19 @@ mod tests {
 
     fn packet(b: &[u8]) -> Arc<[u8]> {
         Arc::from(b)
+    }
+
+    /// Talks to record, by their numbers.
+    fn talks(ids: &[u64]) -> Vec<Transmission> {
+        let talk = |id: &u64| Transmission {
+            id: *id,
+            channel: Some(3),
+            from: "ann".into(),
+            start_ms: 10_000,
+            end_ms: 10_000,
+            ..Transmission::default()
+        };
+        ids.iter().map(talk).collect()
     }
 
     /// Each recording's frames: `finish`ed and waited for, in `ids` order.
@@ -580,7 +727,7 @@ mod tests {
             // (A CELT packet, mono, 20 ms, of 100 bytes.)
             let mut p = [7u8; 100];
             p[0] = 0xF8;
-            let mut r = w.begin(&[1]).unwrap();
+            let mut r = w.begin(&talks(&[1])).unwrap();
             for _ in 0..1000 {
                 r.frame(&packet(&p));
             }
@@ -592,12 +739,67 @@ mod tests {
             assert_eq!(f.len(), 200);
             assert!(f.iter().all(|(_, x)| x[..] == p[..]));
             assert!(Frames::open(&d, 1).unwrap().all(|x| x.is_ok()));
-            let mut r = w.begin(&[2]).unwrap();
+            let mut r = w.begin(&talks(&[2])).unwrap();
             r.frame(&packet(&p));
             let got = r.finish().pop().unwrap().wait();
             assert_eq!((got.frames, got.cut_short), (1, false));
             assert_eq!(w.cut_short(), 1);
         }
+    }
+
+    /// A recording whose entry was never written is made up again from its note and its
+    /// file: whole once the stop settled it, cut short when the end was never noted, and
+    /// not at all without a note or a whole frame.
+    #[test]
+    fn an_entry_is_made_again_from_the_note_and_the_file() {
+        let d = idn_common::testing::TempDir::new("voice-rec-note");
+        let w = Writer::start(&d).unwrap();
+        let mut r = w.begin(&talks(&[1, 2])).unwrap();
+        // (CELT, mono, 20 ms.)
+        for _ in 0..3 {
+            r.frame(&packet(&[0xF8, 1]));
+        }
+        w.settle();
+        // (Neither ended: the store never asked for them.)
+        let t = rebuilt(&d, 1).unwrap();
+        assert_eq!((t.id, t.channel, t.from.as_str()), (1, Some(3), "ann"));
+        assert_eq!((t.start_ms, t.frames, t.cut_short), (10_000, 3, false));
+        assert!(t.end_ms >= 10_020);
+        // As the talk's start left it.
+        write_note(&d, &talks(&[2])[0]).unwrap();
+        let t = rebuilt(&d, 2).unwrap();
+        assert_eq!((t.frames, t.cut_short), (3, true));
+        std::fs::write(path(&d, 2), b"noise").unwrap();
+        assert!(rebuilt(&d, 2).is_none(), "no whole frame");
+        remove_note(&d, 1);
+        assert!(rebuilt(&d, 1).is_none(), "no note");
+        // Notes of files that are gone go too, and a removed recording's with it.
+        std::fs::remove_file(path(&d, 2)).unwrap();
+        remove_lone_notes(&d);
+        assert!(!note_path(&d, 2).exists());
+        write_note(&d, &talks(&[1])[0]).unwrap();
+        remove(&d, 1);
+        assert!(!note_path(&d, 1).exists() && !path(&d, 1).exists());
+    }
+
+    /// A file set aside that comes back, whole or as it was half recorded, isn't set aside
+    /// again; another sound of the same number is.
+    #[test]
+    fn a_file_set_aside_that_comes_back_is_kept_once() {
+        let d = idn_common::testing::TempDir::new("voice-rec-back");
+        std::fs::create_dir_all(d.join("rec")).unwrap();
+        let back = |data: &[u8], day: i64| {
+            std::fs::write(path(&d, 4), data).unwrap();
+            let to = set_aside(&d, 4, day * 86_400_000).unwrap();
+            assert!(!path(&d, 4).exists());
+            to.is_some()
+        };
+        assert!(back(b"the sound", 100));
+        assert!(!back(b"the sound", 100));
+        assert!(!back(b"the so", 101));
+        assert_eq!(unlisted(&d), (1, 9));
+        assert!(back(b"another", 101));
+        assert_eq!(unlisted(&d).0, 2);
     }
 
     /// Files set aside are counted, never written over, and removed by the day they were
@@ -626,7 +828,7 @@ mod tests {
     fn frames_come_back_in_order() {
         let d = idn_common::testing::TempDir::new("voice-rec");
         let w = Writer::start(&d).unwrap();
-        let mut r = w.begin(&[7]).unwrap();
+        let mut r = w.begin(&talks(&[7])).unwrap();
         r.frame(&packet(b"one"));
         r.frame(&packet(b""));
         r.frame(&packet(&[9u8; 300]));
@@ -656,7 +858,7 @@ mod tests {
         // (`rec` a file, not a folder: the recording's file can't be made.)
         std::fs::write(d.join("rec"), b"").unwrap();
         let w = Writer::start(&d).unwrap();
-        let mut r = w.begin(&[8]).unwrap();
+        let mut r = w.begin(&talks(&[8])).unwrap();
         r.frame(&packet(b"one"));
         assert_eq!(r.frames, 1);
         assert_eq!(finish_all(r), [0]);
@@ -667,7 +869,7 @@ mod tests {
     fn one_talk_into_several_recordings_writes_each_the_same_frames() {
         let d = idn_common::testing::TempDir::new("voice-rec-many");
         let w = Writer::start(&d).unwrap();
-        let mut r = w.begin(&[1, 2, 3]).unwrap();
+        let mut r = w.begin(&talks(&[1, 2, 3])).unwrap();
         assert_eq!(r.ids(), [1, 2, 3]);
         r.frame(&packet(b"a"));
         r.frame(&packet(b"bc"));
@@ -686,7 +888,7 @@ mod tests {
     fn a_recording_with_no_frames_is_gone() {
         let d = idn_common::testing::TempDir::new("voice-rec-empty");
         let w = Writer::start(&d).unwrap();
-        let r = w.begin(&[4]).unwrap();
+        let r = w.begin(&talks(&[4])).unwrap();
         assert_eq!(finish_all(r), [0]);
         assert!(!path(&d, 4).exists());
     }
@@ -695,8 +897,8 @@ mod tests {
     fn two_talks_share_one_writer() {
         let d = idn_common::testing::TempDir::new("voice-rec-two");
         let w = Writer::start(&d).unwrap();
-        let mut a = w.begin(&[10]).unwrap();
-        let mut b = w.begin(&[11]).unwrap();
+        let mut a = w.begin(&talks(&[10])).unwrap();
+        let mut b = w.begin(&talks(&[11])).unwrap();
         a.frame(&packet(b"x"));
         b.frame(&packet(b"y"));
         b.frame(&packet(b"z"));

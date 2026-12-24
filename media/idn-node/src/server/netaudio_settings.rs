@@ -7,7 +7,7 @@
 //! (`idn_aoip_device::writes`, spec idn-aoip-control.md), reads the device back, and has
 //! this machine's network-audio device read it again at once.
 
-use super::netaudio_do::{Target, ask, find_device, next_id};
+use super::netaudio_do::{Target, ask, device_said, find_device, next_id, own_device};
 use super::*;
 use idn_aoip_device::writes::{self as w, Command, kind};
 use idn_aoip_device::{control, inventory as inv};
@@ -42,19 +42,34 @@ pub(super) fn offered_now() -> String {
 
 /// Whether this machine may make `c` (K.5, K.14): its network audio on, not read only,
 /// and the command checked in the lab or the lab switch on.
-pub(super) fn may(on: bool, read_only: bool, c: Command, unchecked: bool) -> Result<(), String> {
+pub(super) fn may(on: bool, read_only: bool, c: Command, unchecked: bool) -> Result<(), Refusal> {
     if !on {
-        return Err("the network audio device isn't on here".into());
+        return Err(Code::NotRunning.why("the network audio device isn't on here"));
     }
     if read_only {
-        return Err("this machine's network audio is read only (its setting)".into());
+        return Err(Code::NotAllowed.why("this machine's network audio is read only (its setting)"));
     }
-    w::gate(c, unchecked)
+    w::gate(c, unchecked).map_err(|e| Code::Unsupported.why(e))
+}
+
+/// What a device says it can't do.
+fn unable(why: String) -> Refusal {
+    Code::Unsupported.why(why)
+}
+
+/// A device that didn't say what was asked of it.
+fn silent(why: String) -> Refusal {
+    Code::MachineOffline.why(why)
+}
+
+/// A message to a device this machine couldn't send.
+fn not_sent(why: String) -> Refusal {
+    Code::Internal.why(why)
 }
 
 /// A yes/no value as the API gives it.
-fn yes_no(v: &str) -> Result<bool, String> {
-    idn_common::text::parse_on_off(v).ok_or_else(|| format!("{v:?}: give true or false"))
+fn yes_no(v: &str) -> Result<bool, Refusal> {
+    idn_common::text::parse_on_off(v).ok_or_else(|| format!("{v:?}: give true or false").into())
 }
 
 /// Nanoseconds as milliseconds, said plainly (0, 0.25, 1, 2).
@@ -79,28 +94,26 @@ fn reread(s: &Settings, instance: &str) {
 
 /// A listed device: its element, where it is, its name and mDNS instance; not this
 /// machine's own (set in the Node's settings).
-fn listed<'a>(doc: &'a Element, device: &str) -> Result<(&'a Element, Target, String), String> {
+fn listed<'a>(doc: &'a Element, device: &str) -> Result<(&'a Element, Target, String), Refusal> {
     let (d, t) = find_device(doc, device)?;
     if d.attr("this") == Some("true") {
-        return Err(format!(
-            "{device} is this machine's own network audio device: set it in the Node's settings"
-        ));
+        return Err(own_device(device));
     }
     let name = d.attr("name").unwrap_or(device).to_owned();
     Ok((d, t, name))
 }
 
-fn ipv4(t: &Target) -> Result<Ipv4Addr, String> {
+fn ipv4(t: &Target) -> Result<Ipv4Addr, Refusal> {
     match t.arc {
         SocketAddr::V4(a) => Ok(*a.ip()),
-        SocketAddr::V6(_) => Err("not an IPv4 device".into()),
+        SocketAddr::V6(_) => Err(Code::Unsupported.why("not an IPv4 device")),
     }
 }
 
 impl NodeCore {
     /// `<netaudio_do op="set_latency|set_rate|…|clear_config" device value confirm/>`: done
     /// (with what the device reads back), or why not.
-    pub(super) fn netaudio_setting(&self, c: Command, d: &Element) -> Result<String, String> {
+    pub(super) fn netaudio_setting(&self, c: Command, d: &Element) -> Result<String, Refusal> {
         let s = self.settings();
         may(s.netaudio.on, s.netaudio.read_only, c, unchecked())?;
         let a = |k: &str| d.attr(k).unwrap_or("").trim().to_owned();
@@ -121,7 +134,7 @@ impl NodeCore {
             match ipv4(&t).and_then(|ip| self.talk(ip)) {
                 Err(e) => Err(e),
                 Ok(talk) => {
-                    let r = (|| -> Result<String, String> {
+                    let r = (|| -> Result<String, Refusal> {
                         Ok(match c {
                             Command::Rate | Command::Encoding => {
                                 set_choice(&talk, &name, c, &value)?
@@ -132,21 +145,25 @@ impl NodeCore {
                             }
                             Command::Identify => {
                                 if caps_of(&talk, None).is_some_and(|k| k.lacks(w::cap::IDENTIFY)) {
-                                    return Err(format!("{name} says it can't identify itself"));
+                                    return Err(unable(format!(
+                                        "{name} says it can't identify itself"
+                                    )));
                                 }
-                                talk.send(&w::identify(next_id()))?;
+                                talk.send(&w::identify(next_id())).map_err(not_sent)?;
                                 format!(
                                     "{name} asked to identify itself (it sends no answer: look at it)"
                                 )
                             }
                             Command::Reboot => {
-                                talk.send(&w::reboot(next_id(), talk.mac))?;
+                                talk.send(&w::reboot(next_id(), talk.mac))
+                                    .map_err(not_sent)?;
                                 format!(
                                     "{name}: restart sent (it leaves the list and comes back when up)"
                                 )
                             }
                             Command::FactoryReset => {
-                                talk.send(&w::factory_reset(next_id(), talk.mac))?;
+                                talk.send(&w::factory_reset(next_id(), talk.mac))
+                                    .map_err(not_sent)?;
                                 format!("{name}: factory reset sent (it restarts)")
                             }
                             Command::ClearConfig => clear(&talk, &name, &value)?,
@@ -179,10 +196,10 @@ impl NodeCore {
     pub(super) fn netaudio_read_settings(
         &self,
         d: &Element,
-    ) -> Result<Vec<(String, String)>, String> {
+    ) -> Result<Vec<(String, String)>, Refusal> {
         let s = self.settings();
         if !s.netaudio.on {
-            return Err("the network audio device isn't on here".into());
+            return Err(Code::NotRunning.why("the network audio device isn't on here"));
         }
         let doc = self.netaudio_devices()?;
         let (dev, t, name) = listed(&doc, d.attr("device").unwrap_or("").trim())?;
@@ -226,7 +243,7 @@ impl NodeCore {
             w::aes67_probe(next_id(), talk.mac),
             w::clock_query(next_id(), talk.mac),
         ] {
-            talk.send(&req)?;
+            talk.send(&req).map_err(not_sent)?;
         }
         let got = talk.statuses(
             &[
@@ -302,10 +319,10 @@ impl NodeCore {
 
     /// A settings-port conversation with the device at `ip`, from this machine's
     /// network-audio interface (its MAC in the messages; §0.3's fallback when unknown).
-    fn talk(&self, ip: Ipv4Addr) -> Result<w::Talk, String> {
+    fn talk(&self, ip: Ipv4Addr) -> Result<w::Talk, Refusal> {
         let iface = self.interface_toward(ip);
         let mac = idn_common::net::mac_of(iface).unwrap_or(w::FALLBACK_MAC);
-        w::Talk::open(iface, ip, mac, next_id())
+        w::Talk::open(iface, ip, mac, next_id()).map_err(not_sent)
     }
 
     /// The interface to reach `ip` from: the setting; else the address the system sends
@@ -344,7 +361,7 @@ impl NodeCore {
         name: &str,
         value: &str,
         sent: &mut bool,
-    ) -> Result<String, String> {
+    ) -> Result<String, Refusal> {
         let ns = value
             .parse::<f64>()
             .ok()
@@ -356,9 +373,9 @@ impl NodeCore {
                 .and_then(w::ms_to_ns)
         };
         let (Some(lo), Some(hi)) = (range("latency_min_ms"), range("latency_max_ms")) else {
-            return Err(format!(
+            return Err(silent(format!(
                 "{name}'s latency range isn't read (it didn't answer the settings read)"
-            ));
+            )));
         };
         let choices = w::latency_choices(lo, hi);
         if !choices.contains(&ns) {
@@ -367,25 +384,26 @@ impl NodeCore {
                 "{} ms: not a latency {name} offers ({} ms)",
                 ms(ns),
                 c.join(", ")
-            ));
+            )
+            .into());
         }
         let iface = self.netaudio_interface();
         let id = next_id();
         let req = w::set_latency(inv::LEGACY, id, ns)?;
         *sent = true;
         let reply = ask(iface, t.arc, &req)?;
-        control::reply_ok(&reply, id, w::SET_LATENCY)?;
+        control::reply_ok(&reply, id, w::SET_LATENCY).map_err(device_said)?;
         let back = ask(iface, t.arc, &inv::settings_request(next_id()))
             .ok()
             .and_then(|d| inv::parse_settings(&d).ok())
             .and_then(|s| s.latency_ns);
         match back {
             Some(b) if b == ns => Ok(format!("{name} receive latency {} ms (read back)", ms(ns))),
-            Some(b) => Err(format!(
+            Some(b) => Err(Code::MachineRefused.why(format!(
                 "{name} took receive latency {} ms but reads back {} ms",
                 ms(ns),
                 ms(b)
-            )),
+            ))),
             None => Ok(unconfirmed(
                 name,
                 &format!("receive latency {} ms", ms(ns)),
@@ -412,7 +430,7 @@ fn caps_of(talk: &w::Talk, id: Option<[u8; 8]>) -> Option<w::Caps> {
 /// The sample rate (§2.1, §2.2) or encoding (§4.1): only a value the device's own status
 /// lists, and only while it lets it change; then asked again until it says the new value
 /// (20 s at most).
-fn set_choice(talk: &w::Talk, name: &str, c: Command, value: &str) -> Result<String, String> {
+fn set_choice(talk: &w::Talk, name: &str, c: Command, value: &str) -> Result<String, Refusal> {
     let (status_kind, what, unit, cap) = if c == Command::Rate {
         (kind::RATE_STATUS, "sample rate", "Hz", w::cap::RATE)
     } else {
@@ -430,15 +448,20 @@ fn set_choice(talk: &w::Talk, name: &str, c: Command, value: &str) -> Result<Str
             w::encoding_probe(next_id(), talk.mac)
         }
     };
-    talk.send(&probe())?;
+    talk.send(&probe()).map_err(not_sent)?;
     let st = talk
         .status(&[status_kind], Duration::from_secs(3), |_| true)
-        .ok_or_else(|| format!("{name} didn't say its {what} (no status within 3 s)"))?;
-    let now = w::parse_choice(&st, status_kind).map_err(|e| e.to_string())?;
+        .ok_or_else(|| {
+            silent(format!(
+                "{name} didn't say its {what} (no status within 3 s)"
+            ))
+        })?;
+    let now = w::parse_choice(&st, status_kind).map_err(|e| device_said(e.to_string()))?;
     if caps_of(talk, w::status(&st).map(|h| h.device)).is_some_and(|k| k.lacks(cap)) {
-        return Err(format!("{name} says it can't change its {what}"));
+        return Err(unable(format!("{name} says it can't change its {what}")));
     }
-    now.allows(v, what)?;
+    now.allows(v, what)
+        .map_err(|e| if now.writable() { e.into() } else { unable(e) })?;
     if now.current == v {
         return Ok(format!("{name} {what} is {v} {unit} already"));
     }
@@ -447,11 +470,11 @@ fn set_choice(talk: &w::Talk, name: &str, c: Command, value: &str) -> Result<Str
     } else {
         w::encoding_write(next_id(), v)?
     };
-    talk.send(&req)?;
+    talk.send(&req).map_err(not_sent)?;
     let mut last = now.current;
     let until = Instant::now() + Duration::from_secs(20);
     while Instant::now() < until {
-        talk.send(&probe())?;
+        talk.send(&probe()).map_err(not_sent)?;
         let done = talk.status(&[status_kind], Duration::from_secs(2), |s| {
             w::parse_choice(s.d, status_kind).is_ok_and(|x| {
                 last = x.current;
@@ -471,21 +494,28 @@ fn set_choice(talk: &w::Talk, name: &str, c: Command, value: &str) -> Result<Str
 
 /// AES67 on or off (§4.2): only for a device that says its AES67 state; sent three
 /// times, then "configured" read back (2 s).
-fn set_aes67(talk: &w::Talk, name: &str, on: bool) -> Result<String, String> {
-    talk.send(&w::aes67_probe(next_id(), talk.mac))?;
+fn set_aes67(talk: &w::Talk, name: &str, on: bool) -> Result<String, Refusal> {
+    talk.send(&w::aes67_probe(next_id(), talk.mac))
+        .map_err(not_sent)?;
     let st = talk
         .status(&[kind::AES67_STATUS], Duration::from_secs(3), |_| true)
-        .ok_or_else(|| format!("{name} didn't say whether it has AES67 (no status within 3 s)"))?;
-    let now = w::parse_aes67(&st).map_err(|e| e.to_string())?;
+        .ok_or_else(|| {
+            silent(format!(
+                "{name} didn't say whether it has AES67 (no status within 3 s)"
+            ))
+        })?;
+    let now = w::parse_aes67(&st).map_err(|e| device_said(e.to_string()))?;
     if caps_of(talk, w::status(&st).map(|h| h.device)).is_some_and(|k| k.lacks(w::cap::AES67)) {
-        return Err(format!("{name} says it can't change AES67"));
+        return Err(unable(format!("{name} says it can't change AES67")));
     }
     let word = if on { "on" } else { "off" };
     if now.configured == on {
         return Ok(format!("{name} AES67 is {word} already"));
     }
-    talk.send_thrice(&w::aes67_write(next_id(), talk.mac, on))?;
-    talk.send(&w::aes67_probe(next_id(), talk.mac))?;
+    talk.send_thrice(&w::aes67_write(next_id(), talk.mac, on))
+        .map_err(not_sent)?;
+    talk.send(&w::aes67_probe(next_id(), talk.mac))
+        .map_err(not_sent)?;
     let mut got = None;
     talk.status(&[kind::AES67_STATUS], Duration::from_secs(2), |s| {
         w::parse_aes67(s.d).is_ok_and(|x| {
@@ -524,18 +554,23 @@ fn set_clock(
     c: Command,
     on: bool,
     named: bool,
-) -> Result<String, String> {
-    talk.send(&w::clock_query(next_id(), talk.mac))?;
+) -> Result<String, Refusal> {
+    talk.send(&w::clock_query(next_id(), talk.mac))
+        .map_err(not_sent)?;
     let st = talk
         .status(&[kind::CLOCK_STATUS], Duration::from_secs(3), |_| true)
-        .ok_or_else(|| format!("{name} didn't say its clock (no status within 3 s)"))?;
-    let now = w::parse_clock(&st).map_err(|e| e.to_string())?;
+        .ok_or_else(|| {
+            silent(format!(
+                "{name} didn't say its clock (no status within 3 s)"
+            ))
+        })?;
+    let now = w::parse_clock(&st).map_err(|e| device_said(e.to_string()))?;
     let word = if on { "on" } else { "off" };
     let (mask, source, leader, what) = if c == Command::PreferredLeader {
         if !now.leader_writable() {
-            return Err(format!(
+            return Err(unable(format!(
                 "{name}'s preferred leader can't be changed (its clock status says so)"
-            ));
+            )));
         }
         if now.leader == on {
             return Ok(format!("{name} preferred leader is {word} already"));
@@ -543,13 +578,13 @@ fn set_clock(
         (w::clock_mask::LEADER, now.source, on, "preferred leader")
     } else {
         if !now.writable() {
-            return Err(format!(
+            return Err(unable(format!(
                 "{name}'s clock can't be changed (its clock status says so)"
-            ));
+            )));
         }
         let ro = caps_of(talk, w::status(&st).map(|h| h.device)).and_then(|k| k.read_only);
         if ro.is_some_and(|r| r & w::cap::RO_WORD_CLOCK != 0) {
-            return Err(format!("{name}'s word clock is read only"));
+            return Err(unable(format!("{name}'s word clock is read only")));
         }
         let want = if on {
             w::source::WORD_CLOCK
@@ -570,8 +605,10 @@ fn set_clock(
         }
         (w::clock_mask::SOURCE, want, now.leader, "word clock")
     };
-    talk.send_thrice(&w::clock_message(next_id(), talk.mac, mask, source, leader))?;
-    talk.send(&w::clock_query(next_id(), talk.mac))?;
+    talk.send_thrice(&w::clock_message(next_id(), talk.mac, mask, source, leader))
+        .map_err(not_sent)?;
+    talk.send(&w::clock_query(next_id(), talk.mac))
+        .map_err(not_sent)?;
     let mut got = None;
     talk.status(&[kind::CLOCK_STATUS], Duration::from_secs(3), |s| {
         w::parse_clock(s.d).is_ok_and(|k| {
@@ -612,29 +649,31 @@ fn set_clock(
 /// Whether word clock may be turned on with the input in `state` (§5.1's extension,
 /// e+30): never "none" (1) or "missing" (4); "valid" (3) always; any other (unknown,
 /// invalid, or a device not saying) only with the device's name as `confirm`.
-fn word_clock_may(name: &str, state: Option<u16>, named: bool) -> Result<(), String> {
+fn word_clock_may(name: &str, state: Option<u16>, named: bool) -> Result<(), Refusal> {
     let said = state.map_or("not said by the device", w::word_clock_state);
     match state {
-        Some(1 | 4) => Err(format!(
+        Some(1 | 4) => Err(Code::Conflict.why(format!(
             "{name}: no word clock to follow (its word clock input: {said})"
-        )),
+        ))),
         Some(3) => Ok(()),
         _ if named => Ok(()),
         _ => Err(format!(
             "{name}'s word clock input is {said}: give the device's name, {name}, as confirm to switch to it anyway"
-        )),
+        )
+        .into()),
     }
 }
 
 /// Clear configuration (§6): `all`, or `keep_ip` (all but its IP address); the device's
 /// status must say it did that mode (3 s).
-fn clear(talk: &w::Talk, name: &str, value: &str) -> Result<String, String> {
+fn clear(talk: &w::Talk, name: &str, value: &str) -> Result<String, Refusal> {
     let (action, how) = match value {
         "all" => (w::clear::ALL, "all of it"),
         "keep_ip" => (w::clear::KEEP_IP, "all but its IP address"),
-        _ => return Err(format!("{value:?}: give all or keep_ip")),
+        _ => return Err(format!("{value:?}: give all or keep_ip").into()),
     };
-    talk.send(&w::clear_config(next_id(), talk.mac, action))?;
+    talk.send(&w::clear_config(next_id(), talk.mac, action))
+        .map_err(not_sent)?;
     let mut got = None;
     talk.status(&[kind::CLEAR_STATUS], Duration::from_secs(3), |s| {
         w::parse_cleared(s.d).is_ok_and(|x| {
@@ -644,10 +683,10 @@ fn clear(talk: &w::Talk, name: &str, value: &str) -> Result<String, String> {
     });
     match got {
         Some(x) if x.executed == action => Ok(format!("{name}: configuration cleared ({how})")),
-        Some(x) => Err(format!(
+        Some(x) => Err(Code::MachineRefused.why(format!(
             "{name}: asked to clear {how}, it says it did mode {}",
             x.executed
-        )),
+        ))),
         None => Ok(unconfirmed(
             name,
             &format!("clear configuration ({how})"),
@@ -666,11 +705,16 @@ mod tests {
     fn the_gate_and_read_only() {
         for c in Command::ALL {
             if !w::CHECKED.contains(&c) {
-                let e = may(true, false, c, false).unwrap_err();
+                let e = may(true, false, c, false).unwrap_err().text;
                 assert!(e.contains("not checked on real equipment yet (lab "), "{e}");
             }
             assert!(may(true, false, c, true).is_ok());
-            assert!(may(true, true, c, true).unwrap_err().contains("read only"));
+            assert!(
+                may(true, true, c, true)
+                    .unwrap_err()
+                    .text
+                    .contains("read only")
+            );
             assert!(may(false, false, c, true).is_err());
         }
     }
@@ -702,9 +746,9 @@ mod tests {
             let r = word_clock_may("Box", state, named);
             assert_eq!(r.is_ok(), ok, "{state:?} {named}: {r:?}");
         }
-        let e = word_clock_may("Box", Some(4), true).unwrap_err();
+        let e = word_clock_may("Box", Some(4), true).unwrap_err().text;
         assert!(e.contains("missing"), "{e}");
-        let e = word_clock_may("Box", Some(2), false).unwrap_err();
+        let e = word_clock_may("Box", Some(2), false).unwrap_err().text;
         assert!(e.contains("invalid") && e.contains("confirm"), "{e}");
     }
 

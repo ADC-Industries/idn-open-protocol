@@ -49,6 +49,11 @@ export interface Channel {
   record?: boolean;
   as_source?: boolean;
   talkback?: boolean;
+  /**
+   * A dispatch line: a driver's talk is heard by the dispatchers in it alone; a dispatcher
+   * answers one driver (`{channel, user}`) or talks to everyone in it (`{channel}`).
+   */
+  dispatch_line?: boolean;
   latency: Latency;
   frame_ms: FrameMs;
   jitter_start_ms: number;
@@ -59,14 +64,23 @@ export interface Channel {
   store_forward_s?: number;
 }
 
-export interface Talker {
+/**
+ * In a dispatch line, whose conversation something is in: the driver's key and name, or
+ * null for an announcement to the whole line. Absent in any other channel.
+ */
+export interface InConversation {
+  conversation?: string | null;
+  conversation_name?: string | null;
+}
+
+export interface Talker extends InConversation {
   sid: number;
   name: string;
   /** Who talks for good; null for a guest or a program, and for everyone when you are a guest. */
   key: string | null;
 }
 
-export interface TextMessage {
+export interface TextMessage extends InConversation {
   seq: number;
   /** `c:3` (a channel) or `d:A\nB` (two keys, sorted). */
   conv: string;
@@ -77,7 +91,7 @@ export interface TextMessage {
   from_id?: string;
 }
 
-export interface Transmission {
+export interface Transmission extends InConversation {
   id: number;
   channel?: number;
   to?: string[];
@@ -122,6 +136,8 @@ export type TalkEndReason =
   | 'driver changed'
   | 'talk switched off'
   | 'link lost'
+  | 'driver left'
+  | 'call ended'
   | 'a new recording';
 
 // ---------------------------------------------------------------- server messages
@@ -163,7 +179,7 @@ export interface Member {
 /** `members`: the names; `who`: the same sessions, in the same order. */
 export interface MembersMessage { t: 'members'; channel: number; members: string[]; who: Member[] }
 export interface TalkersMessage { t: 'talkers'; channel: number; talkers: Talker[] }
-export interface TalkingMessage {
+export interface TalkingMessage extends InConversation {
   t: 'talking';
   on: boolean;
   n: number;
@@ -173,8 +189,8 @@ export interface TalkingMessage {
   left_out?: Array<{ channel: number; by: string }>;
   why?: TalkEndReason | string;
 }
-export interface BusyMessage { t: 'busy'; channel: number; by: string }
-export interface TakenMessage { t: 'taken'; channel: number; by: string }
+export interface BusyMessage extends InConversation { t: 'busy'; channel: number; by: string }
+export interface TakenMessage extends InConversation { t: 'taken'; channel: number; by: string }
 export interface InstantMessage { t: 'instant'; from: string; name: string; on: boolean }
 export interface RingMessage { t: 'ring'; call: number; from: string; name: string }
 export interface CallMessage {
@@ -234,8 +250,10 @@ export type ServerMessage =
 
 // ---------------------------------------------------------------- client messages
 
-export type TalkTarget = { channel: number } | { user: string } | { all: true } | { call: number };
-export type MessageTarget = { channel: number } | { user: string };
+/** One driver of a dispatch line, by key (dispatch only). */
+export type DriverTarget = { channel: number; user: string };
+export type TalkTarget = { channel: number } | { user: string } | { all: true } | { call: number } | DriverTarget;
+export type MessageTarget = { channel: number } | { user: string } | DriverTarget;
 
 export type ClientCommand =
   | { t: 'join'; channel: number; password?: string }
@@ -465,6 +483,8 @@ export class VoiceClient extends Emitter<VoiceEvents> {
   leave(channel: number): Promise<LeftMessage>;
   /** Push-to-talk down. No target: `talkDefault`. Resolves at the server's `talking` on. */
   startTalk(target?: TalkTarget): Promise<TalkStarted>;
+  /** The driver who talked last in a dispatch line, as this client heard it (to answer them), or null. */
+  lastDriver(channel: number): { key: string; name: string } | null;
   /** Push-to-talk up. */
   stopTalk(): void;
   call(user: string): Promise<CallMessage>;
@@ -641,6 +661,9 @@ export interface RecordingEntry {
   /** Who talked for good: `driver:…`, `handset:…`, `person:…` or a user's name. */
   from_id?: string;
   handset?: string;
+  /** In a dispatch line: the driver's key whose conversation it is in, and their name; null for an announcement, and in any other channel. */
+  conversation?: string | null;
+  conversation_name?: string | null;
   start_ms: number;
   end_ms: number;
   duration_ms?: number;
@@ -726,6 +749,10 @@ export interface TimelineSettings {
   levelRelativeGateDb: number;
   /** Following: a poll for new entries this often, ms. Default 2000. */
   followPollMs: number;
+  /** Following: how far back a talk that ended only now is looked for, past the newest entry seen (as long as a talk may be, ms). Default 660000. */
+  followLookBackMs: number;
+  /** ... this often (every poll looks a minute back), ms. Default 10000. */
+  followLookBackEveryMs: number;
   /** Following: within this of the newest sound's end is live, ms. Default 1500. */
   liveEdgeMs: number;
   /** `position` events at most this often while playing (audio time), ms. Default 100. */

@@ -316,6 +316,14 @@ impl Receiver {
         self.site = false;
     }
 
+    /// Another source follows, or this one after a break: how late the pictures were until
+    /// now says nothing of the ones to come (a poor source's lateness raised the whole
+    /// group's delay for the good one after it). What is held is still shown, each at its
+    /// moment.
+    pub(crate) fn forget_lateness(&mut self) {
+        self.lateness.clear();
+    }
+
     /// The source's `ndi_version` said whether it does `sync/1`.
     pub(crate) fn set_peer(&mut self, clocked: bool) {
         self.peer_clocked = clocked;
@@ -694,7 +702,67 @@ struct Member {
     delay_ms: f64,
     frame_ms: f64,
     seen: Instant,
+    outbox: Arc<Outbox>,
+}
+
+/// The announcement a receiver is still to be told, written on a thread of its own: one that
+/// doesn't read blocks a write for up to its 5 s timeout, and held up the rest of its group.
+struct Outbox {
     writer: Arc<Mutex<TcpStream>>,
+    next: Mutex<Next>,
+}
+
+#[derive(Default)]
+struct Next {
+    /// The group and its delay in ms, the newest only (older ones mean nothing by then).
+    say: Option<(String, f64)>,
+    /// A thread is writing: it takes `say` when done.
+    writing: bool,
+}
+
+impl Outbox {
+    fn new(writer: Arc<Mutex<TcpStream>>) -> Arc<Self> {
+        Arc::new(Outbox {
+            writer,
+            next: Mutex::default(),
+        })
+    }
+
+    /// Leaves `group`'s delay to be written by [`send`](Self::send). Called with the
+    /// registry held, so that a receiver's last announcement is always the newest delay.
+    fn put(&self, group: &str, delay_ms: f64) {
+        self.next.lock_ok().say = Some((group.to_owned(), delay_ms));
+    }
+
+    /// Writes what was [`put`](Self::put), if anything, without waiting for it.
+    fn send(self: &Arc<Self>) {
+        let mut next = self.next.lock_ok();
+        if next.writing || next.say.is_none() {
+            return;
+        }
+        let me = self.clone();
+        // (Without a thread it stays, for the next tick.)
+        next.writing = std::thread::Builder::new()
+            .name("idn-sync-say".into())
+            .spawn(move || me.write())
+            .is_ok();
+    }
+
+    fn write(&self) {
+        loop {
+            let (group, delay_ms) = {
+                let mut next = self.next.lock_ok();
+                match next.say.take() {
+                    Some(s) => s,
+                    None => {
+                        next.writing = false;
+                        return;
+                    }
+                }
+            };
+            announce(&self.writer, &group, delay_ms);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -756,7 +824,9 @@ pub(crate) fn report(
     );
     let mut held = REGISTRY.lock_ok();
     let reg = held.get_or_insert_with(Registry::default);
-    let fresh = !reg.members.contains_key(&id);
+    let known = reg.members.get(&id).map(|m| m.outbox.clone());
+    let fresh = known.is_none();
+    let outbox = known.unwrap_or_else(|| Outbox::new(writer));
     reg.members.insert(
         id,
         Member {
@@ -769,19 +839,17 @@ pub(crate) fn report(
                 33.4
             },
             seen: Instant::now(),
-            writer: writer.clone(),
+            outbox: outbox.clone(),
         },
     );
-    // A new member hears the group's delay at once (written once the registry is let go,
-    // as `tick` does: a receiver not reading held every output's frames, which ask the
-    // registry each frame, for up to the write's 5 s).
-    let say = fresh
-        .then(|| reg.groups.get(&group).and_then(|g| g.delay_ms))
-        .flatten();
-    drop(held);
-    if let Some(d) = say {
-        announce(&writer, &group, d);
+    // A new member hears the group's delay at once (written apart, never with the registry
+    // held: a receiver not reading held every output's frames, which ask the registry each
+    // frame, for up to the write's 5 s).
+    if fresh && let Some(d) = reg.groups.get(&group).and_then(|g| g.delay_ms) {
+        outbox.put(&group, d);
     }
+    drop(held);
+    outbox.send();
 }
 
 /// A receiver's session ended.
@@ -816,8 +884,7 @@ fn announce(w: &Arc<Mutex<TcpStream>>, group: &str, delay_ms: f64) {
 /// Recomputes each group's delay from its members' needs and announces changes:
 /// increases at once, decreases after 30 s and by one frame period at a time.
 fn tick() {
-    let mut to_send: Vec<(Arc<Mutex<TcpStream>>, String, f64)> = Vec::new();
-    {
+    let outboxes: Vec<Arc<Outbox>> = {
         let mut reg = REGISTRY.lock_ok();
         let Some(reg) = reg.as_mut() else { return };
         let now = Instant::now();
@@ -866,14 +933,15 @@ fn tick() {
                 g.delay_ms = Some(new);
                 g.changed = Some(now);
                 for (_, m) in &live {
-                    to_send.push((m.writer.clone(), name.clone(), new));
+                    m.outbox.put(&name, new);
                 }
             }
         }
-    }
-    // Written outside the lock: one slow receiver must not hold up the others.
-    for (w, g, d) in to_send {
-        announce(&w, &g, d);
+        reg.members.values().map(|m| m.outbox.clone()).collect()
+    };
+    // Each written apart: one slow receiver must not hold up the others.
+    for o in outboxes {
+        o.send();
     }
 }
 

@@ -102,8 +102,13 @@ pub struct Mapping {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Detail {
     /// The PCP server and the mapping's nonce (a renewal or delete must give the same).
-    Pcp { server: Ipv4Addr, nonce: [u8; 12] },
-    NatPmp { server: Ipv4Addr },
+    Pcp {
+        server: Ipv4Addr,
+        nonce: [u8; 12],
+    },
+    NatPmp {
+        server: Ipv4Addr,
+    },
     Upnp(upnp::Service),
 }
 
@@ -112,7 +117,11 @@ impl Mapping {
     /// half the usual lease (the router may have restarted, or its outside address
     /// changed).
     pub fn renew_in(&self) -> Duration {
-        renew_at(if self.lease.is_zero() { LEASE } else { self.lease })
+        renew_at(if self.lease.is_zero() {
+            LEASE
+        } else {
+            self.lease
+        })
     }
 
     /// Whether `other` is this same forward on the router (the same way, the same server
@@ -186,12 +195,10 @@ async fn map_afresh(
 ) -> io::Result<Mapping> {
     let gateway = want.gateway.or_else(default_gateway);
     match gateway {
-        Some(gw) => {
-            match pcp_or_natpmp(want, gw, held).await {
-                Ok(m) => return Ok(m),
-                Err(e) => said.push(e.to_string()),
-            }
-        }
+        Some(gw) => match pcp_or_natpmp(want, gw, held).await {
+            Ok(m) => return Ok(m),
+            Err(e) => said.push(e.to_string()),
+        },
         None => said.push(format!("PCP and NAT-PMP: {}", NO_GATEWAY)),
     }
     match upnp::map(want, gateway, held).await {
@@ -222,8 +229,16 @@ async fn pcp_or_natpmp(want: &Want, gw: Ipv4Addr, held: Option<&Mapping>) -> io:
         _ => idn_open_protocol::random::secure_random(),
     };
     let suggest = held.map_or(want.port, |h| h.external.port());
-    let pcp_err = match pcp::map_at(server, bind, internal_ip, want.port, suggest, want.lease, &nonce)
-        .await
+    let pcp_err = match pcp::map_at(
+        server,
+        bind,
+        internal_ip,
+        want.port,
+        suggest,
+        want.lease,
+        &nonce,
+    )
+    .await
     {
         Ok(g) => {
             return Ok(Mapping {
@@ -240,9 +255,22 @@ async fn pcp_or_natpmp(want: &Want, gw: Ipv4Addr, held: Option<&Mapping>) -> io:
             return Err(io::Error::other(format!("PCP and NAT-PMP: {e}")));
         }
         Err(pcp::Failure::OldVersion) => None,
+        Err(e @ pcp::Failure::NoAddress) => {
+            // Not left at the router with nobody knowing of it (one held before stays: it
+            // may work again before its lease ends).
+            if held.is_none() {
+                let gone = Duration::ZERO;
+                let _ = pcp::map_at(server, bind, internal_ip, want.port, 0, gone, &nonce).await;
+            }
+            Some(e.to_string())
+        }
         Err(pcp::Failure::Other(e)) => Some(e),
     };
-    match natpmp::map_at(server, bind, want.port, suggest, want.lease).await {
+    let r = match held {
+        None => natpmp::map_first_at(server, bind, want.port, suggest, want.lease).await,
+        Some(_) => natpmp::map_at(server, bind, want.port, suggest, want.lease).await,
+    };
+    match r {
         Ok(g) => Ok(Mapping {
             via: Via::NatPmp,
             external: g.external,
@@ -301,10 +329,18 @@ pub async fn unmap(m: &Mapping) -> io::Result<()> {
     match &m.detail {
         Detail::Pcp { server, nonce } => {
             let at = SocketAddr::from((*server, SERVER_PORT));
-            pcp::map_at(at, bind, internal_ip, m.internal.port(), 0, Duration::ZERO, nonce)
-                .await
-                .map(|_| ())
-                .map_err(|e| io::Error::other(format!("PCP: {e}")))
+            pcp::map_at(
+                at,
+                bind,
+                internal_ip,
+                m.internal.port(),
+                0,
+                Duration::ZERO,
+                nonce,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| io::Error::other(format!("PCP: {e}")))
         }
         Detail::NatPmp { server } => {
             let at = SocketAddr::from((*server, SERVER_PORT));
@@ -433,7 +469,10 @@ pub(crate) async fn exchange<T>(
     sock.connect(server).await?;
     let start = tokio::time::Instant::now();
     let deadline = start + within;
-    let mut next = resend.iter().map(|d| start + *d).collect::<std::collections::VecDeque<_>>();
+    let mut next = resend
+        .iter()
+        .map(|d| start + *d)
+        .collect::<std::collections::VecDeque<_>>();
     let mut buf = [0u8; 1100];
     loop {
         let now = tokio::time::Instant::now();
@@ -501,9 +540,18 @@ mod tests {
             assert!(public_v4(ok.parse().unwrap()), "{ok}");
         }
         for bad in [
-            "10.0.0.1", "192.168.1.1", "172.16.0.1", "100.64.0.1", "100.127.255.1",
-            "127.0.0.1", "169.254.1.1", "0.0.0.0", "255.255.255.255", "224.0.0.1",
-            "240.0.0.1", "192.0.0.9",
+            "10.0.0.1",
+            "192.168.1.1",
+            "172.16.0.1",
+            "100.64.0.1",
+            "100.127.255.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "240.0.0.1",
+            "192.0.0.9",
         ] {
             assert!(!public_v4(bad.parse().unwrap()), "{bad}");
         }
@@ -585,7 +633,10 @@ mod tests {
         assert_eq!(renew_at(Duration::ZERO), s(1));
         for secs in 11..=7200 {
             let r = renew_at(s(secs));
-            assert!(r >= RENEW_MIN && r + RENEW_MARGIN <= s(secs), "{secs}: {r:?}");
+            assert!(
+                r >= RENEW_MIN && r + RENEW_MARGIN <= s(secs),
+                "{secs}: {r:?}"
+            );
         }
     }
 
@@ -600,14 +651,18 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let gw = Ipv4Addr::new(127, 83, 51, 1);
-        let router = tokio::net::UdpSocket::bind((gw, SERVER_PORT)).await.unwrap();
+        let router = tokio::net::UdpSocket::bind((gw, SERVER_PORT))
+            .await
+            .unwrap();
         let deletes = Arc::new(AtomicUsize::new(0));
         let seen = deletes.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 1100];
             let mut asks = 0;
             loop {
-                let Ok((n, from)) = router.recv_from(&mut buf).await else { return };
+                let Ok((n, from)) = router.recv_from(&mut buf).await else {
+                    return;
+                };
                 if n != 60 {
                     continue;
                 }
@@ -646,6 +701,10 @@ mod tests {
         let m = map(&want, Some(&held)).await.unwrap();
         assert_eq!(m.via, Via::Pcp);
         assert_eq!(m.external, "203.0.113.7:40002".parse().unwrap());
-        assert_eq!(deletes.load(Ordering::SeqCst), 0, "the new mapping was deleted");
+        assert_eq!(
+            deletes.load(Ordering::SeqCst),
+            0,
+            "the new mapping was deleted"
+        );
     }
 }

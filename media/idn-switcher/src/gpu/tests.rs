@@ -526,6 +526,7 @@ fn a_compositor_made_again_takes_the_first_ones_gpu_pictures() {
             planes,
         },
         hand,
+        Arc::default(),
     ));
     let scene = Scene {
         width: w,

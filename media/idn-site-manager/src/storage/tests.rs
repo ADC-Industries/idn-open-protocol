@@ -215,7 +215,7 @@ fn the_list_is_the_sites_and_each_machine_has_its_part() {
     assert_eq!(shown["worst"], "never_used");
     // In use on a machine: not removed. Tested there.
     let e = run("storage.location_remove", json!({"id": disk_id})).unwrap_err();
-    assert!(e.contains("Stage PC: media library"), "{e}");
+    assert!(e.text.contains("Stage PC: media library"), "{e}");
     let t = run("storage.location_test", json!({"id": disk_id})).unwrap();
     assert_eq!((&t["ok"], &t["machine"]), (&json!(true), &json!(fps[0])));
     let elsewhere = json!({"id": disk_id, "machine": fps[1]});
@@ -226,7 +226,7 @@ fn the_list_is_the_sites_and_each_machine_has_its_part() {
     let mut change = json!({"id": store["id"], "limit": "1M", "remote": {"path": "idn"}});
     let e = run("storage.location_change", change.clone()).unwrap_err();
     assert!(
-        e.contains("moved") && e.contains("Booth PC: media library"),
+        e.text.contains("moved") && e.text.contains("Booth PC: media library"),
         "{e}"
     );
     change["moved"] = json!(true);
@@ -319,7 +319,7 @@ fn a_machine_is_sent_only_what_it_uses() {
     let e = state
         .storage_command("storage.location_test", &test)
         .unwrap_err();
-    assert!(e.contains("nothing there uses loc-b"), "{e}");
+    assert!(e.text.contains("nothing there uses loc-b"), "{e}");
     // A feature names another one: heard when the machine is next asked, with nothing sent to
     // ask, and the new set follows.
     link.want(booth, &["loc-a"]);
@@ -466,7 +466,7 @@ fn two_features_share_a_location() {
     let e = state
         .backup_schedule(&json!({"location": "loc-b"}))
         .unwrap_err();
-    assert!(e.contains("another machine"), "{e}");
+    assert!(e.text.contains("another machine"), "{e}");
     state
         .backup_schedule(&json!({"location": "loc-a", "folder": "site"}))
         .unwrap();
@@ -490,25 +490,33 @@ fn two_features_share_a_location() {
     assert_eq!(here.speed_of("loc-a").limit(), "1M");
     assert!(!cloud.stale() && !backups.stale(), "a limit is followed");
     // Both fail on it: said once, and its end once.
-    let said = |name: &str| {
+    let said = |over: bool| {
         let (events, _, _) = state.watch.events.since(0);
-        events.iter().filter(|(_, e)| e["event"] == name).count()
+        events
+            .iter()
+            .filter(|(_, e)| {
+                e["event"] == idn_storage::health::FAILED && (e["over"] == true) == over
+            })
+            .count()
     };
     let e = idn_rclone::place::told(idn_rclone::place::Trouble::NotReached, "gone");
     for _ in 0..2 {
         here.report_failed("loc-a", &e);
     }
-    assert_eq!(said(idn_storage::health::FAILED), 1);
+    assert_eq!((said(false), said(true)), (1, 0));
     here.report_ok("loc-a");
     here.report_ok("loc-a");
-    assert_eq!(said(idn_storage::health::WORKING), 1);
+    assert_eq!((said(false), said(true)), (1, 1));
     // Each lets go of it by itself.
     let remove = || run("storage.location_remove", json!({"id": "loc-a"}));
     let e = remove().unwrap_err();
-    assert!(e.contains("cloud copy, site backup"), "{e}");
+    assert!(e.text.contains("cloud copy, site backup"), "{e}");
     state.cloud_backup(&json!({"location": ""})).unwrap();
     let e = remove().unwrap_err();
-    assert!(e.contains("site backup") && !e.contains("cloud"), "{e}");
+    assert!(
+        e.text.contains("site backup") && !e.text.contains("cloud"),
+        "{e}"
+    );
     state.backup_schedule(&json!({"location": ""})).unwrap();
     remove().unwrap();
     assert!(cloud.stale() && backups.stale(), "gone");
@@ -566,12 +574,12 @@ fn what_the_machines_use_is_known_after_a_restart() {
     };
     let e = remove("loc-a", false).unwrap_err();
     assert!(
-        e.contains("Booth PC: media library 0") && e.contains("Lobby: not known"),
+        e.text.contains("Booth PC: media library 0") && e.text.contains("Lobby: not known"),
         "{e}"
     );
     // One that only the machine never heard from could use.
     let e = remove("loc-b", false).unwrap_err();
-    assert!(e.contains("Lobby") && !e.contains("Booth"), "{e}");
+    assert!(e.text.contains("Lobby") && !e.text.contains("Booth"), "{e}");
     link.away.lock_ok().remove(lobby);
     until(&state, "it said it uses none", || {
         !state.storage.running.lock_ok().asking && remove("loc-b", false).is_ok()
@@ -582,7 +590,12 @@ fn what_the_machines_use_is_known_after_a_restart() {
         .storage_command("storage.location_add", &s3("loc-c"))
         .unwrap();
     state.cloud_backup(&json!({"location": "loc-c"})).unwrap();
-    assert!(remove("loc-c", true).unwrap_err().contains("cloud copy"));
+    assert!(
+        remove("loc-c", true)
+            .unwrap_err()
+            .text
+            .contains("cloud copy")
+    );
     site.stop();
 }
 
@@ -607,7 +620,7 @@ fn another_scope_leaves_no_machine_without_its_location() {
     };
     let e = to(&fps[0], false).unwrap_err();
     assert!(
-        e.contains("Booth PC: media library") && e.contains("force"),
+        e.text.contains("Booth PC: media library") && e.text.contains("force"),
         "{e}"
     );
     to(&fps[1], false).unwrap();
@@ -620,7 +633,7 @@ fn another_scope_leaves_no_machine_without_its_location() {
     to(SITE_MANAGER, true).unwrap();
     state.cloud_backup(&json!({"location": "loc-a"})).unwrap();
     let e = to(&fps[0], true).unwrap_err();
-    assert!(e.contains("cloud copy"), "{e}");
+    assert!(e.text.contains("cloud copy"), "{e}");
     site.stop();
 }
 

@@ -11,7 +11,7 @@ use crate::sender::{MediaFrame, Sender};
 use crate::shq::{Format, Picture, Plane};
 use idn_common::sync::LockOk as _;
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
@@ -88,6 +88,60 @@ pub(crate) fn find(source: &str) -> Option<(u16, Weak<Sender>)> {
     let outputs = OUTPUTS.lock_ok();
     let w = outputs.get(&port)?;
     w.upgrade().is_some().then(|| (port, w.clone()))
+}
+
+/// How often an output that closed is looked for ([`look_again`]).
+const LOOK_EVERY: Duration = Duration::from_millis(50);
+
+/// How often its address is tried for a source that isn't this process's.
+const ELSEWHERE_EVERY: Duration = Duration::from_secs(2);
+
+/// How long something that answers at the address may still turn out to be an output of
+/// this process just starting (it listens a moment before it can be found here).
+const STARTING: Duration = Duration::from_millis(500);
+
+/// Where an input goes on after its output closed.
+pub(crate) enum Back {
+    /// The output is back in this process.
+    Here(u16, Weak<Sender>),
+    /// Something else answers at its address: a source to receive over the network.
+    Elsewhere,
+}
+
+/// Looks for the source of an input whose output of this process closed, in this process
+/// first, until it is there or `stop` (`None`). Commands go to `note` meanwhile; `missed`
+/// is called for each time nothing answered at the address.
+pub(crate) fn look_again(
+    source: &str,
+    stop: &AtomicBool,
+    cmds: &mpsc::Receiver<Command>,
+    mut note: impl FnMut(&Command),
+    missed: impl Fn(),
+) -> Option<Back> {
+    let port = idn_common::net::split_host(source).1?;
+    let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let (mut next, mut answered) = (Instant::now(), false);
+    while !stop.load(Ordering::Relaxed) {
+        while let Ok(c) = cmds.try_recv() {
+            note(&c);
+        }
+        if let Some((port, sender)) = find(source) {
+            return Some(Back::Here(port, sender));
+        }
+        if Instant::now() >= next {
+            let there = TcpStream::connect_timeout(&at, Duration::from_secs(1)).is_ok();
+            if there && answered {
+                return Some(Back::Elsewhere);
+            }
+            if !there {
+                missed();
+            }
+            answered = there;
+            next = Instant::now() + if there { STARTING } else { ELSEWHERE_EVERY };
+        }
+        std::thread::sleep(LOOK_EVERY);
+    }
+    None
 }
 
 /// What the input asked for, as [`InputConfig`](crate::input::InputConfig) has it: what
@@ -383,13 +437,16 @@ fn tap_pictures(s: &Sender, f: crate::sender::FrameTap, want: &Want) -> u64 {
 }
 
 /// Takes output `port`'s frames until `stop`, handing each to `push` (on this thread),
-/// with `stat` counting them: connected first, lost when the output closes.
+/// with `stat` counting them: connected first, lost when the output closes. `note` is told
+/// each command as it comes (what the application asks outlasts the output).
+#[allow(clippy::too_many_arguments)] // one call site; a struct would add nothing
 pub(crate) fn run(
     port: u16,
     sender: Weak<Sender>,
-    stop: Arc<AtomicBool>,
+    stop: &AtomicBool,
     mut want: Want,
-    cmds: mpsc::Receiver<Command>,
+    cmds: &mpsc::Receiver<Command>,
+    mut note: impl FnMut(&Command),
     push: impl Fn(InputEvent),
     stat: impl Fn(Counted),
 ) {
@@ -433,6 +490,7 @@ pub(crate) fn run(
     while !stop.load(Ordering::Relaxed) {
         // Of the input's asks only its size and its channels matter here.
         while let Ok(c) = cmds.try_recv() {
+            note(&c);
             match c {
                 Command::MaxSize(size) => want.max_size = size,
                 Command::PictureEvery(every) => {

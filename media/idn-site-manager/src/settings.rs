@@ -730,13 +730,13 @@ pub(crate) fn values_of(e: &Element) -> Map<String, Value> {
 
 /// The keys a copy of `groups` carries (not the PIN, not a machine's own); an unknown group
 /// is refused.
-pub(crate) fn copy_keys(groups: &[String]) -> Result<Vec<&'static str>, String> {
+pub(crate) fn copy_keys(groups: &[String]) -> Result<Vec<&'static str>, crate::SiteError> {
     let mut out = Vec::new();
     for g in groups {
         let grp = GROUPS
             .iter()
             .find(|x| x.g == g.as_str())
-            .ok_or_else(|| format!("no settings group {g:?}"))?;
+            .ok_or_else(|| crate::Code::NotFound.why(format!("no settings group {g:?}")))?;
         out.extend(
             grp.fields
                 .iter()

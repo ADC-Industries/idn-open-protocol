@@ -31,6 +31,12 @@ pub fn user_timeout(s: &std::net::TcpStream, t: std::time::Duration) {
     let _ = (s, t);
 }
 
+/// A control connection whose sent data (an input's reports and pings, a sender's reports)
+/// stays unacknowledged this long is given up ([`user_timeout`]): keepalive sends no probes
+/// while data is in flight, so a peer that vanished was noticed only when the send buffer
+/// filled. About the 6 s keepalive gives an idle connection.
+pub(crate) const CONTROL_USER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
 /// The full count of sequence number `seq`, which counts modulo `modulus` (a power of
 /// two): the one nearest `base`, the highest seen so far, at most half the range behind
 /// or ahead (UDP's 16-bit and multi-TCP's 24-bit numbers, §6.2, §6.3).

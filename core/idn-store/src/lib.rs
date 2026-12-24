@@ -707,6 +707,25 @@ impl Store {
         }
     }
 
+    /// The state folder's files the last [`files_sync`](Self::files_sync) couldn't read (the
+    /// wrong owner, a disk error), with why: the store has no copy of them as they are now,
+    /// so a new container would start without them. The rest was sent, the log says so once,
+    /// and each sync tries them again. Empty on redb.
+    pub fn files_unread(&self) -> Vec<(String, String)> {
+        match &self.0.kept {
+            Kept::Redb(_) => Vec::new(),
+            #[cfg(feature = "postgres")]
+            Kept::Pg(p) => {
+                use idn_common::sync::LockOk as _;
+                p.files_unread
+                    .lock_ok()
+                    .iter()
+                    .map(|(rel, why)| (rel.clone(), why.clone()))
+                    .collect()
+            }
+        }
+    }
+
     /// The largest file the store holds a copy of; 256 MB by default (a row is read
     /// whole). A file over it stays in the state folder alone: it is never sent, never
     /// written over or removed at a restore, and a copy of it from when it was smaller is
@@ -770,12 +789,61 @@ impl Store {
         }
     }
 
+    /// The program stops, and closes the store by `until`: from now on each call to the
+    /// database (one on its way too) waits `call` at most for its answer, longer by a
+    /// second for each megabyte of a file it sends, and none goes on past `until`; then it
+    /// is a `TimedOut` error, and that connection isn't asked again. So a database that
+    /// doesn't answer holds a stop up once, not at every step. For good: the store is only
+    /// to be dropped after. Nothing on redb.
+    pub fn closing(&self, until: std::time::Instant, call: std::time::Duration) {
+        match &self.0.kept {
+            Kept::Redb(_) => {
+                let _ = (until, call);
+            }
+            #[cfg(feature = "postgres")]
+            Kept::Pg(p) => p.closing(until, call),
+        }
+    }
+
+    /// Whether the database gave no answer in time to a write since
+    /// [`closing`](Self::closing): no write is taken any more. Never on redb.
+    pub fn gave_up(&self) -> bool {
+        match &self.0.kept {
+            Kept::Redb(_) => false,
+            #[cfg(feature = "postgres")]
+            Kept::Pg(p) => p.gave_up(),
+        }
+    }
+
+    /// The last [`files_sync`](Self::files_sync) of a program that stops, once everything
+    /// that writes in the folder has finished: what [`files_sync_every`](Self::files_sync_every)
+    /// started ends (a sync it runs now is waited for, none begins after), then what changed
+    /// is sent. After `until` no other file is begun and it is a `TimedOut` error; a
+    /// statement on its way to a database that doesn't answer may take longer (not once
+    /// [`closing`](Self::closing) was called), so a caller with a limit of its own runs
+    /// this on a thread and waits no longer than that. Nothing
+    /// to do on redb.
+    pub fn files_sync_last(&self, dir: &Path, until: std::time::Instant) -> io::Result<u64> {
+        self.not_writing()?;
+        match &self.0.kept {
+            Kept::Redb(_) => {
+                let _ = (dir, until);
+                Ok(0)
+            }
+            #[cfg(feature = "postgres")]
+            Kept::Pg(p) => files::sync_last(p, dir, until),
+        }
+    }
+
     /// Runs [`files_sync`](Self::files_sync) every `every` on a thread of its own, until
-    /// the store is dropped; failures are logged and tried again. Nothing on redb.
+    /// the store is dropped or [`files_sync_last`](Self::files_sync_last) is asked for;
+    /// failures are logged and tried again. Nothing on redb.
     pub fn files_sync_every(&self, dir: PathBuf, every: std::time::Duration) {
         #[cfg(feature = "postgres")]
         if let Kept::Pg(p) = &self.0.kept {
             let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            p.files_over
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             p.files_stop
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -787,14 +855,16 @@ impl Store {
                 .name("idn-store-files".into())
                 .spawn(move || {
                     // Nothing is ever sent: the wait ends at the time, or at once when
-                    // the store (and the sender with it) is gone.
+                    // the store (and the sender with it) is gone, or the last sync is made.
                     while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
                         stopped.recv_timeout(every)
                     {
-                        let Some(s) = weak.upgrade().map(Store) else {
+                        let Some(s) = weak.upgrade() else {
                             return;
                         };
-                        if let Err(e) = s.files_sync(&dir) {
+                        if let Kept::Pg(p) = &s.kept
+                            && let Err(e) = files::sync_now_and_then(p, &dir)
+                        {
                             idn_common::log::log_as(
                                 log_name.as_deref(),
                                 &format!("store: files: {e}"),

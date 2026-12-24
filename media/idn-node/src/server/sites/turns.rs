@@ -41,6 +41,10 @@ pub(in crate::server) fn auto_switch_pick(
     }
 }
 
+/// How long a site joined again by a token isn't marked revoked for the certificate it took
+/// back: the membership takes the new one within 15 s.
+const JOINED_AGAIN: Duration = Duration::from_secs(60);
+
 impl NodeCore {
     /// Each round of the site loop: the active site's record kept up to date (its id once
     /// it approved, its name, this machine's role, where it was reached, when it was last
@@ -56,6 +60,7 @@ impl NodeCore {
         // Any slot joined whose id isn't noted yet (active too briefly): from its CA.
         for other in self.slots() {
             let mut r = self.stored_record(&other);
+            self.say_damaged(&other, r.damaged);
             if r.id.is_empty() && self.slot_dir(&other).join(RECORD).exists() {
                 // (`record` has it from the CA, read again only once that changes.)
                 let id = self.record(&other).id;
@@ -72,19 +77,27 @@ impl NodeCore {
         let mut r = self.stored_record(&slot);
         let before = r.clone();
         let state = e.state();
+        // Joined again by a token a moment ago: its membership still has the certificate
+        // the site took back, until it tries the new one.
+        let joined_again = self
+            .joined_again
+            .lock_ok()
+            .as_ref()
+            .is_some_and(|(s, at)| *s == slot && at.elapsed() < JOINED_AGAIN);
         // Revoked, or refused once it was a member (its certificate gone, a new join
         // denied): the same for a remembered site.
         if matches!(state, TrustState::Revoked)
             || (matches!(state, TrustState::Denied) && !r.id.is_empty())
         {
-            if !r.revoked {
+            if !r.revoked && !joined_again {
                 r.revoked = true;
-                self.problem_events.emit(
-                    "site_revoked",
-                    "warning",
-                    &format!("the site {} revoked this machine", r.shown_name()),
-                    serde_json::json!({"site": r.id, "server": r.server}),
-                );
+                if r.id.is_empty() {
+                    r.id = e.ca_id().unwrap_or_default();
+                }
+                if let Some(server) = &s.server {
+                    r.server = server.clone();
+                }
+                self.say_revoked(&r, false);
                 // Its cloud backup's plan, with the site's sign-in, goes now. (On a thread
                 // of its own: a restore under way ends first.)
                 let cloud = self.cloud().clone();
@@ -115,7 +128,11 @@ impl NodeCore {
                 r.name = f.name;
             }
             if matches!(state, TrustState::Enrolled { connected: true }) {
-                r.revoked = false;
+                if std::mem::take(&mut r.revoked) {
+                    self.say_revoked(&r, true);
+                }
+                // (Its address is noted below, its settings come with the connection.)
+                r.damaged = false;
                 let now = idn_common::epoch::secs();
                 if now.saturating_sub(r.last_active) >= 60 {
                     r.last_active = now;
@@ -124,6 +141,10 @@ impl NodeCore {
                     r.last_address = Some(a.ip().to_string());
                 }
             }
+        }
+        // (A site reached over the link only.)
+        if r.damaged && self.link_connected(&s) {
+            r.damaged = false;
         }
         if r.name.is_empty() {
             r.name = self
@@ -142,6 +163,55 @@ impl NodeCore {
         if r != before {
             self.save_record(&slot, &r);
         }
+    }
+
+    /// Says that the site of `r` removed this machine: `site_revoked`, once a revocation
+    /// (whoever changes [`SiteRecord::revoked`] says it); `over`: that it let it in again,
+    /// the same event with `over: true`.
+    pub(in crate::server) fn say_revoked(&self, r: &SiteRecord, over: bool) {
+        let name = r.shown_name();
+        let mut fields = serde_json::json!({"site": r.id, "server": r.server});
+        let (level, text) = if over {
+            fields["over"] = true.into();
+            ("ok", format!("the site {name} let this machine in again"))
+        } else {
+            ("warning", format!("the site {name} revoked this machine"))
+        };
+        self.problem_events
+            .emit(super::super::problems::SITE_REVOKED, level, &text, fields);
+    }
+
+    /// The active site's id and address, once this machine was a member of it.
+    pub(in crate::server) fn member_of(&self) -> Option<(String, String)> {
+        let s = self.settings();
+        let r = self.stored_record(s.site.as_deref()?);
+        (!r.id.is_empty()).then(|| (r.id, s.server.unwrap_or(r.server)))
+    }
+
+    /// Says once that the record of the site in `slot` is damaged ([`SiteRecord::damaged`]):
+    /// the event `site_record_damaged`, again only after it was whole meanwhile.
+    fn say_damaged(&self, slot: &str, damaged: bool) {
+        let mut said = self.damaged_said.lock_ok();
+        if !damaged {
+            said.remove(slot);
+            return;
+        }
+        if !said.insert(slot.to_owned()) {
+            return;
+        }
+        drop(said);
+        let site = self.record(slot).id;
+        let text = format!(
+            "what this machine kept of the site {} was damaged and set aside: its address, passphrase and settings are gone until the machine reaches the site again",
+            if site.is_empty() { slot } else { &site }
+        );
+        self.log(&format!("sites: {text}"));
+        self.problem_events.emit(
+            "site_record_damaged",
+            "warning",
+            &text,
+            serde_json::json!({"site": site, "slot": slot}),
+        );
     }
 
     /// Whether the auto-switch is on: the host's choice while it runs
@@ -302,7 +372,7 @@ impl NodeCore {
         let (cid, m) = (rq.cid, rq.m);
         let clients = self.clients.lock_ok();
         let Some(app) = clients.get(&cid).map(|c| c.app.clone()) else {
-            return rq.error("bad", "this program is disconnecting");
+            return rq.error(Code::BadRequest, "this program is disconnecting");
         };
         let on = matches!(
             m.attr("on").map(str::to_ascii_lowercase).as_deref(),

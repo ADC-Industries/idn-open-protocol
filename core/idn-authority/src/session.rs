@@ -3,6 +3,7 @@
 
 use super::lan_certs::LAN_EVERY;
 use super::*;
+use idn_common::code::code_of;
 
 impl Authority {
     /// An enrolled device's TLS trust connection: CRL pushes, the revocation notice and
@@ -26,7 +27,9 @@ impl Authority {
         .map_err(err)?;
         let (mut tls, peer_cert) =
             idn_open_protocol::secure::wrap_with_peer(s, rustls::Connection::Server(conn))?;
-        let cert = peer_cert.ok_or_else(|| err("no client certificate"))?;
+        let cert = peer_cert.ok_or_else(|| {
+            Code::NotSignedIn.io_as(io::ErrorKind::Other, "no client certificate")
+        })?;
         let info = self.0.anchor.verify_with(&cert, false)?;
         let revoked = self.revoked_or_learned(&cert, &info)?;
         let registered = if revoked {
@@ -277,12 +280,8 @@ impl Authority {
             }
             // A program's alert, through its Node (idn-site-manager.md §SM.7.1).
             "idn_node_alert" if e.gate.notice(&e.info.fingerprint) => {
-                if let Err(err) = keep_alert(&self.0.dir, &e.info.fingerprint, m) {
-                    idn_open_protocol::log::log(&format!(
-                        "site: an alert from {}: {err}",
-                        e.info.fingerprint
-                    ));
-                }
+                let a = MachineAlert::read(&e.info.fingerprint, m);
+                self.0.alerts.tell(a);
             }
             // A Node's message for the application (remote support's audit,
             // idn-site-manager.md §SM.10.7): a Node's session only, rate-limited.
@@ -338,6 +337,8 @@ impl Authority {
                     "error",
                     "this machine isn't a pairing relay: mark it as one in the Site Manager",
                 )
+                // (`code` here is the pairing code.)
+                .with_attr("refusal", Code::NotAllowed.as_str())
         };
         e.send(&reply.to_xml())
     }
@@ -373,7 +374,9 @@ impl Authority {
     /// 10 s at most a connection.
     fn on_lan_cert(&self, e: &mut Enrolled, m: &Element) -> io::Result<()> {
         if e.last_lan.is_some_and(|t: Instant| t.elapsed() < LAN_EVERY) {
-            let reply = Element::new("idn_lan_cert").with_attr("error", "asked again too soon");
+            let reply = Element::new("idn_lan_cert")
+                .with_attr("error", "asked again too soon")
+                .with_attr("code", Code::TooMany.as_str());
             return e.send(&reply.to_xml());
         }
         e.last_lan = Some(Instant::now());
@@ -384,7 +387,9 @@ impl Authority {
                     "trust: no HTTPS certificate for {:?}: {err}",
                     e.info.name
                 ));
-                Element::new("idn_lan_cert").with_attr("error", &err.to_string())
+                Element::new("idn_lan_cert")
+                    .with_attr("error", &err.to_string())
+                    .with_attr("code", code_of(&err).as_str())
             }
         };
         e.send(&reply.to_xml())

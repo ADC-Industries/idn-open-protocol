@@ -8,6 +8,7 @@
 
 use super::ApiError;
 use crate::link::server::SiteManager;
+use idn_common::code::Refusal;
 use std::io;
 
 /// `POST /api/machines/{fp}/chat {text}` (operators): `text` to the person at machine
@@ -21,10 +22,12 @@ pub(crate) async fn chat_send(
     text: &str,
 ) -> Result<(), ApiError> {
     idn_open_protocol::trust::check_remote_text("the chat message", text)
-        .map_err(ApiError::TooLarge)?;
+        .map_err(|e| ApiError::TooLarge(e.into()))?;
     match sm.send_chat(fp, from, text).await {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Err(ApiError::TooLarge(e.to_string())),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            Err(ApiError::TooLarge(e.to_string().into()))
+        }
         Err(e) => Err(e.into()),
     }
 }
@@ -87,7 +90,7 @@ pub(crate) async fn screen_start(
             height,
         }),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            Err(ApiError::Forbidden(e.to_string()))
+            Err(ApiError::Forbidden(Refusal::from(&e).into()))
         }
         Err(e) => Err(e.into()),
     }
@@ -112,7 +115,7 @@ pub(crate) async fn screen_stop(
     }
     match sm.stop_screen_as(session, user, others).await {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            Err(ApiError::Forbidden(e.to_string()))
+            Err(ApiError::Forbidden(Refusal::from(&e).into()))
         }
         _ => Ok(()),
     }

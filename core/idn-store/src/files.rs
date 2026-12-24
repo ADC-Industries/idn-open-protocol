@@ -7,9 +7,13 @@
 //!
 //! Libraries write some of these files themselves, so they are found by looking: each sync
 //! compares the folder with what was sent last (size and time, then a SHA-256 when either
-//! changed) and sends what changed, removing what was removed. The caller syncs after
-//! anything it knows wrote files and every little while for the rest
-//! ([`super::Store::files_sync_every`]).
+//! changed) and sends what changed, its mode too, removing what was removed; a file it can't
+//! read is said ([`super::Store::files_unread`]). The caller syncs after
+//! anything it knows wrote files, every little while for the rest
+//! ([`super::Store::files_sync_every`]) and a last time as it stops
+//! ([`super::Store::files_sync_last`]). A file caught while it is being written is sent as it
+//! is then, and again at the next sync: the size and time kept are those from before it was
+//! read, so what was written since shows.
 //!
 //! A sync is refused when the folder has no files left at all or, unless only a few are
 //! kept here, lost all or a large share of those at once ([`held_back`]): a volume that
@@ -22,10 +26,11 @@
 
 use super::pg::Pg;
 use idn_common::sync::LockOk as _;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime};
 
 /// A file larger than this stays in the folder only (logged): a row is read whole. Such a
 /// file is never removed or written over from the database, and a copy of it from when it
@@ -56,9 +61,9 @@ const HOLD_BACK_MIN_FILES: u64 = 10;
 /// [`HOLD_BACK_MIN_FILES`] or more kept, lost more than `percent` in a hundred of them;
 /// `percent` 0: only when the folder has no files at all. Rows never kept
 /// now (under a folder in `skip`, a name left out) don't count.
-fn held_back<L>(
+fn held_back<D, L>(
     dir: &Path,
-    db: &HashMap<String, Vec<u8>>,
+    db: &HashMap<String, D>,
     local: &HashMap<String, L>,
     skip: &[String],
     percent: u32,
@@ -403,30 +408,53 @@ fn mode_of(_: &std::fs::Metadata) -> i32 {
 /// again (such a second write never reached the database).
 const RACY: Duration = Duration::from_secs(2);
 
-fn seen_of(m: &std::fs::Metadata, sha: Vec<u8>) -> FileSeen {
+/// `looked`: when `m` was taken, or a moment before. (Not the time now: sending the file
+/// may have taken longer than [`RACY`] since.)
+fn seen_of(m: &std::fs::Metadata, sha: Vec<u8>, looked: SystemTime) -> FileSeen {
     FileSeen {
         len: m.len(),
         // (A time in the future is not trusted either.)
         modified: m
             .modified()
             .ok()
-            .filter(|t| t.elapsed().is_ok_and(|age| age >= RACY)),
+            .filter(|t| looked.duration_since(*t).is_ok_and(|age| age >= RACY)),
         sha,
     }
 }
 
-/// The database's files: path → SHA-256.
-fn listed(p: &Pg) -> io::Result<HashMap<String, Vec<u8>>> {
-    p.on_writer(|c| {
-        c.query("SELECT path, sha256 FROM files", &[])?
+/// A file as the database has it.
+struct Row {
+    /// Its data's digest ([`digest`]).
+    sha: Vec<u8>,
+    mode: i32,
+}
+
+/// The database's files, by their path.
+fn listed(p: &Pg) -> io::Result<HashMap<String, Row>> {
+    p.ask_writer(|c| {
+        c.query("SELECT path, sha256, mode FROM files", &[])?
             .iter()
-            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+            .map(|r| {
+                Ok((
+                    r.try_get(0)?,
+                    Row {
+                        sha: r.try_get(1)?,
+                        mode: r.try_get(2)?,
+                    },
+                ))
+            })
             .collect()
     })
 }
 
+/// Whether a file of mode `now` in the folder is to be kept with another than the row's
+/// `kept`. Never where files have no mode of their own (Windows): there the row's stays.
+fn other_mode(kept: i32, now: i32) -> bool {
+    cfg!(unix) && kept & 0o7777 != now
+}
+
 fn meta_has(p: &Pg, key: &'static str) -> io::Result<bool> {
-    p.on_writer(move |c| {
+    p.ask_writer(move |c| {
         Ok(c.query_opt("SELECT 1 FROM meta WHERE key = $1", &[&key])?
             .is_some())
     })
@@ -451,7 +479,7 @@ fn fetch(p: &Pg, rel: &str) -> io::Result<Option<(Vec<u8>, i32)>> {
 /// The database's row at `rel` as it is kept (sealed or not), and its mode.
 fn fetch_row(p: &Pg, rel: &str) -> io::Result<Option<(Vec<u8>, i32)>> {
     let rel = rel.to_owned();
-    p.on_writer(move |c| {
+    p.ask_writer(move |c| {
         c.query_opt("SELECT data, mode FROM files WHERE path = $1", &[&rel])?
             .map(|r| {
                 Ok::<_, postgres::Error>((r.try_get::<_, Vec<u8>>(0)?, r.try_get::<_, i32>(1)?))
@@ -489,6 +517,7 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
     let restored = meta_has(p, "restored")?;
     let skip = p.files_skip.lock_ok().clone();
     let db = listed(p)?;
+    let looked = SystemTime::now();
     let local = walk(dir, &skip)?;
     if !restored {
         let mut n = 0u64;
@@ -513,7 +542,7 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
     let mut seen = p.files_seen.lock_ok();
     seen.clear();
     let mut n = 0u64;
-    for (rel, sha) in &db {
+    for (rel, row) in &db {
         // A folder the opener keeps out: its rows go at the next sync, the folder's files
         // stay as they are.
         if left_out(&skip, rel) {
@@ -532,9 +561,14 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
                 continue;
             }
             if let Ok(data) = std::fs::read(&path)
-                && &digest(key, &data) == sha
+                && digest(key, &data) == row.sha
             {
-                seen.insert(rel.clone(), seen_of(m, sha.clone()));
+                if other_mode(row.mode, mode_of(m))
+                    && let Err(e) = set_mode(&path, row.mode)
+                {
+                    p.log(&format!("store: files: {rel}: its mode not put back: {e}"));
+                }
+                seen.insert(rel.clone(), seen_of(m, row.sha.clone(), looked));
                 continue;
             }
         }
@@ -542,8 +576,9 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
             continue;
         };
         put(&path, &data, mode)?;
+        let looked = SystemTime::now();
         let m = std::fs::metadata(&path)?;
-        seen.insert(rel.clone(), seen_of(&m, digest(key, &data)));
+        seen.insert(rel.clone(), seen_of(&m, digest(key, &data), looked));
         n += 1;
     }
     for (rel, (path, m)) in &local {
@@ -581,6 +616,11 @@ fn put(path: &Path, data: &[u8], mode: i32) -> io::Result<()> {
     } else {
         idn_common::fsutil::write(path, data)?;
     }
+    set_mode(path, mode)
+}
+
+/// Gives the file at `path` the mode it was kept with; nothing where files have none.
+fn set_mode(path: &Path, mode: i32) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -589,23 +629,91 @@ fn put(path: &Path, data: &[u8], mode: i32) -> io::Result<()> {
             std::fs::Permissions::from_mode((mode & 0o7777) as u32),
         )?;
     }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
     Ok(())
+}
+
+/// Keeps which files the sync that just ended couldn't read (`now`, with why), and says
+/// so when that changed: such a file is missing from the database, or there as it was
+/// before, and a new container would start without it.
+fn unread(p: &Pg, now: BTreeMap<String, String>) {
+    let mut was = p.files_unread.lock_ok();
+    for (rel, why) in &now {
+        if !was.contains_key(rel) {
+            p.log(&format!(
+                "store: files: {rel} can't be read ({why}): the database has no copy of it as it \
+                 is now (tried again at each sync)"
+            ));
+        }
+    }
+    for rel in was.keys().filter(|rel| !now.contains_key(*rel)) {
+        p.log(&format!("store: files: {rel} is no longer unreadable"));
+    }
+    *was = now;
 }
 
 /// Sends what changed in the folder since the last sync, removes what was removed (see
 /// [`super::Store::files_sync`]); neither when too much is gone at once ([`held_back`]).
 pub(super) fn sync(p: &Pg, dir: &Path) -> io::Result<u64> {
+    pass(p, dir, Asked::Now)
+}
+
+/// The sync made every little while: nothing once the last one was asked for
+/// ([`sync_last`]).
+pub(super) fn sync_now_and_then(p: &Pg, dir: &Path) -> io::Result<u64> {
+    pass(p, dir, Asked::NowAndThen)
+}
+
+/// The last sync of a stop (see [`super::Store::files_sync_last`]): the ones made every
+/// little while end, one that runs now finishes first, and no file is begun after `until`.
+pub(super) fn sync_last(p: &Pg, dir: &Path, until: Instant) -> io::Result<u64> {
+    // (Before the wait for one that runs: one about to begin sees it once it has its turn,
+    // or was before this one.)
+    p.files_over.store(true, Ordering::SeqCst);
+    p.files_stop.lock_ok().clear();
+    pass(p, dir, Asked::Last(until))
+}
+
+/// Which sync a [`pass`] is.
+#[derive(Clone, Copy)]
+enum Asked {
+    Now,
+    NowAndThen,
+    Last(Instant),
+}
+
+impl Asked {
+    /// The error once a last sync's time is over, `sent` changes made by then.
+    fn in_time(self, sent: u64) -> io::Result<()> {
+        match self {
+            Asked::Last(until) if Instant::now() >= until => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("not all sent in time ({sent} changes were)"),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn pass(p: &Pg, dir: &Path, asked: Asked) -> io::Result<u64> {
     // One sync at a time: the list of what was sent is held throughout.
+    let mut seen = p.files_seen.lock_ok();
+    if matches!(asked, Asked::NowAndThen) && p.files_over.load(Ordering::SeqCst) {
+        return Ok(0);
+    }
+    asked.in_time(0)?;
     let cap = cap(p);
     let key = p.files_keys().0;
-    let mut seen = p.files_seen.lock_ok();
     let skip = p.files_skip.lock_ok().clone();
     let db = listed(p)?;
     // Rows under a folder kept out aren't in this list: taken out below.
+    let looked = SystemTime::now();
     let local = walk(dir, &skip)?;
     let percent = p.files_hold_back.load(std::sync::atomic::Ordering::Relaxed);
     held_back(dir, &db, &local, &skip, percent)?;
     let mut n = 0u64;
+    let mut not_read = BTreeMap::new();
     for (rel, (path, m)) in &local {
         if m.len() > cap {
             // Said when the file first goes over, not merely the first time it is seen:
@@ -617,9 +725,10 @@ pub(super) fn sync(p: &Pg, dir: &Path) -> io::Result<u64> {
                     size_text(cap)
                 ));
             }
-            seen.insert(rel.clone(), seen_of(m, Vec::new()));
+            seen.insert(rel.clone(), seen_of(m, Vec::new(), looked));
             // A copy from when it was smaller would be written back over it.
             if db.contains_key(rel) {
+                asked.in_time(n)?;
                 let rel2 = rel.clone();
                 p.on_writer(move |c| {
                     c.execute("DELETE FROM files WHERE path = $1", &[&rel2])
@@ -632,19 +741,38 @@ pub(super) fn sync(p: &Pg, dir: &Path) -> io::Result<u64> {
         let unchanged = seen.get(rel).is_some_and(|s| {
             s.len == m.len() && s.modified.is_some() && s.modified == m.modified().ok()
         });
-        if unchanged && seen.get(rel).map(|s| &s.sha) == db.get(rel) {
+        let row = db.get(rel);
+        let mode = mode_of(m);
+        // Its mode alone changed (a key made private): that is sent alone.
+        let new_mode = row.is_some_and(|r| other_mode(r.mode, mode));
+        if unchanged && row.is_some_and(|r| seen.get(rel).is_some_and(|s| s.sha == r.sha)) {
+            if new_mode {
+                send_mode(p, rel, mode)?;
+                n += 1;
+            }
             continue;
         }
-        // Gone or being replaced since the folder was listed: the next sync has it.
-        let Ok(data) = std::fs::read(path) else {
-            continue;
+        asked.in_time(n)?;
+        let data = match std::fs::read(path) {
+            Ok(data) => data,
+            // Gone or being replaced since the folder was listed: the next sync has it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                not_read.insert(rel.clone(), e.to_string());
+                continue;
+            }
         };
         let sha = digest(key, &data);
-        if db.get(rel) != Some(&sha) {
-            let (rel2, sha2, mode) = (rel.clone(), sha.clone(), mode_of(m));
+        if row.is_some_and(|r| r.sha == sha) {
+            if new_mode {
+                send_mode(p, rel, mode)?;
+                n += 1;
+            }
+        } else {
+            let (rel2, sha2) = (rel.clone(), sha.clone());
             let data = kept(key, rel, data)?;
             let now = idn_common::epoch::millis() as i64;
-            p.on_writer(move |c| {
+            p.on_writer_sending(data.len(), move |c| {
                 c.execute(
                     "INSERT INTO files (path, data, sha256, mode, updated_ms) \
                      VALUES ($1, $2, $3, $4, $5) \
@@ -657,10 +785,11 @@ pub(super) fn sync(p: &Pg, dir: &Path) -> io::Result<u64> {
             })?;
             n += 1;
         }
-        seen.insert(rel.clone(), seen_of(m, sha));
+        seen.insert(rel.clone(), seen_of(m, sha, looked));
     }
     for rel in db.keys() {
         if !local.contains_key(rel) {
+            asked.in_time(n)?;
             let rel2 = rel.clone();
             p.on_writer(move |c| {
                 c.execute("DELETE FROM files WHERE path = $1", &[&rel2])
@@ -670,7 +799,20 @@ pub(super) fn sync(p: &Pg, dir: &Path) -> io::Result<u64> {
             n += 1;
         }
     }
+    unread(p, not_read);
     Ok(n)
+}
+
+/// Sends a file's mode, its data as it is.
+fn send_mode(p: &Pg, rel: &str, mode: i32) -> io::Result<()> {
+    let (rel, now) = (rel.to_owned(), idn_common::epoch::millis() as i64);
+    p.on_writer(move |c| {
+        c.execute(
+            "UPDATE files SET mode = $2, updated_ms = $3 WHERE path = $1",
+            &[&rel, &mode, &now],
+        )
+        .map(drop)
+    })
 }
 
 #[cfg(test)]
@@ -856,7 +998,7 @@ mod tests {
         }
         // Nothing kept yet: nothing to lose.
         let none: HashMap<String, ()> = HashMap::new();
-        assert!(held_back(Path::new("/state"), &HashMap::new(), &none, &[], 50).is_ok());
+        assert!(held_back(Path::new("/state"), &kept(0), &none, &[], 50).is_ok());
     }
 
     /// A file written just now isn't taken as unchanged by its size and time at the next
@@ -867,13 +1009,17 @@ mod tests {
         std::fs::create_dir_all(d.path()).unwrap();
         let path = d.join("counter");
         std::fs::write(&path, b"41").unwrap();
-        let seen = seen_of(&std::fs::metadata(&path).unwrap(), sha256(b"41"));
+        let looked = SystemTime::now();
+        let of = |looked| seen_of(&std::fs::metadata(&path).unwrap(), sha256(b"41"), looked);
+        let seen = of(looked);
         assert!(seen.modified.is_none(), "its time not trusted yet");
         let f = std::fs::File::options().write(true).open(&path).unwrap();
         f.set_modified(SystemTime::now() - Duration::from_secs(60))
             .unwrap();
         drop(f);
-        let seen = seen_of(&std::fs::metadata(&path).unwrap(), sha256(b"41"));
-        assert!(seen.modified.is_some(), "an older file's time is");
+        assert!(of(looked).modified.is_some(), "an older file's time is");
+        // As old as it was when it was looked at, however long it took to send since.
+        let then = SystemTime::now() - Duration::from_secs(60);
+        assert!(of(then).modified.is_none(), "just written then");
     }
 }

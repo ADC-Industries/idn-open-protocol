@@ -74,6 +74,7 @@ impl Session {
                 .collect(),
             loss_pct: self.adapt.lock_ok().2,
             video_pct: self.scale.load(Ordering::Relaxed),
+            refused: self.refusals.lock_ok().at(Instant::now()),
         };
         s.sending.sort();
         s.offered.sort();

@@ -41,12 +41,23 @@ impl Req<'_> {
         Element::new("ok").with_attr("id", &self.id)
     }
 
-    pub(super) fn error(&self, code: &str, text: &str) -> Element {
-        Element::new("error")
-            .with_attr("id", &self.id)
-            .with_attr("code", code)
-            .with_attr("text", text)
+    pub(super) fn error(&self, code: Code, text: &str) -> Element {
+        error(&self.id, code, text)
     }
+
+    /// The refusal `why` as this request's answer.
+    pub(super) fn refused(&self, why: impl Into<Refusal>) -> Element {
+        let why = why.into();
+        self.error(why.code, &why.text)
+    }
+}
+
+/// The error answering request `id` (§N.4.1): why, and its code ([`Code`]).
+pub(super) fn error(id: &str, code: Code, text: &str) -> Element {
+    Element::new("error")
+        .with_attr("id", id)
+        .with_attr("code", code.as_str())
+        .with_attr("text", text)
 }
 
 /// A request's handler: its reply.
@@ -59,7 +70,7 @@ struct Request {
     run: Handler,
 }
 
-/// Every request the Node answers (any other: "unknown").
+/// Every request the Node answers (any other: `not_found`).
 #[rustfmt::skip]
 const REQUESTS: &[Request] = &[
     // The media folder, the files to and from other machines, and the site's machines a
@@ -169,7 +180,7 @@ impl NodeCore {
         };
         let Some(request) = REQUESTS.iter().find(|r| r.name == m.name) else {
             let other = m.name.as_str();
-            return rq.error("unknown", &format!("no request {other:?}"));
+            return rq.error(Code::NotFound, &format!("no request {other:?}"));
         };
         if request.access != Open
             && let Err(refused) = self.may_make(&rq, request.access)
@@ -201,7 +212,7 @@ impl NodeCore {
             && !s.programs.iter().any(|r| super::same_path(&r.path, &exe));
         if own_tool && approving && access == ApprovedLinking && !admin {
             return Err(rq.error(
-                "denied",
+                Code::NotAllowed,
                 "while programs need approval, linking and joining from the command line are for root / an elevated administrator (or use the panel)",
             ));
         }
@@ -210,7 +221,7 @@ impl NodeCore {
         // through the API): only an administrator.
         if own_tool && approving && access == ApprovedPanel && !admin {
             return Err(rq.error(
-                "denied",
+                Code::NotAllowed,
                 "while programs need approval, an API session from the Node's own tools is for root / an elevated administrator",
             ));
         }
@@ -218,20 +229,20 @@ impl NodeCore {
             Approval::Allowed => {}
             Approval::Pending => {
                 return Err(rq.error(
-                    "approval",
+                    Code::NeedsApproval,
                     "this program waits for approval on the IDN Node (idn-node set program-allow=PATH, or the application carrying it)",
                 ));
             }
             Approval::Blocked => {
                 return Err(rq.error(
-                    "approval",
+                    Code::NeedsApproval,
                     "this program is blocked on the IDN Node (idn-node set program-forget=PATH asks again)",
                 ));
             }
         }
         if approving && access == AdminWhileApproving && !admin {
             return Err(rq.error(
-                "denied",
+                Code::NotAllowed,
                 "while programs need approval, leaving, switching or forgetting sites is done from the panel, or as root / an elevated administrator",
             ));
         }
@@ -258,17 +269,17 @@ impl NodeCore {
     fn req_library(&self, rq: &Req<'_>) -> Element {
         let v: serde_json::Value = match serde_json::from_str(rq.m.attr("json").unwrap_or("")) {
             Ok(v) => v,
-            Err(e) => return rq.error("bad", &format!("json: {e}")),
+            Err(e) => return rq.error(Code::BadRequest, &format!("json: {e}")),
         };
         let Some(index) = self.media.index() else {
             return rq.error(
-                "failed",
+                Code::NotRunning,
                 "the media folder's index can't be opened (the Node's log says why)",
             );
         };
         match index.local(&v) {
             Ok(r) => rq.ok().with_attr("json", &r.to_string()),
-            Err(e) => rq.error("bad", &e),
+            Err(e) => rq.refused(e),
         }
     }
 
@@ -278,7 +289,7 @@ impl NodeCore {
         let told = idn_open_protocol::node::folders::from_element(rq.m);
         match self.cloud().told(told) {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("bad", &e),
+            Err(e) => rq.refused(e),
         }
     }
 
@@ -288,11 +299,11 @@ impl NodeCore {
         // (What it holds is not said again in an error: a sign-in is in it.)
         let Ok(v) = serde_json::from_str::<serde_json::Value>(rq.m.attr("json").unwrap_or(""))
         else {
-            return rq.error("bad", "json: not JSON");
+            return rq.error(Code::BadRequest, "json: not JSON");
         };
         match self.cloud().here_asked(&v, self.in_site()) {
             Ok(r) => rq.ok().with_attr("json", &r.to_string()),
-            Err(e) => rq.error("bad", &e),
+            Err(e) => rq.refused(e),
         }
     }
 
@@ -304,7 +315,7 @@ impl NodeCore {
         let path = match (m.attr("path"), m.attr("file")) {
             (Some(p), _) => PathBuf::from(p),
             (None, Some(f)) => dir.join(f),
-            _ => return rq.error("bad", "path or file: a file of the media folder"),
+            _ => return rq.error(Code::BadRequest, "path or file: a file of the media folder"),
         };
         // An archived library item: its bytes are in the library's bucket, not here; it
         // is restored first (`archive_restore`), then sent.
@@ -315,13 +326,13 @@ impl NodeCore {
             && ix.is_archived(&id)
         {
             return rq.error(
-                "archived",
+                Code::Archived,
                 &format!("{rel}: {} (restore it first)", idn_library::ARCHIVED),
             );
         }
         if !crate::media::inside(&dir, &path) {
             return rq.error(
-                "bad",
+                Code::BadRequest,
                 &format!(
                     "{}: not a file in the media folder {} (only those can be sent)",
                     path.display(),
@@ -330,7 +341,7 @@ impl NodeCore {
             );
         }
         let Some(ch) = self.member.read_ok().channel.clone() else {
-            return rq.error("no_site", "this machine isn't in a site");
+            return rq.error(Code::NoSite, "this machine isn't in a site");
         };
         let to = m.attr("to").unwrap_or("");
         let Some(peer) = ch
@@ -338,7 +349,10 @@ impl NodeCore {
             .into_iter()
             .find(|d| d.fingerprint == to || d.name == to)
         else {
-            return rq.error("bad", &format!("no machine {to:?} in the site now"));
+            return rq.error(
+                Code::NotFound,
+                &format!("no machine {to:?} in the site now"),
+            );
         };
         let file = path
             .file_name()
@@ -374,21 +388,22 @@ impl NodeCore {
         // Within a program's 5 s for an answer: accepting is at once, the file
         // follows (the receiving Node fetches it).
         let r = ch.push(&peer.fingerprint, &offer, &path, Duration::from_secs(4));
-        let state = match &r {
-            Ok(idn_open_protocol::channel::Reply::Ok(_)) => "offered".to_owned(),
-            Ok(idn_open_protocol::channel::Reply::Refused) => "refused".to_owned(),
-            Ok(x) => format!("failed: {x:?}"),
-            Err(e) => format!("failed: {e}"),
+        use idn_open_protocol::channel::Reply;
+        let (code, state) = match &r {
+            Ok(Reply::Ok(_)) => {
+                return rq
+                    .ok()
+                    .with_attr("to", &peer.name)
+                    .with_attr("offer", &offer);
+            }
+            Ok(Reply::Refused) => (Code::MachineRefused, "refused".to_owned()),
+            Ok(x @ Reply::Unknown) => (Code::Unsupported, format!("failed: {x:?}")),
+            Ok(x) => (Code::MachineRefused, format!("failed: {x:?}")),
+            Err(e) => (crate::refused::of_peer(e), format!("failed: {e}")),
         };
-        if state == "offered" {
-            rq.ok()
-                .with_attr("to", &peer.name)
-                .with_attr("offer", &offer)
-        } else {
-            self.media
-                .set_out_state(&offer, &peer.fingerprint, state.clone());
-            rq.error("refused", &format!("{}: {state}", peer.name))
-        }
+        self.media
+            .set_out_state(&offer, &peer.fingerprint, state.clone());
+        rq.error(code, &format!("{}: {state}", peer.name))
     }
 
     fn req_identity(&self, rq: &Req<'_>) -> Element {
@@ -402,17 +417,17 @@ impl NodeCore {
     fn req_sign(&self, rq: &Req<'_>) -> Element {
         let m = rq.m;
         let Some(data) = m.attr("data").and_then(unb64) else {
-            return rq.error("bad", "no data");
+            return rq.error(Code::BadRequest, "no data");
         };
         match self.sign(m.attr("key").unwrap_or(""), &data) {
             Ok(sig) => Element::new("signed")
                 .with_attr("id", &rq.id)
                 .with_attr("sig", &b64(&sig)),
-            Err((code, text)) => {
-                if code == "denied" {
+            Err(why) => {
+                if why.code == Code::NotAllowed {
                     self.log("refused to sign something that isn't a TLS handshake");
                 }
-                rq.error(code, &text)
+                rq.refused(why)
             }
         }
     }
@@ -457,7 +472,7 @@ impl NodeCore {
             rq.m.attr("to")
                 .and_then(|t| t.parse::<std::net::SocketAddr>().ok())
         else {
-            return rq.error("bad", "to: the source's IP:port");
+            return rq.error(Code::BadRequest, "to: the source's IP:port");
         };
         match crate::link::direct::open(to) {
             Ok(addr) => {
@@ -472,7 +487,7 @@ impl NodeCore {
                 }
                 e
             }
-            Err(e) => rq.error("state", &e.to_string()),
+            Err(e) => rq.refused(e),
         }
     }
 
@@ -480,7 +495,7 @@ impl NodeCore {
     fn req_update_check(&self, rq: &Req<'_>) -> Element {
         match self.check_updates() {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("state", &e),
+            Err(e) => rq.refused(e),
         }
     }
 
@@ -514,7 +529,7 @@ impl NodeCore {
                 e.watch_directory();
                 directory_element(&e, &rq.id)
             }
-            None => rq.error("state", "not in a site"),
+            None => rq.error(Code::NoSite, "not in a site"),
         }
     }
 
@@ -524,7 +539,7 @@ impl NodeCore {
         if self.member.read_ok().channel.is_some() {
             self.log("a program's file channel: refused (the Node's is this machine's)");
             return rq.error(
-                "in_use",
+                Code::InUse,
                 "the IDN Node's file channel is this machine's endpoint (idn-node.md §N.25)",
             );
         }
@@ -537,8 +552,8 @@ impl NodeCore {
                 e.announce_endpoint(port, matches!(m.attr("tcp"), Some("1" | "true")));
                 rq.ok()
             }
-            (None, _) => rq.error("state", "not in a site"),
-            _ => rq.error("bad", "no port"),
+            (None, _) => rq.error(Code::NoSite, "not in a site"),
+            _ => rq.error(Code::BadRequest, "no port"),
         }
     }
 
@@ -598,15 +613,15 @@ impl NodeCore {
     /// service raise it, and the screen's capture runs in the user's session, so it
     /// asks here (an approved program only: its access in the request table).
     fn req_sas(&self, rq: &Req<'_>) -> Element {
-        if !self.service.load(Ordering::Relaxed) {
+        if !self.service {
             return rq.error(
-                "unsupported",
+                Code::Unsupported,
                 "Ctrl+Alt+Del needs the IDN Node running as the service",
             );
         }
         match idn_input::send_sas() {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("failed", &e.to_string()),
+            Err(e) => rq.refused(e),
         }
     }
 
@@ -621,7 +636,7 @@ impl NodeCore {
             || m.attr("handle").is_some_and(|h| h.len() > 64)
             || m.attr("labels").is_some_and(|l| l.len() > 16 * 1024)
         {
-            return rq.error("bad", "a kind, name, handle or labels too long");
+            return rq.error(Code::BadRequest, "a kind, name, handle or labels too long");
         }
         // The program's own handle (sent again after a reconnect), else a new one.
         let handle = m
@@ -639,7 +654,10 @@ impl NodeCore {
             .and_then(|c| c.parse::<u16>().ok())
             .filter(|c| (1..=idn_open_protocol::node::routing::MAX_CHANNELS).contains(c));
         if kind == "audio_rx" && (name.trim().is_empty() || channels.is_none()) {
-            return rq.error("bad", "a receiver needs a name and 1 to 256 channels");
+            return rq.error(
+                Code::BadRequest,
+                "a receiver needs a name and 1 to 256 channels",
+            );
         }
         let reg = Reg {
             kind: kind.clone(),
@@ -700,7 +718,10 @@ impl NodeCore {
                         .then(|| cl.app.clone())
                 });
                 if let Some(app) = taken {
-                    return rq.error("in_use", &format!("receiver {name:?} is offered by {app}"));
+                    return rq.error(
+                        Code::InUse,
+                        &format!("receiver {name:?} is offered by {app}"),
+                    );
                 }
             }
             let (mut mine, mut all) = (size(&reg), size(&reg));
@@ -726,11 +747,14 @@ impl NodeCore {
                 }
             }
             if mine > PER_PROGRAM || all > PER_MACHINE {
-                return rq.error("bad", "too much registered (names, labels and status)");
+                return rq.error(
+                    Code::TooMany,
+                    "too much registered (names, labels and status)",
+                );
             }
             if let Some(c) = clients.get_mut(&cid) {
                 if c.regs.len() >= 256 && !c.regs.contains_key(&handle) {
-                    return rq.error("bad", "this program has 256 registrations already");
+                    return rq.error(Code::TooMany, "this program has 256 registrations already");
                 }
                 c.regs.insert(handle.clone(), reg);
             }

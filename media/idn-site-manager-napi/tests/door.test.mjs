@@ -94,7 +94,7 @@ test('endpoints share one door, each with its own machines', { timeout: 120000 }
     assert.equal(list[0].link.online.transport, 'quic');
   }
   // In use: the door stays.
-  await assert.rejects(idn.closeDoor(), /close them first/);
+  await assert.rejects(idn.closeDoor(), (e) => e.code === 'in_use' && /close them first/.test(e.message));
 
   // One endpoint closed: the other still serves on the door.
   await ma.stop();

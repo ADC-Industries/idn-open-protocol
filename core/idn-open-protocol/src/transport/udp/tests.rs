@@ -386,6 +386,31 @@ fn a_burst_loss_is_given_up_with_three_packets_past_it() {
     }
     assert_eq!(out.len() - before, 13, "messages 7 to 19");
     assert_eq!(r.stats.lost, 19);
+    assert_eq!(r.stats.dropped_messages, 1, "at least one, no more known");
+}
+
+/// A message lost whole, none of its packets seen, counts as lost; a stream joined in the
+/// middle of one lost nothing.
+#[test]
+fn a_message_lost_whole_counts_and_joining_late_does_not() {
+    let mut seq = 0u16;
+    let msgs: Vec<_> = (0..8)
+        .map(|i| packetize(&frame(3000, i).encode(), 9, &mut seq))
+        .collect();
+    let push = |r: &mut UdpReassembler, p: &[Vec<u8>]| {
+        let mut out = Vec::new();
+        p.iter().for_each(|p| r.push(p, &mut out));
+    };
+    let mut r = UdpReassembler::new(9, Limits::default());
+    push(&mut r, &msgs[0][5..]);
+    for m in &msgs[1..4] {
+        push(&mut r, m);
+    }
+    assert_eq!(r.stats.dropped_messages, 0, "joined in message 0");
+    for m in &msgs[5..] {
+        push(&mut r, m);
+    }
+    assert_eq!(r.stats.dropped_messages, 1, "message 4");
 }
 
 #[test]

@@ -89,6 +89,22 @@ pub(crate) fn audio_part(old: &MediaFrame) -> Option<Arc<MediaFrame>> {
     })
 }
 
+/// What a receiver's queue dropped to make room: pictures and blocks of sound apart (a
+/// skipped picture lowers the receiver's quality, lost sound doesn't).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Dropped {
+    pub(super) pictures: u64,
+    pub(super) sounds: u64,
+}
+
+impl Dropped {
+    /// Counts `f`, dropped whole.
+    fn count(&mut self, f: &MediaFrame) {
+        self.pictures += u64::from(f.width > 0 || f.hx_video.is_some());
+        self.sounds += u64::from(!f.audio.is_empty() || f.hx_audio.is_some());
+    }
+}
+
 impl FrameQueue {
     const VIDEO: usize = 2;
     /// Frames of any kind (audio sent on its own comes in many small blocks).
@@ -98,9 +114,9 @@ impl FrameQueue {
         !f.planes.is_empty() && f.hx_video.is_none()
     }
 
-    /// Queues `f`; returns the number of frames dropped to make room, or `None` once the
-    /// receiver's thread has ended.
-    pub(super) fn push(&self, f: Arc<MediaFrame>) -> Option<u64> {
+    /// Queues `f`; returns what was dropped to make room, or `None` once the receiver's
+    /// thread has ended.
+    pub(super) fn push(&self, f: Arc<MediaFrame>) -> Option<Dropped> {
         self.push_keeping(f, &|_, _| {})
     }
 
@@ -110,17 +126,17 @@ impl FrameQueue {
         &self,
         mut f: Arc<MediaFrame>,
         kept: &dyn Fn(&Arc<MediaFrame>, &Arc<MediaFrame>),
-    ) -> Option<u64> {
+    ) -> Option<Dropped> {
         let mut g = self.q.lock_ok();
         let (q, closed, hx_need_key) = &mut *g;
         if *closed {
             return None;
         }
-        let mut dropped = 0;
+        let mut dropped = Dropped::default();
         if Self::is_video(&f) && q.iter().filter(|m| Self::is_video(m)).count() >= Self::VIDEO {
             let i = q.iter().position(|m| Self::is_video(m)).unwrap();
             let old = q.remove(i).unwrap();
-            dropped += 1;
+            dropped.pictures += 1;
             // Keep the audio that came with the picture.
             if let Some(a) = audio_part(&old) {
                 kept(&old, &a);
@@ -139,7 +155,7 @@ impl FrameQueue {
                 .filter(|&i| i > 0);
             let cut = key_at.unwrap_or(q.len());
             let rest = q.split_off(cut);
-            dropped += q.iter().filter(|m| m.hx_video.is_some()).count() as u64;
+            dropped.pictures += q.iter().filter(|m| m.hx_video.is_some()).count() as u64;
             *q = q
                 .drain(..)
                 .filter_map(|m| {
@@ -157,7 +173,7 @@ impl FrameQueue {
             if *key {
                 *hx_need_key = false;
             } else if *hx_need_key {
-                dropped += 1;
+                dropped.pictures += 1;
                 match audio_part(&f) {
                     Some(a) => {
                         kept(&f, &a);
@@ -167,9 +183,10 @@ impl FrameQueue {
                 }
             }
         }
-        if q.len() >= Self::MAX {
-            q.pop_front();
-            dropped += 1;
+        if q.len() >= Self::MAX
+            && let Some(old) = q.pop_front()
+        {
+            dropped.count(&old);
         }
         q.push_back(f);
         self.ready.notify_one();

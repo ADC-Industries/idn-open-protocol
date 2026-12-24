@@ -36,6 +36,7 @@ impl Worker {
                 Limits::default(),
                 self.sink.clone(),
                 keys.filter(|_| encrypted),
+                self.queue.media_lost.clone(),
             )
         };
         match start {
@@ -100,6 +101,7 @@ impl Worker {
         let rtt = self.queue.stats.lock_ok().rtt_ms.unwrap_or(1.0);
         let hold = Duration::from_secs_f64(((2.0 * rtt + 15.0).clamp(20.0, 120.0)) / 1000.0);
         let (ready, ask) = self.mc_seq[stream as usize].push(number, frame, hold);
+        self.count_mc_lost(stream as usize);
         if let Some((from, count)) = ask {
             self.send_active(
                 kind::CONTROL,
@@ -115,9 +117,25 @@ impl Worker {
     pub(super) fn expire_mc(&mut self) {
         let now = Instant::now();
         for i in 0..self.mc_seq.len() {
-            for fr in self.mc_seq[i].expire(now) {
+            let released = self.mc_seq[i].expire(now);
+            self.count_mc_lost(i);
+            for fr in released {
                 self.mc_media(fr);
             }
+        }
+    }
+
+    /// The messages of encrypted multicast stream `i` given up on since the last look, in
+    /// the input's counters (§E.5).
+    fn count_mc_lost(&mut self, i: usize) {
+        let n = self.mc_seq[i].take_lost();
+        if n > 0 {
+            let kind = if i == usize::from(MC_AUDIO_STREAM) {
+                MediaKind::Audio
+            } else {
+                MediaKind::Video
+            };
+            self.queue.media_lost.add(kind, n);
         }
     }
 

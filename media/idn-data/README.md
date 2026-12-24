@@ -20,7 +20,9 @@ title's data picks the feed by name and shows its rows.
 address); `download` takes 1080p (the default), best up to 4K, best available, sound only,
 or one of the video's own formats; the MP4 goes to the media folder (`--media`). yt-dlp is
 fetched from its GitHub releases the first time (checked against the release's checksums)
-and checked weekly; `--yt-dlp PROGRAM` uses the system's instead. FFmpeg joins picture
+and checked weekly; an update that fails a check, or can't note in `tools/yt-dlp.signed`
+that nothing older is to be taken after it, leaves the one there in use.
+`--yt-dlp PROGRAM` uses the system's instead. FFmpeg joins picture
 and sound. Only download what the church has the rights to play.
 
 **To another machine**: with the IDN Node, downloads go to the Node's media folder

@@ -241,32 +241,81 @@ pub fn ycbcr_colour(
     )
 }
 
-/// A decoded 4:2:0 picture's planes as ours (Y, Cb, Cr, 8 bits), made straight from it
+/// How the samples of a format [`planes_of`] takes lie.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Samples420 {
+    /// Cb and Cr interleaved in one plane.
+    pairs: bool,
+    /// Above 8 bits: where the value is.
+    ten: Ten,
+    /// A chroma sample for every column (4:4:4), to be halved.
+    wide: bool,
+    /// A chroma row for every row (4:2:2, 4:4:4), to be halved.
+    tall: bool,
+}
+
+/// The formats [`planes_of`] takes: what GPU downloads give, and the planar Y'CbCr formats
+/// of the software decoders (4:2:0, 4:2:2 and 4:4:4 of 8, 10 and 12 bits).
+fn samples_of(format: ff::AVPixelFormat) -> Option<Samples420> {
+    use ff::AVPixelFormat::*;
+    let (pairs, ten, wide, tall) = match format {
+        AV_PIX_FMT_NV12 => (true, Ten::No, false, false),
+        AV_PIX_FMT_P010LE => (true, Ten::High, false, false),
+        AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => (false, Ten::No, false, false),
+        AV_PIX_FMT_YUV422P | AV_PIX_FMT_YUVJ422P => (false, Ten::No, false, true),
+        AV_PIX_FMT_YUV444P | AV_PIX_FMT_YUVJ444P => (false, Ten::No, true, true),
+        AV_PIX_FMT_YUV420P10LE => (false, Ten::Low(2), false, false),
+        AV_PIX_FMT_YUV422P10LE => (false, Ten::Low(2), false, true),
+        AV_PIX_FMT_YUV444P10LE => (false, Ten::Low(2), true, true),
+        AV_PIX_FMT_YUV420P12LE => (false, Ten::Low(4), false, false),
+        AV_PIX_FMT_YUV422P12LE => (false, Ten::Low(4), false, true),
+        AV_PIX_FMT_YUV444P12LE => (false, Ten::Low(4), true, true),
+        _ => return None,
+    };
+    Some(Samples420 {
+        pairs,
+        ten,
+        wide,
+        tall,
+    })
+}
+
+/// The rows of the chroma planes of a picture of `format`, `h` rows high (half of them for
+/// a format [`planes_of`] doesn't take).
+pub(super) fn chroma_rows(format: ff::AVPixelFormat, h: usize) -> usize {
+    if samples_of(format).is_some_and(|s| s.tall) {
+        h
+    } else {
+        h.div_ceil(2)
+    }
+}
+
+/// A decoded picture's planes as ours (Y, Cb, Cr, 4:2:0, 8 bits), made straight from it
 /// (swscale into a frame of its own and a copy out of that took 8.4 ms (NV12 to 4:2:2)
 /// and 11.7 ms (P010) of a 2160p picture): I420 and `yuvj420p` copied, NV12's Cb Cr pairs
 /// split, 10 bits (P010, the value in the high bits; `yuv420p10le`, in the low ones)
 /// rounded to the nearest 8-bit value (10-bit 64..940 to 16..235; the network decoders
-/// took the high byte and the file player rounded, the same picture a step apart). Rows
-/// are read with streaming loads when `uncached` (a mapped GPU surface). The one converter
-/// for the network decoders and the file player.
+/// took the high byte and the file player rounded, the same picture a step apart). 12 bits
+/// are rounded the same way; 4:2:2 and 4:4:4 (a software decoder's) have their chroma
+/// averaged to 4:2:0, as the encoders do. Rows are read with streaming loads when `uncached`
+/// (a mapped GPU surface). The one converter for the network decoders and the file player.
 pub fn planes_of(p: &Picture) -> io::Result<[Plane; 3]> {
-    use ff::AVPixelFormat::*;
     let (w, h) = (p.width, p.height);
     if w == 0 || h == 0 {
         return Err(io::Error::other("an empty picture"));
     }
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    // Chroma interleaved; 10 bits, with the value in the high bits or the low ones.
-    let (nv, ten) = match p.format {
-        AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => (false, Ten::No),
-        AV_PIX_FMT_NV12 => (true, Ten::No),
-        AV_PIX_FMT_P010LE => (true, Ten::High),
-        AV_PIX_FMT_YUV420P10LE => (false, Ten::Low),
-        f => {
-            return Err(io::Error::other(format!(
-                "decoded format {f:?} not handled"
-            )));
-        }
+    let Some(Samples420 {
+        pairs: nv,
+        ten,
+        wide,
+        tall,
+    }) = samples_of(p.format)
+    else {
+        return Err(io::Error::other(format!(
+            "decoded format {:?} not handled",
+            p.format
+        )));
     };
     let bytes = if ten == Ten::No { 1 } else { 2 };
     let fetch = |dst: &mut [u8], src: &[u8]| {
@@ -280,48 +329,51 @@ pub fn planes_of(p: &Picture) -> io::Result<[Plane; 3]> {
     // `scratch` first, then worked on in cache. Each plane grows a row at a time (not
     // zeroed whole first: 12 MB of a 2160p picture written twice).
     let mut scratch = vec![0u8; 2 * w.max(2 * cw)];
+    // One row of single samples, to 8 bits.
+    let mut to_8 = |src: &[u8], out: &mut [u8]| {
+        if ten == Ten::No {
+            return fetch(out, src);
+        }
+        let row = &mut scratch[..src.len()];
+        fetch(row, src);
+        match ten {
+            Ten::Low(over) => round_low_bits(row, out, over),
+            _ => round_high_bytes(row, out),
+        }
+    };
     let mut y = Vec::with_capacity(w * h);
     for r in 0..h {
-        let src = picture_row(p, 0, r, bytes * w)?;
-        let out = grow(&mut y, w);
-        match ten {
-            Ten::No => fetch(out, src),
-            Ten::High => {
-                fetch(&mut scratch[..2 * w], src);
-                round_high_bytes(&scratch[..2 * w], out);
-            }
-            Ten::Low => {
-                fetch(&mut scratch[..2 * w], src);
-                round_low_bits(&scratch[..2 * w], out);
-            }
-        }
+        to_8(picture_row(p, 0, r, bytes * w)?, grow(&mut y, w));
     }
     let (mut cb, mut cr) = (Vec::with_capacity(cw * ch), Vec::with_capacity(cw * ch));
     if nv {
         let n = bytes * 2 * cw;
-        let mut pairs = vec![0u8; 2 * cw];
+        let (mut row, mut pairs) = (vec![0u8; n], vec![0u8; 2 * cw]);
         for r in 0..ch {
             let src = picture_row(p, 1, r, n)?;
-            fetch(&mut scratch[..n], src);
+            fetch(&mut row, src);
             let (b, c) = (grow(&mut cb, cw), grow(&mut cr, cw));
             if ten == Ten::High {
-                round_high_bytes(&scratch[..n], &mut pairs);
+                round_high_bytes(&row, &mut pairs);
                 crate::split_pairs(&pairs, b, c);
             } else {
-                crate::split_pairs(&scratch[..n], b, c);
+                crate::split_pairs(&row, b, c);
             }
         }
     } else {
+        let sw = if wide { w } else { cw };
+        let mut rows = [(); 2].map(|_| vec![0u8; if tall { sw } else { 0 }]);
         for (i, c) in [(1, &mut cb), (2, &mut cr)] {
             for r in 0..ch {
-                let src = picture_row(p, i, r, bytes * cw)?;
-                let out = grow(c, cw);
-                if ten == Ten::Low {
-                    fetch(&mut scratch[..2 * cw], src);
-                    round_low_bits(&scratch[..2 * cw], out);
-                } else {
-                    fetch(out, src);
+                if !tall {
+                    to_8(picture_row(p, i, r, bytes * cw)?, grow(c, cw));
+                    continue;
                 }
+                // The two rows this one is made of (the last alone in an odd height).
+                for (row, at) in rows.iter_mut().zip([2 * r, (2 * r + 1).min(h - 1)]) {
+                    to_8(picture_row(p, i, at, bytes * sw)?, row);
+                }
+                average_rows(&rows[0], &rows[1], wide, grow(c, cw));
             }
         }
     }
@@ -333,15 +385,30 @@ pub fn planes_of(p: &Picture) -> io::Result<[Plane; 3]> {
     Ok([plane(w, h, y), plane(cw, ch, cb), plane(cw, ch, cr)])
 }
 
-/// Where a 10-bit picture's value is in its 16-bit samples.
+/// Two chroma rows of 8-bit samples made one, rounded to the nearest; `wide`: every two
+/// columns too (the last alone in an odd width).
+fn average_rows(a: &[u8], b: &[u8], wide: bool, out: &mut [u8]) {
+    if wide {
+        let sum = |c: &[u8]| u16::from(c[0]) + u16::from(c[c.len() - 1]);
+        for ((o, a), b) in out.iter_mut().zip(a.chunks(2)).zip(b.chunks(2)) {
+            *o = ((sum(a) + sum(b) + 2) >> 2) as u8;
+        }
+    } else {
+        for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
+            *o = ((u16::from(*a) + u16::from(*b) + 1) >> 1) as u8;
+        }
+    }
+}
+
+/// Where the value of a picture above 8 bits is in its 16-bit samples.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ten {
     /// 8 bits.
     No,
     /// The high bits (P010).
     High,
-    /// The low bits (`yuv420p10le`).
-    Low,
+    /// The low bits, this many above 8 (`yuv420p10le`: 2).
+    Low(u32),
 }
 
 /// Row `r` of plane `i` of `p`, its first `n` bytes; a plane shorter or narrower than
@@ -362,11 +429,12 @@ fn grow(v: &mut Vec<u8>, n: usize) -> &mut [u8] {
     &mut v[at..]
 }
 
-/// 16-bit little-endian samples with the value in the low 10 bits (`yuv420p10le`) to
-/// 8 bits, rounded.
-fn round_low_bits(src: &[u8], out: &mut [u8]) {
+/// 16-bit little-endian samples with the value in the low 8 + `over` bits (`yuv420p10le`:
+/// 2) to 8 bits, rounded.
+fn round_low_bits(src: &[u8], out: &mut [u8], over: u32) {
+    let half = (1u32 << over) >> 1;
     for (o, s) in out.iter_mut().zip(src.as_chunks::<2>().0) {
-        *o = ((u16::from_le_bytes(*s) as u32 + 2) >> 2).min(255) as u8;
+        *o = ((u16::from_le_bytes(*s) as u32 + half) >> over).min(255) as u8;
     }
 }
 
@@ -492,7 +560,7 @@ impl FrameRef {
         Self::flags_of(unsafe { super::pix_fmt((*self.0).format) })
     }
 
-    fn flags_of(f: ff::AVPixelFormat) -> u64 {
+    pub(super) fn flags_of(f: ff::AVPixelFormat) -> u64 {
         // SAFETY: a descriptor lookup (null for an unknown format, checked).
         unsafe {
             let d = ff::av_pix_fmt_desc_get(f);

@@ -56,6 +56,15 @@ const HANDOFF_WAIT: Duration = Duration::from_secs(5);
 
 /// Bit rate reserved for a stream before its picture size is known (1080p).
 const FIRST_RESERVE: u64 = 8_000_000;
+/// A source one side refused (it can't send it, or can't decode it) is tried again after
+/// this.
+const REFUSED_RETRY: Duration = idn_open_protocol::link::site_media::REFUSED_WAIT;
+/// How long a refusal stays in the status when it isn't said again: over two tries.
+const REFUSED_KEPT: Duration = Duration::from_secs(75);
+/// The most refusals kept.
+const REFUSED_MOST: usize = 256;
+/// Sound packets that can't be decoded are logged at most this often a stream.
+const DECODE_LOG_EVERY: Duration = Duration::from_secs(60);
 /// How often a source that never opens the link's encoder (sound alone, NDI|HX as it
 /// came) has its reservation set to what it sent.
 const RESERVE_EVERY: Duration = Duration::from_secs(2);
@@ -192,6 +201,9 @@ pub struct LinkStatus {
     pub loss_pct: f64,
     /// The video's bit rate as a share of its target now (adaptation, X.12.4), %.
     pub video_pct: u32,
+    /// Sources that don't come across, with why: those the far side won't send, those
+    /// this side can't decode, and those sent that the far side can't decode.
+    pub refused: Vec<(String, String)>,
 }
 
 impl LinkStatus {
@@ -202,6 +214,7 @@ impl LinkStatus {
             "rtt_ms": self.rtt_ms, "out_mbps": self.out_mbps, "in_mbps": self.in_mbps, "limit_mbps": self.limit_mbps,
             "sending": self.sending, "offered": self.offered.len(), "receiving": self.receiving,
             "loss_pct": self.loss_pct, "video_pct": self.video_pct,
+            "refused": self.refused.iter().map(|(source, why)| json!({"source": source, "why": why})).collect::<Vec<_>>(),
         })
     }
 }
@@ -628,6 +641,43 @@ impl Drop for Offer {
     }
 }
 
+/// Why sources don't come across, each with when it was last said: a source refused is
+/// tried again every [`REFUSED_RETRY`], so one not said again for [`REFUSED_KEPT`] is over.
+#[derive(Default)]
+struct Refusals(Vec<(String, String, Instant)>);
+
+impl Refusals {
+    /// `source` refused for `why`; whether that is news.
+    fn said(&mut self, source: &str, why: &str, now: Instant) -> bool {
+        let news = !self
+            .at(now)
+            .iter()
+            .any(|(s, w)| (s.as_str(), w.as_str()) == (source, why));
+        self.0
+            .retain(|r| r.0 != source && now.saturating_duration_since(r.2) < REFUSED_KEPT);
+        if self.0.len() < REFUSED_MOST {
+            self.0.push((source.to_owned(), why.to_owned(), now));
+        }
+        news
+    }
+
+    fn over(&mut self, source: &str) {
+        self.0.retain(|r| r.0 != source);
+    }
+
+    /// Those that hold at `now`, by source.
+    fn at(&self, now: Instant) -> Vec<(String, String)> {
+        let mut l: Vec<_> = self
+            .0
+            .iter()
+            .filter(|r| now.saturating_duration_since(r.2) < REFUSED_KEPT)
+            .map(|r| (r.0.clone(), r.1.clone()))
+            .collect();
+        l.sort();
+        l
+    }
+}
+
 /// A catalogue: each source's name → what was found of it.
 type Catalogue = HashMap<String, Listed>;
 
@@ -669,6 +719,7 @@ struct Session {
     /// The far side takes AAC as it came (its hello said so): an NDI|HX source's sound
     /// crosses as AAC, as its video crosses as it came, not decoded and coded again.
     far_aac: AtomicBool,
+    refusals: Mutex<Refusals>,
 }
 
 impl Session {
@@ -690,6 +741,7 @@ impl Session {
             adapt: Mutex::new((0, 0, 0.0, None)),
             far_opus: AtomicBool::new(false),
             far_aac: AtomicBool::new(false),
+            refusals: Default::default(),
         }
     }
 
@@ -806,6 +858,7 @@ impl Session {
             "unsubscribe" => {
                 if let Some(s) = self.subs.lock_ok().remove(&source) {
                     s.stop.store(true, Ordering::Relaxed);
+                    self.refusals.lock_ok().over(&source);
                 }
             }
             "keyframe" => {
@@ -836,13 +889,26 @@ impl Session {
             }
             "refused" => {
                 let why = v["why"].as_str().unwrap_or_default();
+                let news = self.refusals.lock_ok().said(&source, why, Instant::now());
+                // One sent across: the far end can't decode it (said again at each of its
+                // tries). It goes on: what else it has (its sound) may be of use there.
+                // (Said by the message: both sides may have a source of that name.)
+                if v["cant_decode"].as_bool().unwrap_or(false) {
+                    if news {
+                        log(&format!(
+                            "{} can't use {source}: {why}",
+                            self.conn.peer_name
+                        ));
+                    }
+                    return;
+                }
                 log(&format!(
                     "{} won't send {source}: {why}",
                     self.conn.peer_name
                 ));
                 if let Some(o) = self.offers.lock_ok().get_mut(&source) {
                     o.subscribed = false;
-                    o.retry_at = Some(Instant::now() + Duration::from_secs(30));
+                    o.retry_at = Some(Instant::now() + REFUSED_RETRY);
                 }
             }
             _ => {}

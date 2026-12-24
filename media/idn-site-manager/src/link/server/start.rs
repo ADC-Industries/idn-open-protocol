@@ -152,6 +152,8 @@ impl SiteManager {
         // Site Manager this is part of looks itself.)
         if !part_of_host {
             sm.keep_following_command_line();
+            // (So does its events thread, for the machines on the LAN too.)
+            sm.keep_telling_who_isnt_back();
         }
         started.0 = None;
         Ok(sm)

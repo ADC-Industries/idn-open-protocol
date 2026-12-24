@@ -50,7 +50,7 @@ fn a_site_manager_hosted_in_this_process() {
         on: Some(true),
     };
     let e = site.run("admin", &cell).unwrap_err();
-    assert!(e.contains("no receiver"), "{e}");
+    assert!(e.text.contains("no receiver"), "{e}");
     let copy = SiteCommand::CopySettings {
         from: "ab".into(),
         to: vec!["cd".into()],
@@ -58,12 +58,17 @@ fn a_site_manager_hosted_in_this_process() {
         pin: None,
     };
     let e = site.run("admin", &copy).unwrap_err();
-    assert!(e.contains("isn't reporting"), "{e}");
+    assert!(e.text.contains("isn't reporting"), "{e}");
     let tpl = SiteCommand::ApplyTemplate {
         name: "Booth".into(),
         to: vec!["cd".into()],
     };
-    assert!(site.run("admin", &tpl).unwrap_err().contains("no template"));
+    assert!(
+        site.run("admin", &tpl)
+            .unwrap_err()
+            .text
+            .contains("no template")
+    );
     // A machine named many times is sent the settings once.
     let apply = SiteCommand::Apply {
         to: vec!["cd".into(); 5],
@@ -276,17 +281,23 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
         recordings: None,
         settings: None,
     };
-    assert!(site.run("admin", &bad).unwrap_err().contains("0 to 23"));
+    assert!(
+        site.run("admin", &bad)
+            .unwrap_err()
+            .text
+            .contains("0 to 23")
+    );
     let state = &site.api.as_ref().expect("its API serves").state;
     for wrong in [serde_json::json!(101), serde_json::json!("half")] {
         let e = state
             .cloud_backup(&serde_json::json!({ "hold_back_percent": wrong }))
             .unwrap_err();
-        assert!(e.contains("0 to 100"), "{e}");
+        assert!(e.text.contains("0 to 100"), "{e}");
     }
     assert!(
         site.run("admin", &SiteCommand::CloudBackupNow {})
             .unwrap_err()
+            .text
             .contains("off")
     );
     // A pasted address with no sign-in under way.
@@ -304,6 +315,7 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
     assert!(
         site.run("admin", &finish)
             .unwrap_err()
+            .text
             .contains("no sign-in")
     );
     // A location in use isn't removed, the backup on or not; it can't be gone from.
@@ -317,13 +329,18 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
         )
     };
     let e = remove("loc-disk").unwrap_err();
-    assert!(e.contains("cloud copy"), "{e}");
+    assert!(e.text.contains("cloud copy"), "{e}");
     for (v, why) in [
         (serde_json::json!({"location": "loc-none"}), "no storage"),
         (serde_json::json!({"location": "", "on": true}), "location"),
+        (
+            serde_json::json!({"remote": {"kind": "folder", "path": "/srv/copies"}}),
+            "`remote`",
+        ),
+        (serde_json::json!({"limit": "2M"}), "`limit`"),
     ] {
         let e = state.cloud_backup(&v).unwrap_err();
-        assert!(e.contains(why), "{e}");
+        assert!(e.text.contains(why), "{e}");
     }
     // A storage's sign-in: sealed in the list, masked in the status, and neither in
     // the audit nor anywhere in the Site Manager's folder in plain.
@@ -421,13 +438,13 @@ fn events_health_and_callers(site: &Handle) {
     let fp = fingerprint.clone();
     let (_, at) = wait_for(
         at,
-        "device_joined",
+        "joined",
         &|e| matches!(e, SiteEvent::DeviceJoined { fingerprint, .. } if *fingerprint == fp),
     );
     let fp = fingerprint.clone();
     let (_, at) = wait_for(
         at,
-        "device_online",
+        "online",
         &|e| matches!(e, SiteEvent::DeviceOnline { fingerprint, .. } if *fingerprint == fp),
     );
     let h = site.device_health();
@@ -453,8 +470,31 @@ fn events_health_and_callers(site: &Handle) {
     let fp = fingerprint.clone();
     let (_, at) = wait_for(
         at,
-        "device_offline",
+        "offline",
         &|e| matches!(e, SiteEvent::DeviceOffline { fingerprint, .. } if *fingerprint == fp),
+    );
+    // Typed, one for each change (`online` and `offline` in turn), none of them again as an
+    // event with no type.
+    let told: Vec<&str> = site
+        .events(start)
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            SiteEvent::DeviceJoined { fingerprint: f, .. } if *f == fingerprint => Some("joined"),
+            SiteEvent::DeviceOnline { fingerprint: f, .. } if *f == fingerprint => Some("online"),
+            SiteEvent::DeviceOffline { fingerprint: f, .. } if *f == fingerprint => Some("offline"),
+            SiteEvent::Other { name, .. }
+                if matches!(name.as_str(), "joined" | "online" | "offline") =>
+            {
+                Some("other")
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told[0], "joined", "{told:?}");
+    assert!(
+        told[1..].chunks(2).all(|c| c == ["online", "offline"]),
+        "{told:?}"
     );
     let app = TokenAud {
         engine: "app:hostapp".into(),
@@ -748,7 +788,7 @@ fn events_health_and_callers(site: &Handle) {
     let fp = rfp.clone();
     wait_for(
         at,
-        "device_left",
+        "left",
         &|e| matches!(e, SiteEvent::DeviceLeft { fingerprint, .. } if *fingerprint == fp),
     );
     assert!(!site.device_health().iter().any(|d| d.fingerprint == rfp));
@@ -1004,7 +1044,7 @@ fn events_health_and_callers(site: &Handle) {
     assert!(site.verify_token(&key, "hostapp").is_err(), "a revoked key");
     // A revoked key keeps its name.
     let e = rename(&key_id, "Booth Right").unwrap_err();
-    assert!(e.contains("revoked"), "{e}");
+    assert!(e.text.contains("revoked"), "{e}");
     // (A not-before a second later than its issue: tokens are stamped in seconds.)
     std::thread::sleep(Duration::from_millis(1100));
     site.withdraw_tokens("hostapp:ann").unwrap();
@@ -1059,7 +1099,7 @@ fn tokens_by_role(site: &Handle) {
     );
     assert!(got["exp"].as_u64().unwrap() <= got["iat"].as_u64().unwrap() + 600);
     let e = site.run("viv", &ask("desk", "control")).unwrap_err();
-    assert!(e.contains("viewer may not"), "{e}");
+    assert!(e.text.contains("viewer may not"), "{e}");
     assert!(site.run("ollie", &ask("switcher", "control")).is_ok());
     assert!(site.run("ollie", &ask("desk", "bus:aux:5")).is_ok());
     assert!(site.run("ollie", &ask("node", "read")).is_ok());
@@ -1337,6 +1377,28 @@ fn link_http(
     (status, serde_json::from_str(body).unwrap_or_default())
 }
 
+/// The metrics are said to be off only once the token's file is gone; while it can't be
+/// removed, that is the answer.
+#[test]
+fn metrics_not_turned_off_are_said_so() {
+    use crate::typed::SiteCommand;
+    let (dir, site) = with_link("idn-sm-metrics-off");
+    let metrics = |action: &str| {
+        let action = action.to_owned();
+        site.run("admin", &SiteCommand::MetricsToken { action })
+    };
+    metrics("new").unwrap();
+    let path = dir.join("metrics-token");
+    assert!(path.is_file());
+    metrics("off").unwrap();
+    assert!(!path.exists());
+    metrics("off").expect("off already");
+    // (A folder in its place: no file to remove, whoever runs the test.)
+    std::fs::create_dir(&path).unwrap();
+    let e = metrics("off").unwrap_err();
+    assert!(e.text.contains("can't be removed"), "{e}");
+}
+
 /// The link component's `GET /api/voice` (any caller of its API, or a valid token for
 /// Voice) and `POST /api/token` (a site user's access token for the API: engine tokens
 /// as their role, at most the token's, allows; not the API key, a named key or a host's
@@ -1429,7 +1491,9 @@ fn where_voice_is_and_engine_tokens_on_the_link_side() {
         403,
         "the administrators'"
     );
-    assert_eq!(token(Some(&api_control), "not json").0, 400);
+    let (status, got) = token(Some(&api_control), "not json");
+    assert_eq!(status, 400);
+    assert!(got.to_string().contains("bad JSON"), "{got}");
     // An operator keeps their role in Voice with a control token for it.
     let ask_voice_control = r#"{"aud": {"engine": "app:voice"}, "scope": "control"}"#;
     assert_eq!(token(Some(&api_control), ask_voice_control).0, 200);
@@ -2086,7 +2150,7 @@ fn one_operation_on_both_apis() {
     let viv =
         r#"{"action": "set", "name": "viv", "password": "a-long-password", "role": "viewer"}"#;
     assert_eq!(lan("POST", "/api/v1/user", viv).0, 200);
-    let ollie = r#"{"username": "ollie", "password": "a-long-password", "role": "operator"}"#;
+    let ollie = r#"{"name": "ollie", "password": "a-long-password", "role": "operator"}"#;
     assert_eq!(link("POST", "/api/users", ollie).0, 204);
     let (s1, by_lan) = lan("GET", "/api/v1/users", "");
     let (s2, by_link) = link("GET", "/api/users", "");
@@ -2099,7 +2163,7 @@ fn one_operation_on_both_apis() {
         "/api/v1/user",
         r#"{"action": "set", "name": "x", "role": "boss"}"#,
     );
-    let (s2, e2) = link("POST", "/api/users", r#"{"username": "x", "role": "boss"}"#);
+    let (s2, e2) = link("POST", "/api/users", r#"{"name": "x", "role": "boss"}"#);
     assert_eq!((s1, s2), (400, 400), "{e1} {e2}");
     assert_eq!(e1["error"], e2["error"]);
     let (s1, e1) = lan(
@@ -2110,6 +2174,45 @@ fn one_operation_on_both_apis() {
     let (s2, e2) = link("DELETE", "/api/users/nobody", "");
     assert_eq!((s1, s2), (404, 404), "{e1} {e2}");
     assert_eq!(e1["error"], e2["error"]);
+    // A refusal has its code beside its text, the same on both, and to the host.
+    assert_eq!(
+        (&e1["code"], &e2["code"]),
+        (&"not_found".into(), &"not_found".into())
+    );
+    let e = site
+        .run("viv", &crate::typed::SiteCommand::Close {})
+        .unwrap_err();
+    assert_eq!(e.code, crate::Code::NotAllowed, "{e}");
+    let (s, e) = link_http(at, "GET", "/api/users", None, "");
+    assert_eq!((s, &e["code"]), (401, &"not_signed_in".into()), "{e}");
+    let (s, e) = link("POST", "/api/updates/stop", "");
+    assert_eq!((s, &e["code"]), (409, &"conflict".into()), "{e}");
+    // A field neither knows is refused by its name, not left unread: `to` left out is every
+    // machine on the link's API.
+    for (to, field) in [("", "scope"), (r#""to": "all","#, "scope"), ("", "machine")] {
+        let offer =
+            format!(r#"{{"product": "p", "version": "1.0.0", {to} "{field}": "machine:ab"}}"#);
+        let lan = lan("POST", "/api/v1/update", &offer);
+        for (s, e) in [lan, link("POST", "/api/updates", &offer)] {
+            assert!((400..500).contains(&s), "{s} {e}");
+            assert_eq!(e["code"], "bad_request", "{e}");
+            let why = e["error"].as_str().unwrap_or("");
+            assert!(why.contains(&format!("`{field}`")), "{e}");
+        }
+    }
+    let (s, e) = link(
+        "POST",
+        "/api/users",
+        r#"{"username": "x", "name": "y", "password": "a-long-password"}"#,
+    );
+    assert!((400..500).contains(&s), "{s} {e}");
+    assert_eq!(e["code"], "bad_request", "{e}");
+    assert!(
+        e["error"]
+            .as_str()
+            .is_some_and(|w| w.contains("`username`")),
+        "{e}"
+    );
     // The audit: the same lines, numbered; read after a number the same on both.
     let (_, a1) = lan("GET", "/api/v1/audit?n=5", "");
     let (_, a2) = link("GET", "/api/audit?n=5", "");
@@ -2180,6 +2283,25 @@ fn one_operation_on_both_apis() {
     let ((s1, t1), (s2, t2)) = token(r#"{"aud": {"engine": "desk"}, "scope": "read"}"#);
     assert_eq!((s1, s2), (200, 200), "{t1} {t2}");
     assert_eq!((&t1["aud"], &t1["scope"]), (&t2["aud"], &t2["scope"]));
+    site.stop();
+}
+
+/// What waits for a person's answer is one list, the same on both APIs and to the host.
+#[test]
+fn one_list_of_what_waits() {
+    let (_dir, site) = with_link("idn-sm-waiting");
+    let at = site.link_http().expect("its HTTP port");
+    let key = "test-key-0123456789abcdef0123456789";
+    assert_eq!(site.waiting().unwrap(), Vec::<serde_json::Value>::new());
+    let none = serde_json::json!([]);
+    let lan = lan_api(&site, "GET", "/api/v1/waiting", "admin", "");
+    assert_eq!(lan, (200, none.clone()));
+    assert_eq!(
+        link_http(at, "GET", "/api/waiting", Some(key), ""),
+        (200, none)
+    );
+    let (s, e) = link_http(at, "GET", "/api/waiting", None, "");
+    assert_eq!((s, &e["code"]), (401, &"not_signed_in".into()), "{e}");
     site.stop();
 }
 
@@ -2264,6 +2386,84 @@ fn a_refused_item_sent_down_leaves_its_queue() {
     assert_eq!(link_http(at, "DELETE", &drop, Some(key), "").0, 204);
     assert_eq!(link_http(at, "DELETE", &drop, Some(key), "").0, 404);
     assert_eq!(link.waiting_down(&fp), 1);
+    site.stop();
+}
+
+/// A command for a machine the site doesn't know is `not_found` (404) on both APIs; one for
+/// a machine it knows that isn't connected `machine_offline`, one with a link record alone
+/// too.
+#[test]
+fn a_command_tells_an_unknown_machine_from_one_offline() {
+    let (_dir, site) = with_link("idn-sm-link-unknown-machine");
+    let key = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+    let (_, dev) = site
+        .authority()
+        .enrol_approved(&key.spki(), "Booth", "app")
+        .unwrap();
+    let recovered = "cd".repeat(32);
+    site.link()
+        .unwrap()
+        .record_at_link(
+            &recovered,
+            &serde_json::json!({"name": "Stage", "version": "test"}),
+        )
+        .expect("its record");
+    let unknown = "ab".repeat(32);
+    let state = &site.api.as_ref().unwrap().state;
+    let lan = |cmd: &str, fp: &str| {
+        // (`node` takes only its own fields.)
+        let body = match cmd {
+            "node" => serde_json::json!({"fingerprint": fp, "name": "X"}),
+            _ => serde_json::json!({"fingerprint": fp, "service": "display", "on": true}),
+        };
+        let r = state.command(
+            cmd,
+            body.to_string().as_bytes(),
+            "admin",
+            Some(crate::users::Role::Admin),
+        );
+        let said: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        (r.status, said["code"].as_str().unwrap_or("").to_owned())
+    };
+    for cmd in ["identify", "restart", "logs", "node"] {
+        let missing = ("404 Not Found", "not_found".to_owned());
+        assert_eq!(lan(cmd, &unknown), missing, "{cmd}");
+        let off = ("400 Bad Request", "machine_offline".to_owned());
+        assert_eq!(lan(cmd, &dev.fingerprint), off, "{cmd}");
+        assert_eq!(lan(cmd, &recovered), off, "{cmd}");
+    }
+    assert_eq!(
+        lan("relay", &unknown),
+        ("404 Not Found", "not_found".to_owned())
+    );
+    assert_eq!(lan("relay", &dev.fingerprint).0, "200 OK");
+
+    let at = site.link_http().expect("its HTTP port");
+    let link = |what: &str, fp: &str, body: &str| {
+        let path = format!("/api/machines/{fp}/{what}");
+        let key = Some("test-key-0123456789abcdef0123456789");
+        let (status, said) = link_http(at, "POST", &path, key, body);
+        (status, said["code"].as_str().unwrap_or("").to_owned())
+    };
+    for (what, body) in [
+        ("identify", "{}"),
+        ("restart", r#"{"service": "display"}"#),
+        ("logs", "{}"),
+        ("command", r#"{"type": "probe.ask"}"#),
+    ] {
+        assert_eq!(
+            link(what, &unknown, body),
+            (404, "not_found".to_owned()),
+            "{what}"
+        );
+        for fp in [dev.fingerprint.as_str(), recovered.as_str()] {
+            assert_eq!(
+                link(what, fp, body),
+                (503, "machine_offline".to_owned()),
+                "{what}"
+            );
+        }
+    }
     site.stop();
 }
 
@@ -2675,7 +2875,7 @@ fn restart_with_machines(voice: bool, link: bool, mode: u8) {
             },
         )
         .expect("approved");
-        wait_for("device_online", &|e| {
+        wait_for("online", &|e| {
             matches!(e, SiteEvent::DeviceOnline { .. }).then(String::new)
         });
         devs.push((ddir, dev));
@@ -3085,6 +3285,63 @@ fn a_site_restored_without_its_key_leaves_the_machines_their_plans() {
     site.stop();
 }
 
+/// The backup's location chosen anew, a machine's copy known from before: what the machine
+/// said before the plan reached it is not "its files are gone". Its library emptied is.
+#[test]
+fn a_machine_not_sent_its_plan_yet_has_not_lost_its_files() {
+    let holds = |library: bool| {
+        Arc::new(CloudMachine {
+            library,
+            ..Default::default()
+        })
+    };
+    let (dir, site, fp) = with_cloud_backup("idn-sm-cloud-first-plan", holds(true), None);
+    let state_of = |site: &Handle| site.api.as_ref().expect("its API serves").state.clone();
+    cloud_until(&site, "the machine's copy is known", &|| {
+        let c = state_of(&site).cloud_state()["copies"].clone();
+        c.as_array().is_some_and(|c| c.len() == 1)
+    });
+    site.stop();
+    // The settings without their location: the machine is only asked how it does.
+    let file = dir.join("site").join("cloud-backup.json");
+    let mut kept: serde_json::Value = idn_common::fsutil::load_json(&file).unwrap().unwrap();
+    kept["location"] = serde_json::json!("");
+    idn_common::fsutil::write_private(&file, kept.to_string().as_bytes()).unwrap();
+    let site = cloud_site(&dir);
+    let state = state_of(&site);
+    *state.link_side.lock_ok() = Some(holds(true));
+    cloud_until(&site, "the machine said what it holds", &|| {
+        state.cloud_state()["machines"][&fp]["answer"]["has"]["library"] == true
+    });
+    let lost = || {
+        let (events, _, _) = state.watch.events.since(0);
+        events
+            .iter()
+            .filter(|(_, e)| e["event"] == "cloud_backup_failed" && e["no_files"] == true)
+            .count()
+    };
+    state
+        .cloud_backup(&serde_json::json!({"location": "loc-copies"}))
+        .unwrap();
+    cloud_until(&site, "the machine makes its copy", &|| {
+        state.cloud_state()["machines"][&fp]["answer"]["backup"].is_object()
+    });
+    state.cloud_poll();
+    assert_eq!(lost(), 0);
+    let c = state.cloud_state()["copies"].clone();
+    assert_eq!(c.as_array().map(Vec::len), Some(1), "{c}");
+    assert_eq!(c[0]["no_files"], false, "{c}");
+    // Its library emptied: said, once.
+    *state.link_side.lock_ok() = Some(holds(false));
+    state
+        .cloud_backup(&serde_json::json!({"overdue_days": 3}))
+        .unwrap();
+    cloud_until(&site, "its files are gone", &|| lost() > 0);
+    state.cloud_poll();
+    assert_eq!(lost(), 1);
+    site.stop();
+}
+
 /// A cloud copy that is on with no storage location, and scheduled backups on without their
 /// passphrase: each said at the start, once however often it starts, and ended.
 #[test]
@@ -3244,7 +3501,7 @@ fn a_machine_takes_the_place_of_a_lost_one() {
     assert_eq!(asked["restore"]["do"], "look");
     assert_eq!(asked["restore"]["from"], lost);
     let e = look(serde_json::json!({"to": "/srv/x"})).unwrap_err();
-    assert!(e.starts_with("to:"), "{e}");
+    assert!(e.text.starts_with("to:"), "{e}");
     let adopt = |old: &str, machine: &str| {
         state.restore_adopt_machine(&serde_json::json!({"old_folder": old, "machine": machine}))
     };
@@ -3253,10 +3510,10 @@ fn a_machine_takes_the_place_of_a_lost_one() {
         .enrol_approved(&other.spki(), "Lobby", "app")
         .unwrap();
     let e = adopt(lost, "nobody").unwrap_err();
-    assert!(e.starts_with("machine:"), "{e}");
+    assert!(e.text.starts_with("machine:"), "{e}");
     let its = format!("Lobby ({})", other.fingerprint()[..6].to_lowercase());
     let e = adopt(&its, &fp).unwrap_err();
-    assert!(e.contains("is connected"), "{e}");
+    assert!(e.text.contains("is connected"), "{e}");
     let r = adopt(lost, &fp).unwrap();
     assert_eq!(
         (r["machine"].as_str(), &r["folder"]),

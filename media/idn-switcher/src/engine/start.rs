@@ -61,6 +61,7 @@ impl Switcher {
             filters,
             titles,
             data,
+            title_files,
         } = spawn_threads(&shared)?;
         started.0 = None;
         Ok(Switcher {
@@ -72,6 +73,7 @@ impl Switcher {
             filters: Some(filters),
             titles: Some(titles),
             data: Some(data),
+            title_files: Some(title_files),
         })
     }
 }
@@ -199,6 +201,8 @@ fn new_shared(
             title_data: Mutex::new(BTreeMap::new()),
             fonts: Mutex::new(None),
             title_loader: Mutex::new(None),
+            title_stamp: Mutex::new(None),
+            data_dirs: Mutex::new(Vec::new()),
             timers: Mutex::new(BTreeMap::new()),
             timer_ticks: AtomicU64::new(0),
         },
@@ -245,6 +249,7 @@ fn new_shared(
             feeds: Mutex::new(BTreeMap::new()),
             desks: Mutex::new(BTreeMap::new()),
             node: Mutex::new(None),
+            late: Mutex::new(None),
         },
         sources: SourceLists {
             text_sources: Mutex::new(Vec::new()),
@@ -287,6 +292,25 @@ struct Threads {
     filters: std::thread::JoinHandle<()>,
     titles: std::thread::JoinHandle<()>,
     data: std::thread::JoinHandle<()>,
+    title_files: std::thread::JoinHandle<()>,
+}
+
+/// One of the switcher's threads besides the frame clock: `run` until the switcher stops,
+/// started again after a panic (`what` names it in the log), so an error in one doesn't
+/// end it for the rest of a service.
+fn kept_running(
+    shared: &Arc<Shared>,
+    name: &str,
+    what: &'static str,
+    mut run: impl FnMut(&Arc<Shared>) + Send + 'static,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    let shared = shared.clone();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let beat = idn_common::heartbeat::Heartbeat::new();
+            idn_common::heartbeat::keep_running(what, &shared.stop, &beat, || run(&shared));
+        })
 }
 
 /// The frame clock and the switcher's other threads started; `Err` when one can't be
@@ -307,41 +331,47 @@ fn spawn_threads(shared: &Arc<Shared>) -> io::Result<Threads> {
                 )
             })?
     };
-    let triggers = {
-        let shared = shared.clone();
-        std::thread::Builder::new()
-            .name("idn-switcher-triggers".into())
-            .spawn(move || triggers_watch(&shared))?
-    };
+    // (What it has seen is kept across a restart: a scene on air doesn't fire again.)
+    let mut seen = Seen::default();
+    let triggers = kept_running(
+        shared,
+        "idn-switcher-triggers",
+        "the switcher's tally and triggers",
+        move |sh| triggers_watch(sh, &mut seen),
+    )?;
     // Desks and IDN Data feeds are found with or without a Node (without one they
     // were never listed, and a Node that couldn't be reached went unnoticed); only the
     // desks' sound feeds need it.
-    let desks = {
-        let shared = shared.clone();
-        Some(
-            std::thread::Builder::new()
-                .name("idn-switcher-desks".into())
-                .spawn(move || watch_desks(&shared))?,
-        )
-    };
-    let filters = {
-        let shared = shared.clone();
-        std::thread::Builder::new()
-            .name("idn-switcher-filters".into())
-            .spawn(move || filters_tick(&shared))?
-    };
-    let titles = {
-        let shared = shared.clone();
-        std::thread::Builder::new()
-            .name("idn-switcher-titles".into())
-            .spawn(move || titles_tick(&shared))?
-    };
-    let data = {
-        let shared = shared.clone();
-        std::thread::Builder::new()
-            .name("idn-switcher-data".into())
-            .spawn(move || data_tick(&shared))?
-    };
+    let desks = Some(kept_running(
+        shared,
+        "idn-switcher-desks",
+        "the switcher's list of sources and desks",
+        watch_desks,
+    )?);
+    let filters = kept_running(
+        shared,
+        "idn-switcher-filters",
+        "the switcher's moving filters",
+        filters_tick,
+    )?;
+    let titles = kept_running(
+        shared,
+        "idn-switcher-titles",
+        "the switcher's titles and timers",
+        titles_tick,
+    )?;
+    let data = kept_running(
+        shared,
+        "idn-switcher-data",
+        "the switcher's title data and captions",
+        data_tick,
+    )?;
+    let title_files = kept_running(
+        shared,
+        "idn-switcher-title-files",
+        "the switcher's look at title pictures",
+        title_files_watch,
+    )?;
     Ok(Threads {
         clock,
         triggers,
@@ -349,6 +379,7 @@ fn spawn_threads(shared: &Arc<Shared>) -> io::Result<Threads> {
         filters,
         titles,
         data,
+        title_files,
     })
 }
 
@@ -382,22 +413,35 @@ impl Switcher {
     /// routable receiver (routes from the matrix and `idn route` come in), the desks'
     /// feeds are routed through it (§S.26), and the frame clock follows the site's time
     /// once the Node's clock is usable (the connection hears it), as with a Node at the
-    /// start. What the start made without it stays so until the next start: the outputs'
-    /// and inputs' site encryption, the site's tokens on the network port, the machine's
-    /// sound rate. False when it has a Node already (nothing done).
+    /// start. Unless [`SwitcherConfig::secure`] was given, the connections opened from now
+    /// on have the site's encryption and Discovery Server: new inputs, inputs coming into
+    /// use, and those that aren't connected. One connected now is left as it is until it is
+    /// opened again. The outputs' encryption and the machine's sound rate stay as they
+    /// are until the next start. False when it has a Node already (nothing done).
     pub fn attach_node(&self, node: Arc<idn_open_protocol::node::Node>) -> bool {
+        let sh = &self.shared;
+        let secure = node.secure_config();
+        let discovery = secure
+            .site
+            .as_ref()
+            .and_then(|e| e.node_machine())
+            .and_then(|m| m.discovery_server);
         {
-            let mut n = self.shared.routing.node.lock_ok();
+            let mut n = sh.routing.node.lock_ok();
             if n.is_some() {
                 return false;
             }
+            *sh.routing.late.lock_ok() = Some(LateSite { secure, discovery });
             *n = Some(node.clone());
         }
-        if let Err(e) = start_routing(&self.shared, &node) {
+        if let Err(e) = start_routing(sh, &node) {
             idn_open_protocol::log::log(&format!("switcher: no routable receiver: {e}"));
         }
+        if sh.cfg.secure.is_none() {
+            reopen_waiting(sh);
+        }
         idn_open_protocol::log::log(
-            "switcher: the IDN Node is here now: the site clock and the desks' sound feeds through it (the site's encryption from the next start)",
+            "switcher: the IDN Node is here now: the site clock, the desks' sound feeds and the site's encryption for new connections through it (its outputs' encryption from the next start)",
         );
         true
     }
@@ -441,10 +485,7 @@ fn start_routing(
     // In line with the site's other receivers of its sources (§A.14).
     rx.attach_mixer(&mixer);
     // Each route's lane lock to the Node, for its status and the Site Manager's.
-    {
-        let lanes = lanes.clone();
-        rx.lanes_from(move |tx| lanes.lock_ok().get(tx).map(Lane::stats));
-    }
+    RoutedLanes::report_to(&lanes, &rx);
     let r = Router::start(
         node.clone(),
         rx,
@@ -463,34 +504,25 @@ fn start_routing(
                 // delay, 80 ms of delay added 51–60: the lane had adapted to more than
                 // the buffer.)
                 let d = delay.load(Ordering::Relaxed);
-                let lane = l.entry(b.tx.to_owned()).or_insert_with(|| {
-                    mixer.lane(&LaneConfig {
-                        latency_ms: b
-                            .latency_ms
-                            .unwrap_or(b.path.start_ms().min(SOUND_BUFFER_MS)),
-                        max_correction_ppm: 1000.0,
-                        adaptive: true,
-                        extra_ms: d,
-                        ..Default::default()
-                    })
+                // (Its sender's pacing is told too: paced by the site clock, as a desk may be,
+                // while the frame clock is, the lane passes through after two steady
+                // seconds, `set_site_paced`, §C.4.)
+                l.play(&b, Follow::Site(b.latency_ms.map(|m| m + d)), || {
+                    Some(
+                        mixer.lane(&LaneConfig {
+                            latency_ms: b
+                                .latency_ms
+                                .unwrap_or(b.path.start_ms().min(SOUND_BUFFER_MS)),
+                            max_correction_ppm: 1000.0,
+                            adaptive: true,
+                            extra_ms: d,
+                            ..Default::default()
+                        }),
+                    )
                 });
-                lane.follow_site(b.latency_ms.map(|m| m + d));
-                // Paced by the site clock, as a desk may be, while the frame clock is too
-                // (`set_site_paced`): passed through after two steady seconds (§C.4).
-                let (at, paced) = idn_open_protocol::audio::site_stamp(
-                    b.audio.header.timestamp,
-                    b.audio.header.metadata.as_deref(),
-                );
-                lane.push_timed_paced(
-                    b.audio.header.sample_rate,
-                    &b.audio.channels,
-                    Some(b.map),
-                    at,
-                    paced,
-                );
             }
             RouterEvent::Gone(tx) => {
-                lanes.lock_ok().remove(tx);
+                lanes.lock_ok().gone(tx);
             }
             // Identify (not announced: this router leaves `identify` off) and later events.
             _ => {}
@@ -498,4 +530,34 @@ fn start_routing(
     )?;
     *shared.routing.router.lock_ok() = Some(r);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A thread of the switcher's that panics is started again, as the frame clock is.
+    #[test]
+    fn a_thread_that_panics_is_started_again() {
+        let sw = Switcher::start(SwitcherConfig {
+            name: "KeptRunning".into(),
+            width: 320,
+            height: 180,
+            fps: (30, 1),
+            mdns: Some(false),
+            gpu: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut runs = 0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = kept_running(&sw.shared, "test-kept", "the test's thread", move |_| {
+            runs += 1;
+            let _ = tx.send(runs);
+            assert!(runs > 1, "a bug in it");
+        })
+        .unwrap();
+        t.join().unwrap();
+        assert_eq!(rx.iter().collect::<Vec<i32>>(), [1, 2]);
+    }
 }

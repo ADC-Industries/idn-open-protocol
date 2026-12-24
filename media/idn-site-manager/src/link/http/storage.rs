@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::link::server::sidecar::blocking;
+use idn_common::code::Code;
 use idn_common::sync::LockOk as _;
 use idn_rclone::Remote;
 use idn_storage::{Location, SITE_MANAGER, State as Works, Storage};
@@ -119,10 +120,9 @@ async fn with(
     app: &App,
     call: impl FnOnce(&Arc<Storage>) -> io::Result<Value> + Send + 'static,
 ) -> io::Result<Value> {
-    let storage = app
-        .storage
-        .clone()
-        .ok_or_else(|| idn_common::err::other("no storage locations here"))?;
+    let storage = app.storage.clone().ok_or_else(|| {
+        Code::Unsupported.io_as(io::ErrorKind::Other, "no storage locations here")
+    })?;
     blocking(&app.sm, move |_| call(&storage)).await
 }
 
@@ -241,7 +241,7 @@ fn may_change(
     allowed: &Allowed,
 ) -> io::Result<()> {
     let bad = |e: String| idn_common::err::invalid_input(e);
-    let new = crate::storage::remote_after(l, v).map_err(bad)?;
+    let new = crate::storage::remote_after(l, v).map_err(io::Error::from)?;
     let new = Remote::from_json(&new).map_err(|e| bad(format!("remote: {e}")))?;
     // (What the host set stays as it is.)
     if !l.location.as_ref().is_ok_and(|old| old.remote == new) {
@@ -249,13 +249,16 @@ fn may_change(
     }
     let used_by = s.used_by(&l.id);
     let moved = v["moved"].as_bool().unwrap_or(false);
-    if !used_by.is_empty() && !moved && crate::storage::moves(l, v).map_err(bad)? {
-        return Err(bad(format!(
-            "remote: {} is in use by: {}, and this is another place (\"moved\": true: the files \
-             were moved there, or may be left behind)",
-            l.name,
-            used_by.join(", ")
-        )));
+    if !used_by.is_empty() && !moved && crate::storage::moves(l, v).map_err(io::Error::from)? {
+        return Err(Code::InUse.io_as(
+            io::ErrorKind::InvalidInput,
+            format_args!(
+                "remote: {} is in use by: {}, and this is another place (\"moved\": true: the \
+                 files were moved there, or may be left behind)",
+                l.name,
+                used_by.join(", ")
+            ),
+        ));
     }
     Ok(())
 }

@@ -1,10 +1,11 @@
 //! Changes from the panel: its settings and the routing matrix's routes.
 
 use super::*;
+use crate::refused::Refusal;
 
 impl State {
     /// `{receiver, changes: [{ch, tx, tx_ch}]}`, applied together; `tx: ""` clears.
-    pub(super) fn set_routes(&self, body: &[u8]) -> Result<(), String> {
+    pub(super) fn set_routes(&self, body: &[u8]) -> Result<(), Refusal> {
         use idn_open_protocol::node::routing::RouteChange;
         let v: Value = serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
         let receiver = v
@@ -49,16 +50,16 @@ impl State {
         }
         self.core
             .apply_routes(&changes, false)
-            .map_err(|e| e.to_string())
+            .map_err(Refusal::from)
     }
 
     /// The panel's settings (`POST settings`), read by the settings' table
     /// (`crate::server::change_from_panel`). `limited`: a session from a token a program
     /// asked for while programs need approval: who may use the Node, its LAN
     /// password, site, passphrase and Site Manager are refused.
-    pub(super) fn settings(&self, body: &[u8], limited: bool) -> Result<(), String> {
+    pub(super) fn settings(&self, body: &[u8], limited: bool) -> Result<(), Refusal> {
         let v: Value = serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
         let c = crate::server::change_from_panel(&v, limited)?;
-        self.core.set(c).map_err(|e| e.to_string())
+        self.core.set(c).map_err(Refusal::from)
     }
 }

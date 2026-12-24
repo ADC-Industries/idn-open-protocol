@@ -49,6 +49,7 @@ pub mod speed;
 pub mod storage;
 
 pub use health::{Event, Health, State};
+use idn_common::code::Code;
 pub use idn_rclone::Allowed;
 pub use idn_rclone::place::{Place, Space};
 pub use limit::Limiter;
@@ -59,6 +60,25 @@ pub use open::Opened;
 pub use sealed::Sealed;
 pub use speed::Speed;
 pub use storage::Storage;
+
+/// The code of the refusal or failure `e`, for a program to act on: the one it carries;
+/// else a place that can't be used failed outside of this program
+/// ([`Code::OutsideFailed`]). What a [`Health`] calls its code is another thing: it says
+/// what is wrong with the place.
+pub fn code_of(e: &std::io::Error) -> Code {
+    use idn_rclone::place::{Trouble, trouble};
+    let own = idn_common::code::code_of(e);
+    let carried = e
+        .get_ref()
+        .is_some_and(|i| i.is::<idn_common::code::Refusal>());
+    match trouble(e) {
+        _ if carried => own,
+        Trouble::NotMounted | Trouble::NotReached | Trouble::Refused | Trouble::NotThere => {
+            Code::OutsideFailed
+        }
+        Trouble::BadPath | Trouble::Stopped | Trouble::Other => own,
+    }
+}
 
 /// The link item a Site Manager sends a machine its storage locations with:
 /// `{"locations": [Location::to_json, …], "keep": [id, …], "live": {"id", "mode", "limit"?,

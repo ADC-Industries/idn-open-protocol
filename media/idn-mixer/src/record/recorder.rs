@@ -14,7 +14,16 @@ pub struct Setup {
     /// `None`: [`RECORD_GAP_MAX_S`](crate::desk::RECORD_GAP_MAX_S)): a longer one ends the
     /// recording ([`Recorder::lost`]).
     pub gap_max_s: Option<u64>,
+    /// Other folders of recordings the new one's name must be free in too: a recording is
+    /// asked for by its folder's name, whichever place it is in.
+    pub others: Vec<PathBuf>,
 }
+
+/// The longest a recording's folder name is made, bytes (as a rename takes it).
+const FOLDER_MAX: usize = 200;
+/// The longest a channel's name is in its track's file name, bytes (a file system takes
+/// 255 for the whole name; its number, its part and its ending come to it).
+const TRACK_MAX: usize = 100;
 
 /// Each track's peaks being written (`None`: none, or dropped at an error), with its file.
 pub(super) type PeaksOut = Vec<Option<(PathBuf, peaks::PeaksWriter)>>;
@@ -113,9 +122,10 @@ pub(super) struct Queued {
 /// No site time.
 pub(super) const NO_TIME: i64 = i64::MIN;
 
-/// A file's name from a channel's: what a file system takes everywhere.
-pub(super) fn file_safe(s: &str) -> String {
-    let t: String = s
+/// A file's name from a channel's, of `max` bytes at most: what a file system takes
+/// everywhere.
+pub(super) fn file_safe(s: &str, max: usize) -> String {
+    let mut t: String = s
         .chars()
         .map(|c| {
             if c.is_alphanumeric() || " -_.()".contains(c) {
@@ -125,7 +135,32 @@ pub(super) fn file_safe(s: &str) -> String {
             }
         })
         .collect();
-    t.trim().trim_matches('.').to_owned()
+    t = t.trim().trim_matches('.').to_owned();
+    while t.len() > max {
+        t.pop();
+    }
+    // (Nor ending in a space or a dot where it was cut.)
+    t.trim_end_matches([' ', '.']).to_owned()
+}
+
+/// A new folder for a recording under `root`, named `base`, or `base (2)`, `(3)`… when
+/// that is taken there or in one of `others`.
+fn new_folder(root: &Path, base: &str, others: &[PathBuf]) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    let mut name = base.to_owned();
+    let mut k = 2;
+    loop {
+        if !others.iter().any(|o| o.join(&name).exists()) {
+            let dir = root.join(&name);
+            // (Made here, not only found free: another desk may take the name meanwhile.)
+            match std::fs::create_dir(&dir) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                r => return r.map(|()| dir),
+            }
+        }
+        name = format!("{base} ({k})");
+        k += 1;
+    }
 }
 
 impl Recorder {
@@ -142,7 +177,8 @@ impl Recorder {
     }
 
     /// [`Recorder::start`] as `setup` says. In this order: `session.json`, the growing
-    /// mark, the desk's settings, the track files.
+    /// mark, the desk's settings, the track files. One that can't be started leaves no
+    /// folder.
     pub fn start_with(
         root: &Path,
         name: Option<&str>,
@@ -156,21 +192,31 @@ impl Recorder {
         }
         let stamp = idn_open_protocol::localtime::now().stamp();
         let base = name
-            .map(file_safe)
+            .map(|n| file_safe(n, FOLDER_MAX))
             .filter(|n| !n.is_empty())
             .unwrap_or(stamp);
-        let mut dir = root.join(&base);
-        let mut k = 2;
-        while dir.exists() {
-            dir = root.join(format!("{base} ({k})"));
-            k += 1;
-        }
-        std::fs::create_dir_all(&dir)?;
+        let dir = new_folder(root, &base, &setup.others)?;
+        Recorder::start_in(dir.clone(), tracks, rate, block, setup).inspect_err(|_| {
+            making(&dir, false);
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+    }
+
+    /// [`Recorder::start_with`] in its folder `dir`, just made. (What an error leaves in it
+    /// is the caller's to take away.)
+    fn start_in(
+        dir: PathBuf,
+        tracks: Vec<Track>,
+        rate: u32,
+        block: usize,
+        setup: &Setup,
+    ) -> io::Result<Recorder> {
         let files: Vec<String> = tracks
             .iter()
-            .map(|t| format!("{:02} {}.wav", t.channel, file_safe(&t.name)))
+            .map(|t| format!("{:02} {}.wav", t.channel, file_safe(&t.name, TRACK_MAX)))
             .collect();
         let mut session = json!({
+            "id": idn_open_protocol::random::token_hex(16),
             "rate": rate,
             "format": setup.format.name(),
             "started": idn_open_protocol::localtime::now().stamp(),
@@ -189,14 +235,7 @@ impl Recorder {
         // Growing from before its first track is made: the library leaves it alone.
         idn_library::recording::mark_growing(&dir)?;
         making(&dir, true);
-        let made = Recorder::make_files(&dir, &files, rate, setup);
-        let (outs, peaks) = match made {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = let_go(&dir);
-                return Err(e);
-            }
-        };
+        let (outs, peaks) = Recorder::make_files(&dir, &files, rate, setup)?;
         // The site time of its first sample into `session.json`, by the writer once that
         // sample is written (the desk's clock takes it, with the first block).
         let site_start = Arc::new(AtomicI64::new(NO_TIME));
@@ -253,14 +292,7 @@ impl Recorder {
                     Some(note_start),
                 );
                 peaks
-            });
-        let thread = match thread {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = let_go(&dir);
-                return Err(e);
-            }
-        };
+            })?;
         Ok(Recorder {
             markers: Arc::new(markers::Store::new(dir.clone(), rate)),
             dir,

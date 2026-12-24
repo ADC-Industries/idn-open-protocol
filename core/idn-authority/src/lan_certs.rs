@@ -17,6 +17,11 @@ fn ip_ok(ip: &IpAddr) -> bool {
     !ip.is_unspecified() && !ip.is_multicast() && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
 }
 
+/// A name or an address asked for that a certificate can't have.
+fn bad(why: impl std::fmt::Display) -> io::Error {
+    Code::BadRequest.io_as(io::ErrorKind::Other, why)
+}
+
 impl Authority {
     /// The certificate for the HTTPS ports of the enrolled device whose trust connection
     /// presented `cert` (its device certificate, `info` what it says), as `m` asks
@@ -33,7 +38,7 @@ impl Authority {
         for n in m.children_named("name").filter_map(|c| c.attr("v")) {
             let n = n.trim().to_ascii_lowercase();
             if !dns_name_ok(&n) {
-                return Err(err(format!("not a host name: {n:?}")));
+                return Err(bad(format!("not a host name: {n:?}")));
             }
             if !names.contains(&n) {
                 names.push(n);
@@ -44,9 +49,9 @@ impl Authority {
             let ip: IpAddr = v
                 .trim()
                 .parse()
-                .map_err(|_| err(format!("not an address: {v:?}")))?;
+                .map_err(|_| bad(format!("not an address: {v:?}")))?;
             if !ip_ok(&ip) {
-                return Err(err(format!("not an address for a certificate: {ip}")));
+                return Err(bad(format!("not an address for a certificate: {ip}")));
             }
             if !ips.contains(&ip) {
                 ips.push(ip);
@@ -60,12 +65,12 @@ impl Authority {
             ips.push(p);
         }
         if names.len() > MAX_NAMES || ips.len() > MAX_IPS {
-            return Err(err(format!(
+            return Err(bad(format!(
                 "at most {MAX_NAMES} names and {MAX_IPS} addresses"
             )));
         }
         if names.is_empty() && ips.is_empty() {
-            return Err(err("no names or addresses"));
+            return Err(bad("no names or addresses"));
         }
         let (_, c) = x509_parser::parse_x509_certificate(cert).map_err(err)?;
         let spki = c.public_key().raw.to_vec();

@@ -1,6 +1,7 @@
 //! The application's calls on a running sender: frames and metadata out to its receivers,
 //! departures, and its end.
 
+use super::hub::CODED_KEPT;
 use super::*;
 
 /// How long the metadata thread waits, in all, for writers busy with a frame.
@@ -175,7 +176,7 @@ impl Sender {
         if let (Some(h), Some(id)) = (&self.codec_hub, f.content_id) {
             let mut c = h.coded.lock_ok();
             c.push_back((id, Arc::new(coded)));
-            while c.len() > 8 {
+            while c.len() > CODED_KEPT {
                 c.pop_front();
             }
         }
@@ -323,7 +324,10 @@ impl Sender {
                     || match c.tx.push_keeping(f.clone(), &kept) {
                         None => false,
                         Some(dropped) => {
-                            c.shared.skipped.fetch_add(dropped, Ordering::Relaxed);
+                            let sh = &c.shared;
+                            sh.skipped.fetch_add(dropped.pictures, Ordering::Relaxed);
+                            sh.audio_dropped
+                                .fetch_add(dropped.sounds, Ordering::Relaxed);
                             true
                         }
                     }

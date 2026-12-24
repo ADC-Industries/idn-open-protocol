@@ -211,6 +211,18 @@ fn waiting_down_is_the_engine_s() {
     );
 }
 
+/// The codes a call can be refused with are the engine's one list, in its order.
+#[test]
+fn refusal_codes_are_the_engine_s() {
+    let text = without_comments(&dts());
+    let at = text.find("export type RefusalCode =").expect("the type");
+    let list = &text[at..];
+    let list = &list[..list.find(';').expect("its end")];
+    let named: Vec<&str> = list.split('\'').skip(1).step_by(2).collect();
+    let ours: Vec<&str> = crate::Code::ALL.iter().map(|c| c.as_str()).collect();
+    assert_eq!(named, ours);
+}
+
 #[test]
 fn the_reader_reads_nested_and_optional_fields() {
     let t = "export interface A {\n  a: string;\n  b?: { c: number; d: Array<{ e: 1 }> };\n  \

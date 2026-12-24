@@ -214,9 +214,8 @@ impl ApplicationHandler<Wake> for App {
                     if let Some(p) = p {
                         r.upload(&p);
                     }
-                    if let Err(e) = r.draw() {
-                        eprintln!("idn-display: {e}");
-                    }
+                    let drawn = r.draw();
+                    self.draw_errors.drawn(&drawn, std::time::Instant::now());
                 }
             }
             _ => {}

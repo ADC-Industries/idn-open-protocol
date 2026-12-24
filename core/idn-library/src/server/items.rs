@@ -159,6 +159,11 @@ impl LibraryServer {
     pub fn catalog(&self) -> Catalog {
         // (Files copied in by hand since the last look: listed at once.)
         self.rescan();
+        self.catalog_as_known()
+    }
+
+    /// The catalog as of the last look at the folder.
+    pub(super) fn catalog_as_known(&self) -> Catalog {
         let name = self.name.lock_ok().clone();
         let meta = self.meta();
         let mut c = {
@@ -349,7 +354,7 @@ impl LibraryServer {
             .ok_or_else(|| bad("not a file name the library takes"))?;
         let folder = safe_folder(folder).ok_or_else(|| bad(FOLDER_RULE))?;
         let sha = index::sha256_of(path, 0)?;
-        if let Some(e) = self.index.lock_ok().by_sha(&sha).cloned() {
+        if let Some(e) = self.index.lock_ok().holding_sha(&sha).cloned() {
             return Ok(e);
         }
         let size = std::fs::metadata(path)?.len();

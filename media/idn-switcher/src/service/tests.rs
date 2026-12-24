@@ -138,10 +138,14 @@ fn recordings_only_in_the_allowed_folders() {
     let other = idn_common::testing::TempDir::new("switcher-rec-out");
     let roots = vec![root.to_path_buf()];
     let inside = root.join("service.mp4");
-    let p = recording_path(&inside.to_string_lossy(), None, &roots).unwrap();
+    let p = recording_path(&inside.to_string_lossy(), None, &roots)
+        .unwrap()
+        .keep();
     assert_eq!(p.file_name().unwrap(), "service.mp4");
     std::fs::write(&p, b"x").unwrap();
-    let again = recording_path(&inside.to_string_lossy(), None, &roots).unwrap();
+    let again = recording_path(&inside.to_string_lossy(), None, &roots)
+        .unwrap()
+        .keep();
     assert_eq!(again.file_name().unwrap(), "service (2).mp4");
     let e = recording_path(&other.join("x.mp4").to_string_lossy(), None, &roots).unwrap_err();
     assert!(e.contains("not in the switcher's"), "{e}");
@@ -154,8 +158,137 @@ fn recordings_only_in_the_allowed_folders() {
     assert!(recording_path(" ", None, &roots).is_err());
     // A name alone, or with a folder below, goes in the recordings folder, made for it.
     let set = root.join("set");
-    let p = recording_path("sunday/late.mkv", Some(&set), &roots).unwrap();
+    let p = recording_path("sunday/late.mkv", Some(&set), &roots)
+        .unwrap()
+        .keep();
     assert!(p.ends_with("set/sunday/late.mkv") && p.parent().unwrap().is_dir());
+    // A recording that couldn't start leaves no empty file; one written to, or there
+    // before, stays.
+    let failed = recording_path("failed.mp4", Some(&set), &roots).unwrap();
+    let path = failed.path().to_path_buf();
+    assert!(path.is_file());
+    drop(failed);
+    assert!(!path.exists());
+    let begun = recording_path("begun.mp4", Some(&set), &roots).unwrap();
+    let path = begun.path().to_path_buf();
+    std::fs::write(&path, b"x").unwrap();
+    drop(begun);
+    assert!(path.is_file());
+}
+
+/// A recording's container by its file name's ending, in any case.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_recordings_container_by_its_name() {
+    use idn_ffmpeg::gateway::Container;
+    for (name, mkv) in [
+        ("a.mkv", true),
+        ("A.MKV", true),
+        ("sunday/a.Mkv ", true),
+        ("a.mp4", false),
+        ("mkv", false),
+    ] {
+        let c = container_of(name);
+        assert_eq!(matches!(c, Container::Mkv), mkv, "{name}");
+    }
+}
+
+/// Layers waiting for their input go back over the layer they were over.
+#[test]
+fn waiting_layers_go_back_in_their_places() {
+    let layer = |id: u64| json!({ "id": id });
+    let waits = |id: u64, below: Option<u64>| super::saved::Unplaced {
+        below,
+        item: layer(id),
+    };
+    let put = |have: &[u64], waiting: &[super::saved::Unplaced]| -> Vec<u64> {
+        let mut items: Vec<Value> = have.iter().map(|i| layer(*i)).collect();
+        super::saved::put_back(&mut items, waiting);
+        items.iter().filter_map(|i| i["id"].as_u64()).collect()
+    };
+    // 1 2 3 4 5 saved; 1, 3 and 4 wait.
+    let waiting = [waits(1, None), waits(3, Some(2)), waits(4, Some(3))];
+    assert_eq!(put(&[2, 5], &waiting), [1, 2, 3, 4, 5]);
+    // The layer it was over is gone meanwhile: the lowest.
+    assert_eq!(put(&[5], &waiting[1..2]), [3, 5]);
+}
+
+/// A saved input that couldn't be made at the start is made when tried again, and its layer
+/// is in its scene at its place.
+#[test]
+fn an_input_that_could_not_be_made_is_tried_again() {
+    let dir = idn_common::testing::TempDir::new("switcher-retry");
+    let write = |name: &str, v: Value| std::fs::write(dir.join(name), v.to_string()).unwrap();
+    write(
+        SOURCES_FILE,
+        json!([
+            {"uid": "low", "label": "Low", "colour": "#ff0000"},
+            {"uid": "late", "label": "Late", "slideshow": {"folder": "Late", "every": 0.0}},
+            {"uid": "top", "label": "Top", "colour": "#0000ff"},
+        ]),
+    );
+    let layer = |id: u32, uid: &str| json!({"id": id, "source": {"input": uid}, "rect": [0.0, 0.0, 1.0, 1.0]});
+    write(
+        SCENES_FILE,
+        json!([{"uid": "scene", "label": "Scene",
+            "items": [layer(1, "low"), layer(2, "late"), layer(3, "top")]}]),
+    );
+    let svc = Service::start(ServiceConfig {
+        switcher: SwitcherConfig {
+            name: "RetryTest".into(),
+            width: 320,
+            height: 180,
+            fps: (25, 1),
+            mdns: Some(false),
+            gpu: false,
+            ..Default::default()
+        },
+        dir: Some(dir.to_path_buf()),
+        inputs: Vec::new(),
+        node: None,
+        rate: Some(48_000),
+        machine_rate: None,
+        recordings: None,
+    })
+    .unwrap();
+    let scene = svc.sw.input_by_uid("scene").unwrap();
+    let ids = || -> Vec<u32> { svc.sw.scene(scene).unwrap().iter().map(|l| l.id).collect() };
+    assert_eq!(ids(), [1, 3]);
+    assert!(svc.sw.input_by_uid("late").is_none());
+    // Said in the state, not only in the log.
+    let problem = || {
+        svc.state()["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["problem"] == "input_not_restored")
+            .cloned()
+    };
+    let p = problem().expect("no problem said");
+    assert_eq!((&p["label"], &p["uid"]), (&json!("Late"), &json!("late")));
+    assert!(!p["error"].as_str().unwrap().is_empty(), "{p}");
+    // Still not there: kept, in its place in the saved scene too.
+    svc.retry_unrestored();
+    assert_eq!(svc.unrestored.lock_ok().len(), 1);
+    assert!(problem().is_some());
+    svc.save_scenes();
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(dir.join(SCENES_FILE)).unwrap()).unwrap();
+    assert_eq!(saved[0]["items"][1]["source"]["input"], "late", "{saved}");
+    // Its folder is there now.
+    let folder = super::files_dir_in(&dir).join("Late");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.png"), b"x").unwrap();
+    svc.retry_unrestored();
+    assert!(svc.sw.input_by_uid("late").is_some());
+    assert_eq!(ids(), [1, 2, 3]);
+    assert!(svc.unrestored.lock_ok().is_empty());
+    assert!(problem().is_none());
+    assert!(svc.unplaced_items.lock_ok().is_empty());
+    // Without a Node, a front's token check refuses all, and there is none of its own.
+    assert!(svc.token_check().is_none());
+    assert!(!svc.token_check_to_come().available());
+    svc.close(Duration::from_secs(1));
 }
 
 /// The settings that say where the switcher connects (destinations, Planning Center):
@@ -307,4 +440,19 @@ fn a_recordings_health_says_what_is_wrong() {
     // Nothing written at all is worse.
     let (level, _) = of(|d| (d.disk_cuts, d.sent_kbps) = (2, 0));
     assert_eq!(level, "error");
+}
+
+/// A stream's size is one every encoder takes: even, and not a few pixels.
+#[test]
+fn a_stream_size_an_encoder_cant_take_is_refused() {
+    let of = |s: &str| stream_size(&json!({"size": s}));
+    assert_eq!(of("1280x720"), Ok(Some((1280, 720))));
+    assert_eq!(of("64x64"), Ok(Some((64, 64))));
+    assert_eq!(stream_size(&json!({})), Ok(None));
+    for bad in [
+        "31x17", "62x64", "1280x32", "1281x720", "1280x721", "9000x720", "big",
+    ] {
+        let e = of(bad).unwrap_err();
+        assert!(e.contains("even number from 64"), "{bad}: {e}");
+    }
 }

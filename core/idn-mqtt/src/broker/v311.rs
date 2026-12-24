@@ -7,9 +7,9 @@
 use super::err;
 use bytes::{Bytes, BytesMut};
 use rumqttc::mqttbytes as m4;
-use rumqttc::mqttbytes::v4 as v4;
-use rumqttc::v5::mqttbytes::v5 as v5;
+use rumqttc::mqttbytes::v4;
 use rumqttc::v5::mqttbytes::QoS;
+use rumqttc::v5::mqttbytes::v5;
 use std::io;
 
 fn qos_in(q: m4::QoS) -> QoS {

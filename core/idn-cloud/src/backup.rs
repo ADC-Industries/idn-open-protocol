@@ -23,8 +23,9 @@
 //! starts. A copy that fails
 //! (rclone ended under it, the remote unreachable) is tried again while its hours last:
 //! [`RETRY_FIRST`] later, the wait doubling up to [`RETRY_MOST`]; a copy asked for now
-//! ([`Backup::run_now`]) is tried again once. A "now" or [`Backup::wake`] tries at once
-//! what waits.
+//! ([`Backup::run_now`]) is tried again once, or, when it is the location that fails, with
+//! the same waits until it works or the next hours begin, whose own round goes on with it.
+//! A "now" or [`Backup::wake`] tries at once what waits.
 //!
 //! What goes wrong with the place itself (out of reach, a refused sign-in, rclone that
 //! doesn't start) is told to the location's health
@@ -48,6 +49,7 @@
 //! While a restore holds the copies ([`crate::gate`]) none runs: one under way ends, and is
 //! due again after it.
 
+use crate::folders::SITE_JOB;
 use crate::gate::Gate;
 use crate::own;
 use crate::rules::Rules;
@@ -71,7 +73,8 @@ const REST: Duration = Duration::from_secs(20);
 pub const RETRY_FIRST: Duration = Duration::from_secs(60);
 /// …the wait doubling after each, to at most this.
 pub const RETRY_MOST: Duration = Duration::from_secs(15 * 60);
-/// How many times a copy asked for now is tried again after failing.
+/// How many times a copy asked for now is tried again after failing by itself (not because of
+/// its location: that is tried until it works).
 const NOW_RETRIES: u32 = 1;
 /// How often a copy waiting for the working folder ([`lock_work`]) or for a restore
 /// ([`Gate`]) looks whether it is to end.
@@ -391,6 +394,8 @@ pub struct JobState {
     /// The round (night or "now") its tries count for, and how many failed.
     round: String,
     tries: u32,
+    /// Those of them that weren't the location's.
+    faults: u32,
     /// When it may be tried again.
     retry: Option<Instant>,
 }
@@ -507,14 +512,20 @@ impl Backup {
     /// the next copy in the same folder ([`Backup::start_after`]), or by a stop that must
     /// end ([`Stopping::wait_for`]).
     pub fn stop_soon(mut self) -> Stopping {
-        self.stop.store(true, Ordering::Relaxed);
-        // (Counted as a wake-up under the lock too: a runner about to rest doesn't miss it.)
-        self.state.0.lock_ok().signal += 1;
-        self.state.1.notify_all();
+        self.tell_stop();
         Stopping(self.thread.take())
     }
 
-    /// Copies now, outside its hours too (once), trying at once what waits.
+    /// Its thread told to stop: one that rests is woken, and one about to rest sees it
+    /// ([`rest`] looks under the same lock).
+    fn tell_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        drop(self.state.0.lock_ok());
+        self.state.1.notify_all();
+    }
+
+    /// Copies now, outside its hours too (once; tried again while the location fails, until
+    /// the next hours begin), trying at once what waits.
     pub fn run_now(&self) {
         let mut st = self.state.0.lock_ok();
         st.now_seq += 1;
@@ -553,8 +564,7 @@ impl Backup {
 
 impl Drop for Backup {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.state.1.notify_all();
+        self.tell_stop();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -726,7 +736,7 @@ enum Fail {
     Stopped,
     /// A restore holds the copies: due again after it.
     Held,
-    /// It failed: tried again while its hours last.
+    /// It failed: tried again ([`failed`]).
     Failed(io::Error),
 }
 
@@ -754,6 +764,10 @@ fn run(
     let mut out_of_reach = false;
     // A "now" under way: its own round of the jobs.
     let mut now_round: Option<String> = None;
+    // The night it was when that was asked for, if inside the hours.
+    let mut asked_in: Option<String> = None;
+    // The next try, as the location's health was told.
+    let mut said: Option<u64> = None;
     // (From 0, as the state starts: a "now" asked before this thread began is seen.)
     let (mut now_seen, mut signal_seen) = (0u64, 0u64);
     // Each job's last run's `removed` folder: the next never the same.
@@ -763,10 +777,13 @@ fn run(
     while !stop.load(Ordering::Relaxed) {
         if gate.held() {
             held = None;
+            // (When it goes on is the restore's to say.)
+            say_retry(storage, at, &mut said, None);
             gate.wait_free(WAIT_LOOK);
             continue;
         }
         let now = idn_open_protocol::localtime::now();
+        let tonight = night(plan.from_hour, plan.to_hour, &now);
         {
             let mut st = state.0.lock_ok();
             if st.signal != signal_seen {
@@ -779,12 +796,15 @@ fn run(
             if st.now_seq != now_seen {
                 now_seen = st.now_seq;
                 now_round = Some(format!("now-{}-{now_seen}", idn_common::epoch::secs()));
+                asked_in.clone_from(&tonight);
             }
         }
-        let tonight = night(plan.from_hour, plan.to_hour, &now);
-        let key = now_round.clone().or(tonight).unwrap_or_default();
+        let key = now_round
+            .clone()
+            .or_else(|| tonight.clone())
+            .unwrap_or_default();
         // The next job to copy, and the soonest a failed one may be tried again.
-        let (due, waiting) = {
+        let (due, waiting, next) = {
             let mut st = state.0.lock_ok();
             let mut due: Option<usize> = None;
             let mut waiting: Option<Instant> = None;
@@ -795,6 +815,7 @@ fn run(
                     if js.round != key {
                         js.round = key.clone();
                         js.tries = 0;
+                        js.faults = 0;
                         js.retry = None;
                         js.retry_at = 0;
                     }
@@ -817,19 +838,26 @@ fn run(
                     js.retry_at = 0;
                 }
             }
-            (due, waiting)
+            (due, waiting, soonest(&st.jobs))
         };
+        // (None while a try is due or runs, and once nothing waits any more.)
+        say_retry(storage, at, &mut said, next);
         let Some(i) = due else {
             if let Some(t) = waiting {
+                if now_round.is_some() && hours_began(tonight.as_deref(), asked_in.as_deref()) {
+                    // (The night's round goes on with it, and with the jobs that wait for it.)
+                    now_round = None;
+                    continue;
+                }
                 // (A failed job waits to be tried again.)
                 let d = t.saturating_duration_since(Instant::now()).min(REST);
-                rest(state, d, now_seen, signal_seen);
+                rest(state, d, now_seen, signal_seen, stop);
                 continue;
             }
             // Nothing to do: the round is over, the place let go of until the next.
             held = None;
             if now_round.take().is_none() {
-                rest(state, REST, now_seen, signal_seen);
+                rest(state, REST, now_seen, signal_seen, stop);
             }
             continue;
         };
@@ -864,10 +892,10 @@ fn run(
             let due_now =
                 |j: &JobState| !j.is_done(&key) && j.retry.is_none_or(|t| t <= Instant::now());
             for js in st.jobs.iter_mut().filter(|j| due_now(j)) {
-                failed(js, &why, now_round.is_some(), still.as_deref(), &key);
-                js.location_failed = true;
+                failed(js, &why, true, now_round.is_some(), still.as_deref(), &key);
             }
-            storage.retry_at(at, soonest(&st.jobs));
+            said = soonest(&st.jobs);
+            storage.retry_at(at, said);
             continue;
         }
         let Some(place) = held.as_ref() else {
@@ -989,15 +1017,16 @@ fn run(
                 failed(
                     js,
                     &plan.location.remote.hide(&e.to_string()),
+                    blamed.is_some(),
                     now_round.is_some(),
                     still.as_deref(),
                     &key,
                 );
-                js.location_failed = blamed.is_some();
             }
         }
         if blamed.is_some() {
-            storage.retry_at(at, soonest(&st.jobs));
+            said = soonest(&st.jobs);
+            storage.retry_at(at, said);
         }
         drop(st);
         if ok && !stop.load(Ordering::Relaxed) {
@@ -1017,16 +1046,45 @@ fn run(
         }
         drop(copying);
     }
+    // (Nothing is tried again by a copy that ended.)
+    say_retry(storage, at, &mut said, None);
 }
 
-/// When the first of `jobs` that waits is tried again (Unix seconds).
+/// When the first of `jobs` that waits for the location is tried again (Unix seconds; never
+/// one that has passed).
 fn soonest(jobs: &[JobState]) -> Option<u64> {
-    jobs.iter().map(|j| j.retry_at).filter(|t| *t > 0).min()
+    let now = idn_common::epoch::secs();
+    jobs.iter()
+        .filter(|j| j.location_failed)
+        .map(|j| j.retry_at)
+        .filter(|t| *t > now)
+        .min()
+}
+
+/// The next try told to the health of the location `at` where it changed from the one `said`:
+/// only while the location fails, and never over what another feature said.
+fn say_retry(storage: &Storage, at: &str, said: &mut Option<u64>, next: Option<u64>) {
+    if *said == next {
+        return;
+    }
+    let h = storage.health(at);
+    if h.state.is_bad() && h.next_retry == *said {
+        storage.retry_at(at, next);
+    }
+    *said = next;
+}
+
+/// Whether hours began since a "now" was asked for: `tonight` the night it is, `asked_in` the
+/// one it was then (`None`: outside the hours).
+fn hours_began(tonight: Option<&str>, asked_in: Option<&str>) -> bool {
+    tonight.is_some() && tonight != asked_in
 }
 
 /// What runs cut short left half sent in the location removed, once old enough
-/// ([`own::clear_leftovers`]); a failure is logged, never the copies'. (rclone tidies
-/// what it leaves itself.)
+/// ([`own::clear_leftovers`]); a failure is logged, never the copies'. Where rclone does the
+/// work, a look at every machine's copy is a listing of all its files: only the machine that
+/// copies the site's backups makes it, for the copies of the others (one that is gone clears
+/// its own no more), and each machine's next run clears its own.
 fn clear_leftovers(
     place: &Opened,
     plan: &Plan,
@@ -1034,7 +1092,8 @@ fn clear_leftovers(
     stop: &AtomicBool,
     gate: &Gate,
 ) {
-    if !matches!(plan.location.remote.kind(), "folder" | "s3") {
+    let by_rclone = !matches!(plan.location.remote.kind(), "folder" | "s3");
+    if by_rclone && !plan.jobs.iter().any(|j| j.name == SITE_JOB) {
         return;
     }
     let own: Vec<String> = folders.iter().map(|f| plan.job_path(f)).collect();
@@ -1043,6 +1102,7 @@ fn clear_leftovers(
         &**place,
         plan.folder.trim_matches('/'),
         &own,
+        by_rclone,
         idn_common::epoch::secs().saturating_sub(hours * 3600),
         &|| stop.load(Ordering::Relaxed) || gate.held(),
     );
@@ -1242,14 +1302,23 @@ fn run_order(cut_off: &[bool]) -> Vec<usize> {
 }
 
 /// A job's run (or the look at the remote before it) failed with `why`: tried again
-/// while its hours last (`still`: the night it is now, if inside them), a "now" once;
-/// else done for the round `key`.
-fn failed(js: &mut JobState, why: &str, now_round: bool, still: Option<&str>, key: &str) {
+/// while its hours last (`still`: the night it is now, if inside them), a "now" once, or for as
+/// long as it is the `location` that fails; else done for the round `key`.
+fn failed(
+    js: &mut JobState,
+    why: &str,
+    location: bool,
+    now_round: bool,
+    still: Option<&str>,
+    key: &str,
+) {
     js.last_error = why.to_owned();
     js.failed_at = idn_common::epoch::secs();
+    js.location_failed = location;
     js.tries += 1;
+    js.faults += u32::from(!location);
     let again = if now_round {
-        js.tries <= NOW_RETRIES
+        location || js.faults <= NOW_RETRIES
     } else {
         still == Some(key)
     };
@@ -1263,16 +1332,18 @@ fn failed(js: &mut JobState, why: &str, now_round: bool, still: Option<&str>, ke
             wait.as_secs().div_ceil(60)
         ));
     } else {
+        js.retry = None;
+        js.retry_at = 0;
         js.done(key, now_round);
         idn_open_protocol::log::log(&format!("backup: {}: {why}", js.name));
     }
 }
 
 /// Waits `d`, or until woken (a "now", a wake-up, the stop): returns at once when one
-/// came that the runner hasn't seen (`now_seen`, `signal_seen`).
-fn rest(state: &Shared, d: Duration, now_seen: u64, signal_seen: u64) {
+/// came that the runner hasn't seen (`now_seen`, `signal_seen`), or it was told to `stop`.
+fn rest(state: &Shared, d: Duration, now_seen: u64, signal_seen: u64, stop: &AtomicBool) {
     let st = state.0.lock_ok();
-    if st.now_seq != now_seen || st.signal != signal_seen {
+    if st.now_seq != now_seen || st.signal != signal_seen || stop.load(Ordering::Relaxed) {
         return;
     }
     let _ = state.1.wait_timeout(st, d);

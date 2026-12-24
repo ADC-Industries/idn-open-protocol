@@ -181,6 +181,29 @@ fn missing_changed_and_unreadable_files_named() {
     assert_eq!(j["results"][0]["missing_paths"], json!(["songs/a.wav"]));
 }
 
+/// A place that takes names in another case for one keeps a folder's as it was made: its
+/// files aren't missing there. A file's own name in another case is.
+#[test]
+fn a_folder_named_in_another_case_is_the_same_where_the_place_says_so() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-verify-case");
+    let root = d.join("remote");
+    let lib = root.join(two_copies(&root));
+    std::fs::rename(lib.join("songs"), lib.join("Songs")).unwrap();
+    let share = || Stand {
+        info: Some(json!({"Precision": 100, "Features": {"CaseInsensitive": true}})),
+        ..Default::default()
+    };
+    let missing = |r: &Stand| {
+        let rep = run(r, &d, &Only::default());
+        let lib = rep.copies.iter().find(|c| c.job == "library").unwrap();
+        lib.missing.clone()
+    };
+    assert!(missing(&share()).is_empty());
+    assert_eq!(missing(&Stand::default()), ["songs/a.wav"]);
+    std::fs::rename(lib.join("intro.mp4"), lib.join("Intro.mp4")).unwrap();
+    assert_eq!(missing(&share()), ["intro.mp4"]);
+}
+
 #[test]
 fn an_index_that_cant_be_read_fails_its_copy() {
     let d = idn_common::testing::TempDir::new("idn-cloud-verify-index");

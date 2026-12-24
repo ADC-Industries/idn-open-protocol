@@ -351,7 +351,7 @@ impl SceneGpu {
                 queue: self.queue.clone(),
             };
             self.timing = (t0.elapsed().as_secs_f64() * 1000.0, 0.0, 0.0);
-            return Ok(Arc::new(Frame::on_gpu(picture, hand)));
+            return Ok(Arc::new(Frame::on_gpu(picture, hand, Arc::default())));
         }
         enc.copy_buffer_to_buffer(out, 0, down, 0, bytes);
         let submission = self.queue.submit([enc.finish()]);

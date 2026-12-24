@@ -2,12 +2,12 @@
 //! issues device certificates, keeps the revocation list, and is driven by the
 //! application's UI (in-process).
 
-use idn_open_protocol::trust::pki::{Anchor, Ca, CertInfo, DeviceCreds, KeyFile};
-use idn_open_protocol::trust::proto::{self, b64, unb64};
-use idn_open_protocol::secure::SiteKey;
-use idn_open_protocol::xml::Element;
 use idn_common::err::other as err;
 use idn_common::sync::LockOk as _;
+use idn_open_protocol::secure::SiteKey;
+use idn_open_protocol::trust::pki::{Anchor, Ca, CertInfo, DeviceCreds, KeyFile};
+use idn_open_protocol::trust::proto::{self, b64, unb64};
+use idn_open_protocol::xml::Element;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read};
 use std::net::{IpAddr, TcpStream};
@@ -35,8 +35,9 @@ pub use store::{
     RELAYS_PART,
 };
 mod tokens;
-pub use alerts::{ALERTS, AlertEntry, LogSnapshot};
-use alerts::{keep_alert, keep_report, read_alert_entries, read_alerts, safe_name};
+pub use alerts::{LogSnapshot, MachineAlert};
+use alerts::{keep_report, safe_name};
+use idn_common::code::Code;
 
 /// Settings for [`Authority::open`].
 #[derive(Debug, Clone)]
@@ -383,11 +384,7 @@ impl Endpoint {
             .with_attr("kind", &self.info.kind)
             .with_attr("address", &self.address.to_string())
             .with_attr("port", &self.port.to_string());
-        if self.tcp {
-            e.with_attr("tcp", "1")
-        } else {
-            e
-        }
+        if self.tcp { e.with_attr("tcp", "1") } else { e }
     }
 }
 
@@ -409,6 +406,8 @@ struct Inner {
     /// The application's side of the Nodes' messages and streams
     /// ([`Authority::set_node_traffic`]).
     traffic: Mutex<Option<Arc<dyn NodeTraffic>>>,
+    /// Where the machines' alerts go ([`Authority::set_alerts`]).
+    alerts: alerts::Alerts,
     /// The application's way to the Nodes over the link ([`Authority::set_node_link`]).
     node_link: Mutex<Option<Arc<dyn NodeLink>>>,
     /// One CRL made at a time, from number to stored; pushing is outside it.

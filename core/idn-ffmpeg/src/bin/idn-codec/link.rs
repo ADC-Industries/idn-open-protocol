@@ -153,6 +153,9 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
                 l.offered.len(),
                 l.receiving
             );
+            for (source, why) in &l.refused {
+                eprintln!("{}: {source}: {why}", l.peer);
+            }
         }
     };
     // The hand-off's secret and place, from whoever started this (Site Manager or Node).

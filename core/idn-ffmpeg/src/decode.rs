@@ -2,6 +2,7 @@
 //! of FFmpeg as the library's, on the GPU or the CPU.
 
 use super::*;
+use idn_open_protocol::codec::KeyframesFailed;
 
 impl Ffmpeg {
     /// A decoder for `codec`, on the GPU where asked for and it decodes the codec.
@@ -53,6 +54,8 @@ impl Ffmpeg {
             pace: Pace::default(),
             choice: Choice::new(candidates, -GPU_MAY_COST_MORE, decoded_by(codec.name())),
             want: None,
+            keyframes_failed: KeyframesFailed::default(),
+            gpu_refused: false,
             thin: self.picture_rate.and_then(Thin::new),
             #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
             gpu: None,
@@ -158,6 +161,12 @@ impl DecoderFactory for Ffmpeg {
         }
     }
 
+    fn open_software(&self, codec: Codec) -> io::Result<Box<dyn VideoDecoder>> {
+        Ok(Box::new(
+            self.with_decoder(DecoderChoice::Software).open_ff(codec)?,
+        ))
+    }
+
     fn decodes_aac(&self) -> bool {
         // SAFETY: a lookup in FFmpeg's codec table; only the pointer's nullness is used.
         unsafe { !ff::avcodec_find_decoder(ff::AVCodecID::AV_CODEC_ID_AAC).is_null() }
@@ -256,9 +265,10 @@ pub(crate) fn line_moved(name: &str, to: Way, hw: Option<&str>) -> String {
     }
 }
 
-/// The GPU's decoder refused the video (a profile it lacks): software for good.
-pub(crate) fn line_refused(name: &str, e: &io::Error) -> String {
-    format!("{name} decoder: the GPU can't decode this video ({e}); software from here on")
+/// The GPU's decoder doesn't take the video (a profile it lacks; `why`: its error, or what
+/// the video is): software for good.
+pub(crate) fn line_refused(name: &str, why: &dyn std::fmt::Display) -> String {
+    format!("{name} decoder: the GPU can't decode this video ({why}); software from here on")
 }
 
 pub(super) struct FfDecoder {
@@ -274,6 +284,13 @@ pub(super) struct FfDecoder {
     /// The way the choice moved to, taken at the next keyframe (a decoder needs one to
     /// start).
     pub(super) want: Option<Way>,
+    /// The keyframes the GPU's decoder failed in a row, for a caller that keeps the decoder
+    /// after an error (the site link). An input opens a new one: it counts them itself and
+    /// asks for [`DecoderFactory::open_software`].
+    keyframes_failed: KeyframesFailed,
+    /// The GPU can't decode this video: software for good
+    /// ([`VideoDecoder::gpu_refused`]).
+    gpu_refused: bool,
     /// For GPU decoding: downloads and conversions on helper threads.
     pub(super) downloads: Option<NetDownloads>,
     /// The GPU's downloads after a move to software, until the pictures still with them
@@ -317,6 +334,7 @@ impl FfDecoder {
                     return Ok(());
                 };
                 self.dec = gpu;
+                self.keyframes_failed = KeyframesFailed::default();
                 // Handed the application's GPU: converted there, as `open_gpu` does.
                 #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
                 if let Some(h) = &self.hand_in {
@@ -338,6 +356,21 @@ impl FfDecoder {
             }
         }
         Ok(())
+    }
+
+    /// The GPU can't decode this video (`why`): said, and software from here on, nothing
+    /// measured any more.
+    fn refused(&mut self, why: &dyn std::fmt::Display) {
+        idn_open_protocol::log::log(&line_refused(self.codec.name(), why));
+        self.dec.stay_in_software();
+        self.retire_downloads();
+        self.choice.gpu_failed();
+        self.want = None;
+        self.gpu_refused = true;
+        #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+        {
+            self.gpu = None;
+        }
     }
 
     /// Off the GPU: its downloads kept until the pictures still with them are handed
@@ -432,23 +465,33 @@ impl VideoDecoder for FfDecoder {
             .trying()
             .then(idn_open_protocol::process_cpu_time);
         let frame = match self.dec.decode_frame(data, pts) {
-            Ok(f) => f,
-            // The GPU refused a keyframe (a profile it lacks): software from here on. An
-            // error on another frame is a damaged or unreferenced picture, not a reason to
-            // leave the GPU (a 4K stream joined mid-way ended up decoded in
-            // software at 20 fps); the input waits for the next keyframe.
-            Err(e) if self.dec.hardware && keyframe => {
-                idn_open_protocol::log::log(&line_refused(self.codec.name(), &e));
-                self.dec = ffi::Decoder::open(codec_id(self.codec), None)?;
-                self.retire_downloads();
-                self.choice.gpu_failed();
-                self.want = None;
+            Ok(f) => {
+                if f.is_some() {
+                    self.keyframes_failed.picture_out();
+                }
+                f
+            }
+            // The GPU refused several keyframes in a row (a profile it lacks): software
+            // from here on. An error on one keyframe, or on another frame, is a damaged or
+            // unreferenced picture, not a reason to leave the GPU (a 4K stream joined
+            // mid-way ended up decoded in software at 20 fps); the input waits for the next
+            // keyframe.
+            Err(e) if self.dec.hardware && keyframe && self.keyframes_failed.failed() => {
+                let software = ffi::Decoder::open(codec_id(self.codec), None)?;
+                self.refused(&e);
+                self.dec = software;
                 // The same keyframe again, in software: otherwise nothing shows until the
                 // next one (seconds away on many cameras).
                 self.dec.decode_frame(data, pts)?
             }
             Err(e) => return Err(e),
         };
+        // Opened on the GPU, but FFmpeg decodes this video in software, with no error (H.264
+        // High 10 on most GPUs). It was reported as the GPU's, and software measured against
+        // software: which of the two won was chance.
+        if let Some(what) = frame.as_ref().and_then(|(f, _)| self.dec.left_gpu(f)) {
+            self.refused(&what);
+        }
         // A picture not wanted: decoded (the next ones refer to it), nothing more.
         let frame = frame.filter(|(_, t)| self.thin.as_mut().is_none_or(|th| th.keep(*t)));
         let size = frame.as_ref().map(|(f, _)| f.size());
@@ -547,6 +590,10 @@ impl VideoDecoder for FfDecoder {
         #[cfg(not(all(feature = "gpu", any(target_os = "linux", windows))))]
         let kept = false;
         decoding_of(self.dec.hardware, self.hw.as_deref().map(|h| h.name), kept)
+    }
+
+    fn gpu_refused(&self) -> bool {
+        self.gpu_refused
     }
 }
 
@@ -701,7 +748,16 @@ pub(super) fn from_ffmpeg(p: ffi::Picture) -> io::Result<Decoded> {
 
 #[cfg(test)]
 mod decoding_tests {
-    use super::decoding_of;
+    use super::{decoding_of, line_refused};
+
+    #[test]
+    fn a_refused_video_is_named() {
+        assert_eq!(
+            line_refused("h264", &"High 10, yuv420p10le"),
+            "h264 decoder: the GPU can't decode this video (High 10, yuv420p10le); \
+             software from here on"
+        );
+    }
 
     /// An input's status says what really decodes (lab: `cpu` while VA-API decoded and
     /// the picture was downloaded).

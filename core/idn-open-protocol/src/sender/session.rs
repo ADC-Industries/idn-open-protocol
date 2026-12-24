@@ -107,6 +107,12 @@ fn serve_inner(start: SessionStart, set_mc: &mut dyn FnMut(Option<bool>)) -> io:
     // A receiver that vanishes or stops reading is noticed, and can't block the threads
     // writing to it (or the locks they hold) for the kernel's ~15 min retry time.
     crate::transport::keepalive(&sock, Duration::from_secs(3));
+    // The same while what this side sent waits for its ACKs (keepalive is silent then, and
+    // with the media on UDP the few reports here never fill the send buffer, so the write
+    // timeout doesn't fire either). Linux only. (A link has its own idle timeout.)
+    if link.is_none() {
+        crate::transport::user_timeout(&sock, crate::transport::CONTROL_USER_TIMEOUT);
+    }
     sock.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
     // Both sides send ndi_version immediately (§1.4).
     let version = announcement(&cfg, cache, link.is_some());

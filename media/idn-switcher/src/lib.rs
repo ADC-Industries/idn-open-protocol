@@ -46,9 +46,10 @@ pub mod title;
 
 pub use compose::{Direction, Kind};
 pub use engine::{
-    AudioSource, InputTap, MAX_GLOBAL_LAYERS, MAX_SLIDES, MIXES, PictureLoader, STINGERS,
-    SlideAction, Slideshow, Source, Stinger, Switcher, SwitcherConfig, TimerAction, TimerMode,
-    TitlePictureLoader, TracksTap, Trigger, TriggerAction, TriggerEvent, View,
+    AudioSource, FileStamp, InputTap, MAX_GLOBAL_LAYERS, MAX_SLIDES, MIXES, PictureLoader,
+    STINGERS, SlideAction, Slideshow, Source, Stinger, Switcher, SwitcherConfig, TimerAction,
+    TimerMode, TitlePictureLoader, TitlePictureStamp, TracksTap, Trigger, TriggerAction,
+    TriggerEvent, View,
 };
 pub use frame::{Frame, Ycc};
 

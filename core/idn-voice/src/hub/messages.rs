@@ -13,6 +13,14 @@ fn messages_topic(channel: &str) -> String {
 /// itself can be handed over once it is let go.
 type Listener = tokio::sync::mpsc::UnboundedSender<Out>;
 
+/// Where a recording's sound is read from ([`Hub::sound_of`]).
+pub(crate) enum Sound {
+    /// Its file on disk.
+    Disk(crate::record::Frames),
+    /// Its object in the site's bucket, at this key.
+    Bucket(String),
+}
+
 /// The connections of the sessions `want` picks out, in the order the hub holds them.
 fn connections(st: &State, want: impl Fn(&Session) -> bool) -> Vec<Listener> {
     st.sessions
@@ -85,16 +93,28 @@ impl Hub {
         let ident = me.who.ident.clone();
         let handset = me.who.handset.as_ref().map(|h| h.name.clone());
         let handset_id = me.who.handset.as_ref().map(|h| h.id.clone());
+        // In a dispatch line: whose conversation it is (none: an announcement).
+        let mut conversation = None;
         let conv = match to {
-            Target::Channel(c) => {
+            Target::Channel(c) | Target::Driver(c, _) => {
                 if !me.channels.contains_key(c) {
                     return Err("not in that channel".into());
                 }
+                let driver = match to {
+                    Target::Driver(_, key) => Some(key.as_str()),
+                    _ => None,
+                };
+                conversation = line::conversation(&st, &me.who, *c, driver)?;
                 store::in_channel(*c)
             }
             Target::User(name) => {
                 if !me.who.user {
                     return Err("guests can't message a person".into());
+                }
+                // (A site user named like a handset's or a person's key: those are the
+                // other's messages, never theirs.)
+                if !me.who.answers_to(&key) {
+                    return Err("your name is a handset's or a person's key".into());
                 }
                 // Between two keys: a driver named as a site user never reads theirs.
                 store::direct(&key, name)
@@ -114,6 +134,7 @@ impl Hub {
                     from_id: ident.as_deref(),
                     handset: handset.as_deref(),
                     handset_id: handset_id.as_deref(),
+                    conversation: conversation.as_ref(),
                 },
                 text,
                 now_ms(),
@@ -124,10 +145,15 @@ impl Hub {
         let (topic, listeners) = {
             let st = self.st.lock_ok();
             match to {
-                Target::Channel(c) => (
-                    st.channels.get(c).map(|ch| messages_topic(&ch.name)),
-                    connections(&st, |s| s.channels.contains_key(c)),
-                ),
+                Target::Channel(c) | Target::Driver(c, _) => {
+                    let key = conversation.as_ref().map(|x| x.key.as_str());
+                    (
+                        st.channels.get(c).map(|ch| messages_topic(&ch.name)),
+                        connections(&st, |s| {
+                            s.channels.contains_key(c) && line::told(&st.settings, &s.who, *c, key)
+                        }),
+                    )
+                }
                 Target::User(name) => (
                     None,
                     connections(&st, |s| s.who.answers_to(name) || s.who.answers_to(&key)),
@@ -146,7 +172,8 @@ impl Hub {
         Ok(())
     }
 
-    /// A program's message (a dispatch system's HTTP API, cues): into a channel, as `from`.
+    /// A program's message (a dispatch system's HTTP API, cues): into a channel, as
+    /// `from`; into a dispatch line to all its members, an announcement.
     pub fn post(&self, channel: u32, from: &str, text: &str) -> Result<store::Message, String> {
         let text = text.trim();
         message_ok(text)?;
@@ -185,38 +212,64 @@ impl Hub {
         let Some(me) = st.sessions.get(&id) else {
             return Err("gone".into());
         };
-        let conv = match to {
-            Target::Channel(c) if me.channels.contains_key(c) => store::in_channel(*c),
-            Target::User(n) if me.who.user => store::direct(me.who.key(), n),
+        let (conv, channel, driver) = match to {
+            Target::Channel(c) if me.channels.contains_key(c) => (store::in_channel(*c), *c, None),
+            // One conversation of a dispatch line (the driver may have left it since).
+            Target::Driver(c, key) if me.channels.contains_key(c) => {
+                if !line::is_line(&st, *c) || !is_dispatch(&me.who, &st.settings) {
+                    return Err("one driver's history in a dispatch line is for dispatch".into());
+                }
+                (store::in_channel(*c), *c, Some(key.as_str()))
+            }
+            // (Not a site user named like a handset's or a person's key.)
+            Target::User(n) if me.who.answers_to(me.who.key()) => {
+                let conv = store::direct(me.who.key(), n);
+                drop(st);
+                return self.store.history(&conv, 100).map_err(|e| e.to_string());
+            }
             _ => return Err("not yours".into()),
         };
+        let (who, settings) = (me.who.clone(), st.settings.clone());
         drop(st);
         // (The newest 100: 500 long ones made a reply of megabytes, and a client asking
         // again and again without reading held them all.)
-        self.store.history(&conv, 100).map_err(|e| e.to_string())
+        self.store
+            .history_where(&conv, 100, |m| {
+                let of = m.conversation.as_deref();
+                line::told(&settings, &who, channel, of) && (driver.is_none() || of == driver)
+            })
+            .map_err(|e| e.to_string())
     }
 
     // ---- recordings
 
     /// Whether `id` may hear transmission `t`: its channel's member (in a talkback
-    /// channel only one who hears it live: its program listener), or one it went to or
+    /// channel only one who hears it live: its program listener; in a dispatch line only
+    /// who hears that conversation), or one it went to or
     /// came from; administrators any.
     pub fn may_hear(&self, id: Sid, t: &Transmission) -> bool {
         let st = self.st.lock_ok();
-        let Some(s) = st.sessions.get(&id) else {
-            return false;
-        };
-        let key = s.who.key();
+        st.sessions
+            .get(&id)
+            .is_some_and(|s| Self::may_hear_now(&st, s, t))
+    }
+
+    /// [`Self::may_hear`] for session `s`, as it is now.
+    fn may_hear_now(st: &State, s: &Session, t: &Transmission) -> bool {
         s.who.admin
-            || t.channel
-                .is_some_and(|c| s.channels.contains_key(&c) && hears(&st.channels, s, c))
-            || (s.who.user && (t.from_key() == key || t.to.iter().any(|x| x == key)))
+            || t.channel.is_some_and(|c| {
+                s.channels.contains_key(&c) && line::hears(st, &s.who, c, t.conversation.as_deref())
+            })
+            || s.who.answers_to(t.from_key())
+            || t.to.iter().any(|x| s.who.answers_to(x))
     }
 
     /// Transmissions since `since_ms` that `id` may hear, not its own (in a talkback
-    /// channel, those it hears live only: members don't hear each other, §V.4).
+    /// channel, those it hears live only: members don't hear each other, §V.4; in a
+    /// dispatch line, those of the conversations it hears), as members are given them
+    /// ([`Transmission::for_members`]).
     pub fn missed(&self, id: Sid, since_ms: i64) -> Vec<Transmission> {
-        let (chans, name, user) = {
+        let (chans, who, settings) = {
             let st = self.st.lock_ok();
             let Some(s) = st.sessions.get(&id) else {
                 return Vec::new();
@@ -225,43 +278,79 @@ impl Hub {
                 s.channels
                     .keys()
                     .copied()
-                    .filter(|c| hears(&st.channels, s, *c))
+                    .filter(|c| line::hears(&st, &s.who, *c, None))
                     .collect::<BTreeSet<u32>>(),
-                s.who.key().to_owned(),
-                s.who.user,
+                s.who.clone(),
+                st.settings.clone(),
             )
         };
+        // (Its own by the key alone: a guest's too, who answers to none.)
+        let own = who.key();
         self.store
             .transmissions_since(since_ms, 200, |t| {
-                t.from_key() != name
-                    && (t.channel.is_some_and(|c| chans.contains(&c))
-                        || (user && t.to.contains(&name)))
+                t.from_key() != own
+                    && (t.channel.is_some_and(|c| {
+                        chans.contains(&c)
+                            && line::told(&settings, &who, c, t.conversation.as_deref())
+                    }) || t.to.iter().any(|x| who.answers_to(x)))
             })
             .unwrap_or_default()
+            .into_iter()
+            .map(Transmission::for_members)
+            .collect()
+    }
+
+    /// Where recording `t`'s sound is read from: its file while it is on disk, else its
+    /// object in the site's bucket; `NotFound` when it is in neither. With the file gone
+    /// and no object in `t`, its entry is read again: it may have been sent to the bucket
+    /// since `t` was read. On a thread that may wait.
+    pub(crate) fn sound_of(&self, t: &Transmission) -> std::io::Result<Sound> {
+        match crate::record::Frames::open(&self.dir, t.id) {
+            Ok(f) => Ok(Sound::Disk(f)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let key = match &t.object {
+                    Some(k) => Some(k.clone()),
+                    None => self.store.transmission(t.id)?.and_then(|t| t.object),
+                };
+                key.map(Sound::Bucket).ok_or(e)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Sends a recording to `id` as replay frames, paced in real time, on a thread. Read
     /// here, so called where waiting is allowed (never on a runtime's worker): a recording
-    /// sent to the site's bucket is read from there.
+    /// sent to the site's bucket is read from there. It stops, with its `replay_end`, once
+    /// the session is another person or may no longer hear the recording.
     pub fn replay(self: &Arc<Self>, id: Sid, tid: u64) -> Result<(), String> {
         let t = self
             .store
             .transmission(tid)
             .map_err(|e| e.to_string())?
             .ok_or("no such recording")?;
-        if !self.may_hear(id, &t) {
-            return Err("not yours to hear".into());
-        }
-        if !self.st.lock_ok().replaying.insert(id) {
-            return Err("a recording is playing already".into());
-        }
+        // (Who asked, taken with the check: the session may be another person's by the time
+        // the sound is read.)
+        let (key, name) = {
+            let mut st = self.st.lock_ok();
+            let asked = st
+                .sessions
+                .get(&id)
+                .filter(|s| Self::may_hear_now(&st, s, &t))
+                .map(|s| (s.who.key().to_owned(), s.who.name.clone()));
+            let Some(asked) = asked else {
+                return Err("not yours to hear".into());
+            };
+            if !st.replaying.insert(id) {
+                return Err("a recording is playing already".into());
+            }
+            asked
+        };
         // On disk, else (sent there) from the site's bucket.
-        let frames = match crate::record::read(&self.dir, tid) {
-            Ok(f) => Ok(f),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match t.object.as_deref() {
-                Some(key) => self.bucket_frames(key),
-                None => Err(e.to_string()),
-            },
+        let frames = match self.sound_of(&t) {
+            Ok(Sound::Disk(f)) => f
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|e| e.to_string()),
+            Ok(Sound::Bucket(key)) => self.bucket_frames(&key),
             Err(e) => Err(e.to_string()),
         };
         let frames = match frames {
@@ -277,10 +366,8 @@ impl Hub {
             self.st.lock_ok().replaying.remove(&id);
             return Err("gone".into());
         };
-        if let Some(w) = self.who(id) {
-            self.host
-                .audit(&w.name, "voice.replay", json!({"id": tid, "from": t.from}));
-        }
+        self.host
+            .audit(&name, "voice.replay", json!({"id": tid, "from": t.from}));
         let channel = t.channel.unwrap_or(0);
         let me = self.clone();
         tokio::spawn(async move {
@@ -290,10 +377,22 @@ impl Hub {
                     self.0.st.lock_ok().replaying.remove(&self.1);
                 }
             }
-            let _done = Done(me, id);
+            let playing = Done(me, id);
             let start = tokio::time::Instant::now();
             for (k, (ms, data)) in frames.iter().enumerate() {
                 tokio::time::sleep_until(start + Duration::from_millis(*ms as u64)).await;
+                // Asked again for each frame, and the frame queued under the same lock:
+                // none comes after the `hello` of another person, nor after what the
+                // session may hear changed (a permission, a channel left).
+                let st = playing.0.st.lock_ok();
+                let on = st.sessions.get(&id).filter(|s| s.tx.same_channel(&tx));
+                let Some(s) = on else {
+                    // (The session gone, or on another connection.)
+                    return;
+                };
+                if s.who.key() != key || !Self::may_hear_now(&st, s, &t) {
+                    break;
+                }
                 let f = frame(2, 0, channel, k as u32, data);
                 if tx.send(Out::Frame(f)).is_err() {
                     return;

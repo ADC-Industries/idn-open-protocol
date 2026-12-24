@@ -19,10 +19,11 @@ function schema(part) {
 }
 
 /** Opens an endpoint on `store`, closed when the test is over if still open. */
-async function open(t, dataDir, store) {
+async function open(t, dataDir, store, voice = false) {
   const ep = await idn.Endpoint.open({
     dataDir,
     publicUrls: ['ws://127.0.0.1:1/idn/link'],
+    voice,
     store: { url, migrate: true, ...store },
   });
   t.after(() => ep.close().catch(() => {}));
@@ -95,6 +96,73 @@ test('the files are sealed under the key, and only that key opens them', { skip,
   assert.equal(plain.info().caFingerprint, ca);
   await plain.close();
 });
+
+/** The next message of type `type` on Voice's socket `ws` (others passed over). */
+function nextOfType(ws, type, ms = 10000) {
+  return new Promise((resolve, reject) => {
+    const on = (e) => {
+      if (typeof e.data !== 'string') return;
+      const m = JSON.parse(e.data);
+      if (m.t !== type) return;
+      clearTimeout(timer);
+      ws.removeEventListener('message', on);
+      resolve(m);
+    };
+    const timer = setTimeout(() => {
+      ws.removeEventListener('message', on);
+      reject(new Error(`no ${type} on Voice's socket`));
+    }, ms);
+    ws.addEventListener('message', on);
+  });
+}
+
+test(
+  'recordings made just before close() are whole on an empty folder',
+  { skip: skip || (typeof WebSocket !== 'function' && 'no WebSocket in this Node'), timeout: 120000 },
+  async (t) => {
+    const dir = tempDir(t);
+    const s = schema('rec');
+    const ep = await open(t, path.join(dir, 'a'), { schema: s }, true);
+    const { id: channel } = await ep.request('POST', '/voice/api/channels', {
+      name: 'Crew',
+      kind: 'walkie',
+      access: 'guest',
+      record: true,
+    });
+    const ws = new WebSocket(`ws://127.0.0.1:${ep.linkAddress.port}/voice/ws?guest=Ann`);
+    t.after(() => ws.close());
+    const ask = (m, type) => {
+      const answer = nextOfType(ws, type);
+      ws.send(JSON.stringify(m));
+      return answer;
+    };
+    await nextOfType(ws, 'hello');
+    await ask({ t: 'join', channel }, 'joined');
+    // The client's sound message: a 1, then the Opus packet (100 bytes, 20 ms).
+    const sound = new Uint8Array(101).fill(7);
+    sound.set([1, 0xf8]);
+    // One talk ended, and one still going on, as it closes.
+    for (const ends of [true, false]) {
+      await ask({ t: 'talk', on: true, channel }, 'talking');
+      for (let i = 0; i < 50; i++) ws.send(sound);
+      if (ends) await ask({ t: 'talk', on: false }, 'talking');
+      else await ask({ t: 'ping' }, 'pong');
+    }
+    assert.deepEqual(await ep.close(), { closed: true });
+
+    const rec = (d) => path.join(dir, d, 'voice', 'rec');
+    const again = await open(t, path.join(dir, 'b'), { schema: s }, true);
+    const listed = await again.request('GET', '/voice/api/recordings');
+    assert.equal(listed.length, 2, JSON.stringify(listed));
+    for (const { id } of listed) {
+      const was = fs.readFileSync(path.join(rec('a'), `${id}.vfr`));
+      // (Each packet after its time and length, 6 bytes.)
+      assert.equal(was.length, 50 * 106);
+      assert.ok(was.equals(fs.readFileSync(path.join(rec('b'), `${id}.vfr`))), `recording ${id}`);
+    }
+    assert.deepEqual(await again.close(), { closed: true });
+  },
+);
 
 test('a snapshot is never restored into a running endpoint on Postgres', { skip, timeout: 120000 }, async (t) => {
   const dir = tempDir(t);

@@ -92,7 +92,8 @@ IdnVoiceClient *idn_voice_connect(const char *config_json, IdnVoiceEventCallback
 /* Any command (docs/VOICE-CLIENT.md §4.3), e.g. {"t": "join", "channel": 3},
  * {"t": "message", "channel": 3, "text": "..."}, {"t": "sos", "position": {"lat", "lon"}},
  * {"t": "answer", "call": 12}. A "talk" works as idn_voice_talk (the microphone follows
- * it; a talk on needs "channel", "user", "all" or "call"). Commands are kept until the
+ * it; a talk on needs "channel", "user", "all" or "call"; "channel" and "user" together:
+ * one driver of a dispatch line, by key). Commands are kept until the
  * server confirms them and sent again after a drop (one sent in the second before a
  * silent drop may arrive twice). IDN_VOICE_BAD_JSON for one that isn't a JSON object
  * with "t", a talk on without a target, or "bye" (use idn_voice_close). A "ping" is

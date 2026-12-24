@@ -1,7 +1,8 @@
 //! Small pieces every IDN program shares, below the protocol library (which uses them
 //! too): saving files safely ([`fsutil`]), where a program keeps its state ([`paths`]),
 //! real-time threads for sound ([`rt`]), JPEG pictures ([`jpeg`]), sizes, on/off and
-//! base64 ([`text`]), hex ([`hex`]), `io::Error`s by kind ([`err`]), retry waits
+//! base64 ([`text`]), hex ([`hex`]), `io::Error`s by kind ([`err`]), why something was
+//! refused as a fixed word, and the error that carries it ([`code`]), retry waits
 //! ([`backoff`]), the one logger ([`log`]), whether a peer's version works with this
 //! program's ([`compat`]), running helper programs, started again when they stop
 //! ([`supervisor`]), where IDN's programs are ([`paths`]), and owned tokio runtimes
@@ -11,6 +12,7 @@
 
 pub mod backoff;
 pub mod cmd;
+pub mod code;
 pub mod compat;
 pub mod edid;
 pub mod epoch;

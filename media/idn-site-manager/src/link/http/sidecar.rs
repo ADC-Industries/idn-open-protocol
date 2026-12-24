@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::link::server::sidecar::blocking;
+use idn_common::code::{Code, code_of};
+use idn_web::axum::refused as refused_as;
 
 #[derive(Deserialize)]
 pub(super) struct StreamQuery {
@@ -32,8 +34,9 @@ pub(super) async fn stream(
         return refused(&h);
     }
     if app.sm.sidecar().is_none() {
-        return err(
+        return refused_as(
             StatusCode::CONFLICT,
+            Code::Unsupported,
             "the event stream is the sidecar's (IDN_SIDECAR): this Site Manager hands its \
              inbox to MQTT",
         );
@@ -135,18 +138,19 @@ async fn stream_socket(
                         Ok(FromApp::Ack { seqs }) => match items.ack(seqs.clone()).await {
                             Ok(()) => serde_json::json!({ "msg": "acked", "seqs": seqs }),
                             Err(e) => serde_json::json!({ "msg": "error", "seqs": seqs,
-                                "error": e.to_string() }),
+                                "error": e.to_string(), "code": code_of(&e).as_str() }),
                         },
                         Ok(FromApp::Reject { seq, code, reason }) => {
                             match items.reject(seq, code, reason, super::LINK_KEY_CALLER).await {
                                 Ok(n) => serde_json::json!({ "msg": "rejected", "seq": seq,
                                     "dead_letter": n }),
                                 Err(e) => serde_json::json!({ "msg": "error", "seq": seq,
-                                    "error": e.to_string() }),
+                                    "error": e.to_string(), "code": code_of(&e).as_str() }),
                             }
                         }
                         Err(e) => serde_json::json!({ "msg": "error",
-                            "error": format!("not understood: {e}") }),
+                            "error": format!("not understood: {e}"),
+                            "code": Code::BadRequest.as_str() }),
                     };
                     send(&mut tx, &answer).await?;
                 }
@@ -201,9 +205,13 @@ pub(super) async fn inbox_reject(
 #[derive(Deserialize)]
 pub(super) struct SnapshotBody {
     path: String,
+    /// Voice's recordings with it (left out: yes).
+    #[serde(default)]
+    voice_recordings: Option<bool>,
 }
 
-/// `POST /api/snapshot {"path"}`: a consistent copy of the state folder.
+/// `POST /api/snapshot {"path", "voice_recordings"?}`: a consistent copy of the state folder,
+/// Voice's recordings with it unless `voice_recordings` is false.
 pub(super) async fn snapshot(
     State(app): State<App>,
     c: Caller,
@@ -214,7 +222,11 @@ pub(super) async fn snapshot(
     }
     let by = c.name;
     let path = std::path::PathBuf::from(&b.path);
-    match blocking(&app.sm, move |sm| sm.snapshot(&path)).await {
+    let mut with = crate::link::server::sidecar::SnapshotOptions::default();
+    if let Some(on) = b.voice_recordings {
+        with.voice_recordings = on;
+    }
+    match blocking(&app.sm, move |sm| sm.snapshot_with(&path, with)).await {
         Ok(v) => {
             app.sm.audit(
                 &by,
@@ -227,7 +239,7 @@ pub(super) async fn snapshot(
         // (Only a path not allowed is PermissionDenied: a write the system refused is an
         // error of its own, a 500 with what it said.)
         Err(e) => match e.kind() {
-            std::io::ErrorKind::AlreadyExists => err(StatusCode::CONFLICT, e),
+            std::io::ErrorKind::AlreadyExists => refused_as(StatusCode::CONFLICT, code_of(&e), e),
             _ => fail(e),
         },
     }
@@ -248,8 +260,9 @@ pub(super) async fn revocations_apply(
         return e;
     }
     if b.fingerprints.len() > 100_000 {
-        return err(
+        return refused_as(
             StatusCode::BAD_REQUEST,
+            Code::TooLarge,
             "100 000 fingerprints at most in one call",
         );
     }

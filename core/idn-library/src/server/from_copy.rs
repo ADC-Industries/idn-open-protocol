@@ -75,7 +75,19 @@ impl LibraryServer {
     /// ([`index::readable_index`], `.library/index-readable.json` in a backup), `files`
     /// the files coming, each as (its path in the copy's index, its path here). A file
     /// inside a recording's folder brings the recording back: put its `session.json`
-    /// first, so the folder is a recording to the first look that finds it.
+    /// first, so the folder is a recording to the first look that finds it. An archived
+    /// one comes back archived.
+    ///
+    /// The copy's archived items are items here at once, archived as they were, none of
+    /// `files` needed ([`ExpectedBack::archived`](index::ExpectedBack::archived)): they are
+    /// read from this library's archive once it is set to the same location and folder, and
+    /// their objects are never deleted by this library (another may have the same items).
+    ///
+    /// An archived recording of the copy whose place has only its small files, come in
+    /// before as a recording with no sound under another id, takes that place
+    /// ([`ExpectedBack::put_right`](index::ExpectedBack::put_right)): that id answers as it
+    /// from then on. One with another item at its place, or one that can't be told, is
+    /// left with why ([`ExpectedBack::left`](index::ExpectedBack::left)).
     ///
     /// Call it before the files are in their places. Each item expected comes back as
     /// itself (its id, title, tags, kind, programs' data, SHA-256, when it came in) when a
@@ -88,9 +100,20 @@ impl LibraryServer {
     /// itself at its place whatever is in it yet.) Each is expected for
     /// [`index::EXPECTED_KEPT_S`]; kept in the index's files meanwhile.
     pub fn expect_back(&self, readable: &Value, files: &[(String, String)]) -> index::ExpectedBack {
+        let busy = self.busy();
+        // (Only read lately is not in use here: no file is moved.)
+        let in_use = |id: &str, dir: &Path| {
+            if busy.arriving.contains(id) {
+                return Some("new bytes are coming in for it".to_owned());
+            }
+            self.recording_in_use(id, dir, &busy, Duration::ZERO)
+        };
         let mut ix = self.index.lock_ok();
-        let r = ix.expect_back(readable, files, idn_common::epoch::secs());
-        if r.expected > 0 {
+        // (First: the files coming into such a recording's folder are then its own.)
+        let (put_right, left) = ix.put_right_recordings(readable, &in_use);
+        let mut r = ix.expect_back(readable, files, idn_common::epoch::secs());
+        (r.put_right, r.left) = (put_right, left);
+        if r.expected > 0 || r.archived > 0 || r.put_right > 0 {
             self.saved(&ix);
         }
         r

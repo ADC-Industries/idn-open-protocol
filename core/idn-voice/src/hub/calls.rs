@@ -1,6 +1,7 @@
 //! Calls: ringing, answering, hanging up.
 
 use super::*;
+use idn_voice_audio::reason;
 
 impl Hub {
     // ---- calls
@@ -13,7 +14,7 @@ impl Hub {
         if !me.who.user {
             return Err("guests can't call".into());
         }
-        if me.who.key() == user {
+        if me.who.answers_to(user) {
             return Err("that's you".into());
         }
         // Whom the caller's assignment lets it call (the site's program's).
@@ -144,14 +145,15 @@ impl Hub {
             .get(&c.a)
             .map(|s| s.who.key().to_owned())
             .unwrap_or_default();
-        // Whoever was talking into it stops.
+        // Whoever was talking into it stops, and is told so (else its microphone stayed on).
         for sid in [Some(c.a), c.b].into_iter().flatten() {
-            if let Some(t) = st
-                .sessions
-                .get_mut(&sid)
-                .and_then(|s| s.talk.take_if(|t| t.target == Target::Call(cid)))
-            {
-                self.finish_talk(t);
+            let into_it = |s: &Session| {
+                s.talk
+                    .as_ref()
+                    .is_some_and(|t| t.target == Target::Call(cid))
+            };
+            if st.sessions.get(&sid).is_some_and(into_it) {
+                self.stop_talk_locked(st, sid, reason::talk::CALL_ENDED);
             }
         }
         let missed = c.b.is_none() && why != "declined";
@@ -168,5 +170,87 @@ impl Hub {
                 json!({"t": "call", "call": cid, "state": "ended", "why": why, "with": with, "missed": missed}),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LoginRefused, User};
+
+    /// A host that keeps the events Voice publishes.
+    #[derive(Default)]
+    struct Events(Mutex<Vec<Value>>);
+
+    impl Host for Events {
+        fn session_user(&self, _: &axum::http::HeaderMap) -> Option<User> {
+            None
+        }
+        fn login(&self, _: &str, _: &str, _: std::net::IpAddr) -> Result<User, LoginRefused> {
+            Err(LoginRefused::Wrong)
+        }
+        fn users(&self) -> Vec<User> {
+            Vec::new()
+        }
+        fn audit(&self, _: &str, _: &str, _: Value) {}
+        fn publish(&self, topic: &str, body: &Value, _: bool) {
+            if topic == "events" {
+                self.0.lock_ok().push(body.clone());
+            }
+        }
+    }
+
+    /// A call that ends takes the talk into it along: its talker is told (`talking` off,
+    /// before the call's end) and `talk_end` is published, whoever hung up.
+    #[test]
+    fn a_talk_into_a_call_ends_with_it() {
+        let dir = idn_common::testing::TempDir::new("voice-call-end");
+        let events = Arc::new(Events::default());
+        let store = Store::open(dir.path(), None).unwrap();
+        let h = Hub::new(store, dir.path().to_path_buf(), events.clone(), None).unwrap();
+        let connect = |name: &str| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let who = Who {
+                name: name.into(),
+                user: true,
+                ..Default::default()
+            };
+            (h.connect(who, tx).unwrap().0, rx)
+        };
+        let ((ann, mut ann_rx), (bob, _bob_rx)) = (connect("ann"), connect("bob"));
+        let call = h.call(ann, "bob").unwrap();
+        h.answer(bob, call, true).unwrap();
+        h.talk_start(ann, Target::Call(call), 5).unwrap();
+        while ann_rx.try_recv().is_ok() {}
+        h.hangup(bob, call);
+        assert!(h.st.lock_ok().sessions[&ann].talk.is_none());
+        let mut told = Vec::new();
+        while let Ok(m) = ann_rx.try_recv() {
+            if let Out::Json(v) = m {
+                told.push(v);
+            }
+        }
+        let off = told.iter().position(|m| m["t"] == "talking").unwrap();
+        assert_eq!(told[off]["on"], false);
+        assert_eq!(told[off]["n"], 5);
+        assert_eq!(told[off]["why"], reason::talk::CALL_ENDED);
+        let over = told.iter().position(|m| m["state"] == "ended").unwrap();
+        assert!(off < over, "{told:?}");
+        // (Published on a thread of its own.)
+        let ends = || -> Vec<Value> {
+            let all = events.0.lock_ok();
+            let ends = all.iter().filter(|e| e["event"] == "talk_end");
+            ends.cloned().collect()
+        };
+        let until = Instant::now() + Duration::from_secs(10);
+        while ends().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ends = ends();
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert_eq!(ends[0]["from"], "ann");
+        assert_eq!(ends[0]["target"], json!({"call": call}));
+        // Nobody talks into it after that.
+        assert!(h.talk_start(ann, Target::Call(call), 6).is_err());
     }
 }

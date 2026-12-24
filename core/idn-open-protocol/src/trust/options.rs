@@ -95,6 +95,7 @@ const KEYS: &[(&str, &str)] = &[
     ("regions.enabled", "bool"),
     ("adapt.enabled", "bool"),
     ("adapt.floor", "u32:1-100"),
+    ("adapt.loss_pct", "number"),
     ("quality", "u32:1-100"),
     ("codec.policy", "offer|force"),
     ("codec.codecs", "list"),

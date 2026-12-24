@@ -33,6 +33,597 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [v0.4.51-Beta86] — 2026-12-24 (pre-release)
+
+### Added
+
+- **A `code` on every refusal of the Site Manager and the Node**, for a program to act on,
+  beside the text: one word of one closed list, `idn_common::code::Code` ("Refusal codes" in
+  `docs/MEDIA-API.md`). The Site Manager's LAN API, its push channel and the link API, the
+  Node's panel API and its local API answer `{"ok": false, "error", "code"}`; a program request
+  of the Node `<error id code text/>` (`node::Code` in the library), a pushed setting's
+  `idn_node_set_result` and a refusal over the machine link (`{"error", "code"}`: a join, a
+  request, a command) carry it too. The sentences and the HTTP statuses are as before.
+- **`idn_common::code`**: `Refusal {code, text}` is the one error with a code
+  (`Code::NotFound.why(…)`), inside an `io::Error` with `Code::io`, read back with `code_of`.
+- **A command a machine refused** (`POST /api/machines/{fp}/command` of the link API,
+  `command()` of the Node.js binding) is answered with its `error` and `code` beside the
+  `payload`.
+- **The Node's `<site_join>` takes a `token`** (`IDNJ1-…`) as well as a `code`, and
+  `<pair_request>` a `host` name as well as an address, as the panel's API does.
+- **`site_revoked` ends**: once more with `site`, `server` and `over: true` when the site lets
+  the machine in again.
+- **One list of what waits for a person's answer**: machines asking to join on the LAN or with
+  a waiting enrolment token, and programs asking for a key, each with its `kind`.
+  `GET /api/v1/waiting`, the link API's `GET /api/waiting`, `Handle::waiting()`, and
+  `waiting()` of the Node.js binding. `approve` and `deny` take a token's id as well.
+- **`POST /api/updates/stop`** on the link API stops a staged update; `GET /api/updates` also
+  gives the update sent last (`job`). The Site Manager's `GET /api/v1/events/recent` takes
+  `after` and `limit`.
+- **Methods of the Node.js binding for what only `request()` reached**: `admitMachine`,
+  `refuseMachine`, `restartService`, `identify`, `linkTest`, `machineValues`, `chat`,
+  `answerRequest`, `sendDown`, `files`, `getFile`, `putFile`, `removeFile`, `offerFile`,
+  `screens`, `startScreen`, `monitors`, `stopScreen`, `stopUpdate`, `releaseKeys`,
+  `setReleaseKeys`, `setSite`, `users`, `setUser`, `removeUser`, `remoteAccess`,
+  `setRemoteAccess`, `reach`; `mintToken` takes `waiting`.
+- **A Site Manager's snapshot may leave Voice's recordings out**: `voice_recordings: false` of
+  `POST /api/snapshot`, `SiteManager::snapshot_with(path, SnapshotOptions)`,
+  `snapshot(dir, { voiceRecordings: false })` of the Node.js binding. They are in it by
+  default; `snapshot.json` says which (`voice_recordings`).
+- **IDN Voice: a dispatch line**, the channel option `dispatch_line` (a half-duplex
+  Walkie-Talkie channel of `auth` access). A driver's talk is heard by the dispatchers in the
+  line alone; a dispatcher answers one driver (`{"channel", "user"}`, heard by that driver and
+  the other dispatchers) or talks to the whole line (`{"channel"}`). Half duplex holds in each
+  driver's conversation, so two drivers can talk to dispatch at once. `talkers`, `members`,
+  messages, history, missed talks and replays follow the same rule (the site's MQTT broker
+  doesn't: each of its logins reads every conversation's messages), and carry the
+  `conversation` (the driver's key) with `conversation_name`; the recordings' list, export,
+  transcripts, search and markers filter by `conversation`. A dispatcher's talk to a driver
+  who leaves ends with the new reason `driver left`. docs/VOICE-CLIENT.md §4.4.
+- **The clients for it**: the browser library's `{channel, user}` target for `startTalk`,
+  `sendMessage` and `history`, and `lastDriver(channel)`; `idn-voice-client`'s
+  `Target::Driver`, and `Talker`'s new fields `key`, `conversation` and `conversation_name`
+  (add them where you build one).
+- **How much of each library item a restore has brought back, in bytes, while its files
+  come.** An item's `coming.owed_bytes` in the catalog, and the restore state's
+  `items.owed_bytes`, fall while a file is on its way (at most about twice a second), not only
+  when it is in; `coming.fetching` says which item is being fetched now (`Coming::fetching`, a
+  new field). The restore state's `running.now` is the file on its way: `{item, file, bytes,
+  of}`. For every kind of destination. The change feed tells none of these steps: ask the
+  catalog with `{"coming": true}`, which no longer looks through the library's folder first.
+  See "Restore onto a new machine" in `docs/MEDIA-API.md`.
+- **A restore counts the copy's archived items**: `archived`, in a look's preview and in
+  `done`, is how many of a library's items have their files in the archive, and so not in
+  the copy.
+  (`idn_cloud::restore::Preview::archived`.)
+- **`node::Refused`**: what an error of `Node::request` carries when the Node answered with one
+  (its `code` and `text`; `Refused::of(&error)`), apart from a request that got no answer.
+- **`Store::files_unread`** (`idn-store`), `Store::sweep_uploads` (`idn-release-file`) and
+  `update::sweep_downloads`.
+
+### Changed
+
+- **One event journal in the Site Manager, one name for each event.** The alerts file
+  (`alerts.tsv`) is gone: a machine's alerts go into the journal as they arrive, one without
+  a name as a `note`, so everything is in `GET /api/v1/events/recent`, the push channel, the
+  application's stream, `Handle::events` and `idn/site/events`. `GET /api/v1/reports` has
+  crash reports and logs only.
+
+  | Before | Now |
+  |---|---|
+  | `device_online`, `device_offline`, `device_joined`, `device_left`, `device_revoked` | `online`, `offline`, `joined` (with `kind`), `left`, `revoked` |
+  | `version` (at every link of a machine whose version doesn't fit), `version_mismatch` (the event) | `compat_changed`, once per change, with `engine`, `min` and `max` too. The problem `version_mismatch` in the lists stays |
+  | `storage_location_working` | `storage_location_failed` with `over: true` |
+  | `alerts` in `GET /api/v1/reports` | the events |
+
+  One outage is one entry: a machine on the LAN and on the link is `online` with its first
+  connection and `offline` when its last ends, also over a restart of the Site Manager (one
+  not back 60 s after it is `offline`; `IDN_EVENTS_BACK_S`), with no `offline` beside its
+  `left` or `revoked`; and a clock's `clock_unlocked` is told once, by the machine or by site
+  monitoring. A Rust host gets each as its type
+  (`SiteEvent::DeviceOnline`, …; the variants' names are unchanged, serialized under the
+  short names), never as `Other` beside it, and `name` in them is the machine's name.
+  Events about a machine have its `name`; `machine` is as it was. `idn-authority`:
+  `Authority::set_alerts` gives the machines' alerts (`MachineAlert`) as they come, one
+  machine's in order, several machines' at once;
+  `alerts`, `alert_entries`, `add_alert` and `add_event` are gone. In the Node.js binding
+  `KnownEvent` names every event and `CompatChangedEvent` has `engine`, `min` and `max`.
+
+- **Breaking: the `code` of a refused program request has other words** (also in brackets at
+  the end of `node::Refused`'s text, and `Refused::code` is an enum now). **What a host must
+  change**, if it reads them: `denied` is `not_allowed` (`code_wrong` for a wrong panel PIN),
+  `approval` is `needs_approval`, `unknown` is `not_found`, `bad` and `bad_value` are
+  `bad_request` or the exact code, `state` is `no_site`, `locked` is `site_locked`, `no_panel`
+  is `not_running`, `refused` is `machine_offline` or `machine_refused` (`bad_request` for
+  `panel_pin`), `failed` is the exact code or `internal`.
+- **Breaking: the Node's event `revoked` is gone.** A site that removed this machine is one
+  `site_revoked` with `site` and `server`, once a revocation; it came as both. In the status
+  its problem is named `site_revoked` too, with the same fields, and a site refusing a machine
+  it had before no longer says `join_denied` beside it.
+- **Breaking: an answer over the machine link that refuses is JSON**, `{"error", "code"}`, in
+  place of the text alone, for everything the Node itself answers there (settings, the cloud
+  backup, storage, updates, `sql.*`, `modbus.write`, `action.run`, remote support). A
+  program's own answers to commands are passed on as they are. The Site Manager refuses a join
+  over the link in the same form.
+- **A pairing ticket ends only when the Node no longer has it** or is in no site. Any other
+  refusal (the program waits for approval, the Node is busy) leaves it waiting; each ended it.
+- **The Site Manager's hosting calls refuse with `SiteError {code, text}`**, not a `String`:
+  `Handle::run`, `run_from`, `issue_token`, `issue_token_from`, `verify_token`,
+  `approve_key_request`, `deny_key_request`, `withdraw_tokens`. `to_string()` is the text as
+  before.
+- **Every error of the Node.js binding is an `IdnError` with `code`**; the binding's own (an
+  option refused, the endpoint closed) have `status` 0 and were plain `Error`s.
+- **A withdrawn enrolment token is remembered until it would have run out**: a machine asking
+  with it is refused as `code_revoked`, one with a token that never was as `not_found`.
+- **Updates: `to` in place of `scope`, and one machine first by default.** The link API's
+  `POST /api/updates` and the binding's `offerUpdate` take `to` (`all`,
+  `machine:<fingerprint>`, `tag:<key>=<value>` or a list) and `staged`, `true` unless set, as
+  the LAN API's `update`, which takes the same forms of `to`. While one is under way another
+  is refused as `busy` (409 on the link API, 400 on the LAN API). A field or option they don't know, `scope` too,
+  is refused by its name (`bad_request`). In Rust, `Updates::send` with `updates::To`
+  replaces `offer` and `start`, and `SiteCommand::Update.to` is a `To`.
+- **The link API's `POST /api/users` takes `name`**, as the LAN API does; it was `username`,
+  which is refused now, as any field it doesn't know.
+- **IDN Send stamps its sound by the host's clock**: with the time a block's first sample was
+  due, counted in samples as the host asks for them, as the ASIO driver does. It was the
+  moment of sending, which moved by some milliseconds from block to block, and a receiver
+  playing by time took that for the sound's. A host that renders ahead in a burst goes on
+  counting: a block is stamped before the one before it ends by at most a hundredth of its
+  length, unless the host is a second or more ahead.
+- **`audio::RoutedLanes`**: a routable receiver's lanes, one per transmitter, for a program
+  that plays what a `Router` brings (`play`, with the receiver's own latency rule as `Follow`
+  and what a lane is made with; `gone`, `clear`, `report_to`). The programs here use it. A
+  transmitter's name is no longer copied for every block.
+- **`node::clock::heard_mapping`**: the site clock's mapping with when it was heard
+  (`HeardMapping`: `age_ns`, `within`), for a program with a limit of its own.
+  `usable_mapping` (any age) and `site_usable_mapping` (30 s) are as before.
+
+- **Breaking: an offline desk's start is answered at once**, with the new state `starting` (or
+  `fetching`): ask again until it is `running` or `failed`. A stop works during the start; the
+  same recording asked for meanwhile gets the same answer, another is refused. A start over the
+  site was answered only once the desk was up, often after the asker had stopped waiting.
+- **Breaking: `NodeCore::start_as(dir, service)`** says from the start whether the Node runs as
+  the system's service; `NodeCore::set_service` and `Media::set_dir` are gone.
+- **A remembered site whose record was damaged says so**: `RememberedSite::damaged`, `damaged` in
+  the Node's list of sites, and the event `site_record_damaged`. The site stays in the list with
+  its certificate; its address, passphrase and settings come back once the machine reaches it.
+- **IDN Voice: a second export of recordings while one is made has the code `busy`** (it was
+  `too_many`), still with the status 429.
+- **IDN Voice: `POST /api/sos/{id}/ack` refuses a field it doesn't know** (400,
+  `bad_request`). A mistyped `by` was left unread, and the alert acknowledged in the caller's
+  own name.
+- **`idn_cloud::Runner::forget_restore`** and **`idn_library::recording::growing_in`** are new.
+
+### Fixed
+
+- **Sound playing by the site clock no longer jumps while an adapting receiver's latency comes
+  down.** The latency steps down 1 ms every 5 s from a cautious start (a tunnel's 60 ms: for
+  minutes). A lane passing its samples through made each step a cut, in steady sound without
+  a quiet moment an audible one: a phase jump in a tone every few seconds, and `dropped`
+  growing. Such a step still goes into a quiet moment where there is one; without one within
+  5 s the lane resamples it in, and passes through again once the latency has stood still
+  for 15 s. `through_ended` has a new word, `level` ("the latency held changed").
+- **A lane that ran dry with a cut still waiting is no longer cut after it starts again**, 1 or
+  2 ms short of its latency.
+- **`idn doctor` on a machine with no network no longer blames a firewall.** With no
+  interface, one that is down or one with no cable, the checks for sources, for phones and
+  TVs and for receiving say that no mDNS query could be sent because the machine is not on a
+  network, as the network check does. The system takes such a query without an error, so it
+  passed for one that nobody answered. `discovery::service_types` now fails, as `browse`
+  does, when its first query can't be sent on any interface.
+- **The desk's plugin host ending with no plugin in use is not a failure.** It was told of as
+  `plugin_failed` ("started again (restart 1)") though none was started. It is neither an
+  event nor counted in `plugins.restarts`, and the next plugin added starts the host at once.
+- **`idn mixer --offline` uses the port it is given**, the live desk's own (29214, and 29215
+  with `--lan-port`) too: those two were replaced by the offline desk's (29226, 29227)
+  without a word. A `--port` that is taken ends the program with an error, as before.
+- **A saved input the switcher couldn't make is in the state's `problems`**
+  (`input_not_restored`, with its `label`, `uid` and `error`) until it is made; only the log
+  said it.
+- **A stream's or recording's `size` that encoders can't take is refused** (`bad_request`):
+  each side must be even and from 64 to 8192. `"31x17"` was taken, and shown as `live` with
+  next to nothing written. `destination_save` checks it too.
+- **A Site Manager whose Postgres doesn't answer stops within 10 s.** Its parts (the link,
+  Voice, the API, the folder's last changes) share one limit, `host::PARTS_MOST`; the waits
+  added up to 13 s. A database that gives no answer within `host::STORE_ANSWER_MOST` (2 s)
+  isn't asked again during the stop (`idn_store::Store::closing`, `Store::gave_up`,
+  `idn_mqtt::Broker::store_closing`).
+- **Voice: a talk running when the Site Manager stops without its database is listed after
+  the next start.** Its sound was kept, but moved to `rec/unlisted`. A note of whose
+  recording a sound file is lies beside it (`rec/ID.talk`) from the talk's start until its
+  entry is in the store; at a start, a file whose entry never got there is listed from it,
+  after a crash too (marked `cut_short`). `idn_voice::record::Writer::begin` takes the
+  transmissions, not their numbers; `Writer::settle` is new.
+- **Voice: a recording set aside stays there once.** With the state folder's files in
+  Postgres, a start wrote the file back into `voice/rec` from the database's copy, and it was
+  set aside again under another name (`4-2.vfr`, `4-3.vfr`, …) at each start. The move is
+  sent to the database at once, and a file that comes back all the same is recognised
+  (`record::set_aside` answers `None`).
+- **Voice: a new talk never writes over a recording's file** left from before when the store
+  couldn't be written at the start: the files' numbers are taken first.
+- **A machine the site doesn't know is `not_found`**, with the status 404, for `identify`,
+  `restart`, `logs`, `node`, `route` and `receiver_latency` on the Site Manager's LAN API and
+  `identify`, `restart`, `logs` and `command` on the link API; they said `machine_offline`,
+  which now means a known machine that isn't connected. `relay` on the LAN API said
+  `not_found` with the status 400, and is 404 too.
+- **A removed or denied machine left switched on is one `join_refused` in the event journal**,
+  not one about every 15 s: the next comes after it was cleared, or a day later.
+- **Documents**: which status each door of the Site Manager gives a refusal; that a removed
+  machine needs `clear` before a join code lets it in; Voice's error form with its `code`,
+  and 422 for a missing field.
+- **No false "holds no files" as a cloud backup's location is chosen**
+  (`cloud_backup {location}`). A machine whose copy was known from before was said to have
+  lost its files (`cloud_backup_failed` with `no_files: true`) in the seconds before the plan
+  reached it. A machine that says it holds files and makes no copy yet now keeps its copies as
+  they were, and so do the Site Manager's own until it has followed a plan it can use. A
+  library that was emptied is said as before.
+- **`archive_status`'s `last_error` no longer tells of an outage that is over.** `bucket
+  unreachable: …` stayed beside `location_state` `ok` until the next archive job went through.
+  It is `null` again within a second of the location working again (a test of it, or any
+  feature's use on this machine) or getting another address or sign-in.
+- **A file renamed only in its letters' case gets its new name in the cloud copy** on a
+  location that takes the two names for one (an SMB share; a folder on such a disk or share).
+  The copy kept the old name for good, the check of the copies (`cloud_backup_verify`) called
+  the new one missing every time, and a restore that merges put the old name back beside the
+  new. The file isn't sent again; it is whole there under one name throughout. A folder there
+  keeps the letters it was made with, which the check and a merge now take for the same. In a
+  folder location on such a disk, the first run after the rename also moved the copy just sent
+  to `removed`; no more.
+- **Half-sent files of a machine that is gone are removed from a cloud copy reached through
+  rclone** (an SMB share, Google Drive) after `leftover_hours`: they stayed for good there. The
+  Site Manager does it as a round of its own copy of the site's backups (`site`) begins.
+- **A whole file left between two names by a connection lost** in a cloud copy is never thrown
+  away: the next run gives it its name or, no longer wanted, keeps it in `removed`. New:
+  `idn_rclone::place::rename_case`; `Place::clear_unfinished` works through rclone too.
+- **Library items keep their own ids when files of one size, written in the same second, are
+  renamed or moved by hand.** A look at the folder gave a file at a new path the id, title,
+  tags, sets and SHA-256 of the first item gone with its size and time, which could be another
+  file's: most files of such a folder were mixed up when it was renamed, a renamed file could
+  become one deleted, and a new file one gone earlier. Size and time now decide only when they
+  fit one item and one file; files of a renamed folder go by their names; all others come in
+  under a new id and are their old item again once their SHA-256 is worked out. A new id marked
+  in use or put in a set by then answers as the old one; a title, tags or data given to it by
+  then are the item's.
+- **The SHA-256 of an item moved by hand is checked against its file** in the background. A file
+  with other content becomes an item of its own, and the item it was taken for waits for its own
+  file (24 hours). Until the check, uploads, merges and replacements don't go by that SHA-256,
+  nor does the check of a cloud copy. New: `index::Entry::unsettled`.
+- **A library whose items carry another file's id can be put right**: `Library::check("start")`,
+  `LibraryServer::check_start()` or `idn.library.check {"how": "start"}` reads every file again
+  in the background and, once all are read, gives each file its own item back in one step. Run
+  it once after updating a library where files of one size may have been renamed or moved
+  together ("Checking a library's items" in `docs/MEDIA-API.md`).
+- **An item whose file is away for a moment stays in its sets** when a set is changed meanwhile:
+  it was dropped from that set for good.
+- **An item whose file is away for a moment stays marked in use** when a program gives all its
+  marks again meanwhile (`Index::mark` with `set`): the mark was dropped without a word, and
+  the item could be deleted once it was back.
+- **Renamed library files keep their ids, titles and sets when the library is closed for days
+  before they are read.** Their items were let go of after 24 hours, or beyond 10,000, though
+  the files that were these items still waited for their SHA-256. An item with a SHA-256 is now
+  kept while a file of its size waits (at most 100,000 so).
+- **The sound of an archived recording is not deleted from the bucket while a restore brings
+  the recording back.** With the same recording in the trash here, the end of the trash's days
+  deleted it when that came before the recording's small files did.
+- **A restore names the copy's archived items it leaves in the trash here** in its result's
+  `left`: they are not brought back beside themselves, and nothing said so.
+- **A cloud copy asked for outside its hours goes on while its location fails**
+  (`cloud_backup_now`): it was tried again once and then left until the hours began, so a store
+  that was back a minute later was still said to be `failing`. It is now tried again with the
+  waits of a copy inside the hours (1 minute, doubling to 15) until it works or the next hours
+  begin. A copy that fails for a reason of its own is still tried again once.
+- **`next_retry` of a storage location's health is no longer a cloud copy's try from before a
+  restart**: it is `null` when the copy won't be tried again by itself, and after a restart of
+  the program until a feature says it again. While a try runs it can still show the time that
+  just passed, for about 20 s.
+- **Archived library items come back when a library is restored from its cloud copy onto a new
+  machine.** They were missing there, and an archived recording came back as another recording
+  with no sound. An archived item is now listed at once, `archived: true`, with its id, title,
+  tags, data and sets; an archived recording is itself again with its small files. The new
+  machine reads them once its archive is set to the same location and folder. New:
+  `index::ExpectedBack::archived`. Where such a recording with no sound is there from an
+  earlier restore, running the restore again from the same copy (`merge`) puts it right: the
+  archived recording takes its place under its own id, the other id answers as it, and sets
+  keep it. A recording there with sound of its own, or one that can't be told, is left and
+  named in the result's `left` (`left_count`; `index::ExpectedBack::put_right` and `left`,
+  `restore::Done::left`, `restore::Host::left`).
+- **A library never deletes or overwrites an archive object that may be another library's.**
+  The object of an item taken from a copy stays in the bucket when the item is brought back or
+  leaves the trash, and an item is never archived over an object that is there already: it gets
+  a key of its own (`NAME (ID-2).EXT`). Some objects may be left in the bucket for it.
+- **A library item whose archiving failed or was stopped is archived afresh the next time.**
+  The next try asks the bucket again whether something is at the item's place there. (The
+  place was kept as the library's own until the program ended, so a later try could send
+  over, or remove, what another library sharing the location had put there since.) Only a
+  job waiting for a bucket that doesn't answer keeps its place.
+- **A restore run again after it was cut off fetches the small files still owed of an archived
+  recording.** `idn_cloud::restore::library_skips` takes the file that says what is owed
+  (`owed_file`).
+- **A desk's plugin host that stops while no plugin is in use is said once** in the log
+  ("the plugin host stopped with no plugin in use"), not also as a crash.
+- **Voice: `POST /api/sos/{id}/ack` takes an empty body** sent as `application/json` (it
+  answered 400). The body stays optional; one that is there and isn't `{"by"}` JSON is
+  still refused (400), whatever its `Content-Type`.
+- **Voice: a `dispatch` entry with an unknown field, or naming no user and no role, is
+  refused** (400 `bad_request`). It was stored as an entry that named nobody. A channel's
+  `allow` list is checked the same way when the channel is saved.
+- **One damaged keyframe no longer moves a video input from the GPU's decoder to software for
+  good.** Three in a row must fail, with no picture between them; video the GPU can't decode
+  shows its first picture that much later. The input then opens
+  `DecoderFactory::open_software` (new; by default `open`), until the source connects again.
+- **Video the GPU can't decode is reported as decoded in software.** FFmpeg decodes a profile
+  the GPU lacks (H.264 High 10) in software without an error; the log and the status said the
+  GPU did it. The first such picture now logs `… decoder: the GPU can't decode this video
+  (High 10, yuv420p10le); software from here on`, and the status says `cpu`. With the decoder
+  on `auto`, software was measured against itself there, and either could win; nothing is
+  measured any more. A file played in such a format no longer opens its decoder again at each
+  keyframe. New: `VideoDecoder::gpu_refused` (by default `false`).
+- **Compressed video in 4:2:2, 4:4:4 or 12 bits is shown when decoded in software** (HEVC
+  4:4:4 gave `decoded format … not handled` at every keyframe and no picture). It comes out as
+  8-bit 4:2:0, like the other compressed video.
+- **Video that can't be decoded here is said once**, with the reason, after three keyframes in
+  a row failed in software too; the same error came at every keyframe. Its errors are still
+  counted (`video_errors`), and the sender is still asked for a keyframe.
+- **A picture the GPU can't give back stays the last one, not black** (the switcher: where an
+  input's or a mix's samples are needed in memory). It is logged, and for an input there is a
+  problem `gpu_read_failed` and the state's `inputs[].read_back_error`.
+- **A list edited while it plays goes on with the item it was at**, also when a file is in it
+  twice. Items have an `id` in the state, which `list_items` takes back
+  (`idn_ffmpeg::player::ListItem::id`, a new field: `None` where you build one;
+  `ListPlayer::items`). An item that is another file now starts.
+- **The last item of a list that couldn't be played stays told, with why**, while the others
+  play: `list.skipped` in the switcher's state, `ListStatus::skipped`.
+- **Remote control has the keys it lacked**: the one beside the left Shift on ISO keyboards
+  (`IntlBackslash`), Print Screen, Pause, F13 to F24, the keypad's `=` and `,`, and those of
+  Japanese, Korean and Brazilian keyboards. A key not known is said once in the log.
+- **A Windows machine set to encode on the CPU does so for a GPU switcher's recordings and
+  streams too**; they were encoded on the GPU all the same.
+- **Two offline desks asked for at the same moment**: one starts; the other's request no longer
+  ends it, or leaves a desk process nobody knows of.
+- **A Node that runs as the system's service opens its media library in the service's folder
+  only.** It first opened the one of a Node run by hand, and made its index and archive there.
+- **Another site is told everything anew by the link**: module values, the update's result and a
+  restart still needed were held back as already told, to the site left. The settings files the
+  site before had pushed go with it.
+- **A device outage is told to the site also when the link's queue was full as it began** (Modbus
+  and HTTP polling), and its end only when the outage was told.
+- **A program that falls behind the Node's messages is sent the identity, the clock and the
+  site's options again**, and goes on; it went without what it had missed.
+- **A site restored on the Site Manager's own machine is joined with the certificate that comes
+  with it**, which is deleted only once it was taken in, and never written over another
+  remembered site's.
+- **A recording a program is making in its own folder is left out of the cloud backup until it
+  is whole**, and a restore meanwhile leaves it where it is.
+- **What the last restore did is forgotten with the site it was for.**
+- **A file still arriving stays in the media library's list of incoming files** when many others
+  end meanwhile.
+- **The Node's status shows a new update being fetched, not the result of the one before.**
+- **A module's settings file written while its modules are switched on or off isn't put back to
+  what it was**; and it is readable by the Node's account only, a pushed one too.
+- **Removing the virtual screen keeps its files while the boot loader still names them**, when
+  its settings can't be written: the machine might not have started.
+- **A Site Manager's snapshot no longer holds its own scheduled backups, nor crash reports and
+  the machines' logs**, which could make it many times the size of the site. A restore of a
+  snapshot over a folder (`replace`) leaves the backups lying there.
+- **A snapshot no longer fails because a file went while it was made** (a recording removed or
+  sent, a log turned over). One of the site authority's own files gone still fails it.
+- **A staged update can be stopped while the rest of its machines are sent it**: those whose
+  turn hasn't come aren't. Meanwhile no other rollout starts and its release can't be removed.
+  `Updates::stop` says whether there was one to stop; the command `update/stop` answers 409
+  when there was none.
+- **A command held for a machine waits while the site's store can't be read**; it was given up,
+  with no answer to its caller.
+- **An application's refusal of an item finds the item it means**: that of the machine it came
+  from, when another's has the same id, and one handed over twice, when the older copy is gone.
+- **Voice's recordings waiting to be sent to a storage location aren't copied by the cloud
+  backup too**; those from before the location was set still are. With none of these, the job
+  `recordings-voice` says there is nothing to copy, and is not reported as failing.
+- **Why Voice's recordings can't be restored from the cloud copy** now says how to put them
+  back by hand: a site backup holds their list, not their sound.
+- **Turning the metrics off answers 500 with the reason when their token can't be removed**; it
+  answered that they were off, and the token went on working.
+- **A body that isn't JSON is refused as that** (400 `bad JSON: …`) by `POST /api/v1/backup`,
+  `POST /api/v1/restore` and the link component's `POST /api/token`; it was
+  taken for an empty one, and the answer was about a missing passphrase or file.
+- **The Node.js binding's `close()` says what it had to cut**: `late` (`engine`, `server`) in its
+  answer, and a line in the log, when one ran past its 4 seconds.
+- **Pictures and sound lost on the way are counted.** `InputStats` has `video_lost` and
+  `audio_lost`: messages UDP or multicast lost for good, and those that came but couldn't be
+  read. They are in the report to the source (`v_lost`, `a_lost`) and in
+  `x-idn-frames-lost`, so a sender that adapts its quality now lowers it for SpeedHQ lost
+  over UDP too; only NDI|HX pictures held back were counted. The quality, and file transfers
+  with that device, react only above a share of a second's messages:
+  `OutputConfig::loss_pct` and `SenderConfig::loss_pct` (0.5 %), the site option
+  `adapt.loss_pct`, `idn send --loss-pct`; one message alone in a second never counts.
+  `ReceiverReport::v_held` (new) says how many of `v_lost` are NDI|HX pictures held back,
+  which count as before. Several messages lost whole in a row count as at least one.
+  `UdpUnicast::start` and `start_multicast` take one more argument, `lost`.
+- **An output lets go of a receiver that vanished without a word after about 6 s** (Linux).
+  With its media on UDP it stayed counted, and was sent pictures, for about 15 minutes.
+- **An input on an output of the same program (`InputConfig::local`) comes back when that
+  output does**, with `reconnect`. It stayed lost for good. When another program's source
+  answers at the address, that one is received over the network.
+- **An input that goes on to another source starts with a new decoder.** One a few pictures
+  behind handed the old source's last pictures over as the new one's.
+- **A source's late pictures no longer raise the delay of the sync group for the next
+  source** of the same input.
+- **A receiver of a sync group that doesn't read no longer holds up the group's delay** for
+  the others, for up to 5 s each time.
+- **An output whose source went over from compressed pictures to plain ones no longer offers
+  the old codec** to its receivers, one this machine may have no encoder for.
+- **One encoder on the CPU, or one the GPU fails for, no longer takes the output's other
+  encoders off the GPU.**
+- **`Output::needs_pictures` is false while its only taps are idle ones of `tap_while`.** An
+  idle recorder kept a file player decoding.
+- **A block of sound dropped from a receiver's queue counts in `audio_dropped`**, not as a
+  skipped picture, which lowered that receiver's quality.
+- **A GPU upload buffer that fails to map is replaced.** After three of them every later
+  upload failed.
+- **The switcher uses an IDN Node that starts after it** for what is opened from then on: the
+  site's encryption, tokens (the network port opens for them), library, media folder and alerts.
+  Saved inputs that couldn't be made without it are tried again and come back in their
+  layers' places. What runs is left alone. `Service::attach_node` takes `self: &Arc<Self>`;
+  new: `Service::token_check_to_come`.
+- **An error in one of the switcher's threads no longer ends it for good**: triggers and tally,
+  the list of sources and desks, filters, titles and title data are started again, as the frame
+  clock is; the list of sources is tried again when the network isn't up yet.
+- **A looped slideshow of one picture no longer keeps a CPU core busy.**
+- **A title's picture replaced under the same name is shown** within a few seconds
+  (`SwitcherConfig::title_pictures_check`, 2 s; `Switcher::set_title_picture_stamp` for a
+  program with its own picture loader).
+- **Solo on a scene, a shot or a preset input is heard**: the sound of what it shows. It was silence.
+- **Undo of a removed scene with a layer of a removed input brings the scene back**, once; each
+  try added an empty scene. `scene_items` takes such a layer when the scene has it already.
+- **The switcher reports `gone` for the last source on the network too.** With no source
+  listed at all, nothing was reported.
+- **A switcher recording that can't start leaves no empty file**, and `.MKV` in capitals makes a
+  Matroska file, not an MP4 one.
+- **`go_live` doesn't start a destination that runs already**: `already running` in `errors`.
+- **`stream_auth_expired` is only for a key, token or login that expired**, not for any error
+  with "expired" in it, such as a timer's.
+- **Switcher triggers that put each other's scenes on air stop 8 deep**, said in the log; they
+  went on for ever.
+- **A stream's change between two long polls of the switcher's state is answered at once**, not
+  up to 20 s later.
+- **An edit made while another client undoes a step can be undone too**; its step back was lost.
+- **A restore run again as a merge waits for a destination that goes away while files are
+  compared**, as it does while they are fetched (up to 5 minutes), and says once that it is
+  gone. Each file that had come in beside one here was named in `failed`.
+- **Closing a program with a cloud backup no longer waits up to 20 seconds** when the stop
+  came just as the backup began to rest.
+- **IEM phones on `auto` stay on multicast after a desk restart or a Wi-Fi gap.** They went to
+  unicast at every reconnect and stayed there, which with many phones loaded the desk and the
+  Wi-Fi.
+- **IEM phones on `auto` that went to unicast while the desk was away go back to multicast when
+  it is back.** A desk started again, or one with another multicast group, is tried afresh, as
+  a phone that just connected does it (a `transport` event says so); with no multicast
+  audio within `multicast_wait_ms` the phone is on unicast again. They stayed on unicast until
+  the app connected anew.
+- **IEM phone library: a desk that is busy until the time to connect is over is told as
+  `Busy`** (`IDN_IEM_BUSY`), no longer as `Timeout`.
+- **A recording's local mix versions and edit lists are its own, not its name's.** A
+  recording's `session.json` has an `id`, and the desk keeps them by it
+  (`versions/ID/`): a later recording of the same name got the old one's. A recording without
+  an `id` still goes by its folder's name. `record::moves::local_dir` takes the recording's
+  folder; `record::id_of` reads the id.
+- **A new recording's name is free in both places**, the library and the desk's folder.
+  With one of that name in the other place, markers and other commands went to that one.
+  (`record::Setup` has `others`.)
+- **A recording isn't moved, renamed or deleted while an export of it runs or waits**: refused
+  with the export's number and name. The export failed midway or found nothing.
+- **An export cancelled as it begins is cancelled**, and a desk closed at that moment no
+  longer waits for the whole export.
+- **A desk closed while it records keeps its settings at the end with the recording**
+  (`desk-end.json`), as a stop does.
+- **A recording that can't be started leaves no empty recording in the list**, and a very long
+  channel name no longer keeps one from starting: it is cut in the track's file name.
+- **A recording can be deleted when an earlier one of its name couldn't be removed wholly.**
+- **An edit, undo or redo that can't be saved (a full disk) isn't done at all.** What was
+  heard, shown and saved differed, and the next undo undid another step.
+- **A pairing relayed through the IDN Node ends when the Node no longer knows its ticket**:
+  `key_answer` and `key_status` give it as answered and refused, with the Node's reason. They
+  said "waiting" for good. Calls through the Node also keep the error kind they have without
+  one (`PermissionDenied`, `AlreadyExists`, ...).
+- **A file offered to a machine stays offered when the machine's own disk refuses it** (a
+  folder's permissions, a missing part file). The offer was dropped as if the Site Manager had
+  taken the file back.
+- **A push channel given a newer token goes on past the first one's end.** It was closed when
+  the token it was opened with ran out.
+- **MQTT: a message the broker could not store is handed to nobody**, and comes once when the
+  client sends it again. The program and the clients connected had it at each try.
+- **The encoder probe of a desktop session is spaced out when it keeps failing**: 3 seconds
+  up to 10 minutes between tries. It opened every encoder each 3 seconds.
+- **A link to a Site Manager whose name has several addresses tries them all over QUIC**, those
+  this machine has a route to first. An IPv6 address on a network without IPv6 left the link
+  on the WebSocket.
+- **State kept in Postgres: a file's changed mode is kept**, and restored with it; a file that
+  can't be read is named in the log and by `Store::files_unread`, not passed over silently.
+- **State kept in Postgres: reading goes on after the server started again.** The first read on
+  an idle connection failed.
+- **A program's own certificate is no longer replaced because its key could not be read.** The
+  port stays off the network until it can, with the reason in the log; a damaged key is set
+  aside and a new certificate made (pin it again).
+- **File transfers no longer stay slowed after the computer's clock was set back.**
+- **`idn doctor` says when it could not send mDNS queries**, in the sources and the media
+  checks. It said "no sources found" and to look at the cameras.
+- **Port mapping: a router without an outside address is left with no forward.** The one it
+  made stayed open there until its lease ended, and nothing knew of it.
+- **A network port that can't start is tried less often, up to once a minute, and each reason
+  is logged once**, where the port follows the site's network (the displays').
+- **Release files and packages left by a crash or a failed install are removed at the next
+  start**, of the Site Manager's uploads and of the Node's downloads.
+- **Settings that a Site Manager sends while the Node starts are no longer missed** until the
+  next change.
+- **IDN Voice: a talk into a call ends with the call for its talker too.** The server sends
+  `talking` off with the new reason `call ended` (`idn_voice_audio::reason::talk::CALL_ENDED`)
+  and publishes `talk_end`; the clients' microphone stayed on until the button was let go.
+- **IDN Voice: a replay stops when who hears it changes.** It ends at once, with its
+  `replay_end`, when the session becomes another person's (a handset given another driver) or
+  may no longer hear the recording (a channel left, the dispatch permission lost); it played
+  on to its end.
+- **IDN Voice: a site user named like a handset's or a person's key** (`driver:7`) no longer
+  gets that one's direct messages, missed talks and replays, nor may write in their name.
+- **IDN Voice: `missed` no longer carries a recording's `peaks`, `object`, `object_bytes` and
+  `protected_by`**, which are the administrators' (the recordings API has them). Many long
+  talks made an answer past 4 MiB, which ended the session at every reconnect.
+- **IDN Voice: recordings the bucket keeps refusing hold up no newer ones.** Each waits by
+  itself between its tries. The status' `last_error` also clears once a removal works.
+- **IDN Voice: a recording sent to the bucket at the moment it is played or replayed** is
+  found there; it could answer "no such recording".
+- **IDN Voice: an export whose client is gone stops**, and the next one can start; it was
+  made to its end first. `idn_voice::export::write` takes a stop flag for it.
+- **IDN Voice: transcripts asked for a range say `more`** at a `transcript_bulk_max` of 1000
+  too.
+- **Browser Voice library: a followed timeline shows a long talk that ends after shorter,
+  later ones.** It came only at the next `load`. New options `followLookBackMs` (660000, as
+  long as a talk may be) and `followLookBackEveryMs` (10000). A clip whose sound moves to the
+  bucket is no longer fetched again.
+- **Data feeds: a `>` inside a quoted XML attribute** no longer ends its tag (`title="a > b"`
+  gave wrong rows).
+- **MQTT: a subscription of a persistent session that can't be saved is refused** (reason
+  0x80), and the log says once that sessions can't be saved. It was answered as done, and was
+  gone after the broker's next start.
+- **`join_own_site` no longer forgets the host's other services when their list can't be
+  read**: it gives the error. Those counted as joined machines then, which stops a restore.
+- **Virtual screens on Windows: the driver's settings are written whole or not at all**, and
+  an error says when they couldn't be put back as they were. A file cut short by a crash or a
+  full disk kept screens from being added or removed.
+- **A yt-dlp update fails when IDN Data can't note that no older release is to be taken after
+  it**; the program there stays in use. The note was missing without a word.
+- **Site link: a source this machine can't decode says so**, on both sides: the log once, and
+  the link's status (`LinkStatus::refused`, a new field; `refused: [{source, why}]` in its
+  JSON), as a source the far side won't send does. The `refused` message says which of the
+  two it is (`cant_decode`; `Control::Refused` has the field). The decoder is tried again
+  every 30 s; it was opened, and its failure logged, for every picture and sound packet.
+- **`media::convert` leaves the caller's thread at its priority.** The low-priority work has
+  a thread of its own; `progress` is still called on the caller's. On Linux the caller's
+  stayed at nice 10 for good.
+- **`media::convert` removes `OUTPUT.part` when it can't be renamed** (on Windows, the output
+  open in another program).
+- **Display: a TV's power is asked 2 s after a `tv` command.** It was asked at once when the
+  last time was longer ago, and the panel showed a TV just turned on as off for up to 10 s.
+- **`idn-display --kms` goes on after a draw that failed**, and draws it again; it ends once no
+  draw has worked for 10 s. One missed frame could end it.
+- **Display: failed draws are logged once, then once a minute with their count**, not for every
+  picture.
+- **Display: `routed_to` is null once the connection is lost**; it went on naming the last
+  source. When a routing source sends the screen to the same source again after that, there is a
+  `routed` event again.
+- **OBS plugin: an output that can't start says why**, in the panel's `error` and as OBS's last
+  error of the output, not only "see OBS's log".
+- **`Capture::ended()` says why at every call** once the capture is over, not only at the first.
+- **A Site Manager on Postgres that stops has its state folder's files in the store as they are
+  then.** An embedded one (the Node.js binding, a sidecar, a tenant) sent nothing at its stop:
+  what was written since the last sync, up to 30 s before, was missing for a start on an empty
+  folder, or there as it was half written, as a Voice recording made just before was. Its stop
+  now ends the talks going on, finishes Voice's recordings, and then sends what changed, by 3.5 s
+  from its beginning. When that fails or takes too long, the log says so,
+  `SiteManager::shutdown()` answers `false` (it had no answer) and `close()` of the binding has
+  `files` in `late`. A `Handle`'s stop does the same with its own limit. New:
+  `idn_store::Store::files_sync_last`, `idn_voice::hub::Hub::finish_recordings`.
+- **A state file written again in the moment it was sent to Postgres is sent again**, also when
+  sending it took over 2 s: the second write could be taken for no change, for good.
+
 ## [v0.4.50-Beta85] — 2026-12-23 (pre-release)
 
 ### Added

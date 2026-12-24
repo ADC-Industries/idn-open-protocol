@@ -8,6 +8,13 @@ use super::*;
 /// membership keeps answers for).
 const KEY_TICKETS: usize = 64;
 
+/// The error `e` of a relayed pairing as the request's answer, with its kind (the client's
+/// call gives the same one as without a Node).
+fn refused_as(rq: &Req<'_>, e: io::Error) -> Element {
+    let kind = format!("{:?}", e.kind());
+    rq.refused(e).with_attr("kind", &kind)
+}
+
 impl NodeCore {
     /// Uses a panel token: once, within 60 s of its issue; whether it is full
     /// ([`NodeCore::issue_token`]).
@@ -22,14 +29,18 @@ impl NodeCore {
 
     /// Checks a PIN that leaves simple mode (§N.20): none set, anything goes; five wrong
     /// in a row, a minute's wait.
-    pub(super) fn check_panel_pin(&self, pin: &str) -> Result<(), String> {
+    pub(super) fn check_panel_pin(&self, pin: &str) -> Result<(), Refusal> {
         let Some(hash) = self.settings().panel_pin else {
             return Ok(());
         };
         // The try counted as wrong before the (slow) check: tries at the same time can't
         // all slip under the limit (as logins).
-        self.pin_lock
-            .check(|| idn_web::verify_password(&hash, pin.trim()))
+        self.pin_lock.attempt().map_err(|e| Code::TooMany.why(e))?;
+        if !idn_web::verify_password(&hash, pin.trim()) {
+            return Err(Code::CodeWrong.why("wrong PIN"));
+        }
+        self.pin_lock.succeeded();
+        Ok(())
     }
 
     /// Whether program `cid` may relay pairings with the site's code: the program that
@@ -94,11 +105,9 @@ impl NodeCore {
                     }
                     rq.ok().with_attr("ticket", &t.to_string())
                 }
-                Err(x) => rq
-                    .error("failed", &x.to_string())
-                    .with_attr("kind", &format!("{:?}", x.kind())),
+                Err(x) => refused_as(rq, x),
             },
-            None => rq.error("state", "not in a site"),
+            None => rq.error(Code::NoSite, "not in a site"),
         }
     }
 
@@ -107,7 +116,7 @@ impl NodeCore {
     pub(super) fn req_pairing_code(&self, rq: &Req<'_>) -> Element {
         if !self.may_relay(rq.cid) {
             return rq.error(
-                "denied",
+                Code::NotAllowed,
                 "the pairing code is for the program hosting this IDN Node (or an administrator)",
             );
         }
@@ -118,11 +127,9 @@ impl NodeCore {
                     .with_attr("code", &code)
                     .with_attr("until", &until.to_string())
                     .with_attr("left", &left.as_secs().to_string()),
-                Err(x) => rq
-                    .error("failed", &x.to_string())
-                    .with_attr("kind", &format!("{:?}", x.kind())),
+                Err(x) => refused_as(rq, x),
             },
-            None => rq.error("state", "not in a site"),
+            None => rq.error(Code::NoSite, "not in a site"),
         }
     }
 
@@ -135,7 +142,9 @@ impl NodeCore {
         ) {
             // (Only the program that asked is answered: an answer is taken once, and
             // it is a site key.)
-            (Some(_), Some(t)) if !self.asked_by(t, cid) => rq.error("bad", "no such pairing"),
+            (Some(_), Some(t)) if !self.asked_by(t, cid) => {
+                rq.error(Code::NotFound, "no such pairing")
+            }
             (Some(e), Some(t)) => match e.key_status(t) {
                 idn_open_protocol::trust::KeyStatus::Waiting { code_wrong } => {
                     let w = rq.ok().with_attr("waiting", "true");
@@ -154,8 +163,8 @@ impl NodeCore {
                     .with_attr("engine", &g.engine)
                     .with_attr("error", &g.error),
             },
-            (None, _) => rq.error("state", "not in a site"),
-            _ => rq.error("bad", "no ticket"),
+            (None, _) => rq.error(Code::NoSite, "not in a site"),
+            _ => rq.error(Code::BadRequest, "no ticket"),
         }
     }
 
@@ -168,7 +177,7 @@ impl NodeCore {
         ) {
             (Some(e), Some(t)) => {
                 if !self.asked_by(t, cid) {
-                    rq.error("bad", "no such pairing")
+                    rq.error(Code::NotFound, "no such pairing")
                 } else {
                     // (Kept while its answer is still to collect: a key that came
                     // just before is the program's.)
@@ -177,14 +186,12 @@ impl NodeCore {
                             self.key_tickets.lock_ok().remove(&t);
                             rq.ok()
                         }
-                        Err(x) => rq
-                            .error("failed", &x.to_string())
-                            .with_attr("kind", &format!("{:?}", x.kind())),
+                        Err(x) => refused_as(rq, x),
                     }
                 }
             }
-            (None, _) => rq.error("state", "not in a site"),
-            _ => rq.error("bad", "no ticket"),
+            (None, _) => rq.error(Code::NoSite, "not in a site"),
+            _ => rq.error(Code::BadRequest, "no ticket"),
         }
     }
 
@@ -210,7 +217,7 @@ impl NodeCore {
         let m = rq.m;
         match self.check_panel_pin(m.attr("pin").unwrap_or("")) {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("denied", &e),
+            Err(e) => rq.refused(e),
         }
     }
 
@@ -222,7 +229,7 @@ impl NodeCore {
             ..Default::default()
         }) {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("refused", &e.to_string()),
+            Err(e) => rq.refused(e),
         }
     }
 
@@ -233,7 +240,7 @@ impl NodeCore {
         let cid = rq.cid;
         if !self.panel_running() {
             return rq.error(
-                "no_panel",
+                Code::NotRunning,
                 "this IDN Node runs without its HTTP API (the program hosting it is its UI)",
             );
         }

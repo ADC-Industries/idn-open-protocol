@@ -94,7 +94,7 @@ impl LibraryServer {
     /// - `previews` `{on?, height?, kbps?}`: the preview copies' settings changed (none
     ///   given: as they are) → `{"on", "height", "kbps", "made_here"?, "error"?}`;
     /// - any other library request by its name without `idn.library.` (`sets`, `merge`,
-    ///   `fonts`…), with its fields.
+    ///   `fonts`, `check`…), with its fields.
     ///
     /// Who the program acts for: `"as": {"role", "user"}` ([`Caller::local`]; an
     /// administrator unless it says). (`rev`: the item's revision the change was made
@@ -214,6 +214,7 @@ impl LibraryServer {
             .or_else(|| crate::filekinds::request(self, who, kind, v))
             .or_else(|| crate::archive::request(self, who, kind, v))
             .or_else(|| crate::transcripts::request(self, who, kind, v))
+            .or_else(|| super::check::request(self, who, kind, v))
     }
 
     /// What checks the site token a request that changes the folders or the settings
@@ -281,7 +282,13 @@ impl LibraryServer {
                 )
             }
             kinds::CATALOG => {
-                let mut c = self.catalog();
+                // (Those coming are asked for again and again to show how far each is: no
+                // walk through the folder for it.)
+                let mut c = if v["coming"] == true {
+                    self.catalog_as_known()
+                } else {
+                    self.catalog()
+                };
                 // (`kinds`: only items of those kinds.)
                 if let Some(k) = v["kinds"].as_array() {
                     c.items

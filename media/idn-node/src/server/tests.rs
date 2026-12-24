@@ -20,6 +20,24 @@ fn services_off_of_no_service_are_dropped_on_load() {
     assert!(s.services_off.0.contains("mixer"), "{:?}", s.services_off);
 }
 
+/// The media folder is the service's own from the first moment: the user's, indexed and
+/// given an archive first, was the library's until the service said it was one.
+#[test]
+fn a_services_library_never_opens_in_the_users_folder() {
+    let dir = idn_common::testing::TempDir::new("idn-node-service-media");
+    let services = idn_common::testing::TempDir::new("idn-node-service-media-own");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.data.library = true;
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let own = services.join("media");
+    let core = NodeCore::start_in(dir.path(), true, own.clone()).unwrap();
+    assert!(core.runs_as_service() && core.media.library());
+    assert_eq!(core.media.dir(), own);
+    assert!(own.is_dir());
+    assert!(!dir.join("media").exists());
+}
+
 /// The Node's own routers (§N.29): each running one is an output under the Node's own
 /// entry among the programs (the status and the report list it), a failed one isn't; the
 /// status says how each is doing; none left, the entry goes.
@@ -692,6 +710,54 @@ fn another_sites_options_are_not_told_as_this_sites() {
     assert_eq!(told(&ca_fp), 9, "its own: told");
 }
 
+/// A site that removed this machine and let it in again by a token: one `site_revoked` with
+/// `over: true`, the site and its address in it; joined with nothing taken back before,
+/// none.
+#[test]
+fn a_site_joined_again_after_a_revocation_says_it_is_over_once() {
+    use crate::link::sites::Joined;
+    use idn_open_protocol::trust::pki::{Ca, KeyFile};
+    let dir = idn_common::testing::TempDir::new("idn-node-revoked-over");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let join = || {
+        let (cert, _) = ca.issue(&core.device_key.spki(), "PC", "app").unwrap();
+        core.join_by_token(&Joined {
+            ca: ca.cert_der(),
+            cert,
+            crl: Vec::new(),
+            urls: vec!["wss://sm.example/link".into()],
+            name: "PC".into(),
+            site_name: Some("Church".into()),
+            tags: Default::default(),
+        })
+        .unwrap()
+    };
+    let said = || {
+        let (l, _) = core.problem_events.since(0);
+        l.into_iter()
+            .filter(|e| e["event"] == "site_revoked")
+            .collect::<Vec<_>>()
+    };
+    let slot = join();
+    assert!(said().is_empty(), "{:?}", said());
+    let mut r = core.record(&slot);
+    r.revoked = true;
+    core.save_record(&slot, &r);
+    core.say_revoked(&r, false);
+    join();
+    assert!(!core.record(&slot).revoked);
+    join();
+    let l = said();
+    assert_eq!(l.len(), 2, "{l:?}");
+    for e in &l {
+        assert_eq!(e["site"], r.id.as_str());
+        assert_eq!(e["server"], r.server.as_str());
+    }
+    assert!(l[0]["over"].is_null() && l[0]["level"] == "warning");
+    assert!(l[1]["over"] == true && l[1]["level"] == "ok");
+}
+
 /// A membership joined on the LAN that the site told its link's addresses is shown over
 /// the link (`both`) only when this Node runs the link (N14, Beta36): a Node with no link
 /// said "on the LAN and over the link" while nothing used it.
@@ -955,9 +1021,15 @@ fn a_restored_sites_certificate_is_joined_with_and_overwrites_no_other_site() {
         std::fs::write(sm.join(HOST_CA), &ca).unwrap();
         std::fs::write(sm.join(HOST_CERT), &cert).unwrap();
     };
+    // It can't be taken in now: kept for the next look, with no slot left behind.
+    hand_over();
+    std::fs::write(sm.join(HOST_CA), b"cut short").unwrap();
+    core.take_host_issued(sm.path());
+    assert!(sm.join(HOST_CERT).exists() && sm.join(HOST_CA).exists());
+    assert_eq!((core.settings().site, core.slots().len()), (None, 0));
     hand_over();
     core.take_host_issued(sm.path());
-    assert!(!sm.join(HOST_CERT).exists());
+    assert!(!sm.join(HOST_CERT).exists() && !sm.join(HOST_CA).exists());
     let own = core.settings().site.expect("the restored site active");
     let rec = core.record(&own);
     assert_eq!(rec.server, site_here::OWN_SERVER);
@@ -1054,9 +1126,9 @@ fn the_certificate_of_the_site_manager_run_beside_it_makes_its_site_active() {
     // left, not switched away from, no token join elsewhere.
     assert!(!core.settings().sitemanager.on);
     let e = core.leave_site().unwrap_err();
-    assert!(e.contains("Site Manager"), "{e}");
+    assert!(e.text.contains("Site Manager"), "{e}");
     let e = core.switch_site(&first, false).unwrap_err();
-    assert!(e.contains("Site Manager"), "{e}");
+    assert!(e.text.contains("Site Manager"), "{e}");
     assert!(core.may_join_by_token().is_err());
     assert_eq!(core.settings().site, Some(restored.clone()));
     // Told none: nothing taken.

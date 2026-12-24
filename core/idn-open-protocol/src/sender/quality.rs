@@ -50,8 +50,33 @@ impl Adapt {
             .report
             .lock_ok()
             .as_ref()
-            .map_or((0, 0), |r| (r.v_lost, r.v_late));
+            .map_or((0, 0), |r| (r.v_held, r.v_late));
+        let lost = lost.saturating_add(client.lossy.load(Ordering::Relaxed));
         self.adjust(client.skipped.load(Ordering::Relaxed), lost, late);
+    }
+
+    /// Whether more than `pct` % of the pictures, and of the sound messages, were lost on
+    /// the way between two reports of a receiver (a second). One message alone isn't a
+    /// rate: at 60 pictures a second it would be 1.6 %.
+    pub(super) fn losses(
+        last: &crate::ext::ReceiverReport,
+        now: &crate::ext::ReceiverReport,
+        pct: f64,
+    ) -> (bool, bool) {
+        let over = |got: u64, lost: u64| {
+            lost > 1 && lost as f64 * 100.0 > pct * got.saturating_add(lost) as f64
+        };
+        let way = |r: &crate::ext::ReceiverReport| r.v_lost.saturating_sub(r.v_held);
+        (
+            over(
+                now.v_rx.saturating_sub(last.v_rx),
+                way(now).saturating_sub(way(last)),
+            ),
+            over(
+                now.a_rx.saturating_sub(last.a_rx),
+                now.a_lost.saturating_sub(last.a_lost),
+            ),
+        )
     }
 
     pub(super) fn adjust(&mut self, skipped: u64, lost: u64, late: u64) {

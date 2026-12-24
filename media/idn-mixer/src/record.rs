@@ -70,6 +70,18 @@ pub const DESK: &str = "desk.json";
 /// The desk's settings as it stopped.
 pub const DESK_END: &str = "desk-end.json";
 
+/// The id of the recording in `dir`: made as it was recorded, in its [`SESSION`], and its
+/// own wherever its folder goes and whatever it is named. `None`: it has none (made by
+/// another program), or not one that can be a folder's name.
+pub fn id_of(dir: &Path) -> Option<String> {
+    let b = idn_common::fsutil::read_capped(&dir.join(SESSION), 1 << 20).ok()?;
+    let v: Value = serde_json::from_slice(&b).ok()?;
+    v["id"]
+        .as_str()
+        .filter(|i| (8..=64).contains(&i.len()) && i.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(str::to_owned)
+}
+
 /// The recordings under `root`, newest first: each folder's name, start, length, tracks.
 pub fn recordings(root: &Path) -> Vec<Value> {
     recordings_by_time(root)

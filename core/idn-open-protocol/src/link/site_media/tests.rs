@@ -190,6 +190,7 @@ fn a_refused_source_waits_and_the_end_is_seen() {
     f.say(&Control::Refused {
         source: CAM.into(),
         why: "the link is full".into(),
+        cant_decode: false,
     });
     let ViewerEvent::Refused { source, why } =
         event(&v, |e| matches!(e, ViewerEvent::Refused { .. }))
@@ -463,7 +464,8 @@ fn the_control_messages_read_as_the_session_writes_them() {
         read(r#"{"t":"refused","source":"A (b)","why":"the link is full"}"#),
         Control::Refused {
             source: "A (b)".into(),
-            why: "the link is full".into()
+            why: "the link is full".into(),
+            cant_decode: false
         }
     );
     assert_eq!(

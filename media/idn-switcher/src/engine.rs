@@ -8,7 +8,7 @@ use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig,
 };
-use idn_open_protocol::audio::{Lane, LaneConfig, Mixer};
+use idn_open_protocol::audio::{Follow, Lane, LaneConfig, Mixer, RoutedLanes};
 use idn_open_protocol::input::{ConnectionState, Input, InputConfig, InputEvent};
 use idn_open_protocol::shq::{Fourcc, Plane};
 use serde_json::{Value, json};
@@ -70,8 +70,9 @@ use support::{
     stinger_of, to_planes,
 };
 pub use types::{
-    AudioSource, InputName, PictureLoader, SlideAction, Slideshow, Source, Stinger, TimerAction,
-    TimerMode, TitlePictureLoader, Trigger, TriggerAction, TriggerEvent, View,
+    AudioSource, FileStamp, InputName, PictureLoader, SlideAction, Slideshow, Source, Stinger,
+    TimerAction, TimerMode, TitlePictureLoader, TitlePictureStamp, Trigger, TriggerAction,
+    TriggerEvent, View,
 };
 
 /// Pictures in a slideshow, at most.
@@ -153,6 +154,11 @@ pub struct SwitcherConfig {
     /// says it had no answer (its last rows stay); other titles' data and the captions go
     /// on meanwhile. Default 10 s.
     pub data_timeout: Duration,
+    /// How often the files of titles' pictures are looked at for a change (a new logo saved
+    /// over the old one): one changed, and the same at two looks, is read again and its
+    /// titles drawn with it. Default 2 s. Needs
+    /// [`Switcher::set_title_picture_stamp`] (the switcher service sets it).
+    pub title_pictures_check: Duration,
     /// For the switcher service: after a restart it makes itself (a new format), what was
     /// on program and preview comes back if the next start comes within this; after any
     /// other start the program is black. Default 60 s.
@@ -443,6 +449,9 @@ struct SlotLink {
     use_changed: Condvar,
     /// It receives now (a network input: its connection is open).
     active: AtomicBool,
+    /// Its connection, not made yet, is to be opened again: the site's encryption is known
+    /// now.
+    reopen: AtomicBool,
     stop: AtomicBool,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -516,6 +525,9 @@ struct SlotPictures {
     /// they come.
     #[cfg(feature = "gpu")]
     gpu_filters: Arc<crate::gpu_filter::GpuFilters>,
+    /// Its pictures kept on the GPU, as read back from there (its own lock, taken last).
+    #[cfg(feature = "gpu")]
+    reads: Arc<crate::frame::ReadBack>,
     /// The newest picture fitted to the program size, the count it was made from and its
     /// timestamp.
     fitted: Mutex<Option<(u64, Arc<Frame>, i64)>>,
@@ -602,6 +614,7 @@ type StingerHook = Arc<dyn Fn(u32) + Send + Sync>;
 ///   input's `sound.meter` (the meters) and before an input's `sound.monitor_lane` (the
 ///   monitor following a change of what it hears);
 /// - `sound.tracks` before an input's `sound.track_lanes` (the frame's sound);
+/// - `routing.node` before `routing.late` (the Node reached after the start);
 /// - `titling.fonts` before `titling.timers` (a title drawn with a timer in it);
 /// - `titling.title_texts` before `titling.titles` and before an input's `pics` locks (a
 ///   title shown as drawn, `show_title`);
@@ -612,7 +625,8 @@ type StingerHook = Arc<dyn Fn(u32) + Send + Sync>;
 ///   `inputs`, the input's `label`, then one of `layers.scenes`, `cams.views`,
 ///   `titling.titles` or `media.slides` (and the slideshow's `run`) let go again, then the
 ///   input's `on_air_snapshot`, `cams.cameras`, the input's `status.last_error`,
-///   `status.lost` and `link.input`, `titling.title_data`, and the input's `pics.filters`.
+///   `status.lost` and `link.input`, `titling.title_data`, and the input's `pics.filters`;
+///   `pics.reads` is let go again at once.
 ///
 /// Any other lock is taken alone: take it after letting the others go, or add it here.
 struct Shared {
@@ -700,8 +714,8 @@ struct TitleParts {
     titles: Mutex<BTreeMap<u32, crate::title::Title>>,
     /// Each title's texts as last drawn (drawn again when a clock or timer changes them).
     title_texts: Mutex<BTreeMap<u32, Vec<String>>>,
-    /// Pictures titles show, read once (§S.19).
-    title_pictures: Mutex<BTreeMap<String, Arc<crate::title::Picture>>>,
+    /// Pictures titles show, read once (§S.19) and again when their file changes.
+    title_pictures: Mutex<BTreeMap<String, TitlePicture>>,
     /// Held by a title's change from its drawing to letting go of unused pictures: another
     /// change's letting go doesn't drop a picture this one has read but not yet put in
     /// `titles`.
@@ -712,6 +726,12 @@ struct TitleParts {
     fonts: Mutex<Option<crate::title::Fonts>>,
     /// How titles read their pictures, as RGBA (else through the media's `loader`).
     title_loader: Mutex<Option<TitlePictureLoader>>,
+    /// What tells that a title picture's file changed.
+    title_stamp: Mutex<Option<TitlePictureStamp>>,
+    /// The folders titles' data and LUT files may be in besides
+    /// [`SwitcherConfig::data_access`]'s: the media folder of a Node reached after the
+    /// start.
+    data_dirs: Mutex<Vec<std::path::PathBuf>>,
     /// Timers, by name (§S.19).
     timers: Mutex<BTreeMap<String, Timer>>,
     /// Counts the timers' seconds moving on (a running timer's or an until timer's), raised
@@ -719,6 +739,13 @@ struct TitleParts {
     /// of the state's own (`state_version`): a countdown's tick doesn't make the watchers
     /// that act on real changes build the state again.
     timer_ticks: AtomicU64,
+}
+
+/// A title's picture as read, and its file's stamp then (`None`: not known).
+#[derive(Clone)]
+struct TitlePicture {
+    picture: Arc<crate::title::Picture>,
+    stamp: Option<FileStamp>,
 }
 
 /// Cameras' control and virtual shots (`Shared::cams`).
@@ -795,7 +822,7 @@ struct SoundParts {
 /// Sound routed in from desks and the Node (`Shared::routing`).
 struct RoutingParts {
     /// Routed sound: a lane per transmitter while it is the audio source.
-    routed: Arc<Mutex<BTreeMap<String, Lane>>>,
+    routed: Arc<Mutex<RoutedLanes>>,
     routed_on: Arc<AtomicBool>,
     /// The stream's delay (ms) its routed lanes are made with: with one, they hold it
     /// rather than adapting (an adapting lane came back down from it, a minute at a time).
@@ -813,6 +840,15 @@ struct RoutingParts {
     /// The machine's Node once reached: at the start ([`SwitcherConfig::node`]), or later
     /// ([`Switcher::attach_node`]). The desks' feeds are routed through it.
     node: Mutex<Option<Arc<idn_open_protocol::node::Node>>>,
+    /// What a Node reached after the start gives the connections opened from then on.
+    late: Mutex<Option<LateSite>>,
+}
+
+/// The site's encryption and Discovery Server, from a Node reached after the start.
+#[derive(Clone)]
+struct LateSite {
+    secure: idn_open_protocol::secure::SecureConfig,
+    discovery: Option<String>,
 }
 
 /// The other sources on the network (`Shared::sources`).
@@ -920,6 +956,7 @@ pub struct Switcher {
     filters: Option<std::thread::JoinHandle<()>>,
     titles: Option<std::thread::JoinHandle<()>>,
     data: Option<std::thread::JoinHandle<()>>,
+    title_files: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Switcher {
@@ -941,6 +978,29 @@ impl Switcher {
     /// turned into RGBA once).
     pub fn set_title_picture_loader(&self, loader: TitlePictureLoader) {
         *self.shared.titling.title_loader.lock_ok() = Some(loader);
+    }
+
+    /// What tells that a title picture's file changed, by its name: a picture whose
+    /// [`FileStamp`] is another than when it was read is read again
+    /// ([`SwitcherConfig::title_pictures_check`]). Without it each is read once. It is
+    /// asked on a thread of its own, and as a title is set.
+    pub fn set_title_picture_stamp(&self, stamp: TitlePictureStamp) {
+        *self.shared.titling.title_stamp.lock_ok() = Some(stamp);
+    }
+
+    /// One more folder titles' data and LUT files may be read from (the media folder of a
+    /// Node reached after the start).
+    pub(crate) fn allow_data_dir(&self, dir: std::path::PathBuf) {
+        let mut dirs = self.shared.titling.data_dirs.lock_ok();
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+
+    /// The encryption of the connections opened now.
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn secure_now(&self) -> Option<idn_open_protocol::secure::SecureConfig> {
+        self.shared.site().0
     }
 
     /// Called with a stinger's clip input as each stinger starts — a program plays a file
@@ -969,6 +1029,31 @@ impl Shared {
     fn rate(&self) -> u32 {
         self.cfg.rate
     }
+
+    /// The encryption and the Discovery Server for a connection opened now: as set at the
+    /// start, else from a Node reached since.
+    fn site(
+        &self,
+    ) -> (
+        Option<idn_open_protocol::secure::SecureConfig>,
+        Option<String>,
+    ) {
+        let late = self.routing.late.lock_ok().clone();
+        let (secure, discovery) = late.map_or((None, None), |l| (Some(l.secure), l.discovery));
+        (
+            self.cfg.secure.clone().or(secure),
+            self.cfg.discovery_server.clone().or(discovery),
+        )
+    }
+
+    /// Where titles' data and LUT files may be read from now.
+    fn data_access(&self) -> crate::data::Access {
+        let mut access = self.cfg.data_access.clone();
+        access
+            .dirs
+            .extend(self.titling.data_dirs.lock_ok().iter().cloned());
+        access
+    }
 }
 
 impl Drop for Switcher {
@@ -992,6 +1077,9 @@ impl Drop for Switcher {
             let _ = t.join();
         }
         if let Some(t) = self.data.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.title_files.take() {
             let _ = t.join();
         }
         // Not under the inputs' lock: a delay input's, a preset input's or a shot's worker

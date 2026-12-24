@@ -52,7 +52,7 @@ pub(in crate::engine) struct Places {
     library: Mutex<Option<PathBuf>>,
     /// The recording whose peaks are being made.
     peaks_job: Arc<Mutex<Option<PathBuf>>>,
-    /// The folders of recordings being moved, both ends.
+    /// The folders of recordings being moved (both ends), renamed or deleted.
     moving: Arc<Mutex<BTreeSet<PathBuf>>>,
 }
 
@@ -72,6 +72,21 @@ struct OnDrop<F: FnMut()>(F);
 impl<F: FnMut()> Drop for OnDrop<F> {
     fn drop(&mut self) {
         (self.0)()
+    }
+}
+
+/// Folders of recordings being moved, renamed or deleted, until dropped.
+struct Leaving {
+    moving: Arc<Mutex<BTreeSet<PathBuf>>>,
+    dirs: Vec<PathBuf>,
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        let mut m = self.moving.lock_ok();
+        for d in &self.dirs {
+            m.remove(d);
+        }
     }
 }
 
@@ -176,7 +191,7 @@ impl Console {
             for (t, mut v) in record::recordings_by_time(&dir) {
                 v["place"] = json!(place);
                 if let Some(name) = v["name"].as_str().map(str::to_owned) {
-                    let local = self.local_versions(&name);
+                    let local = self.local_versions(dir.join(&name));
                     let mixes = record::moves::listing(&dir.join(&name), Some(local.as_path()));
                     v["mixes"] = json!(mixes);
                     let edits = record::edit::listing(&dir.join(&name), Some(local.as_path()));
@@ -226,7 +241,36 @@ impl Console {
         }
     }
 
-    /// Refused while the recording in `dir` is being moved.
+    /// The recordings' places a new recording isn't made in, `root` being the one it is.
+    pub(super) fn other_places(&self, root: &Path) -> Vec<PathBuf> {
+        self.recording_places()
+            .into_iter()
+            .map(|(_, d)| d)
+            .filter(|d| d != root)
+            .collect()
+    }
+
+    /// Takes the recording in `from` for a move (to `to`), a renaming or a deletion: held
+    /// until dropped. Refused while another has it, and while an export of it runs or
+    /// waits.
+    fn take_away(&self, from: &Path, to: Option<&Path>) -> Result<Leaving, String> {
+        let dirs: Vec<PathBuf> = std::iter::once(from).chain(to).map(Into::into).collect();
+        let moving = self.shared.places.moving.clone();
+        {
+            let mut m = moving.lock_ok();
+            if dirs.iter().any(|d| m.contains(d)) {
+                return Err("busy: the recording is being moved".into());
+            }
+            m.extend(dirs.iter().cloned());
+        }
+        let held = Leaving { moving, dirs };
+        // (Held first, then looked: an export asked for at this moment looks the other
+        // way round, so one of the two is refused.)
+        self.shared.render.not_wanted(from)?;
+        Ok(held)
+    }
+
+    /// Refused while the recording in `dir` is being moved, renamed or deleted.
     pub(in crate::engine) fn not_moving(&self, dir: &Path) -> Result<(), String> {
         if self.shared.places.moving.lock_ok().contains(dir) {
             return Err("the recording is being moved".into());
@@ -243,12 +287,6 @@ impl Console {
             .as_ref()
             .is_some_and(|r| r.dir.as_path() == dir)
             || idn_library::recording::growing(dir)
-    }
-
-    /// The desk's settings now as a recording keeps them (`desk.json`, `desk-end.json`):
-    /// as a snapshot holds them, with the IEM mixes and marks.
-    pub(super) fn desk_file(&self) -> Result<Vec<u8>, String> {
-        serde_json::to_vec_pretty(&self.snapshot_form()).map_err(|e| e.to_string())
     }
 
     /// Recording `recording`'s desk settings as it started (`end`: as it stopped), as a
@@ -463,10 +501,10 @@ impl Console {
 
     /// Moves finished recording `recording` to `to` (`"library"` or `"folder"`), in the
     /// background: `recording_moved` or `recording_move_failed` when it ends. It is in the
-    /// new place whole or not at all ([`record::moving`]). Refused
-    /// while it records, plays in the soundcheck or has its peaks made, and when `to`
-    /// has a recording of that name. (This desk's local mix versions of it stay theirs:
-    /// they are kept by the recording's folder name, which the move keeps.)
+    /// new place whole or not at all ([`record::moving`]). Refused while it records, plays
+    /// in the soundcheck, has its peaks made, or an export of it runs or waits, and when
+    /// `to` has a recording of that name. (This desk's local mix versions of it stay
+    /// with it: they are kept by its id, or its folder's name, which the move keeps.)
     pub fn recording_move(&self, recording: &str, to: &str) -> Result<(), String> {
         name_ok(recording)?;
         let library = || {
@@ -503,33 +541,18 @@ impl Console {
         if self.shared.places.peaks_job.lock_ok().as_ref() == Some(&from) {
             return Err("busy: its peaks are being made".into());
         }
-        let moving = self.shared.places.moving.clone();
-        {
-            let mut m = moving.lock_ok();
-            if m.contains(&from) || m.contains(&target) {
-                return Err("busy: the recording is being moved".into());
-            }
-            m.insert(from.clone());
-            m.insert(target.clone());
-        }
+        let held = self.take_away(&from, Some(&target))?;
         let (events, name, to) = (
             self.shared.events.clone(),
             recording.to_owned(),
             to.to_owned(),
         );
-        let ends = (from.clone(), target.clone());
-        let slot = moving.clone();
-        let spawned = std::thread::Builder::new()
+        // (Not started, it lets go of the recording as the closure goes.)
+        std::thread::Builder::new()
             .name("idn-mixer-move".into())
             .spawn(move || {
-                let moved = {
-                    let _done = OnDrop(|| {
-                        let mut m = slot.lock_ok();
-                        m.remove(&ends.0);
-                        m.remove(&ends.1);
-                    });
-                    record::moving::move_dir(&ends.0, &ends.1)
-                };
+                let moved = record::moving::move_dir(&from, &target);
+                drop(held);
                 events.put(match moved {
                     Ok(()) => idn_web::problems::event(
                         "recording_moved",
@@ -544,21 +567,17 @@ impl Console {
                         json!({"recording": name, "to": to, "error": e.to_string()}),
                     ),
                 });
-            });
-        if let Err(e) = spawned {
-            let mut m = moving.lock_ok();
-            m.remove(&from);
-            m.remove(&target);
-            return Err(e.to_string());
-        }
-        Ok(())
+            })
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
 
     /// Finished recording `recording` of the desk's own folder, with nothing using it:
-    /// its folder. Refused for one in the library (an item of the library: renamed and
-    /// deleted there), while it is being made, loaded in the soundcheck, moved, or has
-    /// its peaks made.
-    fn own_idle(&self, recording: &str) -> Result<PathBuf, String> {
+    /// its folder, taken for a renaming or a deletion until what comes with it is dropped.
+    /// Refused for one in the library (an item of the library: renamed and deleted there),
+    /// while it is being made, loaded in the soundcheck, moved, or has its peaks made, and
+    /// while an export of it runs or waits.
+    fn own_idle(&self, recording: &str) -> Result<(PathBuf, Leaving), String> {
         name_ok(recording)?;
         let dir = self.folder_recordings().join(recording);
         if !dir.is_dir() {
@@ -592,17 +611,18 @@ impl Console {
         if self.shared.places.peaks_job.lock_ok().as_ref() == Some(&dir) {
             return Err("busy: its peaks are being made".into());
         }
-        self.not_moving(&dir)?;
-        Ok(dir)
+        let held = self.take_away(&dir, None)?;
+        Ok((dir, held))
     }
 
     /// Renames finished recording `recording` of the desk's own folder to `name` (its
-    /// folder's name: what the recordings list); this desk's local mix versions of it
-    /// follow (§M.36). Refused as [`Console::recording_delete`] is, when either place has
-    /// a recording `name`, and when the desk keeps local versions under `name` already
-    /// (of a recording gone) while this one has some.
+    /// folder's name: what the recordings list); this desk's local mix versions of it stay
+    /// with it (§M.36: they are kept by its id; those of a recording without one, kept by
+    /// its folder's name, are renamed too). Refused as [`Console::recording_delete`] is,
+    /// when either place has a recording `name`, and when versions to be renamed find some
+    /// under `name` already (of a recording gone).
     pub fn recording_rename(&self, recording: &str, name: &str) -> Result<(), String> {
-        let dir = self.own_idle(recording)?;
+        let (dir, _held) = self.own_idle(recording)?;
         if name_ok(name).is_err() || name.trim() != name || name.len() > 200 {
             return Err(
                 "name: a folder name (no / \\ : or leading dot, no space at its ends, at \
@@ -617,8 +637,9 @@ impl Console {
         {
             return Err(format!("there is a recording {name:?} already"));
         }
-        let (local, local_to) = (self.local_versions(recording), self.local_versions(name));
-        let versions = local.is_dir();
+        let to = dir.with_file_name(name);
+        let (local, local_to) = (self.local_versions(&dir), self.local_versions(&to));
+        let versions = record::id_of(&dir).is_none() && local.is_dir();
         if versions && local_to.exists() {
             return Err(format!(
                 "this desk keeps mix versions of a recording {name:?} that is gone ({}): \
@@ -630,7 +651,7 @@ impl Console {
             std::fs::rename(&local, &local_to)
                 .map_err(|e| format!("its local mix versions: {e}"))?;
         }
-        if let Err(e) = std::fs::rename(&dir, dir.with_file_name(name)) {
+        if let Err(e) = std::fs::rename(&dir, &to) {
             if versions {
                 let _ = std::fs::rename(&local_to, &local);
             }
@@ -642,19 +663,39 @@ impl Console {
 
     /// Deletes finished recording `recording` of the desk's own folder, for good, and
     /// this desk's local mix versions of it (§M.36). Refused for one in the library
-    /// (deleted there, into its trash), and while it is being made, loaded in the
-    /// soundcheck, moved, or has its peaks made.
+    /// (deleted there, into its trash), while it is being made, loaded in the soundcheck,
+    /// moved, or has its peaks made, and while an export of it runs or waits.
     pub fn recording_delete(&self, recording: &str) -> Result<(), String> {
-        let dir = self.own_idle(recording)?;
-        let deleted = record::moving::delete_dir(&dir);
+        let (dir, _held) = self.own_idle(recording)?;
+        // (Looked up while its id can be read. A copy of the recording, made by hand, has
+        // the same id and so the same versions: they stay for it.)
+        let local = self.local_versions(&dir);
+        let copied = self.same_versions(&dir, &local);
+        let deleted = record::moving::delete_dir(&dir).map_err(|e| e.to_string());
         self.bump();
-        deleted.map_err(|e| e.to_string())?;
-        match std::fs::remove_dir_all(self.local_versions(recording)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                Err(format!("its local mix versions: {e}"))
-            }
-            _ => Ok(()),
+        if dir.exists() || copied {
+            return deleted;
         }
+        // (Out of the recordings, whether or not all of its folder could be removed.)
+        match std::fs::remove_dir_all(local) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                deleted.and(Err(format!("its local mix versions: {e}")))
+            }
+            _ => deleted,
+        }
+    }
+
+    /// Whether another recording than the one in `dir` has its local versions in `local`.
+    fn same_versions(&self, dir: &Path, local: &Path) -> bool {
+        local.is_dir()
+            && self.recording_places().into_iter().any(|(_, place)| {
+                std::fs::read_dir(place)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .any(|d| d != dir && d.is_dir() && self.local_versions(&d) == local)
+            })
     }
 
     /// A recording command by name and JSON body (`POST /api/v1/<cmd>`): its answer

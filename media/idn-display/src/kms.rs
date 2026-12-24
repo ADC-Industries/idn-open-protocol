@@ -83,7 +83,14 @@ pub fn connectors() -> Result<Vec<serde_json::Value>, String> {
     Ok(out)
 }
 
-/// Shows the source on `connector` until the process is stopped.
+/// How long a screen's draws may all fail before its program ends (whoever runs it then
+/// starts it again); one that fails now and then is only tried again.
+const DRAW_GIVE_UP: Duration = Duration::from_secs(10);
+/// How soon a failed draw is tried again when no new picture comes.
+const DRAW_AGAIN: Duration = Duration::from_millis(100);
+
+/// Shows the source on `connector` until the process is stopped, or no draw has worked
+/// for [`DRAW_GIVE_UP`].
 pub fn run(cfg: receive::Config, connector: &str) -> Result<(), String> {
     // The card that has it, connected, and its preferred mode (the first listed).
     let (card, info) = cards_of_machine()
@@ -141,11 +148,29 @@ pub fn run(cfg: receive::Config, connector: &str) -> Result<(), String> {
         stop,
         || {},
     );
-    r.draw()?;
+    let mut errors = crate::render::DrawErrors::default();
+    // Something is to be drawn: at first the black screen, then each picture, and again
+    // what couldn't be.
+    let mut owed = true;
     loop {
-        if let Some(p) = latest.wait(Duration::from_millis(500)) {
+        if owed {
+            let drawn = r.draw();
+            owed = drawn.is_err();
+            if errors
+                .drawn(&drawn, std::time::Instant::now())
+                .is_some_and(|failing| failing >= DRAW_GIVE_UP)
+            {
+                return drawn;
+            }
+        }
+        let wait = if owed {
+            DRAW_AGAIN
+        } else {
+            Duration::from_millis(500)
+        };
+        if let Some(p) = latest.wait(wait) {
             r.upload(&p);
-            r.draw()?;
+            owed = true;
         }
     }
 }
@@ -485,9 +510,8 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
                 if let Some(p) = p {
                     r.upload(&p);
                 }
-                if let Err(e) = r.draw() {
-                    eprintln!("idn-display: {e}");
-                }
+                let drawn = r.draw();
+                app.draw_errors.drawn(&drawn, std::time::Instant::now());
                 app.commands_presented();
             }
         }

@@ -323,7 +323,12 @@ fn tokens_work_once_and_only_for_their_site_and_time() {
     let w = hub.token(None, Duration::from_secs(60));
     let id = idn_link::token::Token::decode(&w).unwrap().id_hex();
     assert!(hub.sm.revoke_token(&id).unwrap());
-    let e = b.enrol(&w).unwrap_err().to_string();
+    let e = b.enrol(&w).unwrap_err();
+    assert_eq!(
+        idn_common::code::code_of(&e),
+        idn_common::code::Code::CodeRevoked
+    );
+    let e = e.to_string();
     assert!(e.contains("unknown token"), "{e}");
     a.stop();
     b.stop();

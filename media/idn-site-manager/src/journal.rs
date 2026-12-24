@@ -4,8 +4,14 @@
 //! What goes in: the link's events (joins, links, revocations, dead letters, requests,
 //! versions), the site authority's (join requests, approvals, refusals, join codes,
 //! relayed pairings), site monitoring's conditions and roll-up problems, the trust
-//! connection's online and offline, and the machines' own typed events as their Nodes
-//! pass them on (idn-node.md §N.41).
+//! connection's online and offline, and the machines' own alerts and typed events as their
+//! Nodes pass them on (idn-node.md §N.41, [`Journal::machine_alert`]).
+//!
+//! One name for each thing that happens, and one entry for one outage: a machine is
+//! `online` with its first connection and `offline` with its last, on the LAN or the link
+//! ([`Journal::connected`]), across a restart of the Site Manager too ([`Journal::not_back`]);
+//! what the Site Manager and a machine both see is kept from the first to tell it
+//! ([`Journal::outage`]).
 //!
 //! Who reads it: `GET /api/events` and the application's stream (`/api/stream`,
 //! sidecar §SC.3), the LAN API's push channel (`GET /api/v1/events`) and
@@ -18,17 +24,20 @@
 //! request's, a join code's) is its `ref`: `id` is always the journal's.
 
 use idn_common::sync::LockOk as _;
-use idn_web::problems::LogForward;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// The journal: a sequence number → one JSON record, the newest [`Journal::kept`] kept.
 pub(crate) const STREAM_EVENTS: idn_store::Table<u64, [u8]> =
     idn_store::Table::new("stream_events");
 /// The journal's own values: `stream_id` (a new one in every snapshot and restore, so a
-/// restored Site Manager is told apart from the one before).
+/// restored Site Manager is told apart from the one before); `outage/<event>/<fingerprint>`
+/// (when an outage not over yet was told, [`Journal::outage`]), `version/<fingerprint>`
+/// ([`Journal::machine_version`]) and `here/<fingerprint>` (when a machine connected now was
+/// told `online`, [`Journal::connected`]).
 pub(crate) const STREAM_META: idn_store::Table<str, str> = idn_store::Table::new("stream_meta");
 /// The site store's counters (the one declaration: the link's inbox, queue and dead
 /// letters count here too); the journal's newest number is [`EVENTS_COUNT`].
@@ -44,6 +53,71 @@ pub const KEPT_DEFAULT: u64 = 100_000;
 /// (`IDN_EVENTS_PAGE`): one further behind gets the newest this many and is told it
 /// missed some (it reads the whole state again).
 pub const PAGE_DEFAULT: usize = 500;
+/// How long after a start the machines connected before it have to come back by default,
+/// seconds (`IDN_EVENTS_BACK_S`): one that hasn't by then is `offline`.
+pub const BACK_WITHIN_DEFAULT_S: u64 = 60;
+
+/// How long a machine that goes on asking to join while it is denied stays one entry, seconds
+/// ([`Journal::refused`]): after it, its next refusal is told again.
+pub(crate) const REFUSED_AGAIN_S: u64 = 24 * 3600;
+
+/// The events of a machine that the Site Manager tells itself: the machine's own word of
+/// the same thing stays on the machine.
+const TOLD_BY_THE_SITE: &[&str] = &[
+    "join_denied",
+    "join_code_expired",
+    "join_code_burned",
+    "join_code_wrong",
+];
+
+/// The events of a machine whose fields are kept exactly as the machine gave them.
+const AS_GIVEN: &[&str] = &["site_switched", "too_many_sites", "site_revoked"];
+
+/// A denied machine's join refused.
+pub(crate) const JOIN_REFUSED: &str = "join_refused";
+
+/// The clock's outage, told by the machine and by site monitoring.
+pub(crate) const CLOCK_UNLOCKED: &str = "clock_unlocked";
+
+/// How a machine is connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Way {
+    /// The trust connection on the LAN.
+    Trust,
+    /// The machine link.
+    Link,
+}
+
+/// The ways a machine is connected now.
+#[derive(Debug, Clone, Copy, Default)]
+struct Connected {
+    trust: bool,
+    link: bool,
+    /// Told `online` before this start and not seen since ([`Journal::not_back`]).
+    before: bool,
+}
+
+impl Connected {
+    /// Whether the last thing told of it is its `online`.
+    fn told(self) -> bool {
+        self.trust || self.link || self.before
+    }
+}
+
+/// Where [`STREAM_META`] keeps that the machine `fp` was told `online`.
+fn here_key(fp: &str) -> String {
+    format!("here/{fp}")
+}
+
+/// What the journal knows of the machines from what was told, as the store keeps it.
+#[derive(Default)]
+struct Known {
+    /// The outages not over yet, and the denied machines whose refusal was told:
+    /// `<event>/<fingerprint>` → when they were told (seconds).
+    outages: BTreeMap<String, u64>,
+    /// Each machine's version as last seen, by fingerprint.
+    versions: BTreeMap<String, String>,
+}
 
 /// The journal. Cheap to clone; every clone is the same journal.
 #[derive(Clone)]
@@ -59,11 +133,17 @@ struct Inner {
     /// Where each event is published as it is kept (`idn/site/events`), once there is a
     /// broker.
     broker: Mutex<Option<idn_mqtt::Broker>>,
-    /// The rate limit in front of the site's log, for the events that go there too
-    /// ([`Journal::emit`]).
-    log: LogForward,
+    /// The machines connected now, by fingerprint ([`Journal::connected`]), kept in the
+    /// store too; held while their `online` or `offline` is written, so the entries are in
+    /// the order of what happened. Locked before `known` where both are.
+    here: Mutex<BTreeMap<String, Connected>>,
+    known: Mutex<Known>,
     kept: u64,
     page: usize,
+    /// When it was opened, and how long from then the machines connected before have to
+    /// come back ([`Journal::not_back`]).
+    opened: Instant,
+    back_within: Duration,
     /// The name its log lines start with (the link server's `Config::log_name`), when it
     /// has one.
     log_name: Option<String>,
@@ -94,22 +174,26 @@ pub(crate) fn count_setting(name: &str, default: u64, min: u64) -> u64 {
 
 impl Journal {
     /// The journal in `store` (its tables made if missing), its sizes from the
-    /// environment (`IDN_EVENTS_KEPT`, `IDN_EVENTS_PAGE`); its log lines start with
+    /// environment (`IDN_EVENTS_KEPT`, `IDN_EVENTS_PAGE`), and how long the machines
+    /// connected before have to come back (`IDN_EVENTS_BACK_S`); its log lines start with
     /// `log_name` when there is one (the link server's `Config::log_name`).
     pub fn open(store: &idn_store::Store, log_name: Option<String>) -> io::Result<Journal> {
         Journal::open_with(
             store,
             count_setting("IDN_EVENTS_KEPT", KEPT_DEFAULT, 1000),
             count_setting("IDN_EVENTS_PAGE", PAGE_DEFAULT as u64, 1) as usize,
+            Duration::from_secs(count_setting("IDN_EVENTS_BACK_S", BACK_WITHIN_DEFAULT_S, 1)),
             log_name,
         )
     }
 
-    /// [`open`](Self::open) keeping `kept` events, giving readers `page` at once.
+    /// [`open`](Self::open) keeping `kept` events, giving readers `page` at once and the
+    /// machines connected before `back_within` to come back.
     pub fn open_with(
         store: &idn_store::Store,
         kept: u64,
         page: usize,
+        back_within: Duration,
         log_name: Option<String>,
     ) -> io::Result<Journal> {
         store.write(|w| {
@@ -117,16 +201,37 @@ impl Journal {
             w.create_table(STREAM_META)?;
             w.create_table(COUNTS)
         })?;
-        let last = store.read(|r| Ok(r.get(COUNTS, EVENTS_COUNT)?.unwrap_or(0)))?;
+        let mut known = Known::default();
+        let mut here = BTreeMap::new();
+        let last = store.read(|r| {
+            r.scan(STREAM_META, .., false, |k, v| {
+                if let Some(k) = k.strip_prefix("outage/") {
+                    known.outages.insert(k.to_owned(), v.parse().unwrap_or(0));
+                } else if let Some(fp) = k.strip_prefix("version/") {
+                    known.versions.insert(fp.to_owned(), v);
+                } else if let Some(fp) = k.strip_prefix("here/") {
+                    let before = Connected {
+                        before: true,
+                        ..Connected::default()
+                    };
+                    here.insert(fp.to_owned(), before);
+                }
+                Ok(true)
+            })?;
+            Ok(r.get(COUNTS, EVENTS_COUNT)?.unwrap_or(0))
+        })?;
         Ok(Journal(Arc::new(Inner {
             store: store.clone(),
             newest: tokio::sync::watch::Sender::new(last),
             newest_now: Mutex::new(last),
             added: Condvar::new(),
             broker: Mutex::new(None),
-            log: LogForward::default(),
+            here: Mutex::new(here),
+            known: Mutex::new(known),
             kept,
             page: page.max(1),
+            opened: Instant::now(),
+            back_within,
             log_name,
         })))
     }
@@ -136,9 +241,9 @@ impl Journal {
         *self.0.broker.lock_ok() = Some(b);
     }
 
-    /// The rate limit and sink in front of the site's log ([`emit`](Self::emit)).
-    pub fn log(&self) -> &LogForward {
-        &self.0.log
+    /// A handle that doesn't keep the journal (nor its store) open.
+    pub(crate) fn downgrade(&self) -> WeakJournal {
+        WeakJournal(Arc::downgrade(&self.0))
     }
 
     /// This store's stream id: the journal's numbers belong to it. A snapshot gets a new
@@ -159,27 +264,331 @@ impl Journal {
         })
     }
 
-    /// A typed event (`event`, `level`, `text` and its fields): into the journal, and
-    /// offered to the site's log (rate-limited, [`LogForward`]). The event as kept.
+    /// A typed event (`event`, `level`, `text` and its fields) into the journal. The event
+    /// as kept.
     pub fn emit(&self, name: &str, level: &str, text: &str, fields: Value) -> Value {
-        let ev = idn_web::problems::event(name, level, text, fields);
-        self.0.log.offer(&ev);
-        self.add(ev)
+        self.add(idn_web::problems::event(name, level, text, fields))
     }
 
-    /// A typed event into the journal only (one the log has already: a machine's own,
-    /// passed on by its Node; a monitoring condition, whose alert is its log line).
+    /// [`add`](Self::add), for one who doesn't need the event as kept.
     pub fn put(&self, ev: Value) {
         self.add(ev);
+    }
+
+    /// The machine `fp` is connected (`now`) or not on its `way`: `ev`, its `online` or
+    /// `offline`, is written with its first connection and when its last is gone, whatever
+    /// the way; one told `online` before a restart isn't again. Whether it was.
+    ///
+    /// Nothing is written of a machine no longer `on_site`, asked while the machines are
+    /// held: what marks one gone (its certificate, its record) is done before
+    /// [`gone`](Self::gone), so however late this is told, the machine isn't put back
+    /// after its `revoked` or `left`.
+    pub(crate) fn connected(
+        &self,
+        fp: &str,
+        way: Way,
+        now: bool,
+        on_site: impl FnOnce() -> bool,
+        ev: impl FnOnce() -> Value,
+    ) -> bool {
+        let mut here = self.0.here.lock_ok();
+        let mut c = here.get(fp).copied().unwrap_or_default();
+        let was = c.told();
+        match way {
+            Way::Trust => c.trust = now,
+            Way::Link => c.link = now,
+        }
+        c.before &= !now;
+        let is = c.told();
+        if was == is {
+            if is {
+                here.insert(fp.to_owned(), c);
+            }
+            return false;
+        }
+        let kept_as = here_key(fp);
+        if !on_site() {
+            if here.remove(fp).is_some() {
+                self.forget(&[kept_as]);
+            }
+            return false;
+        }
+        if is {
+            here.insert(fp.to_owned(), c);
+            let at = idn_common::epoch::secs().to_string();
+            self.add_with(ev(), |w| {
+                w.insert(STREAM_META, kept_as.as_str(), at.as_str())
+            });
+        } else {
+            here.remove(fp);
+            self.add_with(ev(), |w| {
+                w.remove(STREAM_META, kept_as.as_str())?;
+                Ok(())
+            });
+        }
+        true
+    }
+
+    /// How long until the machines connected before this start should be back; zero: past.
+    pub(crate) fn back_in(&self) -> Duration {
+        self.0.back_within.saturating_sub(self.0.opened.elapsed())
+    }
+
+    /// The machines told `online` before this start that haven't come back in the time they
+    /// have: each told by its `offline` (`ev`, of its fingerprint) once, one no longer
+    /// `on_site` let go without. Those told, by fingerprint; none before that time.
+    pub(crate) fn not_back(
+        &self,
+        on_site: impl Fn(&str) -> bool,
+        ev: impl Fn(&str) -> Value,
+    ) -> Vec<String> {
+        if !self.back_in().is_zero() {
+            return Vec::new();
+        }
+        let mut here = self.0.here.lock_ok();
+        let mut away: Vec<String> = here
+            .iter()
+            .filter(|(_, c)| c.before)
+            .map(|(fp, _)| fp.clone())
+            .collect();
+        away.retain(|fp| {
+            here.remove(fp);
+            let kept_as = here_key(fp);
+            if !on_site(fp) {
+                self.forget(&[kept_as]);
+                return false;
+            }
+            self.add_with(ev(fp), |w| {
+                w.remove(STREAM_META, kept_as.as_str())?;
+                Ok(())
+            });
+            true
+        });
+        away
+    }
+
+    /// The journal's own values `keys` removed.
+    fn forget(&self, keys: &[String]) {
+        if keys.is_empty() {
+            return;
+        }
+        self.logged(self.0.store.write(|w| {
+            for k in keys {
+                w.remove(STREAM_META, k.as_str())?;
+            }
+            Ok(())
+        }));
+    }
+
+    /// The trust connections of the machines `member` doesn't know (gone from the site) let
+    /// go of, without an event: their `left` or `revoked` says it.
+    pub(crate) fn only_members(&self, member: impl Fn(&str) -> bool) {
+        let mut let_go = Vec::new();
+        let mut here = self.0.here.lock_ok();
+        here.retain(|fp, c| {
+            if (c.trust || c.before) && !member(fp) {
+                (c.trust, c.before) = (false, false);
+            }
+            if !c.told() {
+                let_go.push(here_key(fp));
+            }
+            c.told()
+        });
+        self.forget(&let_go);
+    }
+
+    /// The machine `fp` is gone from the site (revoked, left): its connections, outages and
+    /// version are forgotten, without an event.
+    pub(crate) fn gone(&self, fp: &str) {
+        let mut here = self.0.here.lock_ok();
+        let was_here = here.remove(fp).is_some();
+        let of_it = format!("/{fp}");
+        let mut known = self.0.known.lock_ok();
+        let mut keys: Vec<String> = known
+            .outages
+            .keys()
+            .filter(|k| k.ends_with(&of_it))
+            .map(|k| format!("outage/{k}"))
+            .collect();
+        if known.versions.contains_key(fp) {
+            keys.push(format!("version/{fp}"));
+        }
+        if was_here {
+            keys.push(here_key(fp));
+        }
+        known.outages.retain(|k, _| !k.ends_with(&of_it));
+        known.versions.remove(fp);
+        self.forget(&keys);
+    }
+
+    /// The start of an outage, or its end (`over: true`), that more than one side tells
+    /// (the machine and site monitoring): the first start is kept, and the first end after
+    /// it; the others say the same thing. Known by its `event` and `fingerprint`, across a
+    /// restart too. Whether it was kept.
+    pub(crate) fn outage(&self, ev: Value) -> bool {
+        let over = ev["over"] == true;
+        let key = format!(
+            "{}/{}",
+            ev["event"].as_str().unwrap_or(""),
+            ev["fingerprint"].as_str().unwrap_or("")
+        );
+        let mut known = self.0.known.lock_ok();
+        if known.outages.contains_key(&key) != over {
+            return false;
+        }
+        let now = idn_common::epoch::secs();
+        let kept_as = format!("outage/{key}");
+        self.add_with(ev, |w| {
+            if over {
+                w.remove(STREAM_META, kept_as.as_str())?;
+                Ok(())
+            } else {
+                w.insert(STREAM_META, kept_as.as_str(), now.to_string().as_str())
+            }
+        });
+        if over {
+            known.outages.remove(&key);
+        } else {
+            known.outages.insert(key, now);
+        }
+        true
+    }
+
+    /// `ev`, the refusal ([`JOIN_REFUSED`]) of a denied machine that asked to join: the first
+    /// is kept, across a restart too, those after it aren't (a machine left switched on asks
+    /// every few seconds) until it is denied no more ([`let_in`](Self::let_in)) or
+    /// [`REFUSED_AGAIN_S`] passed. Whether it was kept.
+    pub(crate) fn refused(&self, ev: Value) -> bool {
+        let key = format!(
+            "{JOIN_REFUSED}/{}",
+            ev["fingerprint"].as_str().unwrap_or("")
+        );
+        let now = idn_common::epoch::secs();
+        let mut known = self.0.known.lock_ok();
+        let told = known.outages.get(&key);
+        if told.is_some_and(|at| now.saturating_sub(*at) < REFUSED_AGAIN_S) {
+            return false;
+        }
+        let kept_as = format!("outage/{key}");
+        self.add_with(ev, |w| {
+            w.insert(STREAM_META, kept_as.as_str(), now.to_string().as_str())
+        });
+        known.outages.insert(key, now);
+        true
+    }
+
+    /// The machines `denied` no more (cleared, and so free to join) are let go of: a refusal
+    /// after this is told again.
+    pub(crate) fn let_in(&self, denied: impl Fn(&str) -> bool) {
+        let mut known = self.0.known.lock_ok();
+        let mut over = Vec::new();
+        known.outages.retain(|k, _| {
+            let of = k
+                .strip_prefix(JOIN_REFUSED)
+                .and_then(|k| k.strip_prefix('/'));
+            let keep = of.is_none_or(&denied);
+            if !keep {
+                over.push(format!("outage/{k}"));
+            }
+            keep
+        });
+        self.forget(&over);
+    }
+
+    /// The machines (fingerprints) whose outage `event` was told at least `secs` ago and
+    /// isn't over.
+    pub(crate) fn out_for(&self, event: &str, secs: u64) -> Vec<String> {
+        let now = idn_common::epoch::secs();
+        self.0
+            .known
+            .lock_ok()
+            .outages
+            .iter()
+            .filter(|(_, at)| now.saturating_sub(**at) >= secs)
+            .filter_map(|(k, _)| k.strip_prefix(event)?.strip_prefix('/'))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The machine `fp` runs `version` now: the one it had before when that is another
+    /// (empty: none seen yet), else `None`. Remembered, across a restart too.
+    pub(crate) fn machine_version(&self, fp: &str, version: &str) -> Option<String> {
+        let mut known = self.0.known.lock_ok();
+        if known.versions.get(fp).is_some_and(|v| v == version) {
+            return None;
+        }
+        self.logged(
+            self.0
+                .store
+                .write(|w| w.insert(STREAM_META, format!("version/{fp}").as_str(), version)),
+        );
+        let was = known.versions.insert(fp.to_owned(), version.to_owned());
+        Some(was.unwrap_or_default())
+    }
+
+    /// A machine's alert as its Node passed it on: its typed event with the `fingerprint`,
+    /// the `app` that raised it and the machine's `name` (unless the event has a `name` of
+    /// its own, a storage location's); one without a name is a `note`.
+    pub(crate) fn machine_alert(&self, a: idn_authority::MachineAlert, name: &str) {
+        if TOLD_BY_THE_SITE.contains(&a.event.as_str()) {
+            return;
+        }
+        let what = if a.event.is_empty() {
+            "note"
+        } else {
+            a.event.as_str()
+        };
+        let mut f = a.detail;
+        f["fingerprint"] = a.fingerprint.as_str().into();
+        f["app"] = a.app.as_str().into();
+        if a.at > 0 {
+            f["at"] = a.at.into();
+        }
+        if !name.is_empty() && f.get("name").is_none() && !AS_GIVEN.contains(&what) {
+            f["name"] = name.into();
+        }
+        let level = if a.level.is_empty() {
+            "info"
+        } else {
+            a.level.as_str()
+        };
+        let ev = idn_web::problems::event(what, level, &a.text, f);
+        if what == CLOCK_UNLOCKED {
+            self.outage(ev);
+        } else {
+            self.add(ev);
+        }
+    }
+
+    /// The machines' alerts that reach `a` go into this journal from now on (those that
+    /// came before too), as long as it is open.
+    pub(crate) fn take_alerts(&self, a: &idn_authority::Authority) {
+        let (journal, site) = (self.downgrade(), a.downgrade());
+        a.set_alerts(move |alert| {
+            if let (Some(j), Some(a)) = (journal.upgrade(), site.upgrade()) {
+                let name = crate::machines::name_on_site(&a, &alert.fingerprint, None);
+                j.machine_alert(alert, &name);
+            }
+        });
     }
 
     /// Adds an event (`event` names it) and publishes it on `idn/site/events` as it was
     /// kept: its number, id, times and typed fields completed ([`complete`]). Failures
     /// are logged (the event still published): an event is never worth stopping for.
     pub fn add(&self, ev: Value) -> Value {
+        self.add_with(ev, |_| Ok(()))
+    }
+
+    /// [`add`](Self::add), with what `also` writes in the same write.
+    fn add_with(
+        &self,
+        ev: Value,
+        also: impl FnOnce(&idn_store::Write<'_>) -> io::Result<()>,
+    ) -> Value {
         let mut ev = complete(ev);
         let kept = self.0.kept;
         let r = self.0.store.write(|w| {
+            also(w)?;
             let n = w.get(COUNTS, EVENTS_COUNT)?.unwrap_or(0) + 1;
             w.insert(COUNTS, EVENTS_COUNT, &n)?;
             ev["n"] = n.into();
@@ -191,12 +600,8 @@ impl Journal {
             }
             Ok(n)
         });
-        match r {
-            Ok(n) => self.told(n),
-            Err(e) => crate::link::server::log_as(
-                self.0.log_name.as_deref(),
-                &format!("site manager: event journal: {e}"),
-            ),
+        if let Some(n) = self.logged(r) {
+            self.told(n);
         }
         if let Some(b) = self.0.broker.lock_ok().as_ref() {
             let _ = b.publish(&idn_mqtt::Msg::new(
@@ -207,6 +612,17 @@ impl Journal {
             ));
         }
         ev
+    }
+
+    /// What a write gave; one that failed is said in the log.
+    fn logged<T>(&self, r: io::Result<T>) -> Option<T> {
+        r.map_err(|e| {
+            crate::link::server::log_as(
+                self.0.log_name.as_deref(),
+                &format!("site manager: event journal: {e}"),
+            )
+        })
+        .ok()
     }
 
     /// Number `n` is the newest now: the readers waiting told.
@@ -325,6 +741,40 @@ impl Journal {
     }
 }
 
+/// A [`Journal`] that isn't kept open by this.
+#[derive(Clone)]
+pub(crate) struct WeakJournal(Weak<Inner>);
+
+impl WeakJournal {
+    /// The journal, while it is open.
+    pub(crate) fn upgrade(&self) -> Option<Journal> {
+        self.0.upgrade().map(Journal)
+    }
+}
+
+/// What happened to a machine as the site tells it, whichever side saw it: `online`,
+/// `offline`, `joined`, `left` or `revoked` (`what`) of the machine `fp`, with its `name`
+/// for people and its level as an MQTT topic (`topic`).
+pub(crate) fn machine_event(what: &str, fp: &str, name: &str, topic: Option<&str>) -> Value {
+    let who = if name.is_empty() {
+        fp.get(..16).unwrap_or(fp)
+    } else {
+        name
+    };
+    let (level, said) = match what {
+        "online" => ("ok", "is connected"),
+        "offline" => ("warning", "lost its connection"),
+        "joined" => ("ok", "joined the site"),
+        "left" => ("info", "left the site"),
+        "revoked" => ("warning", "was removed from the site"),
+        other => ("info", other),
+    };
+    serde_json::json!({
+        "event": what, "level": level, "text": format!("{who} {said}"),
+        "fingerprint": fp, "machine": topic, "name": (!name.is_empty()).then_some(name),
+    })
+}
+
 /// An event as a caller below Operator reads it (§SM.3.2): a request's payload left out,
 /// marked `payload_hidden`; everything else, its `text` too, kept.
 pub(crate) fn without_payload(v: &mut Value) {
@@ -398,10 +848,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const BACK_WITHIN: Duration = Duration::from_secs(BACK_WITHIN_DEFAULT_S);
+
     fn journal(kept: u64, page: usize) -> (idn_common::testing::TempDir, Journal) {
         let dir = idn_common::testing::TempDir::new("idn-sm-journal");
         let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
-        (dir, Journal::open_with(&store, kept, page, None).unwrap())
+        (
+            dir,
+            Journal::open_with(&store, kept, page, BACK_WITHIN, None).unwrap(),
+        )
     }
 
     /// One entry has both readers' fields: the stream's (`msg`, `n`, `id`, `time_ms`) and
@@ -476,12 +931,275 @@ mod tests {
         let path = dir.join("site.redb");
         {
             let store = idn_store::Store::open_redb(&path).unwrap();
-            let j = Journal::open_with(&store, KEPT_DEFAULT, PAGE_DEFAULT, None).unwrap();
+            let j =
+                Journal::open_with(&store, KEPT_DEFAULT, PAGE_DEFAULT, BACK_WITHIN, None).unwrap();
             j.put(json!({"event": "a"}));
         }
         let store = idn_store::Store::open_redb(&path).unwrap();
-        let j = Journal::open_with(&store, KEPT_DEFAULT, PAGE_DEFAULT, None).unwrap();
+        let j = Journal::open_with(&store, KEPT_DEFAULT, PAGE_DEFAULT, BACK_WITHIN, None).unwrap();
         assert_eq!(j.last(), 1);
         assert_eq!(j.add(json!({"event": "b"}))["n"], 2);
+    }
+
+    /// The names of the journal's events, oldest first.
+    fn names(j: &Journal) -> Vec<String> {
+        j.after(0, 1000)
+            .unwrap()
+            .iter()
+            .map(|e| e["event"].as_str().unwrap_or("").to_owned())
+            .collect()
+    }
+
+    /// A machine on the LAN and on the link: one `online` with its first connection, one
+    /// `offline` when its last is gone, whichever comes and goes first.
+    #[test]
+    fn a_machine_connected_two_ways_comes_and_goes_once() {
+        let (_d, j) = journal(KEPT_DEFAULT, PAGE_DEFAULT);
+        let set = |way, on: bool| {
+            let what = if on { "online" } else { "offline" };
+            let ev = || machine_event(what, "ab", "Lobby", Some("lobby"));
+            j.connected("ab", way, on, || true, ev)
+        };
+        assert!(!set(Way::Trust, false), "never here: nothing");
+        assert!(set(Way::Trust, true));
+        assert!(!set(Way::Trust, true));
+        assert!(!set(Way::Link, true));
+        assert!(!set(Way::Trust, false), "still on the link");
+        // The link taken over by a newer one.
+        assert!(!set(Way::Link, true));
+        assert!(set(Way::Link, false));
+        assert!(!set(Way::Link, false));
+        assert_eq!(names(&j), ["online", "offline"]);
+        let all = j.after(0, 10).unwrap();
+        assert_eq!(
+            (&all[0]["level"], &all[1]["level"]),
+            (&json!("ok"), &json!("warning"))
+        );
+        assert_eq!(all[0]["text"], "Lobby is connected");
+        assert_eq!(
+            (&all[0]["machine"], &all[0]["name"]),
+            (&json!("lobby"), &json!("Lobby"))
+        );
+        // Gone from the site: no `offline` beside its `left`, and `online` when it is back.
+        assert!(set(Way::Trust, true));
+        j.only_members(|_| false);
+        assert!(!set(Way::Trust, false));
+        assert!(set(Way::Link, true));
+        j.gone("ab");
+        assert!(!set(Way::Link, false));
+        assert!(set(Way::Link, true));
+    }
+
+    /// What is told of a connection once its machine is gone from the site changes nothing: no
+    /// `online` puts it back, and no `offline` stands beside its `revoked`.
+    #[test]
+    fn a_machine_gone_from_the_site_isnt_put_back() {
+        let (_d, j) = journal(KEPT_DEFAULT, PAGE_DEFAULT);
+        let set = |on: bool, on_site: bool| {
+            let what = if on { "online" } else { "offline" };
+            let ev = || machine_event(what, "ab", "Lobby", None);
+            j.connected("ab", Way::Link, on, || on_site, ev)
+        };
+        j.gone("ab");
+        assert!(!set(true, false));
+        assert!(!set(false, false));
+        assert!(names(&j).is_empty());
+        // Marked gone, its link ending before `gone`: no `offline` either.
+        assert!(set(true, true));
+        assert!(!set(false, false));
+        assert_eq!(names(&j), ["online"]);
+        assert!(set(true, true), "back on the site: told again");
+    }
+
+    /// The machines connected are known across a restart: one that comes back isn't `online`
+    /// again, one that doesn't is `offline` once its time is over, one gone from the site
+    /// meanwhile is let go quietly.
+    #[test]
+    fn who_is_connected_survives_a_restart() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-journal-here");
+        let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+        let open = |back_within| {
+            Journal::open_with(&store, KEPT_DEFAULT, PAGE_DEFAULT, back_within, None).unwrap()
+        };
+        let set = |j: &Journal, fp: &str, on: bool| {
+            let what = if on { "online" } else { "offline" };
+            let ev = || machine_event(what, fp, "", None);
+            j.connected(fp, Way::Trust, on, || true, ev)
+        };
+        let away = |j: &Journal| {
+            j.not_back(
+                |fp| fp != "left",
+                |fp| machine_event("offline", fp, "", None),
+            )
+        };
+        let j = open(BACK_WITHIN);
+        for fp in ["stays", "goes", "left", "went"] {
+            assert!(set(&j, fp, true));
+        }
+        assert!(set(&j, "went", false));
+        assert!(away(&j).is_empty());
+        drop(j);
+
+        let j = open(BACK_WITHIN);
+        assert!(!set(&j, "stays", false), "not seen yet: nothing told");
+        assert!(!set(&j, "stays", true), "told before the restart");
+        assert!(set(&j, "went", true));
+        assert!(away(&j).is_empty(), "their time isn't over");
+        assert!(set(&j, "stays", false));
+        assert!(set(&j, "stays", true));
+        drop(j);
+
+        let j = open(Duration::ZERO);
+        assert!(!set(&j, "stays", true) && !set(&j, "went", true));
+        assert_eq!(away(&j), ["goes"]);
+        assert!(away(&j).is_empty(), "once");
+        let last = &j.newest(1)[0];
+        assert_eq!(
+            (&last["event"], &last["fingerprint"]),
+            (&json!("offline"), &json!("goes"))
+        );
+        assert!(set(&j, "goes", true), "back later: online");
+        j.only_members(|fp| fp != "went");
+        j.gone("goes");
+        drop(j);
+
+        let j = open(Duration::ZERO);
+        assert_eq!(away(&j), ["stays"], "the others were let go");
+    }
+
+    fn alert(event: &str, detail: Value) -> idn_authority::MachineAlert {
+        idn_authority::MachineAlert {
+            at: 1_700_000_000,
+            fingerprint: "ab".into(),
+            app: "idn-node".into(),
+            level: "warning".into(),
+            text: "t".into(),
+            event: event.into(),
+            detail,
+        }
+    }
+
+    /// A machine's alerts: typed ones under their name, one without a name as a `note`,
+    /// each with the program and the machine; what the site tells itself not again.
+    #[test]
+    fn a_machines_alerts_are_events() {
+        let (_d, j) = journal(KEPT_DEFAULT, PAGE_DEFAULT);
+        j.machine_alert(alert("", json!({})), "Lobby");
+        j.machine_alert(alert("lost", json!({"input": 3, "id": 7})), "Lobby");
+        j.machine_alert(
+            alert("storage_location_failed", json!({"name": "NAS"})),
+            "Lobby",
+        );
+        j.machine_alert(alert("site_switched", json!({"from": "x"})), "Lobby");
+        for own in TOLD_BY_THE_SITE {
+            j.machine_alert(alert(own, json!({"over": true})), "Lobby");
+        }
+        let all = j.after(0, 100).unwrap();
+        assert_eq!(
+            names(&j),
+            ["note", "lost", "storage_location_failed", "site_switched"]
+        );
+        for e in &all {
+            assert_eq!(
+                (&e["fingerprint"], &e["app"]),
+                (&json!("ab"), &json!("idn-node"))
+            );
+            assert_eq!(
+                (&e["at"], &e["level"]),
+                (&json!(1_700_000_000u64), &json!("warning"))
+            );
+            assert_eq!(e["text"], "t");
+        }
+        assert_eq!(all[0]["name"], "Lobby");
+        assert_eq!(
+            (&all[1]["name"], &all[1]["ref"]),
+            (&json!("Lobby"), &json!(7))
+        );
+        assert_eq!(all[2]["name"], "NAS", "the location's own");
+        assert!(all[3].get("name").is_none(), "as the machine gave it");
+    }
+
+    /// One outage told by the machine and by site monitoring: its first start and its first
+    /// end, across a restart too; a machine gone from the site has none open.
+    #[test]
+    fn one_outage_is_one_entry() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-journal-outage");
+        let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+        let open =
+            || Journal::open_with(&store, KEPT_DEFAULT, PAGE_DEFAULT, BACK_WITHIN, None).unwrap();
+        let j = open();
+        let mine = |over: bool| {
+            let mut e = json!({"event": CLOCK_UNLOCKED, "fingerprint": "ab"});
+            if over {
+                e["over"] = json!(true);
+            }
+            e
+        };
+        j.machine_alert(
+            alert(CLOCK_UNLOCKED, json!({"state": "listening"})),
+            "Lobby",
+        );
+        assert!(!j.outage(mine(false)));
+        assert_eq!(j.out_for(CLOCK_UNLOCKED, 0), ["ab"]);
+        assert!(j.out_for(CLOCK_UNLOCKED, 3600).is_empty());
+        let j = open();
+        assert!(!j.outage(mine(false)), "told before the restart");
+        assert!(j.outage(mine(true)));
+        j.machine_alert(alert(CLOCK_UNLOCKED, json!({"over": true})), "Lobby");
+        assert_eq!(names(&j), [CLOCK_UNLOCKED, CLOCK_UNLOCKED]);
+        assert!(j.outage(mine(false)));
+        j.gone("ab");
+        assert!(j.out_for(CLOCK_UNLOCKED, 0).is_empty());
+        assert!(open().out_for(CLOCK_UNLOCKED, 0).is_empty());
+    }
+
+    /// A denied machine that goes on asking to join is one entry, across a restart too, until
+    /// it is cleared or a day passed; another machine has its own.
+    #[test]
+    fn a_denied_machine_that_keeps_asking_is_one_entry() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-journal-refused");
+        let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+        let open =
+            || Journal::open_with(&store, KEPT_DEFAULT, PAGE_DEFAULT, BACK_WITHIN, None).unwrap();
+        let asks = |fp: &str| json!({"event": JOIN_REFUSED, "fingerprint": fp});
+        let j = open();
+        assert!(j.refused(asks("ab")));
+        assert!(!j.refused(asks("ab")));
+        assert!(j.refused(asks("cd")));
+        j.let_in(|_| true);
+        let j = open();
+        assert!(!j.refused(asks("ab")), "told before the restart");
+        assert_eq!(names(&j), [JOIN_REFUSED, JOIN_REFUSED]);
+        // Cleared: told again, the other isn't.
+        j.let_in(|fp| fp != "ab");
+        assert!(j.refused(asks("ab")));
+        assert!(!j.refused(asks("cd")));
+        // A day later.
+        let then = idn_common::epoch::secs() - REFUSED_AGAIN_S;
+        let key = format!("{JOIN_REFUSED}/cd");
+        j.0.known.lock_ok().outages.insert(key, then);
+        assert!(j.refused(asks("cd")));
+        assert!(!j.refused(asks("cd")));
+        assert_eq!(j.last(), 4);
+        // Let go of in the store too.
+        j.let_in(|_| false);
+        assert!(open().refused(asks("ab")));
+    }
+
+    /// A machine's version is new once, across a restart too.
+    #[test]
+    fn a_machines_version_is_new_once() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-journal-version");
+        let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+        let open =
+            || Journal::open_with(&store, KEPT_DEFAULT, PAGE_DEFAULT, BACK_WITHIN, None).unwrap();
+        let j = open();
+        assert_eq!(j.machine_version("ab", "0.4.1").as_deref(), Some(""));
+        assert_eq!(j.machine_version("ab", "0.4.1"), None);
+        let j = open();
+        assert_eq!(j.machine_version("ab", "0.4.1"), None);
+        assert_eq!(j.machine_version("ab", "0.5.0").as_deref(), Some("0.4.1"));
+        j.gone("ab");
+        assert_eq!(open().machine_version("ab", "0.5.0").as_deref(), Some(""));
     }
 }

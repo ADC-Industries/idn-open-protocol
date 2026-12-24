@@ -90,6 +90,29 @@ its turn). A join the server refuses (`error`, `what` "join") is not remembered;
 channel the server takes the session out of (`left`), one no longer in the channel list
 (deleted), or one a resumed session no longer has (`hello`'s `joined`) is forgotten.
 
+## A dispatch line
+
+A channel with `dispatch_line` true in the channel list (docs/VOICE-CLIENT.md §4.4) keeps
+each driver's talk with dispatch to themselves. A driver's app talks into it as into any
+channel (`talk_start(line)`). A dispatcher's answers one driver by their key, or talks to
+the whole line:
+
+```rust
+use idn_voice_client::{Event, Target};
+
+// Event::Talking { channel, talkers }: whose conversation each talk in the line is in.
+let last = talkers.iter().find_map(|t| t.conversation.clone()); // Some("driver:D1042")
+// The answer: that driver and the line's other dispatchers hear it.
+client.talk_start(Target::Driver { channel: line, key: driver });
+client.message(Target::Driver { channel: line, key: driver }, "gate 2");
+client.talk_start(line); // an announcement to everyone in it
+```
+
+A driver who leaves the line ends a dispatcher's talk to them (`talk` off, `why`
+`driver left`). In C, `idn_voice_talk(line)` is the driver's button and the announcement;
+an answer is `idn_voice_send_json` with `{"t": "talk", "on": true, "channel": 3, "user":
+"driver:D1042"}`.
+
 ## A talk-only app
 
 A phone's talkback (media/idn-iem builds on this) only talks into a channel:
@@ -145,7 +168,8 @@ Results are `IDN_VOICE_OK` (0) or negative: `IDN_VOICE_BAD_ARGUMENT`,
 Opus encoder failed). No call unwinds into C.
 Events are JSON, `{"event": NAME, …}`: `connected` (`transport`), `reconnecting`
 (`attempt`, `why`), `hello` (`resumed`, `hello`), `driver`, `joined`, `left`, `talking`
-(`channel`, `talkers`), `talk` (`on`, `why`; `why` `busy` when half duplex refused the
+(`channel`, `talkers`: each `sid`, `name`, `key`, and in a dispatch line `conversation`
+and `conversation_name`), `talk` (`on`, `why`; `why` `busy` when half duplex refused the
 start, with the server's `busy` after it as `other`), `message`, `sos`, `error` (`what`,
 `error`), `closed` (`why`: the session ended for good, e.g. revoked), `other` (any other
 server message, whole). The string is valid during the callback only.

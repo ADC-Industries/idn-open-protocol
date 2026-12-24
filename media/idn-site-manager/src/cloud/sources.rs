@@ -74,11 +74,13 @@ impl Taking {
 
     /// The place of `from` taken from now on; `false`: that is under way already. An
     /// error: another's is.
-    fn begin(&self, from: &str) -> Result<bool, String> {
+    fn begin(&self, from: &str) -> Result<bool, SiteError> {
         let mut n = self.now.lock_ok();
         match &n.running {
             Some((f, _)) if f == from => return Ok(false),
-            Some((f, _)) => return Err(format!("the place of {f} is being taken: under way")),
+            Some((f, _)) => {
+                return Err(Code::Busy.why(format!("the place of {f} is being taken: under way")));
+            }
             None => {}
         }
         n.running = Some((from.to_owned(), idn_common::epoch::secs()));
@@ -95,7 +97,7 @@ impl Taking {
     }
 
     /// It ended with `done`: what is said of it, or why it couldn't be done.
-    fn end(&self, done: Result<Value, String>) {
+    fn end(&self, done: Result<Value, SiteError>) {
         let mut n = self.now.lock_ok();
         let Some((from, started)) = n.running.take() else {
             return;
@@ -105,7 +107,7 @@ impl Taking {
         let (mut last, error) = match done {
             Ok(v) => (v, String::new()),
             Err(_) if stopped => (json!({}), String::new()),
-            Err(e) => (json!({}), e),
+            Err(e) => (json!({}), e.text),
         };
         last["from"] = json!(from);
         last["started"] = json!(started);
@@ -144,7 +146,7 @@ struct TakePlace {
 fn keep_given<'a>(
     here: &'a idn_storage::Locations,
     given: &'a [Location],
-) -> Result<impl FnOnce() + use<'a>, String> {
+) -> Result<impl FnOnce() + use<'a>, SiteError> {
     let before = here.list();
     let undo = move |given: &[Location]| {
         for l in given {
@@ -161,7 +163,7 @@ fn keep_given<'a>(
     for (n, l) in given.iter().enumerate() {
         if let Err(e) = here.put(l.clone()) {
             undo(&given[..n]);
-            return Err(format!("{}: {e}", l.name));
+            return Err(crate::storage::place_error(&e, &format!("{}: ", l.name)));
         }
     }
     Ok(move || undo(given))
@@ -197,7 +199,7 @@ impl State {
     /// the copies there ([`Where::parse`]) listed ([`Runner::sources`]). `{"do": "stop"}`: the
     /// list, or the taking of a lost site's place, ended. With no place given: only how the
     /// last went.
-    pub(crate) fn restore_sources(&self, v: &Value) -> Result<Value, String> {
+    pub(crate) fn restore_sources(&self, v: &Value) -> Result<Value, SiteError> {
         match text(v, "do").as_str() {
             "stop" => {
                 self.cloud.taking.stop();
@@ -209,7 +211,7 @@ impl State {
                         job: text(v, "job"),
                         machine: text(v, "machine"),
                     };
-                    self.cloud.runner.sources(at, only)?;
+                    self.cloud.runner.sources(at, only).map_err(busy)?;
                 }
             }
             _ => return Err("do: stop, or nothing".into()),
@@ -219,7 +221,7 @@ impl State {
 
     /// `restore/preview {job, machine?, from?, as_of?, keep_free?, location? |
     /// remote? | recovery?, folder?}` (admins): [`State::cloud_backup_restore`]'s look.
-    pub(crate) fn restore_preview(&self, v: &Value) -> Result<Value, String> {
+    pub(crate) fn restore_preview(&self, v: &Value) -> Result<Value, SiteError> {
         if !v.is_object() {
             return Err("job: the copy to look at (site, library, recordings-…)".into());
         }
@@ -230,7 +232,7 @@ impl State {
 
     /// `restore/first {items, machine?}` (admins): those items of the library being restored
     /// (on `machine`; none: the one served here) before the others, in that order.
-    pub(crate) fn restore_first(&self, v: &Value) -> Result<Value, String> {
+    pub(crate) fn restore_first(&self, v: &Value) -> Result<Value, SiteError> {
         let items = idn_cloud::asked::items(v)?;
         let machine = text(v, "machine");
         if machine.is_empty() {
@@ -260,8 +262,8 @@ impl State {
     /// theirs too unless `backup_passphrase` gives another. `folder_known`: the site's
     /// settings hold that folder for its Site Manager, which goes on copying into it; if
     /// not, `restore/adopt_machine` gives it after the restart.
-    pub(crate) fn restore_take_place(&self, v: &Value) -> Result<Value, String> {
-        crate::backups::only_on_redb(&self.dir, "restore").map_err(|e| e.to_string())?;
+    pub(crate) fn restore_take_place(&self, v: &Value) -> Result<Value, SiteError> {
+        crate::backups::only_on_redb(&self.dir, "restore")?;
         self.may_take_place()?;
         let at = Where::parse(v, &self.storage.here)?;
         // (Its fields checked as any restore's.)
@@ -293,7 +295,7 @@ impl State {
             .cloud
             .here
             .state()
-            .ok_or("the Site Manager is stopping")?;
+            .ok_or_else(|| Code::NotRunning.why("the Site Manager is stopping"))?;
         if self.cloud.taking.begin(&take.from)? {
             let begun = std::thread::Builder::new()
                 .name("idn-take-place".into())
@@ -301,7 +303,7 @@ impl State {
                     let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         state.take_place(take)
                     }))
-                    .unwrap_or_else(|_| Err("it ended on an internal error".into()));
+                    .unwrap_or_else(|_| Err(Code::Internal.why("it ended on an internal error")));
                     if let Err(e) = &done
                         && !state.cloud.taking.stopped()
                     {
@@ -310,7 +312,7 @@ impl State {
                     state.cloud.taking.end(done);
                 });
             if let Err(e) = begun {
-                let e = format!("it couldn't start: {e}");
+                let e = Code::Internal.why(format!("it couldn't start: {e}"));
                 self.cloud.taking.end(Err(e.clone()));
                 return Err(e);
             }
@@ -320,16 +322,16 @@ impl State {
     }
 
     /// An error once machines have joined the site here.
-    fn may_take_place(&self) -> Result<(), String> {
+    fn may_take_place(&self) -> Result<(), SiteError> {
         if crate::backups::machines_joined(&self.authority, &self.dir) {
-            return Err(crate::backups::MACHINES_JOINED.into());
+            return Err(Code::Conflict.why(crate::backups::MACHINES_JOINED));
         }
         Ok(())
     }
 
     /// The work of [`State::restore_take_place`]: `{"restart": true, "created", "file",
     /// "folder_known"}`. When it can't be done the storage locations are as they were.
-    fn take_place(&self, t: TakePlace) -> Result<Value, String> {
+    fn take_place(&self, t: TakePlace) -> Result<Value, SiteError> {
         let recovery = t.at.recovery.clone();
         let file = self
             .cloud
@@ -339,7 +341,7 @@ impl State {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let said = |e: io::Error| format!("{name}: {e}");
+        let said = |e: io::Error| idn_common::code::code_of(&e).why(format!("{name}: {e}"));
         let data = std::fs::read(&file).map_err(said)?;
         let (_, files) = idn_open_protocol::backup::open(&data, &t.passphrase).map_err(said)?;
         // (Its own folder is kept under the site's fingerprint: any that is this one.)
@@ -397,7 +399,7 @@ impl State {
     /// the destination given to `machine` (its fingerprint, its folder or its name; "": this
     /// Site Manager), which copies there from now on: `{"ok", "machine": its fingerprint,
     /// "folder", "was": the folder it had, or null}`. Refused while the lost one is connected.
-    pub(crate) fn restore_adopt_machine(&self, v: &Value) -> Result<Value, String> {
+    pub(crate) fn restore_adopt_machine(&self, v: &Value) -> Result<Value, SiteError> {
         let folder = text(v, "old_folder");
         if !idn_cloud::backup::folder_name_ok(&folder) {
             return Err("old_folder: the lost machine's folder in the destination".into());
@@ -420,7 +422,9 @@ impl State {
             };
             let devices = self.authority.devices();
             if fp != own && !devices.iter().any(|d| d.fingerprint == fp && !d.revoked) {
-                return Err(format!("machine: {machine} is no machine of the site"));
+                return Err(
+                    Code::NotFound.why(format!("machine: {machine} is no machine of the site"))
+                );
             }
             // The lost one: whoever holds the folder, or whose fingerprint its name has.
             let holders: Vec<&String> = s
@@ -430,7 +434,7 @@ impl State {
                 .map(|(k, _)| k)
                 .collect();
             if holders.iter().any(|k| **k == own) && fp != own {
-                return Err("old_folder: this Site Manager copies into it".into());
+                return Err(Code::Conflict.why("old_folder: this Site Manager copies into it"));
             }
             let link = self.link_side.lock_ok().clone();
             let online = |k: &str| {
@@ -444,13 +448,13 @@ impl State {
                 .chain(holders)
                 .any(|k| *k != fp && online(k));
             if there {
-                return Err(format!(
-                    "{folder}: that machine is connected: it still copies there (take it out of \
-                     the site first, or leave each its own folder)"
-                ));
+                return Err(Code::Conflict.why(format!(
+                    "{folder}: that machine is connected: it still copies there (take it out \
+                         of the site first, or leave each its own folder)"
+                )));
             }
             let was = give(&mut s, &folder, &fp);
-            settings::store(&self.dir, &s).map_err(|e| e.to_string())?;
+            settings::store(&self.dir, &s)?;
             (fp, was)
         };
         // (Followed at once, here and by the machine at the next look: as a change of the
@@ -526,7 +530,9 @@ mod tests {
         assert_eq!(t.state(), json!({"running": null, "last": null}));
         assert_eq!(t.begin("Old (aa11bb)"), Ok(true));
         assert_eq!(t.begin("Old (aa11bb)"), Ok(false));
-        assert!(t.begin("Other (cc22dd)").unwrap_err().contains("under way"));
+        let e = t.begin("Other (cc22dd)").unwrap_err();
+        assert_eq!(e.code, Code::Busy);
+        assert!(e.text.contains("under way"), "{e}");
         assert_eq!(t.state()["running"]["from"], "Old (aa11bb)");
         t.wait(Duration::from_millis(1));
         t.end(Err("no site backup".into()));

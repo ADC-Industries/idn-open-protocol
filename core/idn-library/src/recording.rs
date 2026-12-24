@@ -514,6 +514,29 @@ pub fn files(dir: &Path) -> Vec<(String, u64)> {
     out
 }
 
+/// Whether any sound file is in the recording folder `dir`, at any depth, hidden ones and
+/// ones still coming in (`.part`) too. Unlike [`files`], an error when a part of it can't
+/// be read or is a link: not known then.
+pub(crate) fn has_sound(dir: &Path) -> io::Result<bool> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let t = e.file_type()?;
+        if t.is_dir() {
+            if has_sound(&e.path())? {
+                return Ok(true);
+            }
+        } else if !t.is_file() {
+            return Err(io::Error::other(format!("{name} is not a plain file")));
+        } else if crate::filekinds::kind_by_name(name.strip_suffix(".part").unwrap_or(&name))
+            == "sound"
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The file at path `rel` inside the recording in `dir` ([`files`]' names), as it is on
 /// the disk: `None` for a path that isn't a plain one inside (`..`, absolute, hidden), for
 /// one that leads out of the folder through a link, for its [`LOCK`] and its edit lists'
@@ -786,14 +809,23 @@ pub fn take_out(dir: &Path, file: &str) -> Result<bool, String> {
 /// the recordings being written now: each such folder in [`FOLDER`] left out of this
 /// copy, to be copied whole by a later one. Asked before each copy of the library.
 pub fn growing_excludes(library: &Path) -> Vec<String> {
-    let mut out: Vec<String> = std::fs::read_dir(library.join(FOLDER))
+    growing_in(&library.join(FOLDER))
+        .into_iter()
+        .map(|r| format!("/{FOLDER}{r}"))
+        .collect()
+}
+
+/// As [`growing_excludes`], for a folder `recordings` that holds the recordings itself (a
+/// desk's own): the rules from that folder.
+pub fn growing_in(recordings: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(recordings)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && growing(&e.path()))
         .map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            format!("/{FOLDER}/{}/**", glob_escaped(&name))
+            format!("/{}/**", glob_escaped(&name))
         })
         .collect();
     out.sort();

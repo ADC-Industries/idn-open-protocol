@@ -207,10 +207,19 @@ impl Reader {
                 "x_idn_stats" if ext_on("stats") => {
                     let r = crate::ext::ReceiverReport::parse(&e);
                     let mut last = client.report.lock_ok();
-                    // New losses at the receiver: transfers make room (§E.12.5).
+                    let (video, audio) = Adapt::losses(
+                        last.as_ref().unwrap_or(&Default::default()),
+                        &r,
+                        cfg.loss_pct,
+                    );
+                    if video {
+                        client.lossy.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // Too much lost on the way, or pictures held back at the receiver:
+                    // transfers make room (§E.12.5).
                     if last
                         .as_ref()
-                        .is_some_and(|l| r.v_lost > l.v_lost || r.a_lost > l.a_lost)
+                        .is_some_and(|l| video || audio || r.v_held > l.v_held)
                     {
                         crate::channel::video_trouble(reader_trouble_fp.as_deref());
                     }

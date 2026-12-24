@@ -34,7 +34,7 @@ pub(super) fn subscribe_request(
     rx: u16,
     channel: &str,
     device: &str,
-) -> Result<(Vec<u8>, u16), String> {
+) -> Result<(Vec<u8>, u16), Refusal> {
     if idn_aoip_device::inventory::is_modern(t.protocol) {
         let e = control::PageEntry {
             rx,
@@ -55,7 +55,7 @@ pub(super) fn subscribe_request(
 }
 
 /// `t`'s input `rx` cleared: the request and its opcode.
-pub(super) fn unsubscribe_request(t: &Target, id: u16, rx: u16) -> Result<(Vec<u8>, u16), String> {
+pub(super) fn unsubscribe_request(t: &Target, id: u16, rx: u16) -> Result<(Vec<u8>, u16), Refusal> {
     if idn_aoip_device::inventory::is_modern(t.protocol) {
         let e = control::PageEntry { rx, to: None };
         Ok((
@@ -70,7 +70,7 @@ pub(super) fn unsubscribe_request(t: &Target, id: u16, rx: u16) -> Result<(Vec<u
 impl NodeCore {
     /// `<netaudio_do op="subscribe|unsubscribe|rename_device|rename_rx|rename_tx" …/>`, or
     /// a setting of stage 2 (`netaudio_settings`): done, or why not.
-    pub(super) fn netaudio_do(&self, d: &Element) -> Result<String, String> {
+    pub(super) fn netaudio_do(&self, d: &Element) -> Result<String, Refusal> {
         // A setting or command (R.32 stage 2): its own checks (the lab gate, confirm).
         if let Some(c) =
             idn_aoip_device::writes::Command::from_op(d.attr("op").unwrap_or("").trim())
@@ -79,20 +79,22 @@ impl NodeCore {
         }
         let s = self.settings();
         if !s.netaudio.on {
-            return Err("the network audio device isn't on here".into());
+            return Err(Code::NotRunning.why("the network audio device isn't on here"));
         }
         if s.netaudio.read_only {
-            return Err("this machine's network audio is read only (its setting)".into());
+            return Err(
+                Code::NotAllowed.why("this machine's network audio is read only (its setting)")
+            );
         }
         let a = |k: &str| d.attr(k).unwrap_or("").trim().to_owned();
         let device = a("device");
         let t = self.netaudio_target(&device)?;
         let id = next_id();
-        let num = |k: &str, most: u16| -> Result<u16, String> {
+        let num = |k: &str, most: u16| -> Result<u16, Refusal> {
             a(k).parse::<u16>()
                 .ok()
                 .filter(|&n| (1..=most).contains(&n))
-                .ok_or_else(|| format!("{k}: 1 to {most} on {device}"))
+                .ok_or_else(|| format!("{k}: 1 to {most} on {device}").into())
         };
         let (req, opcode, said) = match a("op").as_str() {
             "subscribe" => {
@@ -135,7 +137,7 @@ impl NodeCore {
                     format!("{device} transmit {ch} renamed {name}"),
                 )
             }
-            other => return Err(format!("{other:?}: not a change this page makes")),
+            other => return Err(format!("{other:?}: not a change this page makes").into()),
         };
         let reply = ask(self.netaudio_interface(), t.arc, &req)?;
         // A subscription change as §6.1.5 says; a rename as §3.1.
@@ -143,9 +145,9 @@ impl NodeCore {
             opcode,
             control::op::ADD | control::op::REMOVE | control::op::PAGE
         ) {
-            control::write_ok(&reply, id, opcode)?;
+            control::write_ok(&reply, id, opcode).map_err(device_said)?;
         } else {
-            control::reply_ok(&reply, id, opcode)?;
+            control::reply_ok(&reply, id, opcode).map_err(device_said)?;
         }
         self.log(&format!("network audio: {said} (from the Site Manager)"));
         Ok(said)
@@ -160,31 +162,30 @@ impl NodeCore {
     }
 
     /// `device` as this machine's network-audio device last listed it (not its own).
-    fn netaudio_target(&self, device: &str) -> Result<Target, String> {
+    fn netaudio_target(&self, device: &str) -> Result<Target, Refusal> {
         let doc = self.netaudio_devices()?;
         let (d, t) = find_device(&doc, device)?;
         // IDN's own device is set in its Node's settings, and its routes are IDN's (a bug
         // run).
         if d.attr("this") == Some("true") {
-            return Err(format!(
-                "{device} is this machine's own network audio device: set it in the Node's settings"
-            ));
+            return Err(own_device(device));
         }
         Ok(t)
     }
 
     /// The network's devices as this machine's device last read them (`devices.xml`),
     /// when that list is current.
-    pub(super) fn netaudio_devices(&self) -> Result<Element, String> {
+    pub(super) fn netaudio_devices(&self) -> Result<Element, Refusal> {
         let text = devices_text(&self.settings())?;
-        idn_open_protocol::xml::parse(&text).ok_or_else(|| "devices.xml unreadable".into())
+        idn_open_protocol::xml::parse(&text)
+            .ok_or_else(|| Code::Internal.why("devices.xml unreadable"))
     }
 }
 
 /// This machine's network-audio device's `devices.xml`, when it is current: the device
 /// writes it each minute at least, and an older one is from a device that stopped (bug
 /// runs). For the report and for the changes asked here.
-pub(super) fn devices_text(s: &Settings) -> Result<String, String> {
+pub(super) fn devices_text(s: &Settings) -> Result<String, Refusal> {
     let host = idn_open_protocol::discovery::hostname();
     let file = idn_common::paths::program_dir("aoip")
         .join(s.netaudio.device_name(&host))
@@ -195,10 +196,10 @@ pub(super) fn devices_text(s: &Settings) -> Result<String, String> {
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age < Duration::from_secs(180));
     if !fresh {
-        return Err("the network's devices aren't read on this machine now".into());
+        return Err(Code::NotRunning.why("the network's devices aren't read on this machine now"));
     }
     std::fs::read_to_string(&file)
-        .map_err(|_| "the network's devices aren't read yet on this machine".to_owned())
+        .map_err(|_| Code::NotRunning.why("the network's devices aren't read yet on this machine"))
 }
 
 /// `device` in a device list: by its mDNS instance (unique), else by its name when only
@@ -207,7 +208,7 @@ pub(super) fn devices_text(s: &Settings) -> Result<String, String> {
 pub(super) fn find_device<'a>(
     doc: &'a Element,
     device: &str,
-) -> Result<(&'a Element, Target), String> {
+) -> Result<(&'a Element, Target), Refusal> {
     if device.is_empty() {
         return Err("which device?".into());
     }
@@ -220,11 +221,13 @@ pub(super) fn find_device<'a>(
             let mut named = doc
                 .children_named("device")
                 .filter(|d| d.attr("name") == Some(device));
-            let first = named
-                .next()
-                .ok_or_else(|| format!("{device}: not on the network now"))?;
+            let first = named.next().ok_or_else(|| {
+                Code::MachineOffline.why(format!("{device}: not on the network now"))
+            })?;
             if named.next().is_some() {
-                return Err(format!("{device}: two devices have that name; rename one"));
+                return Err(
+                    Code::InUse.why(format!("{device}: two devices have that name; rename one"))
+                );
             }
             first
         }
@@ -233,15 +236,15 @@ pub(super) fn find_device<'a>(
 }
 
 /// Where a listed device is reached, its protocol and counts.
-pub(super) fn target_of(d: &Element) -> Result<Target, String> {
+pub(super) fn target_of(d: &Element) -> Result<Target, Refusal> {
     let ip: Ipv4Addr = d
         .attr("address")
         .and_then(|a| a.parse().ok())
-        .ok_or("no address")?;
+        .ok_or_else(|| Code::MachineOffline.why("no address"))?;
     let port: u16 = d
         .attr("arc_port")
         .and_then(|a| a.parse().ok())
-        .ok_or("no control port")?;
+        .ok_or_else(|| Code::MachineOffline.why("no control port"))?;
     let count = |k| d.attr(k).and_then(|v| v.parse().ok()).unwrap_or(0);
     Ok(Target {
         arc: SocketAddr::from((ip, port)),
@@ -253,11 +256,30 @@ pub(super) fn target_of(d: &Element) -> Result<Target, String> {
 
 /// Sends the write `req` to `to` once from `from`'s interface (writes aren't sent again,
 /// §6.1.5) and waits up to 2 s for its reply ([`control::exchange`]).
-pub(super) fn ask(from: Ipv4Addr, to: SocketAddr, req: &[u8]) -> Result<Vec<u8>, String> {
+pub(super) fn ask(from: Ipv4Addr, to: SocketAddr, req: &[u8]) -> Result<Vec<u8>, Refusal> {
     let s = UdpSocket::bind((from, 0))
         .or_else(|_| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)))
-        .map_err(|e| format!("no socket: {e}"))?;
+        .map_err(|e| Code::Internal.why(format!("no socket: {e}")))?;
     // (No "connection reset" reports on Windows: as the device list's.)
     idn_aoip_device::engine::no_udp_resets(&s);
-    control::exchange(&s, to, req, 1, Duration::from_secs(2))
+    control::exchange(&s, to, req, 1, Duration::from_secs(2)).map_err(|e| {
+        let code = if e == "no answer" {
+            Code::Timeout
+        } else {
+            Code::OutsideFailed
+        };
+        code.why(e)
+    })
+}
+
+/// What a device answered instead of taking a write.
+pub(super) fn device_said(e: String) -> Refusal {
+    Code::OutsideFailed.why(e)
+}
+
+/// This machine's own device, which isn't changed as another's.
+pub(super) fn own_device(device: &str) -> Refusal {
+    Code::NotAllowed.why(format!(
+        "{device} is this machine's own network audio device: set it in the Node's settings"
+    ))
 }

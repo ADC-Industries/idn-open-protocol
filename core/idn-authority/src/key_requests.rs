@@ -71,7 +71,18 @@ fn text(v: Option<&str>, n: usize) -> String {
 /// The answer to an `idn_key_request` over its device's rate
 /// ([`super::node_traffic::KEY_REQUESTS_PER_SEC`]).
 pub(super) fn key_request_limited(m: &Element) -> Element {
-    KeyGrant::refused("too many pairing requests: wait a moment").element(&text(m.attr("req"), 32))
+    refused(
+        Code::TooMany,
+        "too many pairing requests: wait a moment",
+        &text(m.attr("req"), 32),
+    )
+}
+
+/// The answer refusing relayed request `req`, with its code.
+fn refused(code: Code, why: &str, req: &str) -> Element {
+    KeyGrant::refused(why)
+        .element(req)
+        .with_attr("code", code.as_str())
 }
 
 impl Authority {
@@ -82,7 +93,11 @@ impl Authority {
         let client = text(m.attr("client"), 64);
         let pin = Some(text(m.attr("pin"), 32)).filter(|p| !p.is_empty());
         if req.is_empty() || client.is_empty() {
-            return Some(KeyGrant::refused("a request number and the client's name").element(&req));
+            return Some(refused(
+                Code::BadRequest,
+                "a request number and the client's name",
+                &req,
+            ));
         }
         let req_echo = req.clone();
         self.expire_key_requests();
@@ -96,7 +111,7 @@ impl Authority {
                 .filter(|p| p.via_fingerprint == info.fingerprint)
                 .count();
             if st.key_requests.len() >= MAX_WAITING || from_here >= MAX_PER_DEVICE {
-                return Some(KeyGrant::refused("too many pairings waiting").element(&req));
+                return Some(refused(Code::TooMany, "too many pairings waiting", &req));
             }
         }
         // (Only through a pairing relay: any other machine could have asked for its own
@@ -113,7 +128,7 @@ impl Authority {
                 .filter(|p| p.via_fingerprint == info.fingerprint)
                 .count();
             if st.key_requests.len() >= MAX_WAITING || from_here >= MAX_PER_DEVICE {
-                return Some(KeyGrant::refused("too many pairings waiting").element(&req));
+                return Some(refused(Code::TooMany, "too many pairings waiting", &req));
             }
             let id = st.next_key_request;
             st.next_key_request += 1;
@@ -239,7 +254,12 @@ impl Authority {
                 format!("{} is gone: the pairing didn't reach its client", p.via),
             )
         })?;
-        proto::send(&mut *w.lock_ok(), &grant.element(&p.req).to_xml())?;
+        let answer = if grant.approved {
+            grant.element(&p.req)
+        } else {
+            refused(Code::NotAllowed, &grant.error, &p.req)
+        };
+        proto::send(&mut *w.lock_ok(), &answer.to_xml())?;
         // Kept a while: its client may have taken the request back as it went (then the
         // key is nobody's).
         if grant.approved && !grant.id.is_empty() {
@@ -293,8 +313,12 @@ impl Authority {
         for (id, p, w) in gone {
             // The relay told, so its client stops waiting (the request ran out of time).
             if let Some(w) = w {
-                let no = KeyGrant::refused("ended unanswered (10 minutes): pair again");
-                let _ = proto::send(&mut *w.lock_ok(), &no.element(&p.req).to_xml());
+                let no = refused(
+                    Code::CodeExpired,
+                    "ended unanswered (10 minutes): pair again",
+                    &p.req,
+                );
+                let _ = proto::send(&mut *w.lock_ok(), &no.to_xml());
             }
             self.event(AuthorityEvent::KeyRequestCancelled(id));
         }

@@ -201,6 +201,51 @@ fn secrets_set_at_once_are_all_kept() {
     assert_eq!(secret_names(&d).len(), 16);
 }
 
+/// A module file written while its modules are switched on and off: what was written is
+/// never put back to what the switch had read before.
+#[test]
+fn a_file_written_while_it_is_switched_keeps_what_was_written() {
+    let d = tmp("switch-race");
+    let written = |n: usize| json!({"health": {"processes": [format!("p{n}")]}});
+    write(&d, "room", &written(0), None).unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut on = false;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                set_enabled(&d, "room", on).unwrap();
+                on = !on;
+            }
+        });
+        let lost = (1..200).find(|n| {
+            write(&d, "room", &written(*n), None).unwrap();
+            let text = std::fs::read_to_string(file_path(&d, "room").unwrap()).unwrap();
+            !text.contains(&format!("\"p{n}\""))
+        });
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(lost, None);
+    });
+}
+
+/// A module file may hold a password: readable by the Node's account only, however it was
+/// written.
+#[cfg(unix)]
+#[test]
+fn a_module_file_is_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let d = tmp("private");
+    let mode = || {
+        let m = std::fs::metadata(file_path(&d, "room").unwrap()).unwrap();
+        m.permissions().mode() & 0o777
+    };
+    write(&d, "room", &json!({"health": {"processes": ["a"]}}), None).unwrap();
+    assert_eq!(mode(), 0o600);
+    write_text(&d, "room", "[health]\nprocesses = [\"b\"]\n", None).unwrap();
+    assert_eq!(mode(), 0o600);
+    set_enabled(&d, "room", false).unwrap();
+    assert_eq!(mode(), 0o600);
+}
+
 /// The settings document (§N.45): the Node's keys and the modules' in one `node.toml`;
 /// each part written keeps the other, and keys nobody knows; its secrets never shown
 /// nor backed up; a module file can't hold the Node's settings.

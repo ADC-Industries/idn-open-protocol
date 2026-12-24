@@ -269,6 +269,12 @@ pub struct InputStats {
     pub hx_key_requests: usize,
     /// NDI|HX frames held back after a loss, until the next keyframe.
     pub hx_discarded: usize,
+    /// Pictures (or fields) lost on the way: over UDP or multicast after error correction and
+    /// re-sending, and messages that came but couldn't be read. NDI|HX frames held back
+    /// because of them are in [`hx_discarded`](Self::hx_discarded).
+    pub video_lost: usize,
+    /// The same for blocks of sound.
+    pub audio_lost: usize,
     /// Media events dropped because the application didn't read them in time (see
     /// [`InputConfig::queue`]).
     pub dropped: usize,

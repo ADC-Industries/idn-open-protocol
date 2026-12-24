@@ -128,7 +128,17 @@ pub(crate) async fn call(
     headers: &[(&str, &str)],
     body: &Value,
 ) -> (u16, Value) {
-    let b = body.to_string();
+    call_text(addr, method, path, headers, &body.to_string()).await
+}
+
+/// [`call`] with the body's text as it is given.
+async fn call_text(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    b: &str,
+) -> (u16, Value) {
     let extra: String = headers
         .iter()
         .map(|(k, v)| format!("{k}: {v}\r\n"))
@@ -759,6 +769,21 @@ async fn sos_reaches_dispatch_once_until_acknowledged() {
     assert_eq!(published(&told, "events", "sos_ack").await["by"], "ann");
     assert!(audited(&told, "voice.sos").await.is_some());
     assert_eq!(audited(&told, "voice.sos.ack").await.unwrap().0, "ann");
+
+    // Over HTTP the body is optional: an empty one counts as none, a broken one doesn't.
+    h.send(json!({"t": "sos"})).await;
+    let id = h.wait("sos_sent").await["id"].as_u64().unwrap();
+    let ack = format!("/voice/api/sos/{id}/ack");
+    let admin = [("Cookie", ann.as_str())];
+    let (st, r) = call_text(addr, "POST", &ack, &admin, "{").await;
+    assert_eq!((st, &r["code"]), (400, &json!("bad_request")), "{r}");
+    // A mistyped field is refused, and the alert stays open (the empty body's ack is next).
+    let (st, r) = call_text(addr, "POST", &ack, &admin, r#"{"byy": "x"}"#).await;
+    assert_eq!((st, &r["code"]), (400, &json!("bad_request")), "{r}");
+    assert!(r["error"].as_str().unwrap().contains("byy"), "{r}");
+    let (st, r) = call_text(addr, "POST", &ack, &admin, "").await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(h.wait("sos_ack").await["by"], "ann");
 }
 
 #[tokio::test(flavor = "multi_thread")]

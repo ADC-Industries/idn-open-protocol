@@ -89,6 +89,11 @@ fn growing_while_locked_and_not_once_the_lock_is_stale() {
         growing_excludes(&lib),
         vec![r"/Recordings/Take \[1\] \{a\}/**".to_owned()]
     );
+    // The folder of the recordings itself (a desk's own).
+    assert_eq!(
+        growing_in(&lib.join(FOLDER)),
+        vec![r"/Take \[1\] \{a\}/**".to_owned()]
+    );
 }
 
 #[test]

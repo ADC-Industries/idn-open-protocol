@@ -8,10 +8,10 @@
 //! revoked by their ids, all from the machine's site membership (an engine's
 //! [`idn_open_protocol::node::Node`] holds it, kept up to date by the IDN Node).
 
-use super::{Request, Response};
+use super::{Code, Request, Response};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::trust::token::{self, Claims, Scope, TokenError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// How a caller reached the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,6 +64,10 @@ pub struct Who {
     pub token: Option<Claims>,
     /// What checks a token given later (a WebSocket's first message) or again (its life).
     check: Option<Arc<TokenCheck>>,
+    /// The claims held now, one for every copy of this caller: what watches a WebSocket
+    /// keeps a copy from its upgrade, and must see the newer token given on the socket.
+    /// `None` for a caller without tokens; empty before a pending one's first token.
+    held: Option<Arc<Mutex<Option<Claims>>>>,
 }
 
 impl std::fmt::Debug for Who {
@@ -99,6 +103,7 @@ impl Who {
             via,
             token: None,
             check: None,
+            held: None,
         }
     }
 
@@ -191,6 +196,7 @@ impl Who {
         } else {
             claims.name.clone()
         };
+        w.held = Some(Arc::new(Mutex::new(Some(claims.clone()))));
         w.token = Some(claims);
         w.check = Some(check);
         w
@@ -206,6 +212,7 @@ impl Who {
             client_of(r),
             Via::Pending,
         );
+        w.held = Some(Arc::default());
         w.check = Some(check);
         w
     }
@@ -242,16 +249,20 @@ impl Who {
         Some(Response::json_err(status, e))
     }
 
-    /// Whether it still holds: a token not expired, its user's not withdrawn.
+    /// Whether it still holds: the token last given (by any copy of this caller) not
+    /// expired, its user's not withdrawn.
     pub fn still_valid(&self) -> bool {
-        match (&self.token, &self.check) {
+        let held = self.held.as_ref().and_then(|h| h.lock_ok().clone());
+        match (&held, &self.check) {
             (Some(c), Some(check)) => check.recheck(c),
             _ => true,
         }
     }
 
     /// A token given now (a WebSocket's `{"token": …}`): checked, and this caller is its
-    /// holder from now on (peer and client kept).
+    /// holder from now on (peer and client kept), its copies' [`still_valid`] too.
+    ///
+    /// [`still_valid`]: Self::still_valid
     pub fn accept_token(&mut self, tok: &str) -> Result<(), TokenError> {
         let check = self.check.clone().ok_or(TokenError::NoSite)?;
         let c = check.check(tok)?;
@@ -263,6 +274,9 @@ impl Who {
         };
         self.scope = c.scope.clone();
         self.via = Via::Token;
+        if let Some(h) = &self.held {
+            *h.lock_ok() = Some(c.clone());
+        }
         self.token = Some(c);
         Ok(())
     }
@@ -587,19 +601,22 @@ impl Channel {
             let mut w = self.who.borrow_mut();
             if w.check.is_none() {
                 return Some(
-                    json!({"type": "token", "ok": false, "error": "this channel takes no token"}),
+                    json!({"type": "token", "ok": false, "error": "this channel takes no token",
+                        "code": Code::NotSignedIn}),
                 );
             }
             return Some(match w.accept_token(t) {
                 Ok(()) => {
                     json!({"type": "token", "ok": true, "user": w.user, "scope": w.scope.as_string()})
                 }
-                Err(e) => json!({"type": "token", "ok": false, "error": e.to_string()}),
+                Err(e) => json!({"type": "token", "ok": false, "error": e.to_string(),
+                    "code": Code::NotSignedIn}),
             });
         }
         if !self.ready() {
-            let mut r =
-                json!({"type": "error", "error": "not logged in: send {\"token\": …} first"});
+            let mut r = json!({"type": "error",
+                "error": "not logged in: send {\"token\": …} first",
+                "code": Code::NotSignedIn});
             if let Some(id) = v.get("id").filter(|i| !i.is_null()) {
                 r["type"] = json!("reply");
                 r["ok"] = json!(false);
@@ -673,7 +690,6 @@ mod tests {
     fn a_token_revoked_by_its_id_is_refused_and_rechecked() {
         use idn_open_protocol::trust::OptionScope;
         use idn_open_protocol::trust::SiteOptions;
-        use std::sync::Mutex;
         let key = KeyFile::generate().unwrap();
         let site = key.fingerprint()[..16].to_owned();
         let public = key.public;
@@ -723,6 +739,54 @@ mod tests {
             )
             .unwrap();
         assert!(check.check(&t2).is_ok());
+    }
+
+    /// A newer token given on a WebSocket keeps it going past the first one's end: what
+    /// watches the socket holds a copy of the caller from the upgrade. Once the newer one
+    /// is withdrawn too, the socket ends.
+    #[test]
+    fn a_newer_token_keeps_the_socket_going() {
+        use idn_open_protocol::trust::{OptionScope, SiteOptions};
+        let key = KeyFile::generate().unwrap();
+        let site = key.fingerprint()[..16].to_owned();
+        let public = key.public;
+        let opts: Arc<Mutex<SiteOptions>> = Arc::default();
+        let (s2, o2) = (site.clone(), opts.clone());
+        let check = TokenCheck::builder("desk")
+            .keys(move || {
+                Some(SiteKeys {
+                    ca_public: public,
+                    site: s2.clone(),
+                    machine: "fp1".into(),
+                    options: Arc::new(o2.lock().unwrap().clone()),
+                })
+            })
+            .build();
+        let make = || {
+            let now = idn_common::epoch::secs();
+            let c = token::Claims::new(&site, "ann", "Ann", "desk", "*", Scope::Control, now, 600)
+                .unwrap();
+            (token::sign(&c, &key).unwrap(), c)
+        };
+        let revoke = |c: &Claims| {
+            let (k, v) = (token::revoked_key(&c.jti), c.exp.to_string());
+            opts.lock()
+                .unwrap()
+                .set(&OptionScope::Site, &k, &v, "")
+                .unwrap();
+        };
+        let ((t1, c1), (t2, c2)) = (make(), make());
+        let up = req(&[("upgrade", "websocket")], &format!("token={t1}"));
+        let who = check.who(&up).unwrap().unwrap();
+        let watching = who.clone();
+        let ch = Channel::new(who);
+        let r = ch.intercept(&serde_json::json!({"token": t2})).unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        revoke(&c1);
+        assert!(watching.still_valid(), "the newer token holds");
+        assert!(ch.who().still_valid());
+        revoke(&c2);
+        assert!(!watching.still_valid(), "the newer one withdrawn too");
     }
     use idn_open_protocol::trust::pki::KeyFile;
 
@@ -794,10 +858,12 @@ mod tests {
             .intercept(&serde_json::json!({"id": 1, "cmd": "cut"}))
             .unwrap();
         assert_eq!(early["ok"], false);
+        assert_eq!(early["code"], "not_signed_in");
         let bad = ch
             .intercept(&serde_json::json!({"token": "idn1.x.y"}))
             .unwrap();
         assert_eq!(bad["ok"], false);
+        assert_eq!(bad["code"], "not_signed_in");
         let good = ch.intercept(&serde_json::json!({"token": tok})).unwrap();
         assert_eq!(good["ok"], true, "{good}");
         assert!(ch.ready());

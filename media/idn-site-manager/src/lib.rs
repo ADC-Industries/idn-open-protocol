@@ -6,6 +6,10 @@ use idn_common::sync::LockOk as _;
 pub mod updates;
 
 use idn_authority::Authority;
+pub use idn_common::code::Code;
+/// Why a call of the Site Manager was refused: its code for a program, its text for a
+/// person.
+pub use idn_common::code::Refusal as SiteError;
 use idn_open_protocol::trust::OptionScope;
 use idn_web::{self as web, Logins, Request, Response, Sessions};
 use std::collections::VecDeque;
@@ -64,6 +68,7 @@ pub mod link;
 pub mod presets;
 pub mod typed;
 pub mod users;
+mod waiting;
 pub mod watch;
 /// The `/metrics` token's SHA-256 (hex) in the Site Manager's folder (N5).
 const METRICS_TOKEN: &str = "metrics-token";
@@ -213,7 +218,7 @@ pub fn backup_stopped(dir: &Path, passphrase: &str) -> io::Result<Vec<u8>> {
 }
 
 /// What a site's backup leaves out (idn-site-manager.md §SM.8), by path in the Site
-/// Manager's folder: crash reports, logs, alerts and the audit, releases, large files, a
+/// Manager's folder: crash reports, logs and the audit, releases, large files, a
 /// restore waiting for the next start, and what is this machine's own (its key, work
 /// folders, the backup's passphrase). From the one list of what lies there
 /// ([`idn_open_protocol::state_table`]).
@@ -491,7 +496,7 @@ impl SiteManagerPanel {
         user: &str,
         caller: &host_api::Caller,
         c: &typed::SiteCommand,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<serde_json::Value, SiteError> {
         let r = web::Request {
             method: "POST".into(),
             path: format!("/api/v1/{}", c.path()),
@@ -510,14 +515,10 @@ impl SiteManagerPanel {
         who.peer = caller.address.clone();
         who.client = caller.client.clone();
         let resp = web::engine::handle_as(&self.state, r, who);
-        let answer: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or_default();
         if resp.status.starts_with('2') {
-            Ok(answer)
+            Ok(serde_json::from_slice(&resp.body).unwrap_or_default())
         } else {
-            Err(answer["error"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| String::from_utf8_lossy(&resp.body).into_owned()))
+            Err(web::refusal_of(&resp))
         }
     }
 }
@@ -550,14 +551,18 @@ impl SiteManagerPanel {
     /// Serves the panel for `authority` (whose files are in `dir`, and whose Discovery
     /// Server listens on `ds_port`) on all interfaces at `port`. (IDN Voice is the Site
     /// Manager's, [`crate::host::start`]: not started here.) Its event log is the store's
-    /// in `dir` (`site.redb`). Its log lines carry no name: it serves no link.
+    /// in `dir` (`site.redb`), the machines' alerts in it. What the running Site Manager
+    /// ([`crate::host::start`]) tells of the authority's own events (joins, machines online
+    /// and offline) is not told here. Its log lines carry no name: it serves no link.
     pub fn start(authority: Authority, dir: &Path, ds_port: u16, port: u16) -> io::Result<Self> {
         let store = idn_store::Store::open_redb(&dir.join("site.redb"))?;
         // The site's options in the site's one settings store (E6, §SM.5.4).
         let settings = site_settings::SiteSettings::open(&store)?;
         authority.keep_options_in(Arc::new(settings.clone()))?;
+        let journal = journal::Journal::open(&store, None)?;
+        journal.take_alerts(&authority);
         let parts = SiteParts {
-            journal: journal::Journal::open(&store, None)?,
+            journal,
             updates: updates::Updates::new(dir, authority.clone(), store, None),
             settings,
             log_name: None,
@@ -637,15 +642,6 @@ impl SiteManagerPanel {
             storage: storage::SiteStorage::new(dir),
             log_name,
         });
-        // The Site Manager's own typed events (§N.41) into the site's log, with the
-        // machines' alerts (a minute apart at most per event and subject).
-        {
-            let a = state.authority.clone();
-            state.watch.events.log().set_sink(move |l| {
-                let fp = l.detail["fingerprint"].as_str().unwrap_or("").to_owned();
-                let _ = a.add_event(&fp, "site manager", &l.level, &l.event, &l.text, &l.detail);
-            });
-        }
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = state.clone();
         // A release comes in pieces of up to 4 MiB (idn-site-manager.md §SM.9); a backup to restore whole:
@@ -726,7 +722,8 @@ impl SiteManagerPanel {
                     while !stop.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_secs(5));
                         let Some(s) = s4.upgrade() else { return };
-                        s.watch.tick(&s.authority);
+                        s.watch
+                            .tick(&s.authority, &|fp| s.mqtt.as_ref()?.level_of(fp));
                         // What the command line left while it runs (`admin-password`,
                         // `revoke-token`): followed here, not only at a request to the
                         // panel.
@@ -758,9 +755,7 @@ impl SiteManagerPanel {
                             );
                         }
                         // The site's machines on its MQTT broker (idn-site-manager.md §SM.6), where they changed
-                        // (while the broker listens, or the link component takes them),
-                        // and the trust connection's `online` / `offline` events either
-                        // way: the only ones a machine on the LAN only gets.
+                        // (while the broker listens, or the link component takes them).
                         // (The machine list as last made, not the whole status.)
                         if let Some(m) = &s.mqtt {
                             m.publish_machines(
@@ -824,7 +819,7 @@ struct State {
     /// The site's one settings store (E6, idn-site-manager.md §SM.5.4): the options (the
     /// authority keeps them there), module files and templates.
     settings: site_settings::SiteSettings,
-    /// Site monitoring (N5): clocks, links, streams, alerts, metrics.
+    /// Site monitoring (N5): clocks, links, streams, versions, its events, metrics.
     watch: Arc<watch::Watch>,
     /// Users, roles and the audit (N4, idn-site-manager.md §SM.3): the site's one list, shared with the link
     /// component and Voice.
@@ -873,8 +868,8 @@ pub(crate) struct SiteParts {
     pub(crate) log_name: Option<String>,
 }
 
-/// The site's broker (`broker`, the link component's, else its own in `dir`), its events
-/// into the site's journal; a broker of its own is where the journal publishes. `None`
+/// The site's broker (`broker`, the link component's, else its own in `dir`); a broker of
+/// its own is where the site's journal publishes. `None`
 /// (said, after `log_name` when there is one) when its store can't be opened.
 fn site_mqtt(
     dir: &Path,
@@ -887,7 +882,6 @@ fn site_mqtt(
     let m = mqtt_site::SiteMqtt::with_broker(dir, broker, log_name)
         .map_err(|e| link::server::log_as(said.as_deref(), &format!("site MQTT: {e}")))
         .ok()?;
-    m.set_journal(journal.clone());
     if own {
         journal.set_broker(m.broker().clone());
     }

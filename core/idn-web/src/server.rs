@@ -382,7 +382,8 @@ fn refuse(s: &mut impl Write, e: &io::Error) -> io::Result<()> {
     let Some(Refusal(status, why)) = refused(e) else {
         return Err(io::Error::new(e.kind(), e.to_string()));
     };
-    let body = serde_json::json!({"ok": false, "error": why}).to_string();
+    let code = Code::of_status(super::status_number(status));
+    let body = serde_json::json!({"ok": false, "error": why, "code": code}).to_string();
     write!(
         s,
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

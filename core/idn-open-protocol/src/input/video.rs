@@ -414,31 +414,32 @@ impl Worker {
         received: Instant,
     ) {
         let t_dec = Instant::now();
-        if self.decoder.as_ref().is_none_or(|(c, _)| *c != codec) {
-            let factory = self.cfg.codec.as_ref().expect("checked").decoder.clone();
-            // Given a GPU: a decoder that may keep its pictures there (§E.27).
-            #[cfg(feature = "gpu")]
-            let opened = match &self.cfg.gpu {
-                Some(g) => factory.open_gpu(codec, g),
-                None => factory.open(codec),
-            };
-            #[cfg(not(feature = "gpu"))]
-            let opened = factory.open(codec);
-            match opened {
-                Ok(d) => self.decoder = Some((codec, d)),
-                Err(e) => {
-                    self.stat(|s| s.video_errors += 1);
-                    return self.emit(InputEvent::Error(format!(
-                        "{} decoder failed to open: {e}",
-                        codec.name()
-                    )));
-                }
-            }
+        if self.decoder.as_ref().is_none_or(|(c, _)| *c != codec) && !self.open_decoder(codec) {
+            return;
         }
-        let (_, d) = self.decoder.as_mut().expect("opened above");
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            d.decode(data, keyframe, pts)
-        }));
+        if keyframe {
+            self.decoding.keyframe_open = true;
+        }
+        let mut r = self.decode_unit(data, keyframe, pts);
+        // (In software already: counted with the error below.)
+        if keyframe
+            && !matches!(r, Ok(Ok(_)))
+            && !self.in_software()
+            && self.decoding.failed(false) == Failed::LeaveGpu
+            && self.open_decoder(codec)
+        {
+            let why = match &r {
+                Ok(Err(e)) => e.to_string(),
+                _ => "internal error".to_owned(),
+            };
+            self.log_left_gpu(codec, &why);
+            self.stat(|s| s.video_errors += 1);
+            self.codec_meta.clear();
+            // The same keyframe again: otherwise nothing shows until the next one (seconds
+            // away on many cameras).
+            self.decoding.keyframe_open = true;
+            r = self.decode_unit(data, keyframe, pts);
+        }
         // Kept until its picture comes out: a pipelined decoder hands pictures over
         // later than their access units (Decoded::pts).
         self.codec_meta.push_back((pts, vh, via, received));
@@ -446,6 +447,83 @@ impl Worker {
             self.codec_meta.pop_front();
         }
         self.decoded(codec, r, Some(t_dec));
+    }
+
+    /// Opens the input's decoder for `codec` in place of the one it has: on the GPU where
+    /// it can, or in software once the GPU failed this video. Returns whether it opened
+    /// (else said).
+    fn open_decoder(&mut self, codec: Codec) -> bool {
+        if self.decoding.codec != Some(codec) {
+            self.decoding = Decoding {
+                codec: Some(codec),
+                ..Default::default()
+            };
+        }
+        let factory = self.cfg.codec.as_ref().expect("checked").decoder.clone();
+        let software = self.decoding.software;
+        // Given a GPU: a decoder that may keep its pictures there (§E.27).
+        #[cfg(feature = "gpu")]
+        let opened = match &self.cfg.gpu {
+            _ if software => factory.open_software(codec),
+            Some(g) => factory.open_gpu(codec, g),
+            None => factory.open(codec),
+        };
+        #[cfg(not(feature = "gpu"))]
+        let opened = if software {
+            factory.open_software(codec)
+        } else {
+            factory.open(codec)
+        };
+        match opened {
+            Ok(d) => {
+                self.decoder = Some((codec, d));
+                true
+            }
+            Err(e) => {
+                self.stat(|s| s.video_errors += 1);
+                self.emit(InputEvent::Error(format!(
+                    "{} decoder failed to open: {e}",
+                    codec.name()
+                )));
+                false
+            }
+        }
+    }
+
+    /// Whether the video is decoded in software now: the GPU given up, or the decoder says
+    /// so.
+    fn in_software(&self) -> bool {
+        self.decoding.software
+            || self
+                .decoder
+                .as_ref()
+                .is_some_and(|(_, d)| d.decoding() == "cpu")
+    }
+
+    fn log_left_gpu(&self, codec: Codec, why: &str) {
+        self.log(format!(
+            "<- video: {} decoder: the GPU can't decode this video ({why}); software from here on",
+            codec.name()
+        ));
+    }
+
+    /// One access unit through the open decoder (a panic there costs this one only).
+    fn decode_unit(
+        &mut self,
+        data: &[u8],
+        keyframe: bool,
+        pts: i64,
+    ) -> std::thread::Result<io::Result<Option<crate::codec::Decoded>>> {
+        let (_, d) = self.decoder.as_mut().expect("opened before");
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            d.decode(data, keyframe, pts)
+        }));
+        // It found the GPU can't and went on in software: the source's next decoder (after a
+        // damaged picture) isn't tried on the GPU again.
+        if r.is_ok() && d.gpu_refused() {
+            self.decoding.software = true;
+        }
+        r
     }
 
     /// Pictures a pipelined decoder finished without new input.
@@ -456,7 +534,11 @@ impl Worker {
             if matches!(r, Ok(Ok(None))) {
                 return;
             }
+            let failed = !matches!(r, Ok(Ok(_)));
             self.decoded(codec, r, None);
+            if failed {
+                return; // (a decoder kept after its error isn't asked again at once)
+            }
         }
     }
 
@@ -513,6 +595,7 @@ impl Worker {
                             && samples(c.width * c.height, c.data.len())
                     }) =>
             {
+                self.decoding.picture_out();
                 let tags = (p.full_range, p.matrix);
                 if self.dec_color_logged != Some(tags) {
                     self.log(format!(
@@ -546,21 +629,41 @@ impl Worker {
                 }
             }
             other => {
+                let panicked = other.is_err();
                 let why = match other {
                     Ok(Err(e)) => e.to_string(),
                     Err(_) => "internal error".to_owned(),
                     _ => "a picture of the wrong shape".to_owned(),
                 };
-                self.decoder = None;
+                // (Here also a keyframe whose error came later than itself: a pipelined
+                // decoder.)
+                let failed = self.decoding.failed(self.in_software());
+                let cant = matches!(failed, Failed::Cant | Failed::StillCant);
+                // Kept where nothing decodes this video: a new one at every keyframe fails
+                // the same way, and each said it opened.
+                if panicked || !cant {
+                    self.decoder = None;
+                }
+                if failed == Failed::LeaveGpu {
+                    self.log_left_gpu(codec, &why);
+                }
                 self.codec_meta.clear();
                 self.hx_need_key = true;
                 self.hx_wait = None; // the error below says why
                 self.stat(|s| s.video_errors += 1);
                 self.ask_keyframe();
-                return self.emit(InputEvent::Error(format!(
-                    "{} {w}x{h}: decode failed ({why}); waiting for a keyframe",
-                    codec.name()
-                )));
+                return match failed {
+                    Failed::StillCant => {} // said, and counted
+                    Failed::Cant => self.emit(InputEvent::Error(format!(
+                        "{} {w}x{h}: this video can't be decoded here ({why}); further errors \
+                         are only counted until a picture comes out",
+                        codec.name()
+                    ))),
+                    Failed::Wait | Failed::LeaveGpu => self.emit(InputEvent::Error(format!(
+                        "{} {w}x{h}: decode failed ({why}); waiting for a keyframe",
+                        codec.name()
+                    ))),
+                };
             }
         };
         if let Some(t) = t_dec {
@@ -947,6 +1050,63 @@ impl Worker {
                 }
             }
         }
+    }
+}
+
+/// How decoding a source's compressed video went. An error closes the decoder, so this is
+/// kept beside it.
+#[derive(Default)]
+pub(super) struct Decoding {
+    /// The codec it is about: another starts afresh.
+    codec: Option<Codec>,
+    /// Keyframes failed in a row.
+    keyframes: crate::codec::KeyframesFailed,
+    /// A keyframe was decoded and nothing came out since, neither picture nor error.
+    keyframe_open: bool,
+    /// Three failed in a row: decoded in software from then on
+    /// ([`DecoderFactory::open_software`](crate::codec::DecoderFactory::open_software)).
+    software: bool,
+    /// Three failed in a row in software too: said once, until a picture comes out.
+    cant: bool,
+}
+
+/// What a decoder's failure means for the video ([`Decoding::failed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failed {
+    /// Perhaps one damaged picture: the next keyframe may do.
+    Wait,
+    /// The GPU can't decode this video: in software from now on.
+    LeaveGpu,
+    /// Software can't either: to be said now.
+    Cant,
+    /// The same again, said already.
+    StillCant,
+}
+
+impl Decoding {
+    /// The decoder (`in_software`, or on the GPU) failed. Counted once for a keyframe with
+    /// no picture out since.
+    fn failed(&mut self, in_software: bool) -> Failed {
+        let third = std::mem::take(&mut self.keyframe_open) && self.keyframes.failed();
+        if self.cant {
+            Failed::StillCant
+        } else if !third {
+            Failed::Wait
+        } else if in_software {
+            self.cant = true;
+            Failed::Cant
+        } else {
+            self.software = true;
+            // Software's own failures count from none.
+            self.keyframes = Default::default();
+            Failed::LeaveGpu
+        }
+    }
+
+    fn picture_out(&mut self) {
+        self.cant = false;
+        self.keyframe_open = false;
+        self.keyframes.picture_out();
     }
 }
 

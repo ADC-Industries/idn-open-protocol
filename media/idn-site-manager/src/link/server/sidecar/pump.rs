@@ -216,7 +216,8 @@ impl PumpHandle {
     /// The Site Manager the stream is on, while it runs.
     fn sm(&self) -> io::Result<SiteManager> {
         self.sm.upgrade().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "the Site Manager has stopped")
+            idn_common::code::Code::NotRunning
+                .io_as(io::ErrorKind::NotConnected, "the Site Manager has stopped")
         })
     }
 

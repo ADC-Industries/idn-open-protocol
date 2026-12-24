@@ -398,6 +398,25 @@ pub(super) fn sound_of(
     v
 }
 
+/// The inputs heard while `solo` are soloed (§S.24): each one's own sound, or that of the
+/// inputs it shows (a scene's but its muted and hidden layers', a virtual shot's or
+/// preset's camera), each once.
+pub(super) fn soloed(
+    solo: &[u32],
+    scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
+    inputs: &BTreeMap<u32, Arc<Slot>>,
+) -> Vec<u32> {
+    let mut heard: Vec<u32> = Vec::new();
+    for &id in solo {
+        for (input, gain) in sound_of(id, scenes, inputs) {
+            if gain > 0.0 && !heard.contains(&input) {
+                heard.push(input);
+            }
+        }
+    }
+    heard
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

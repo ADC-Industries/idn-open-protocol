@@ -42,6 +42,7 @@ impl Input {
             stats: Default::default(),
             hx_broken: AtomicBool::new(false),
             mc_rejected: Arc::default(),
+            media_lost: Arc::default(),
             spare_rgba: Mutex::default(),
             identify: Mutex::default(),
         });
@@ -57,41 +58,9 @@ impl Input {
             && let Some((port, sender)) = crate::local::find(&cfg.source)
         {
             let (q, st) = (queue.clone(), stop.clone());
-            // What it would ask an output over the network for (connect.rs).
-            let want = crate::local::Want {
-                video: cfg.receive_video,
-                max_size: cfg.max_size,
-                // (A local sender's 16-bit planes come with an HDR or deep picture only.)
-                precise: cfg.wants_precise(),
-                picture_rate: cfg.picture_rate,
-                every: cfg
-                    .picture_every
-                    .filter(|n| crate::input::PICTURE_EVERY.contains(n)),
-                channels: cfg.audio_channels.clone(),
-                takes_420: cfg.accept_420,
-                #[cfg(feature = "gpu")]
-                gpu: cfg.gpu.is_some(),
-            };
             let worker = std::thread::Builder::new()
                 .name("input-local".into())
-                .spawn(move || {
-                    crate::local::run(
-                        port,
-                        sender,
-                        st,
-                        want,
-                        cmd_rx,
-                        |e| q.push(e),
-                        |what| {
-                            let mut s = q.stats.lock_ok();
-                            match what {
-                                crate::local::Counted::Video => s.video += 1,
-                                crate::local::Counted::Audio => s.audio += 1,
-                                crate::local::Counted::Thinned => s.thinned += 1,
-                            }
-                        },
-                    )
-                })?;
+                .spawn(move || run_local(cfg, (port, sender), q, st, cmd_rx))?;
             return Ok(Input {
                 queue,
                 cmd,
@@ -149,9 +118,7 @@ impl Input {
 
     /// Current counters and connection details.
     pub fn stats(&self) -> InputStats {
-        let mut st = self.queue.stats.lock_ok().clone();
-        st.mc_rejected = self.queue.mc_rejected.load(Ordering::Relaxed);
-        st
+        self.queue.stats_now()
     }
 
     /// Tells the source whether it is on program (live) and/or preview, so cameras can
@@ -276,6 +243,115 @@ impl Drop for Input {
         // the application doesn't wait.
         if let Some(w) = self.worker.take() {
             crate::pool::join_within(w, Duration::from_millis(500));
+        }
+    }
+}
+
+/// What `cfg` asks of an output taken in-process: what it would ask it for over the network
+/// (connect.rs).
+fn local_want(cfg: &InputConfig) -> crate::local::Want {
+    crate::local::Want {
+        video: cfg.receive_video,
+        max_size: cfg.max_size,
+        // (A local sender's 16-bit planes come with an HDR or deep picture only.)
+        precise: cfg.wants_precise(),
+        picture_rate: cfg.picture_rate,
+        every: cfg
+            .picture_every
+            .filter(|n| crate::input::PICTURE_EVERY.contains(n)),
+        channels: cfg.audio_channels.clone(),
+        takes_420: cfg.accept_420,
+        #[cfg(feature = "gpu")]
+        gpu: cfg.gpu.is_some(),
+    }
+}
+
+/// What the application asked meanwhile, kept for the next session of an input whose first
+/// was in-process: in its settings, and its tally.
+fn note_command(cfg: &mut InputConfig, tally: &mut (bool, bool), c: &Command) {
+    match c {
+        Command::Tally(program, preview) => *tally = (*program, *preview),
+        Command::LowBandwidth(low) => cfg.low_bandwidth = *low,
+        Command::MaxSize(size) => cfg.max_size = *size,
+        Command::PictureEvery(every) => cfg.picture_every = *every,
+        Command::AudioChannels(list) => cfg.audio_channels = list.clone(),
+        Command::ParallelDecode(on) => cfg.parallel_decode = Some(*on),
+        Command::Coefficients(on) => cfg.coefficients = *on,
+        #[cfg(feature = "gpu")]
+        Command::GpuOff => cfg.gpu = None,
+        // (For the source of that moment only.)
+        Command::Metadata(_) | Command::Identify(_) => {}
+    }
+}
+
+/// An input on an output of this process, on its own thread: takes the output's frames, and
+/// once it closes ([`InputConfig::reconnect`]) the output again as soon as it is back in
+/// this process, or, when something else answers at its address, that over the network.
+fn run_local(
+    mut cfg: InputConfig,
+    output: (u16, std::sync::Weak<crate::sender::Sender>),
+    queue: Arc<Queue>,
+    stop: Arc<AtomicBool>,
+    cmds: Receiver<Command>,
+) {
+    let mut tally = (false, false);
+    let mut output = Some(output);
+    loop {
+        if let Some((port, sender)) = output.take() {
+            crate::local::run(
+                port,
+                sender,
+                &stop,
+                local_want(&cfg),
+                &cmds,
+                |c| note_command(&mut cfg, &mut tally, c),
+                |e| queue.push(e),
+                |what| {
+                    let mut s = queue.stats.lock_ok();
+                    match what {
+                        crate::local::Counted::Video => s.video += 1,
+                        crate::local::Counted::Audio => s.audio += 1,
+                        crate::local::Counted::Thinned => s.thinned += 1,
+                    }
+                },
+            );
+        }
+        if !cfg.reconnect {
+            return;
+        }
+        let source = cfg.source.clone();
+        let back = crate::local::look_again(
+            &source,
+            &stop,
+            &cmds,
+            |c| note_command(&mut cfg, &mut tally, c),
+            || queue.stats.lock_ok().retries += 1,
+        );
+        match back {
+            None => return, // the input is dropped
+            Some(crate::local::Back::Here(port, sender)) => {
+                let mut s = queue.stats.lock_ok();
+                s.reconnects += 1;
+                s.retries = 0;
+                output = Some((port, sender));
+            }
+            Some(crate::local::Back::Elsewhere) => {
+                match Worker::new(cfg.clone(), queue.clone(), stop.clone()) {
+                    Ok(mut w) => {
+                        // It was connected: the next time counts as a reconnect.
+                        w.ever_connected = true;
+                        w.tally = tally;
+                        if !cfg.receive_video {
+                            idn_common::rt::audio_this_thread_quick();
+                        }
+                        return w.run(cmds);
+                    }
+                    // No local ports now: said, and tried again.
+                    Err(e) => queue.push(InputEvent::Error(format!(
+                        "receiving {source} over the network: {e}"
+                    ))),
+                }
+            }
         }
     }
 }

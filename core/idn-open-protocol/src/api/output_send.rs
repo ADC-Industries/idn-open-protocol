@@ -349,9 +349,10 @@ impl Output {
         *self.shared.captions.lock_ok() = Some(cc).filter(|c| !c.is_empty());
     }
 
-    /// Whether anything needs this output's pictures as samples: a [`tap`](Output::tap),
-    /// or a receiver getting SpeedHQ or an encode (not one passed the compressed pictures
-    /// of [`PlanarFrame::coded`] as they are). While it doesn't, a source of compressed
+    /// Whether anything needs this output's pictures as samples: a [`tap`](Output::tap)
+    /// (one of [`tap_while`](Output::tap_while) only while it wants pictures), or a receiver
+    /// getting SpeedHQ or an encode (not one passed the compressed pictures of
+    /// [`PlanarFrame::coded`] as they are). While it doesn't, a source of compressed
     /// pictures (a file player) may send them without planes and skip decoding them; a
     /// receiver that then needs them gets pictures from the next one with planes.
     pub fn needs_pictures(&self) -> bool {

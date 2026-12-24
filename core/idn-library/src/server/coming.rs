@@ -25,7 +25,7 @@ pub struct ComingCounts {
     pub items: u64,
     /// Those whose files are all in.
     pub here: u64,
-    /// Bytes of the others' files not in yet.
+    /// Bytes of the others' files not in yet (of the one on its way, what isn't here).
     pub owed_bytes: u64,
 }
 
@@ -44,6 +44,10 @@ pub(super) struct ComingItems {
     items: BTreeMap<String, crate::Coming>,
     /// The files owed: by their path here, their item and their bytes.
     files: HashMap<String, (String, u64)>,
+    /// The file on its way: its path here, its item, and its bytes here so far. (What is
+    /// owed is counted by whole files; this is taken off when it is asked for, so nothing
+    /// of a file that was cut or left stays counted.)
+    now: Option<(String, String, u64)>,
     /// Items whose files are all in, for the next look to take in.
     whole: Vec<String>,
     /// Items asked for first, each with its turn.
@@ -52,6 +56,27 @@ pub(super) struct ComingItems {
     said: u64,
     counts: ComingCounts,
     looked: Option<Instant>,
+}
+
+impl ComingItems {
+    /// What is owed of item `id` now.
+    fn state(&self, id: &str) -> Option<crate::Coming> {
+        let mut c = *self.items.get(id)?;
+        if let Some((_, _, here)) = self.now.as_ref().filter(|(_, of, _)| of == id) {
+            c.fetching = true;
+            c.owed_bytes = c.owed_bytes.saturating_sub(*here);
+        }
+        Some(c)
+    }
+
+    /// Whether the folder is to be looked at now, for items whose files are all in.
+    fn look_due(&mut self) -> bool {
+        let due = !self.whole.is_empty() && self.looked.is_none_or(|t| t.elapsed() >= LOOK_EVERY);
+        if due {
+            self.looked = Some(Instant::now());
+        }
+        due
+    }
 }
 
 impl LibraryServer {
@@ -114,6 +139,9 @@ impl LibraryServer {
             let Some((id, bytes)) = c.files.remove(path) else {
                 return;
             };
+            if c.now.as_ref().is_some_and(|(at, ..)| at == path) {
+                c.now = None;
+            }
             c.counts.owed_bytes = c.counts.owed_bytes.saturating_sub(bytes);
             if let Some(one) = c.items.get_mut(&id) {
                 one.owed_files = one.owed_files.saturating_sub(1);
@@ -122,15 +150,36 @@ impl LibraryServer {
                     c.whole.push(id);
                 }
             }
-            let due = !c.whole.is_empty() && c.looked.is_none_or(|t| t.elapsed() >= LOOK_EVERY);
-            if due {
-                c.looked = Some(Instant::now());
-            }
-            due
+            c.look_due()
         };
         if look {
             self.rescan();
         }
+    }
+
+    /// The file coming to `path` is on its way, `here` bytes of it here so far (0: begun, or
+    /// begun again after it was cut); `None`: it is no more, and didn't come. It shows in
+    /// what is owed of its item, and is not told on the feed.
+    pub fn coming_arriving(&self, path: &str, here: Option<u64>) {
+        let look = {
+            let mut c = self.coming.lock_ok();
+            let now = here.and_then(|n| {
+                let (id, bytes) = c.files.get(path)?;
+                Some((path.to_owned(), id.clone(), n.min(*bytes)))
+            });
+            c.now = now;
+            // (The items before it are taken in while a large file takes its time.)
+            c.look_due()
+        };
+        if look {
+            self.rescan();
+        }
+    }
+
+    /// The item whose file is coming to `path`, until that file is in.
+    pub fn coming_item_at(&self, path: &str) -> Option<String> {
+        let c = self.coming.lock_ok();
+        c.files.get(path).map(|(id, _)| id.clone())
     }
 
     /// After a look at the folder (`ix`: as it took it in): the items whose files are all
@@ -185,7 +234,11 @@ impl LibraryServer {
 
     /// How far the restore's items are; the last one's after its end.
     pub fn coming_counts(&self) -> ComingCounts {
-        self.coming.lock_ok().counts
+        let c = self.coming.lock_ok();
+        let mut n = c.counts;
+        let here = c.now.as_ref().map_or(0, |(.., here)| *here);
+        n.owed_bytes = n.owed_bytes.saturating_sub(here);
+        n
     }
 
     /// [`coming_counts`](Self::coming_counts) while a restore still brings items back; `None`
@@ -261,7 +314,7 @@ impl LibraryServer {
 
     /// What is still owed of item `id`, while it is coming.
     pub(super) fn coming_state(&self, id: &str) -> Option<crate::Coming> {
-        self.coming.lock_ok().items.get(id).copied()
+        self.coming.lock_ok().state(id)
     }
 
     /// Item `id` as listed while it is coming and not in the index yet.
@@ -272,7 +325,7 @@ impl LibraryServer {
         meta: &BTreeMap<String, Value>,
         facts: &BTreeMap<String, (u64, u64, Value)>,
     ) -> Option<crate::Item> {
-        let state = self.coming.lock_ok().items.get(id).copied()?;
+        let state = self.coming.lock_ok().state(id)?;
         let (e, ..) = ix.gone.iter().find(|(e, _, back)| *back && e.id == id)?;
         let mut it = entry_item(ix, e, meta, facts)?;
         it.coming = Some(state);
@@ -292,18 +345,18 @@ impl LibraryServer {
             return;
         }
         for it in &mut c.items {
-            it.coming = coming.items.get(&it.id).copied();
+            it.coming = coming.state(&it.id);
         }
         let mut folders: BTreeSet<String> = BTreeSet::new();
         for (e, _, back) in &ix.gone {
             if !*back || ix.items.contains_key(&e.id) {
                 continue;
             }
-            let Some(state) = coming.items.get(&e.id) else {
+            let Some(state) = coming.state(&e.id) else {
                 continue;
             };
             if let Some(mut it) = entry_item(ix, e, meta, facts) {
-                it.coming = Some(*state);
+                it.coming = Some(state);
                 // (Each folder above it too.)
                 let mut f = it.folder.as_str();
                 while !f.is_empty() && folders.insert(f.to_owned()) {

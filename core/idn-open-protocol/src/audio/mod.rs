@@ -13,6 +13,6 @@ pub mod resample;
 pub mod servo;
 
 pub use mixer::{
-    block_due, block_due_said,
-    Lane, LaneConfig, LaneCost, LaneLock, LaneStats, Mixer, site_paced, site_stamp, site_time,
+    Follow, Lane, LaneConfig, LaneCost, LaneLock, LaneStats, Mixer, RoutedLanes, block_due,
+    block_due_said, site_paced, site_stamp, site_time,
 };

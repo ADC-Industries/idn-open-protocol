@@ -19,6 +19,15 @@ impl Hub {
             (before.as_ref().map(|b| &b.access), &c.access),
             (Some(Access::Password { hash: a }), Access::Password { hash: b }) if a == b
         );
+        // Made a dispatch line, or one no more: what is being said there now was started
+        // under the other rule.
+        if before
+            .as_ref()
+            .is_some_and(|b| b.dispatch_line != c.dispatch_line)
+        {
+            self.end_talks_in(&mut st, c.id, reason::talk::ACCESS_CHANGED);
+            Self::members_changed(&mut st, c.id);
+        }
         let out: Vec<Sid> = st
             .sessions
             .iter()
@@ -68,7 +77,7 @@ impl Hub {
             self.leave_locked(&mut st, s, id, "channel removed");
         }
         st.channels.remove(&id);
-        st.floor.remove(&id);
+        st.floor.retain(|(c, _), _| *c != id);
         self.datagrams_used_now(&st);
         Self::broadcast_channels(&st);
         drop(st);
@@ -97,7 +106,17 @@ impl Hub {
         let sound = |s: &Settings| (s.latency, s.link(), s.low_jitter_start_ms);
         let sound_changed = sound(&st.settings) != sound(&s);
         let dispatch_changed = st.settings.dispatch != s.dispatch;
+        // (Whose own permission is another now.)
+        let changed: Vec<Sid> = st
+            .sessions
+            .iter()
+            .filter(|(_, x)| is_dispatch(&x.who, &st.settings) != is_dispatch(&x.who, &s))
+            .map(|(id, _)| *id)
+            .collect();
         st.settings = s;
+        for id in changed {
+            self.line_sight_changed(&mut st, id);
+        }
         // Who has the dispatch permission is in the presence and member lists: sent again.
         if dispatch_changed {
             Self::presence_changed(&mut st);
@@ -376,6 +395,7 @@ impl Hub {
         if s.who.admin == u.admin && s.who.roles == u.roles {
             return;
         }
+        let was = s.who.clone();
         s.who.admin = u.admin;
         s.who.roles = u.roles.clone();
         let who = s.who.clone();
@@ -399,6 +419,9 @@ impl Hub {
                 self.talk_taken_locked(st, id, c, "your role changed");
             }
         }
+        if is_dispatch(&was, &st.settings) != is_dispatch(&who, &st.settings) {
+            self.line_sight_changed(st, id);
+        }
     }
 
     /// Talk in `channel` taken from `id` (it stays a member): a talk there ends; an
@@ -411,19 +434,23 @@ impl Hub {
             .get(&id)
             .and_then(|s| s.talk.as_ref())
             .map(|t| t.target.clone());
-        if target == Some(Target::Channel(channel)) {
+        if target.as_ref().and_then(Target::channel) == Some(channel) {
             self.stop_talk_locked(st, id, why);
         }
-        if st.floor.get(&channel) == Some(&id) {
-            st.floor.remove(&channel);
-        }
+        Self::let_floor_go(st, id, channel);
         if target == Some(Target::All) {
             // (Not reached again if the talk right comes back during it.)
             if let Some(t) = st.sessions.get_mut(&id).and_then(|s| s.talk.as_mut()) {
                 t.reach.remove(&channel);
             }
-            Self::send_talkers(st, channel);
+            Self::send_talkers(st, channel, None);
         }
+    }
+
+    /// The floor `id` holds in `channel` (or in one of its conversations) let go.
+    fn let_floor_go(st: &mut State, id: Sid, channel: u32) {
+        st.floor
+            .retain(|(c, _), holder| *c != channel || *holder != id);
     }
 
     pub fn leave(&self, id: Sid, channel: u32) {
@@ -435,15 +462,13 @@ impl Hub {
         let talking_there = st.sessions.get(&id).is_some_and(|s| {
             s.talk
                 .as_ref()
-                .is_some_and(|t| t.target == Target::Channel(channel))
+                .is_some_and(|t| t.target.channel() == Some(channel))
         });
         if talking_there {
             self.stop_talk_locked(st, id, why);
         }
         // Talking on elsewhere (an all-call): this channel's floor is let go now.
-        if st.floor.get(&channel) == Some(&id) {
-            st.floor.remove(&channel);
-        }
+        Self::let_floor_go(st, id, channel);
         let Some(s) = st.sessions.get_mut(&id) else {
             return;
         };
@@ -478,8 +503,10 @@ impl Hub {
         // An all-call that reached this channel goes on elsewhere: its members are told
         // their talkers now, as its end won't reach them.
         if all_call {
-            Self::send_talkers(st, channel);
+            Self::send_talkers(st, channel, None);
         }
+        // (A dispatcher talking to a driver who left the line has nobody to talk to.)
+        self.settle_line(st, channel);
     }
 
     pub(super) fn members_changed(st: &mut State, channel: u32) {
@@ -496,12 +523,19 @@ impl Hub {
     /// Who is in `channel`, as `to` is told it, an entry a session: `members` their names,
     /// `who` the same sessions in the same order as `{name, key, dispatch}` (`key` as in
     /// [`Self::talkers_message`], null for a guest). One that may not see keys
-    /// ([`Self::sees_keys`]) is told the names alone: each `key` null, no `dispatch`.
+    /// ([`Self::sees_keys`]) is told the names alone: each `key` null, no `dispatch`. In a
+    /// dispatch line a driver is told of the dispatchers and themself.
     pub(super) fn members_message(st: &State, channel: u32, to: &Who) -> Value {
+        let line = line::is_line(st, channel);
         let (names, who): (Vec<&str>, Vec<Value>) = st
             .sessions
             .values()
             .filter(|s| s.channels.contains_key(&channel) && s.who.feed.is_none())
+            .filter(|s| {
+                // (A driver is known to whoever is told of their conversation.)
+                let driver = line && !is_dispatch(&s.who, &st.settings);
+                line::told(&st.settings, to, channel, driver.then(|| s.who.key()))
+            })
             .map(|s| {
                 let w = &s.who;
                 let mut v = json!({"name": w.name, "key": null});
@@ -518,13 +552,19 @@ impl Hub {
     /// The changed channels' member lists, to their members.
     pub(super) fn send_members(st: &mut State) {
         for channel in std::mem::take(&mut st.members_dirty) {
-            // One for those who see the keys, one for guests: each made once.
+            // One for those who see the keys, one for guests: each made once. (In a
+            // dispatch line each driver's is their own.)
             let mut made: [Option<Value>; 2] = [None, None];
+            let line = line::is_line(st, channel);
             for s in st
                 .sessions
                 .values()
                 .filter(|s| s.channels.contains_key(&channel))
             {
+                if line && !is_dispatch(&s.who, &st.settings) {
+                    send(s, Self::members_message(st, channel, &s.who));
+                    continue;
+                }
                 let m = made[usize::from(Self::sees_keys(&s.who))]
                     .get_or_insert_with(|| Self::members_message(st, channel, &s.who));
                 send(s, m.clone());

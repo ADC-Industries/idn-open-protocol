@@ -856,37 +856,55 @@ impl Edit {
             turns = last.turns_back();
         }
         let fresh = step.ripples.len();
-        work.save(&self.dir).map_err(Refused::io)?;
-        // (What the client sees changed by this command: from the list as it had it.)
-        let seen = Delta::between(&self.list, &work);
-        self.list = work;
+        let mut history = self.history.clone();
         if again {
-            self.history.replace_last(step);
+            history.replace_last(step);
         } else {
-            self.history.push(step);
+            history.push(step);
         }
-        self.history
-            .save(&self.dir, &self.list.edit)
-            .map_err(Refused::io)?;
+        // (What the client sees changed by this command: from the list as it had it.)
+        let seen = self.keep(work, history)?;
         self.gesture = gesture.map(str::to_owned);
         let at = self.history.position() - 1;
         turns.extend((0..fresh).map(|ripple| Turn::Forth { step: at, ripple }));
         Ok(self.done(&seen, out, turns, description))
     }
 
+    /// The list `work` with its history `history` in place of the ones open, once both are
+    /// on the disk: what that changes in the list. An error (a full disk) leaves both as
+    /// they were, here and on the disk.
+    fn keep(&mut self, work: EditList, mut history: History) -> Result<Delta, Refused> {
+        work.save(&self.dir).map_err(Refused::io)?;
+        if let Err(e) = history.save(&self.dir, &work.edit) {
+            // (The list's file before is the one its save kept beside it: given its name
+            // again, which takes no room on the disk.)
+            let back = files_of(&work.edit).map_or_else(
+                || Err(not_a_name()),
+                |f| std::fs::rename(self.dir.join(&f[1]), self.dir.join(&f[0])),
+            );
+            return Err(Refused::io(match back {
+                Ok(()) => e,
+                Err(b) => {
+                    io::Error::other(format!("{e} (nor could the list's file be put back: {b})"))
+                }
+            }));
+        }
+        let seen = Delta::between(&self.list, &work);
+        self.list = work;
+        self.history = history;
+        Ok(seen)
+    }
+
     fn walk(&mut self, steps: usize, back: bool) -> Result<Done, Refused> {
         self.gesture = None;
         let mut work = self.list.clone();
+        let mut history = self.history.clone();
         let mut description = String::new();
         let mut ripples = Vec::new();
         let mut turns = Vec::new();
         let mut n = 0;
         while n < steps.max(1) {
-            let step = if back {
-                self.history.undo()
-            } else {
-                self.history.redo()
-            };
+            let step = if back { history.undo() } else { history.redo() };
             let Some(step) = step else { break };
             if back {
                 step.delta.back(&mut work);
@@ -895,7 +913,7 @@ impl Edit {
             } else {
                 step.delta.forth(&mut work);
                 ripples.extend(step.ripples.iter().cloned());
-                turns.extend(step.turns_forth(self.history.position() - 1));
+                turns.extend(step.turns_forth(history.position() - 1));
             }
             step.description.clone_into(&mut description);
             n += 1;
@@ -909,12 +927,7 @@ impl Edit {
             return Err(Refused::Other(what.into()));
         }
         work.rev = self.list.rev + 1;
-        work.save(&self.dir).map_err(Refused::io)?;
-        let seen = Delta::between(&self.list, &work);
-        self.list = work;
-        self.history
-            .save(&self.dir, &self.list.edit)
-            .map_err(Refused::io)?;
+        let seen = self.keep(work, history)?;
         let out = Outcome {
             ripples,
             ..Outcome::default()

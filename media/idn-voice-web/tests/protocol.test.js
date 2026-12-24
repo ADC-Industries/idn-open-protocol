@@ -109,7 +109,9 @@ test('a talk target is exactly one the server can read', () => {
   assert.deepEqual(talkTarget({ all: true }), { all: true });
   assert.deepEqual(talkTarget({ call: 12 }), { call: 12 });
   assert.deepEqual(talkTarget({ channel: 3, user: null }), { channel: 3 });
-  for (const bad of [{}, { channel: '3' }, { channel: 3, user: 'x' }, { all: 1 }, { user: '' }, { call: 1.5 }, { channel: -1 }, null]) {
+  // One driver of a dispatch line: never made the whole channel by a user it can't read.
+  assert.deepEqual(talkTarget({ channel: 3, user: 'driver:D1042' }), { channel: 3, user: 'driver:D1042' });
+  for (const bad of [{}, { channel: '3' }, { channel: 3, user: '' }, { channel: 3, user: 7 }, { channel: 3, all: true }, { user: 'x', call: 1 }, { all: 1 }, { user: '' }, { call: 1.5 }, { channel: -1 }, null]) {
     assert.throws(() => talkTarget(bad), TypeError, JSON.stringify(bad));
   }
 });

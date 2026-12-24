@@ -8,10 +8,11 @@
 //! ranges asked. Their audit lines are written where the handler ran, so they keep the
 //! request's address and client.
 
-use super::ApiError;
 use super::messages::off_workers;
 use super::messages::off_workers_io;
+use super::{ApiError, Why};
 use crate::link::server::{FileRefused, SiteManager};
+use idn_common::code::{Code, code_of};
 use idn_link::files::FileInfo;
 use std::io;
 
@@ -21,13 +22,15 @@ use std::io;
 pub(crate) fn refused(e: FileRefused) -> ApiError {
     let why = e.to_string();
     match e {
-        FileRefused::NotFound => ApiError::NotFound(why),
-        FileRefused::Taken => ApiError::Conflict(why),
-        FileRefused::TooLarge(_) => ApiError::TooLarge(why),
-        FileRefused::NoRoom => ApiError::InsufficientStorage(why),
-        FileRefused::Io(e) if e.kind() == io::ErrorKind::InvalidInput => ApiError::BadRequest(why),
-        FileRefused::Io(_) if why.starts_with("the upload:") => ApiError::BadRequest(why),
-        FileRefused::Io(_) => ApiError::Internal(why),
+        FileRefused::NotFound => ApiError::NotFound(why.into()),
+        FileRefused::Taken => ApiError::Conflict(Why::new(Code::InUse, why)),
+        FileRefused::TooLarge(_) => ApiError::TooLarge(why.into()),
+        FileRefused::NoRoom => ApiError::InsufficientStorage(why.into()),
+        FileRefused::Io(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            ApiError::BadRequest(why.into())
+        }
+        FileRefused::Io(_) if why.starts_with("the upload:") => ApiError::BadRequest(why.into()),
+        FileRefused::Io(e) => ApiError::Internal(Why::new(code_of(&e), why)),
     }
 }
 

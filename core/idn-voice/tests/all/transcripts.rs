@@ -1036,6 +1036,41 @@ async fn the_text_is_searched_with_the_lists_filters() {
     assert_eq!(st, 400);
 }
 
+/// With the most one call may queue (1000) and more recordings than that in the range,
+/// `more` says others are left.
+#[cfg(feature = "opus")]
+#[tokio::test(flavor = "multi_thread")]
+async fn more_is_told_at_the_largest_bulk_too() {
+    let (addr, v, _, _fake) = with_fake().await;
+    let ann = login(addr, "ann").await;
+    let mut s = v.hub.settings();
+    s.transcript_bulk_max = 1000;
+    // (Nearly none queued: only the count matters here.)
+    s.transcript_queue = 1;
+    v.hub.put_settings(s).unwrap();
+    let at = now_ms() - 60_000;
+    for i in 0..1001 {
+        let id = v.hub.store.next_transmission().unwrap();
+        let t = Transmission {
+            id,
+            from: "ann".into(),
+            start_ms: at + i,
+            end_ms: at + i + 20,
+            frames: 1,
+            ..Default::default()
+        };
+        v.hub.store.put_transmission(&t).unwrap();
+    }
+    v.hub.store.flush().unwrap();
+    let bulk = "/voice/api/recordings/transcripts";
+    let (st, r) = call(addr, "POST", bulk, &ann, json!({"since_ms": at})).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["more"], true);
+    // From the second on they are 1000: none left out.
+    let (_, r) = call(addr, "POST", bulk, &ann, json!({"since_ms": at + 1})).await;
+    assert_eq!(r["more"], false);
+}
+
 #[test]
 fn transcript_settings_are_held_to_their_ranges() {
     let ok = idn_voice::model::Settings::default();

@@ -1,7 +1,8 @@
 # The heavy-build lock (sourced by bash): one heavy build or test run on this host at a
 # time, shared with the other projects' (/tmp is RAM here: the lock file goes at reboot,
-# as it should). scripts/package.sh, scripts/dev/test-all.sh, scripts/build-napi.sh and
-# scripts/build-android.sh take it, each first thing, with:
+# as it should). scripts/package.sh, scripts/dev/test-all.sh, scripts/dev/prune-target.sh,
+# scripts/build-napi.sh, scripts/build-android.sh and scripts/build-node-windows.sh take
+# it, each first thing, with:
 #
 #   heavy_lock NAME
 #

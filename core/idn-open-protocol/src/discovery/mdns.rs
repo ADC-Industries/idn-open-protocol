@@ -364,13 +364,19 @@ impl MdnsQuerier {
     pub(super) fn query(&self, cache: &Cache) -> io::Result<()> {
         let mut qs = vec![(name(SERVICE), TYPE_PTR)];
         qs.extend(cache.missing());
+        self.send_all(&engine::query_datagrams(&qs, &engine::Ask::SOURCES))
+    }
+
+    /// Sends the queries `pkts` ([`Self::send_out`]). Fails only if nothing could be sent
+    /// on any interface.
+    pub(super) fn send_all(&self, pkts: &[Vec<u8>]) -> io::Result<()> {
         let (mut sent, mut last_err) = (0, None);
         let mut record = |r: io::Result<usize>| match r {
             Ok(_) => sent += 1,
             Err(e) => last_err = Some(e),
         };
-        for q in engine::query_datagrams(&qs, &engine::Ask::SOURCES) {
-            self.send_out(&q, &mut record);
+        for q in pkts {
+            self.send_out(q, &mut record);
         }
         if sent == 0 {
             let e = last_err.map_or_else(|| "no interface".to_owned(), |e| e.to_string());
@@ -383,7 +389,7 @@ impl MdnsQuerier {
 
     /// Sends the query `q` to the mDNS group from every one-shot socket, then from the
     /// shared one out through each interface; each try's result to `record`.
-    pub(super) fn send_out(&self, q: &[u8], mut record: impl FnMut(io::Result<usize>)) {
+    fn send_out(&self, q: &[u8], mut record: impl FnMut(io::Result<usize>)) {
         let dest = SocketAddr::V4(SocketAddrV4::new(MDNS_GROUP, MDNS_PORT));
         for (_, s) in &self.oneshot {
             record(s.send_to(q, dest));

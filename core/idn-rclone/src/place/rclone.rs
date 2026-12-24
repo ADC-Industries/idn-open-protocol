@@ -18,7 +18,7 @@ use super::{
     Entry, PARTIAL, PassedOver, Place, PutAs, REPLACING, Space, Sums, Trouble, reworded, stopped,
     swap, temp_path, told, top_kept,
 };
-use crate::path::{is_path, split};
+use crate::path::{is_path, join, split};
 use crate::{Rclone, Remote, rc};
 use serde_json::{Value, json};
 use std::fs::File;
@@ -39,6 +39,9 @@ const REACH_WAIT: Duration = Duration::from_secs(120);
 /// How long after a stop a move that has begun, or the removal of a file cut short, may still
 /// take.
 const MOVE_GRACE: Duration = Duration::from_secs(5);
+/// How long what another machine left half sent is watched before it is removed: a file sent
+/// whole carries its source's time, often an old one, for the moment until it gets its name.
+const FINISHING: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 15_000 });
 /// Files sent or moved at once: as many as rclone's own sync sends when not told.
 const AT_ONCE: usize = 4;
 /// The coarsest file times taken for a file's own (nanoseconds, as rclone gives a remote's
@@ -853,6 +856,53 @@ impl Place for RclonePlace<'_> {
         }
     }
 
+    /// (By the time the remote gives each, one that gives none left alone; and only what is
+    /// still there, as large as it was, after [`FINISHING`].)
+    fn clear_unfinished(
+        &self,
+        dir: &str,
+        before: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<usize> {
+        let mut old = Vec::new();
+        self.files(dir, &mut |e| {
+            if stop() {
+                return Err(stopped());
+            }
+            if (1..before).contains(&e.modified) && super::on_its_way(&e.path) {
+                old.push((join(dir, &e.path), e.size));
+            }
+            Ok(())
+        })?;
+        if old.is_empty() {
+            return Ok(0);
+        }
+        let since = Instant::now();
+        while since.elapsed() < FINISHING {
+            if stop() || !wait_unless_stopped(STOP_STEP, &self.stop) {
+                return Err(stopped());
+            }
+        }
+        let mut cleared = 0;
+        for (path, size) in &old {
+            if stop() {
+                return Err(stopped());
+            }
+            if self.size(path)? != Some(*size) {
+                continue;
+            }
+            // (Its place empty: whole, and maybe the only copy.)
+            if let Some(file) = super::replaced_by(path)
+                && self.size(file)?.is_none()
+            {
+                continue;
+            }
+            self.remove(path)?;
+            cleared += 1;
+        }
+        Ok(cleared)
+    }
+
     /// (Fetched whole into the temporary folder by rclone, then read from there: the
     /// file there is removed in every case.)
     fn read(
@@ -1391,6 +1441,49 @@ mod tests {
         // A file here that is gone.
         let e = p.put("x/z", &d.join("src/none"), with, &mut |_, _| true);
         assert_eq!(e.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    /// What another machine left half sent goes once old enough, by the time the remote
+    /// gives, but for a whole file whose place is empty.
+    #[test]
+    fn files_left_half_sent_go_once_old_enough() {
+        let d = TempDir::new("place-rclone-unfinished");
+        let root = d.join("remote");
+        let old = ["in/a/x.0123abcd.partial", "in/a/y.0123abcd.new.partial"];
+        let kept = [
+            "in/a/y",
+            "in/a/own.partial",
+            "in/a/gone.0123abcd.new.partial",
+            "out/x.0123abcd.partial",
+        ];
+        for path in old.iter().chain(&kept) {
+            put(&root, path, b"ha", JAN2);
+        }
+        let young = "in/a/z.0123abcd.partial";
+        put(&root, young, b"ha", JAN2 + 100);
+        let r = Stand::default();
+        let stop = AtomicBool::new(false);
+        let p = RclonePlace::new(&r, &remote(&root), &d.join("tmp"), &stop);
+        let clear = |before, end: bool| p.clear_unfinished("in", before, &|| end);
+        assert_eq!(clear(JAN2, false).unwrap(), 0);
+        let e = clear(JAN2 + 50, true).unwrap_err();
+        assert_eq!(super::super::trouble(&e), Trouble::Stopped);
+        assert!(old.iter().all(|f| root.join(f).exists()));
+        assert_eq!(clear(JAN2 + 50, false).unwrap(), 2);
+        assert!(old.iter().all(|f| !root.join(f).exists()));
+        assert!(kept.iter().all(|f| root.join(f).exists()));
+        assert!(root.join(young).exists());
+        // One that got its name while it was watched is no trouble.
+        let left = "in/a/late.0123abcd.partial";
+        put(&root, left, b"ha", JAN2);
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                std::thread::sleep(Duration::from_millis(80));
+                std::fs::rename(root.join(left), root.join("in/a/late")).unwrap();
+            });
+            assert_eq!(clear(JAN2 + 50, false).unwrap(), 0);
+        });
+        assert!(root.join("in/a/late").exists());
     }
 
     #[test]

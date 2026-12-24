@@ -3,7 +3,8 @@
 //! shown, never acted on: a machine of any version stays linked, because its update
 //! arrives over that same link (`idn.update`, idn-site-manager.md §SM.9) and refusing it would leave no way
 //! to fix it but a visit. The application sees the status on the machine's record, on
-//! its `online` event and as a `version` event, and decides what to do.
+//! its `online` event and, when it changes, as a `compat_changed` event, and decides what
+//! to do.
 
 use super::*;
 use idn_common::compat::{self, Status};
@@ -92,91 +93,90 @@ impl SiteManager {
         serde_json::json!({ "engine": ENGINE, "min": min_text(), "max": max_text() })
     }
 
-    /// After a machine's hello was taken (`m` its record with the version just
-    /// given, `was` the version it had before): a status other than `ok`, or one that
-    /// changed, logged and, as a sidecar, journalled as a `version` event. The first
-    /// link after joining (`was` empty) is a change only if not `ok`. A status that
-    /// changed ([`status_change`]) is journalled once more as a `compat_changed` event,
-    /// with the status before and after: never at a link whose status is the same.
+    /// After a machine's hello was taken (`m` its record with the version just given, `was`
+    /// the version it had before): a status that changed ([`status_change`]) is logged and,
+    /// as a sidecar, journalled as a `compat_changed` event with the status before and
+    /// after; never at a link whose status is the same. (In a full Site Manager site
+    /// monitoring tells it, for the machines on the LAN too.)
     pub(super) fn version_linked(&self, m: &Machine, was: &str) {
-        if self.sidecar().is_some()
-            && let Some((from, to)) = status_change(was, &m.version)
-        {
-            self.journal(compat_changed(m, was, from, to));
-        }
-        let now = status(&m.version);
-        let before = (!was.is_empty()).then(|| status(was));
-        if now == Status::Ok && before.is_none_or(|b| b == Status::Ok) {
+        let Some((from, to)) = status_change(was, &m.version) else {
             return;
+        };
+        self.log(&format!(
+            "site manager: {} ({}): version {}{}",
+            m.name,
+            if m.version.is_empty() {
+                "none given"
+            } else {
+                m.version.as_str()
+            },
+            to.as_str(),
+            reason(to, &m.version)
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default()
+        ));
+        if self.sidecar().is_some() {
+            let who = Versioned {
+                fingerprint: &m.fingerprint,
+                topic: Some(&m.topic),
+                name: &m.name,
+                tags: &m.tags,
+                was,
+                version: &m.version,
+            };
+            self.journal(who.compat_changed(from, to));
         }
-        let compat = compat_json(&m.version);
-        // Logged once per change, not at every reconnect of a machine left as it is.
-        if before != Some(now) || was != m.version {
-            self.log(&format!(
-                "site manager: {} ({}): version {}{}",
-                m.name,
-                if m.version.is_empty() {
-                    "none given"
-                } else {
-                    m.version.as_str()
-                },
-                now.as_str(),
-                compat["reason"]
-                    .as_str()
-                    .map(|r| format!(": {r}"))
-                    .unwrap_or_default()
-            ));
-        }
-        if self.sidecar().is_none() {
-            return;
-        }
-        let mut ev = serde_json::json!({
-            "event": "version",
-            "fingerprint": m.fingerprint,
-            "machine": m.topic,
-            "name": m.name,
-            "tags": m.tags,
-            "version": compat["machine"],
-            "status": compat["status"],
-            "engine": compat["engine"],
-            "min": compat["min"],
-            "max": compat["max"],
-            "reason": compat["reason"],
-        });
-        if let Some(b) = before {
-            ev["previous"] = serde_json::json!({ "version": was, "status": b.as_str() });
-        }
-        self.journal(ev);
     }
 }
 
-/// The `compat_changed` event of machine `m` (its record with the version just given),
-/// whose status went from `from` (at version `was`) to `to`.
-fn compat_changed(m: &Machine, was: &str, from: Status, to: Status) -> serde_json::Value {
-    let who = if m.name.is_empty() {
-        m.fingerprint.as_str()
-    } else {
-        m.name.as_str()
-    };
-    let level = if to == Status::Ok { "info" } else { "warning" };
-    serde_json::json!({
-        "event": "compat_changed",
-        "fingerprint": m.fingerprint,
-        "machine": m.topic,
-        "name": m.name,
-        "tags": m.tags,
-        "from": from.as_str(),
-        "to": to.as_str(),
-        "version": (!m.version.is_empty()).then_some(m.version.as_str()),
-        "previous_version": (!was.is_empty()).then_some(was),
-        "reason": reason(to, &m.version),
-        "level": level,
-        "text": format!(
-            "{who}: version compatibility {} (was {})",
-            to.as_str(),
-            from.as_str()
-        ),
-    })
+/// A machine whose version was looked at: what its `compat_changed` event says of it.
+pub(crate) struct Versioned<'a> {
+    pub fingerprint: &'a str,
+    /// Its level as an MQTT topic.
+    pub topic: Option<&'a str>,
+    pub name: &'a str,
+    pub tags: &'a BTreeMap<String, String>,
+    /// The version it had before ("": none yet), and has now.
+    pub was: &'a str,
+    pub version: &'a str,
+}
+
+impl Versioned<'_> {
+    /// Its `compat_changed` event when its status changed.
+    pub(crate) fn event(&self) -> Option<serde_json::Value> {
+        let (from, to) = status_change(self.was, self.version)?;
+        Some(self.compat_changed(from, to))
+    }
+
+    fn compat_changed(&self, from: Status, to: Status) -> serde_json::Value {
+        let who = if self.name.is_empty() {
+            self.fingerprint
+        } else {
+            self.name
+        };
+        let level = if to == Status::Ok { "info" } else { "warning" };
+        serde_json::json!({
+            "event": "compat_changed",
+            "fingerprint": self.fingerprint,
+            "machine": self.topic,
+            "name": self.name,
+            "tags": self.tags,
+            "from": from.as_str(),
+            "to": to.as_str(),
+            "version": (!self.version.is_empty()).then_some(self.version),
+            "previous_version": (!self.was.is_empty()).then_some(self.was),
+            "engine": ENGINE,
+            "min": min_text(),
+            "max": max_text(),
+            "reason": reason(to, self.version),
+            "level": level,
+            "text": format!(
+                "{who}: version compatibility {} (was {})",
+                to.as_str(),
+                from.as_str()
+            ),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -293,6 +293,8 @@ mod tests {
         assert_eq!(changes[1]["to"], "too_new");
         assert_eq!(changes[1]["version"], "0.5.0");
         assert_eq!(changes[1]["level"], "warning");
+        assert_eq!(changes[1]["engine"], ENGINE);
+        assert!(changes[1]["min"].is_string() && changes[1]["max"].is_string());
         sm.shutdown().await;
     }
 

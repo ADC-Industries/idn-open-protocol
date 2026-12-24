@@ -112,6 +112,7 @@ pub(crate) fn release_part_path(data_dir: &std::path::Path) -> std::path::PathBu
 /// Removes the uploads a stop or a crash left half written (at the start: none is coming
 /// in then).
 pub(super) fn sweep_release_parts(data_dir: &std::path::Path) {
+    crate::updates::release_store(data_dir).sweep_uploads();
     let Ok(dir) = std::fs::read_dir(data_dir) else {
         return;
     };

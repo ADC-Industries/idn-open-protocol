@@ -360,6 +360,79 @@ fn phones_are_told_where_a_running_voice_is() {
     }
 }
 
+/// With a storage location set, the recordings waiting to be sent there are told from the
+/// ones from before it was set, which stay in the folder.
+#[test]
+fn recordings_waiting_for_their_location_are_told_from_older_ones() {
+    use serde_json::json;
+    use std::sync::Arc;
+    let dir = idn_common::testing::TempDir::new("idn-sm-voice-waiting");
+    let rt = runtime();
+    let _g = rt.enter();
+    let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: Some("voice".into()),
+    })
+    .unwrap();
+    let parts = super::Parts {
+        public_urls: None,
+        dir: dir.join("sm"),
+        users: Arc::new(crate::users::Users::new(&dir, None)),
+        authority: a,
+        logins: Default::default(),
+        broker: None,
+        notices: None,
+        backend: None,
+        caller: None,
+        sessions: None,
+        audit: Arc::new(|_: &str, _: &str, _: serde_json::Value| {}),
+        trust: Default::default(),
+        api_port: None,
+        https: None,
+        door: None,
+        door_site: None,
+        door_addrs: None,
+        log_name: None,
+        recordings: Default::default(),
+        transcripts: Default::default(),
+    };
+    let mut cfg = idn_voice::VoiceConfig::new(dir.join("voice"));
+    std::fs::create_dir_all(cfg.dir.join("rec")).unwrap();
+    // (No such location yet: what is recorded waits for it.)
+    let set =
+        crate::link::server::RecordingsStore::Location(crate::link::server::RecordingsLocation {
+            location: "loc-clips".into(),
+            ..Default::default()
+        });
+    cfg.recordings = super::recordings(&set, "0123456789abcdef", &dir);
+    let v =
+        idn_voice::Voice::start(cfg, Arc::new(super::SiteHost(parts, Default::default()))).unwrap();
+    let found = super::Found {
+        hub: Arc::downgrade(&v.hub),
+        https: None,
+        urls: Vec::new(),
+    };
+    let talk = |id: u64| -> idn_voice::store::Transmission {
+        std::fs::write(idn_voice::record::path(&v.hub.dir, id), b"sound").unwrap();
+        serde_json::from_value(json!({"id": id, "from": "ann", "start_ms": 1, "end_ms": 2,
+            "frames": 1}))
+        .unwrap()
+    };
+    assert!(!found.keeps_recordings(), "nothing there");
+    // One being recorded, with no entry yet; one that waits.
+    drop(talk(1));
+    let waits = talk(2);
+    v.hub
+        .store
+        .put_transmission_when_recorded(move || Some(waits));
+    assert_eq!(found.waiting_to_be_sent(), [2]);
+    assert!(!found.keeps_recordings());
+    // One from before the location was set: it stays.
+    v.hub.store.put_transmission(&talk(3)).unwrap();
+    assert!(found.keeps_recordings());
+    assert_eq!(found.waiting_to_be_sent(), [2]);
+}
+
 /// The "where is Voice" routes take a token for Voice: a site user's valid one; not one
 /// for another audience, a named machine, a withdrawn one; and a token for Voice can't
 /// be asked for a named machine.

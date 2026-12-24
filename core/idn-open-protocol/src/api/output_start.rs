@@ -76,6 +76,7 @@ impl Output {
                 link: publisher.0.link.clone(),
                 frame_streams: cfg.frame_streams,
                 adapt_floor: cfg.adapt.then_some(cfg.quality_floor),
+                loss_pct: cfg.loss_pct,
                 regions: cfg.regions,
                 mc: cfg.multicast.clone().unwrap_or_default(),
                 codec: cfg.codec.clone(),

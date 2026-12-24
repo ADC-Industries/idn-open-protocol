@@ -4,12 +4,14 @@
 //! use (they can't be deleted); and the trash. Kept in `.library/` ([`INDEX_FILE`]).
 //!
 //! An item keeps its id when it is renamed or moved: a file that appears where one went
-//! away, with the same size and time (a move keeps both), or the same SHA-256 once known,
-//! is that item. Also when it comes back after a look found it gone (moved away by hand
-//! and back, a sync tool's or an editor's save by rename): an item removed that way is
-//! kept aside for [`GONE_KEPT_S`], and a file that appears meanwhile with its size and
-//! time (at its old path first), or later its SHA-256, is that item again. Ids are 16 hex
-//! digits, random.
+//! away, with the same size and time (a move keeps both), is that item, when these (and
+//! where several share them, the files' names) say which; its SHA-256 is checked
+//! afterwards. Files that can't be told apart so come in as new items, and each is the
+//! item it was once its SHA-256 is known. Also when a file comes back after a look found
+//! it gone (moved away by hand and back, a sync tool's or an editor's save by rename): an
+//! item removed that way is kept aside for [`GONE_KEPT_S`], and a file that appears
+//! meanwhile at its old path (or elsewhere under its name) with its size and time, or
+//! later its SHA-256, is that item again. Ids are 16 hex digits, random.
 //!
 //! Written as a snapshot ([`INDEX_FILE`]) and a journal of changes beside it
 //! ([`journal::JOURNAL_FILE`]), both CBOR records ([`cbor`]): a change writes a record, not
@@ -43,6 +45,7 @@ pub use expected::ExpectedBack;
 pub(crate) use expected::in_recording;
 pub use forms::Stamped;
 use forms::*;
+pub(crate) use scan::{Checked, Righted, sha256_paced};
 pub use scan::{Look, look, sha256_of, sha256_of_until};
 pub use trash::PROTECTED;
 pub(crate) use trash::protected_refusal;
@@ -56,13 +59,15 @@ pub const TRASH_DIR: &str = "trash";
 /// Changes kept for catching up (an older place answers `missed`).
 pub const CHANGES_KEPT: usize = 1000;
 /// How long an item whose file went away is kept aside, to be that item again when its
-/// file comes back (seconds; [`Index::set_gone_kept_s`]).
+/// file comes back (seconds; [`Index::set_gone_kept_s`]). One with a SHA-256 is kept longer,
+/// while a file of its size is still to be read: that file may be it.
 pub const GONE_KEPT_S: u64 = 24 * 3600;
 /// How long an item expected back from a copy (a restore under way) is kept at least:
 /// a large library over a slow line takes days.
 pub const EXPECTED_KEPT_S: u64 = 30 * 24 * 3600;
 /// At most this many items kept aside so (the oldest let go first; those expected back
-/// from a copy of the library beside them, [`Index::expect_back`]).
+/// from a copy of the library beside them, [`Index::expect_back`]). Those waited for by a
+/// file still to be read are counted apart.
 pub const GONE_KEPT_MAX: usize = 10_000;
 /// How long a deleted item stays in the trash, unless the library says otherwise
 /// ([`Index::set_trash_days`], 1–365).
@@ -112,6 +117,11 @@ pub struct Entry {
     pub pinned: bool,
     /// Kept from deletes, replaces, merges and rules until unprotected: by whom, when.
     pub protected: Option<Protected>,
+    /// Which item it is waits for its file's bytes to be read ([`Index::set_sha`]).
+    /// Without a SHA-256: a look found its file new, and it may be an item kept aside. With
+    /// one: it was taken for moved by its file's size and time, and its SHA-256 is still
+    /// to be checked.
+    pub unsettled: bool,
 }
 
 /// Where an archived item's bytes are ([`Entry::archived`]).
@@ -128,6 +138,12 @@ pub struct Archived {
     /// A recording's facts as the catalog listed them when it was archived (its tracks
     /// can't be read while they are away); `null` for any other item.
     pub facts: Value,
+    /// Taken from a copy of the library ([`Index::expect_back`]): the library the copy was
+    /// made of may still be there and have its own item at the same object, so this
+    /// library never deletes it. Kept in every form the
+    /// index is written in, so an item restored from a copy, copied and restored again
+    /// is still one.
+    pub from_copy: bool,
 }
 
 /// A file of an archived recording ([`Archived::files`]).
@@ -430,9 +446,6 @@ pub struct Index {
     pub(crate) gone: VecDeque<(Entry, u64, bool)>,
     /// How long those are kept (0: [`GONE_KEPT_S`]).
     pub(crate) gone_kept_s: u64,
-    /// Items a look found new, until their SHA-256 is worked out (not kept in the file):
-    /// only such a one can be an item kept aside again by its SHA-256.
-    pub(crate) fresh: BTreeSet<String>,
     /// Folders indexed in place (a NAS share), by name, with their switches: their
     /// items' paths `@NAME/…`.
     pub(crate) roots: BTreeMap<String, Root>,
@@ -550,7 +563,8 @@ pub(crate) fn empty_dir(dir: &Path) -> bool {
 /// files as they are (the library may be running: nothing is written). A recording (a
 /// folder of files) is listed with its files here, `"files": [{"file", "size",
 /// "mtime"}]`: a copy brought back from a store that keeps no file times gives them theirs
-/// again ([`Index::expect_back`]).
+/// again ([`Index::expect_back`]). Of an archived one, those still in its folder (its sound
+/// files are among what its `archived` says).
 pub fn readable_index(dir: &Path) -> io::Result<String> {
     // (A folder with no index is refused rather than shown as an empty one: most likely the
     // wrong folder was given.)
@@ -580,7 +594,7 @@ pub fn readable_index(dir: &Path) -> io::Result<String> {
     let ix = Index::load(dir)?;
     let mut v = ix.snapshot();
     for e in v["items"].as_array_mut().into_iter().flatten() {
-        if e["kind"] != crate::recording::KIND || !e["archived"].is_null() {
+        if e["kind"] != crate::recording::KIND {
             continue;
         }
         let Some(at) = e["path"].as_str().and_then(|p| ix.full(p)) else {

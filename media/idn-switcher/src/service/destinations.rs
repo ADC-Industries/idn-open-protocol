@@ -13,6 +13,9 @@ const MAX_DESTINATIONS: usize = 32;
 /// kept.
 static CHANGING: Mutex<()> = Mutex::new(());
 
+/// Held while destinations are started: two asks at once would both find one not running.
+static STARTING: Mutex<()> = Mutex::new(());
+
 /// The saved list; one that can't be read is set aside (not written over by the next
 /// save: every destination and stream key lost) and said why.
 fn load_checked() -> Result<Vec<Value>, String> {
@@ -62,8 +65,10 @@ impl Service {
         if !body.is_object() || target.trim().is_empty() {
             return Err("body: as stream_add takes it (with its url or file)".into());
         }
-        // Checked as stream_add checks it: a key it would refuse isn't saved for later.
+        // Checked as stream_add checks it: a key or a size it would refuse isn't saved for
+        // later.
         known_fields("stream_add", &body, STREAM_ADD_FIELDS, STREAM_ADD_HINTS)
+            .and_then(|()| stream_size(&body))
             .map_err(|e| format!("body: {e}"))?;
         let _changing = CHANGING.lock_ok();
         let mut list = load_checked()?;
@@ -116,7 +121,8 @@ impl Service {
     }
 
     /// `go_live {ids: [..]}`: each saved destination started as `stream_add` starts it;
-    /// answers `{started: {id: stream id}, errors: {id: why}}`.
+    /// answers `{started: {id: stream id}, errors: {id: why}}`. One that runs already isn't
+    /// started again (a platform given one key twice can refuse both streams).
     pub(super) fn go_live(&self, v: &Value) -> Result<Value, String> {
         let mut ids: Vec<&str> = v["ids"]
             .as_array()
@@ -127,12 +133,16 @@ impl Service {
         // Each once: a repeat started the same key or file again.
         let mut seen = std::collections::BTreeSet::new();
         ids.retain(|id| seen.insert(*id));
+        let _starting = STARTING.lock_ok();
         let list = load();
         let (mut started, mut errors) = (serde_json::Map::new(), serde_json::Map::new());
         for id in ids {
             match list.iter().find(|d| d["id"] == id) {
                 None => {
                     errors.insert(id.to_owned(), json!("no such destination"));
+                }
+                Some(d) if self.streams.is_running(id, d["body"]["url"].as_str()) => {
+                    errors.insert(id.to_owned(), json!("already running"));
                 }
                 Some(d) => {
                     let mut body = d["body"].clone();
@@ -141,6 +151,9 @@ impl Service {
                     }
                     match self.streams.add(&self.sw, &body) {
                         Ok(r) => {
+                            if let Some(stream) = r["id"].as_u64() {
+                                self.streams.saved.lock_ok().insert(stream, id.to_owned());
+                            }
                             started.insert(id.to_owned(), r["id"].clone());
                         }
                         Err(e) => {

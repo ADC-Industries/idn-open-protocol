@@ -24,7 +24,7 @@ impl Reading {
         source: crate::data::Source,
         done: &mpsc::Sender<(u32, crate::data::Source, DataRead)>,
     ) -> Reading {
-        let (src, access, tx) = (source.clone(), sh.cfg.data_access.clone(), done.clone());
+        let (src, access, tx) = (source.clone(), sh.data_access(), done.clone());
         let started = std::thread::Builder::new()
             .name("idn-switcher-data-read".into())
             .spawn(move || {
@@ -70,15 +70,30 @@ fn data_read(sh: &Shared, id: u32, source: &crate::data::Source, read: DataRead)
     }
 }
 
+/// How a source of text (IDN Data, captions) is received, opened now.
+fn text_config(sh: &Shared, name: &str) -> idn_open_protocol::input::InputConfig {
+    let (secure, discovery_server) = sh.site();
+    idn_open_protocol::input::InputConfig {
+        receiver_name: sh.cfg.name.clone(),
+        secure,
+        discovery_server,
+        kind: Some(idn_open_protocol::node::routing::ReceiverKind::Switcher),
+        ..idn_open_protocol::input::InputConfig::new(name)
+    }
+}
+
 /// Titles' data (§S.20): each source read when due (every `every` seconds), each on a
 /// thread of its own, so a slow one holds up neither the others nor the captions; rows
 /// moved on by themselves when set to. A title whose texts change is drawn again by the
 /// titles' thread.
 pub(super) fn data_tick(sh: &Arc<Shared>) {
-    use idn_open_protocol::input::InputConfig;
     use idn_open_protocol::text::TextReceiver;
-    // IDN Data feeds, by source name: received, not read (R.22).
+    // IDN Data feeds, by source name: received, not read (R.22); and those that gave
+    // something.
     let mut receivers: BTreeMap<String, TextReceiver> = BTreeMap::new();
+    let mut heard: std::collections::BTreeSet<String> = Default::default();
+    // Without encryption yet: the site's may come with a Node reached later.
+    let mut plain = sh.site().0.is_none();
     let (done, results) = mpsc::channel();
     let mut reading: Vec<Reading> = Vec::new();
     while !sh.stop.load(Ordering::Relaxed) {
@@ -87,6 +102,11 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
         if let Ok((id, source, read)) = results.recv_timeout(Duration::from_millis(250)) {
             reading.retain(|r| !(r.id == id && r.source == source));
             changed |= data_read(sh, id, &source, read);
+        }
+        // The site's encryption is here now: those not heard from are opened again with it.
+        if plain && sh.site().0.is_some() {
+            plain = false;
+            receivers.retain(|n, _| heard.contains(n));
         }
         let feeds: Vec<(u32, String)> = sh
             .titling
@@ -100,20 +120,15 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
         let from = sh.captions.lock_ok().from.clone();
         receivers.retain(|n, _| feeds.iter().any(|(_, f)| f == n) || from.as_ref() == Some(n));
         if let Some(f) = &from {
-            if !receivers.contains_key(f) {
-                let cfg = InputConfig {
-                    receiver_name: sh.cfg.name.clone(),
-                    secure: sh.cfg.secure.clone(),
-                    discovery_server: sh.cfg.discovery_server.clone(),
-                    kind: Some(idn_open_protocol::node::routing::ReceiverKind::Switcher),
-                    ..InputConfig::new(f)
-                };
-                if let Ok(r) = TextReceiver::open(f, cfg) {
-                    receivers.insert(f.clone(), r);
-                }
+            if !receivers.contains_key(f)
+                && let Ok(r) = TextReceiver::open(f, text_config(sh, f))
+            {
+                receivers.insert(f.clone(), r);
             }
             if let Some(r) = receivers.get(f) {
-                let _ = r.captions(Duration::ZERO);
+                if !r.captions(Duration::ZERO).is_empty() {
+                    heard.insert(f.clone());
+                }
                 for line in r.new_finals() {
                     let mut c = sh.captions.lock_ok();
                     if c.on {
@@ -129,14 +144,7 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
         }
         for (id, name) in feeds {
             if !receivers.contains_key(&name) {
-                let cfg = InputConfig {
-                    receiver_name: sh.cfg.name.clone(),
-                    secure: sh.cfg.secure.clone(),
-                    discovery_server: sh.cfg.discovery_server.clone(),
-                    kind: Some(idn_open_protocol::node::routing::ReceiverKind::Switcher),
-                    ..InputConfig::new(&name)
-                };
-                match TextReceiver::open(&name, cfg) {
+                match TextReceiver::open(&name, text_config(sh, &name)) {
                     Ok(r) => {
                         receivers.insert(name.clone(), r);
                     }
@@ -173,6 +181,7 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
             }) else {
                 continue;
             };
+            heard.insert(name.clone());
             let mut data = sh.titling.title_data.lock_ok();
             if let Some(d) = data.get_mut(&id).filter(|d| d.source.feed == name)
                 && (d.rows != m.rows || d.error != m.error)
@@ -323,6 +332,113 @@ pub(super) fn show_title(
     still
 }
 
+/// A title picture's file as it is now (`None`: not known).
+fn stamp_of(sh: &Shared, file: &str) -> Option<FileStamp> {
+    let stamp = sh.titling.title_stamp.lock_ok().clone()?;
+    stamp(file)
+}
+
+/// Reads a title's picture, with its file's stamp from before (a change while it is read is
+/// then seen after).
+fn read_title_picture(sh: &Shared, file: &str) -> Result<TitlePicture, String> {
+    let stamp = stamp_of(sh, file);
+    // As RGBA from the decoder where the program reads them so; else through the
+    // picture loader's 4:2:2, turned into RGBA once here (not at every drawing).
+    let rgba = sh.titling.title_loader.lock_ok().clone();
+    let picture = match rgba {
+        Some(load) => load(file).map_err(|e| format!("{file}: {e}"))?,
+        None => {
+            let loader = sh
+                .media
+                .loader
+                .lock_ok()
+                .clone()
+                .ok_or("no picture loader for the title's pictures")?;
+            let f = loader(file).map_err(|e| format!("{file}: {e}"))?;
+            crate::title::Picture::from_frame(&f)
+        }
+    };
+    Ok(TitlePicture {
+        picture: Arc::new(picture),
+        stamp,
+    })
+}
+
+/// Looks at the files of titles' pictures every [`SwitcherConfig::title_pictures_check`]:
+/// one changed, and the same at two looks (not while it is still being written), is read
+/// again and its titles drawn with it. One that is gone, or can't be read, leaves the
+/// picture shown. A thread of its own: a slow disk holds up no title's clock.
+pub(super) fn title_files_watch(sh: &Arc<Shared>) {
+    let mut changed: BTreeMap<String, FileStamp> = BTreeMap::new();
+    let mut look = Instant::now();
+    while !sh.stop.load(Ordering::Relaxed) {
+        if Instant::now() < look {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        look_at_title_files(sh, &mut changed);
+        look = Instant::now() + sh.cfg.title_pictures_check;
+    }
+}
+
+/// One look at the titles' picture files; `changed` has those found changed at the last.
+fn look_at_title_files(sh: &Shared, changed: &mut BTreeMap<String, FileStamp>) {
+    let read: Vec<(String, Option<FileStamp>)> = sh
+        .titling
+        .title_pictures
+        .lock_ok()
+        .iter()
+        .map(|(f, p)| (f.clone(), p.stamp))
+        .collect();
+    changed.retain(|f, _| read.iter().any(|(r, _)| r == f));
+    for (file, was) in read {
+        let Some(now) = stamp_of(sh, &file).filter(|now| was != Some(*now)) else {
+            changed.remove(&file);
+            continue;
+        };
+        if changed.insert(file.clone(), now) != Some(now) {
+            continue;
+        }
+        changed.remove(&file);
+        match read_title_picture(sh, &file) {
+            Ok(p) => show_new_picture(sh, &file, p),
+            Err(e) => {
+                idn_open_protocol::log::log(&format!(
+                    "switcher: a title's picture changed and can't be read, the one before stays: {e}"
+                ));
+                // (Not read again until it changes again.)
+                if let Some(p) = sh.titling.title_pictures.lock_ok().get_mut(&file) {
+                    p.stamp = Some(now);
+                }
+            }
+        }
+    }
+}
+
+/// Puts `picture`, `file` as read again, in its titles.
+fn show_new_picture(sh: &Shared, file: &str, picture: TitlePicture) {
+    // (No title set meanwhile: it would be drawn with the old one, or let this one go.)
+    let setting = sh.titling.title_set.lock_ok();
+    match sh.titling.title_pictures.lock_ok().get_mut(file) {
+        Some(p) => *p = picture,
+        None => return,
+    }
+    let shows: Vec<u32> = sh
+        .titling
+        .titles
+        .lock_ok()
+        .iter()
+        .filter(|(_, t)| t.pictures().contains(&file))
+        .map(|(id, _)| *id)
+        .collect();
+    for id in shows {
+        redraw_title(sh, id);
+    }
+    drop(setting);
+    let mut s = sh.state.lock_ok();
+    bump(&mut s, &sh.changed);
+}
+
 /// Draws a title for its input: its pictures read first (once, with the picture loader),
 /// its placeholders filled in now. Shown with [`show_title`].
 pub(super) fn render_title(
@@ -334,32 +450,17 @@ pub(super) fn render_title(
         if sh.titling.title_pictures.lock_ok().contains_key(file) {
             continue;
         }
-        // As RGBA from the decoder where the program reads them so; else through the
-        // picture loader's 4:2:2, turned into RGBA once here (not at every drawing).
-        let rgba = sh.titling.title_loader.lock_ok().clone();
-        let p = match rgba {
-            Some(load) => load(file).map_err(|e| format!("{file}: {e}"))?,
-            None => {
-                let loader = sh
-                    .media
-                    .loader
-                    .lock_ok()
-                    .clone()
-                    .ok_or("no picture loader for the title's pictures")?;
-                let f = loader(file).map_err(|e| format!("{file}: {e}"))?;
-                crate::title::Picture::from_frame(&f)
-            }
-        };
+        let p = read_title_picture(sh, file)?;
         sh.titling
             .title_pictures
             .lock_ok()
-            .insert(file.to_owned(), Arc::new(p));
+            .insert(file.to_owned(), p);
     }
     let now = crate::clock::local_now();
     let row = data_row(sh, slot.id);
     let value = |k: &str| row_value(&row, k).or_else(|| title_value(sh, &now, k));
     let pictures = sh.titling.title_pictures.lock_ok().clone();
-    let picture = |p: &str| pictures.get(p).cloned();
+    let picture = |p: &str| pictures.get(p).map(|p| p.picture.clone());
     let texts = title.texts(&|k| {
         row_value(&row, k)
             .or_else(|| title.fields.get(k).cloned())
@@ -493,6 +594,9 @@ pub fn parse_feeds(xml: &str) -> Option<BTreeMap<String, [u16; 2]>> {
 /// A desk's feed the Node didn't route (it was restarting, it refused) is tried again
 /// this long after.
 pub(super) const FEED_ROUTE_RETRY: Duration = Duration::from_secs(5);
+/// The wait before the list of the network's sources is tried again when it couldn't be
+/// opened, and the most it grows to.
+const BROWSER_RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
 /// Feeds not routed are logged at most once in this long.
 const FEED_ROUTE_LOG_EVERY: Duration = Duration::from_secs(60);
 
@@ -535,8 +639,7 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
     // The Node, the site's encryption and its Discovery Server: as at the start, or
     // from a Node reached later (below).
     let mut node = sh.routing.node.lock_ok().clone();
-    let mut secure = sh.cfg.secure.clone();
-    let mut discovery = sh.cfg.discovery_server.clone();
+    let (mut secure, mut discovery) = sh.site();
     let open_browser = |discovery: &Option<String>| {
         let b = idn_open_protocol::discovery::shared(idn_open_protocol::discovery::BrowserConfig {
             interface: None,
@@ -552,13 +655,11 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
         }
         b
     };
-    let mut browser = match open_browser(&discovery) {
-        Ok(b) => b,
-        Err(e) => {
-            idn_open_protocol::log::log(&format!("switcher: desks' feeds: {e}"));
-            return;
-        }
-    };
+    // (One that can't be opened, the network not up yet at the machine's start, is tried
+    // again.)
+    let mut browser = None;
+    let mut open_at = Instant::now();
+    let mut wait = idn_common::backoff::Backoff::new(BROWSER_RETRY.0, BROWSER_RETRY.1);
     // What each desk last said, by desk.
     let mut said: BTreeMap<String, BTreeMap<String, [u16; 2]>> = BTreeMap::new();
     let mut due = FeedsDue::default();
@@ -573,16 +674,9 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
             && let Some(n) = sh.routing.node.lock_ok().clone()
         {
             if secure.is_none() {
-                let sc = n.secure_config();
-                discovery = discovery.or_else(|| {
-                    sc.site
-                        .as_ref()
-                        .and_then(|e| e.node_machine())
-                        .and_then(|m| m.discovery_server)
-                });
-                secure = Some(sc);
+                (secure, discovery) = sh.site();
                 match open_browser(&discovery) {
-                    Ok(b) => browser = b,
+                    Ok(b) => browser = Some(b),
                     Err(e) => idn_open_protocol::log::log(&format!("switcher: desks' feeds: {e}")),
                 }
                 sh.routing.desks.lock_ok().clear();
@@ -591,7 +685,22 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
             node = Some(n);
             look = Instant::now();
         }
-        if Instant::now() >= look {
+        if browser.is_none() && Instant::now() >= open_at {
+            match open_browser(&discovery) {
+                Ok(b) => browser = Some(b),
+                Err(e) => {
+                    let next = wait.next();
+                    open_at = Instant::now() + next;
+                    idn_open_protocol::log::log(&format!(
+                        "switcher: desks' feeds: {e} (tried again in {} s)",
+                        next.as_secs()
+                    ));
+                }
+            }
+        }
+        if let Some(browser) = &browser
+            && Instant::now() >= look
+        {
             look = Instant::now() + Duration::from_secs(2);
             let all = browser.sources();
             *sh.sources.listed.lock_ok() = Some(

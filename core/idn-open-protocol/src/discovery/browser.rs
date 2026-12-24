@@ -349,25 +349,32 @@ pub fn find(
 
 /// DNS-SD service-type enumeration (RFC 6763 §9): the service types advertised on the
 /// local link, e.g. `_airplay._tcp.local`. Used by the setup checker to spot networks
-/// shared with phones and consumer devices.
+/// shared with phones and consumer devices. Fails, as [`browse`] does, when the first query
+/// can't be sent on any interface.
 #[doc(hidden)]
 pub fn service_types(timeout: Duration, opts: &BrowseOptions) -> io::Result<Vec<String>> {
     let q = MdnsQuerier::open(opts)?;
     let enum_name = name("_services._dns-sd._udp.local");
-    let pkt = super::engine::query_datagram(
+    let pkts = [super::engine::query_datagram(
         &[(enum_name.clone(), TYPE_PTR)],
         &[],
         super::engine::Ask::SOURCES.unicast,
-    );
+    )];
     let mut types = std::collections::BTreeSet::new();
     let start = Instant::now();
     let mut next = start;
+    let mut first = true;
     while start.elapsed() < timeout {
         if Instant::now() >= next {
             // From the ephemeral sockets (unicast replies) AND from port 5353 on every
             // interface (multicast replies): a firewall that only admits UDP 5353 would
             // otherwise drop every answer.
-            q.send_out(&pkt, |_| {});
+            // (A first one that went out nowhere is said: it passed for "nothing answers".)
+            let r = q.send_all(&pkts);
+            if first {
+                r?;
+                first = false;
+            }
             next = Instant::now() + Duration::from_millis(700);
         }
         let got = q.each_response(|m| {

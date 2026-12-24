@@ -651,7 +651,7 @@ impl Index {
 
     /// Item `from` answers as item `keep` from now on (the same file, given two ids): an
     /// alias, its holders' marks moved over, told on the feed as merged.
-    fn answer_as(&mut self, from: &str, keep: &str) {
+    pub(super) fn answer_as(&mut self, from: &str, keep: &str) {
         self.take(from);
         for ids in self.marks.values_mut() {
             if ids.remove(from) {

@@ -15,7 +15,7 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.50-Beta85`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.51-Beta86`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
@@ -161,7 +161,10 @@ out.send(f)?;                  // returns at once
 - **Adaptive quality (`adapt/1`, off by default).** With `cfg.adapt = true`, quality
   follows each IDN receiver: down 4 steps when it has trouble (skipped, lost or late
   frames), up 1 step after 3 clean seconds, never below `cfg.quality_floor` (default 50).
-  Below the floor frames are skipped instead. NDI receivers keep the fixed quality.
+  Pictures lost on the way count above `cfg.loss_pct` of a second's (default 0.5 %, the
+  site option `adapt.loss_pct`), and never one alone; file transfers with that device slow
+  down by the same rule, for sound too. Below the floor frames are skipped instead. NDI
+  receivers keep the fixed quality.
   `idn send --adapt --floor 60`.
 - **Changed regions (`regions/1`, off by default).** With `cfg.regions = true`, IDN
   receivers that also have it on get only the parts of each picture that changed: a
@@ -308,13 +311,21 @@ input.codec = Some(CodecInput::new(ff, CodecUse::Prefer));
 - **Decoding** goes to the GPU's decoder first by default, then measures software on
   every core against it on the stream's own pictures and keeps the GPU unless it falls
   behind or costs clearly more CPU (a tenth); chosen again when the picture size changes,
-  when the GPU falls behind and every 10 minutes (a move waits for a keyframe). On an
-  AMD APU reading 4K pictures back from the GPU can cost more than decoding them on the
-  CPU (184 pictures/s and 5 ms in software, 90 and ~40 ms through the GPU): the
-  measuring finds that. Outputs above 1080p encode four slices so
-  that software decoders split each picture. `IDN_DECODER=gpu|software` overrides. The
-  GPU decoder is VA-API (AMD, Intel on Linux), NVDEC (NVIDIA, Linux and Windows) or
-  D3D11VA (any GPU on Windows), whichever the machine has.
+  when the GPU falls behind and every 10 minutes (a move waits for a keyframe). Video the
+  GPU can't decode (H.264 in 10 bits, 4:4:4) is decoded in software from its first
+  picture, or, where the GPU's decoder gives errors, after three keyframes in a row
+  failed, until the source connects again; the log says `the GPU can't decode this video`
+  once. Pictures in 4:2:2, 4:4:4 or more than 8 bits come out as 8-bit 4:2:0. Video
+  software can't decode either is one `InputEvent::Error` (`this video can't be decoded
+  here`), then only counted in `video_errors`. Your own `DecoderFactory` gives the
+  software decoder in `open_software` (by default `open`); a decoder that leaves the GPU
+  by itself says so in `VideoDecoder::gpu_refused`. On an AMD APU reading 4K pictures
+  back from the GPU can cost more than decoding them on the CPU (184 pictures/s and 5 ms
+  in software, 90 and ~40 ms through the GPU): the measuring finds that. Outputs above
+  1080p encode four slices so that software decoders split each picture.
+  `IDN_DECODER=gpu|software` overrides. The GPU decoder is VA-API (AMD, Intel on Linux),
+  NVDEC (NVIDIA, Linux and Windows) or D3D11VA (any GPU on Windows), whichever the
+  machine has.
 - **Machine setup.** The service user must be in the `render` group to reach the GPU.
   `idn-codec probe` lists what the machine encodes and decodes; `idn-codec send` and
   `idn-codec recv ADDR` test a link end to end. For distribution, use an FFmpeg built

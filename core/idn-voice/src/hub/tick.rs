@@ -164,7 +164,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         h.tick();
         assert!(!talking(vox));
-        assert!(!h.st.lock_ok().floor.contains_key(&walkie));
+        assert!(!h.st.lock_ok().floor.contains_key(&(walkie, None)));
         assert!(talking(feed));
     }
 }

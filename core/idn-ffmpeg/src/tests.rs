@@ -62,6 +62,91 @@ fn p010_comes_out_rounded() {
     assert!(pic(&cr[..4]).is_err());
 }
 
+/// The software decoders' other formats (4:2:2, 4:4:4, 10 and 12 bits, JPEG's) come out as
+/// 8-bit 4:2:0 too, the chroma averaged: a 4:4:4 stream gave no picture at all.
+#[test]
+fn software_formats_come_out_as_420() {
+    use ff::AVPixelFormat::*;
+    let (w, h) = (7usize, 5usize);
+    for (format, over, wide, tall) in [
+        (AV_PIX_FMT_YUV420P, 0, false, false),
+        (AV_PIX_FMT_YUV422P, 0, false, true),
+        (AV_PIX_FMT_YUV444P, 0, true, true),
+        (AV_PIX_FMT_YUVJ422P, 0, false, true),
+        (AV_PIX_FMT_YUVJ444P, 0, true, true),
+        (AV_PIX_FMT_YUV420P10LE, 2, false, false),
+        (AV_PIX_FMT_YUV422P10LE, 2, false, true),
+        (AV_PIX_FMT_YUV444P10LE, 2, true, true),
+        (AV_PIX_FMT_YUV420P12LE, 4, false, false),
+        (AV_PIX_FMT_YUV422P12LE, 4, false, true),
+        (AV_PIX_FMT_YUV444P12LE, 4, true, true),
+    ] {
+        let value = |i: usize, x: usize, r: usize| 20 + 50 * i + 5 * x + 7 * r;
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let (sw, sh) = (if wide { w } else { cw }, if tall { h } else { ch });
+        let f = ffi::Frame::alloc(w, h, format).unwrap();
+        for i in 0..3 {
+            let (pw, ph) = if i == 0 { (w, h) } else { (sw, sh) };
+            let (d, stride) = f.plane(i);
+            for r in 0..ph {
+                for x in 0..pw {
+                    let v = value(i, x, r) << over;
+                    // SAFETY: sample (x, r) of plane i, inside the frame allocated for this
+                    // format and size.
+                    unsafe {
+                        if over == 0 {
+                            *d.add(r * stride + x) = v as u8;
+                        } else {
+                            let s = (v as u16).to_le_bytes();
+                            *d.add(r * stride + 2 * x) = s[0];
+                            *d.add(r * stride + 2 * x + 1) = s[1];
+                        }
+                    }
+                }
+            }
+        }
+        let sw_frame = ffi::Frame::new().unwrap();
+        let d = ffi::picture_of(&f, &sw_frame, from_ffmpeg)
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{format:?}: {e}"));
+        assert_eq!((d.width, d.height), (w, h));
+        for (i, p) in d.planes.iter().enumerate() {
+            let size = if i == 0 { (w, h) } else { (cw, ch) };
+            assert_eq!((p.width, p.height), size, "{format:?} plane {i}");
+            assert_eq!(p.data.len(), size.0 * size.1);
+            for r in 0..p.height {
+                for x in 0..p.width {
+                    let of = |halved: bool, at: usize, n: usize| {
+                        if halved && i > 0 {
+                            [2 * at, (2 * at + 1).min(n - 1)]
+                        } else {
+                            [at, at]
+                        }
+                    };
+                    let (xs, rs) = (of(wide, x, w), of(tall, r, h));
+                    let sum: usize = rs
+                        .iter()
+                        .flat_map(|&r| xs.iter().map(move |&x| value(i, x, r)))
+                        .sum();
+                    assert_eq!(
+                        p.data[r * p.width + x] as usize,
+                        (sum + 2) / 4,
+                        "{format:?} plane {i} ({x}, {r})"
+                    );
+                }
+            }
+        }
+        let jpeg = matches!(format, AV_PIX_FMT_YUVJ422P | AV_PIX_FMT_YUVJ444P);
+        assert_eq!(d.full_range, jpeg.then_some(true), "{format:?}");
+    }
+    // RGB needs a matrix: refused, named.
+    let f = ffi::Frame::alloc(w, h, AV_PIX_FMT_GBRP).unwrap();
+    let e = ffi::picture_of(&f, &ffi::Frame::new().unwrap(), from_ffmpeg)
+        .unwrap()
+        .unwrap_err();
+    assert!(e.to_string().contains("GBRP"), "{e}");
+}
+
 /// The chroma split and the streaming copy give what plain loops give, for any
 /// length and alignment.
 #[test]

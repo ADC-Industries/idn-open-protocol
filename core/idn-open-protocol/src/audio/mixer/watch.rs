@@ -59,7 +59,23 @@ pub(super) struct Watch {
     /// still).
     pub(super) still: [f64; STILL_N],
     pub(super) still_n: usize,
+    /// Passing through: the re-level (by its `since`) asked for a change of the level
+    /// alone ([`filter_own`](Self::filter_own)).
+    pub(super) own: Option<Instant>,
+    /// Filtering because such a change found no quiet moment: not passed through again
+    /// before the level has stood still ([`LEVEL_STILL`]).
+    pub(super) slewed: bool,
+    /// Looks at the level (one a second) since it last changed by half a millisecond or
+    /// more.
+    pub(super) level_still: u32,
 }
+
+/// How long a cut or a pad waits for a quiet moment.
+pub(super) const QUIET_WAIT: Duration = Duration::from_secs(5);
+
+/// After [`Watch::filter_own`], the seconds the level must have stood still before the
+/// samples pass through again: three steps of a target coming down (1 ms every 5 s).
+const LEVEL_STILL: u32 = 15;
 
 /// Passing through, an offset nothing explains is set right once it has stood still for
 /// this many readings (seconds), within [`STILL_MS`] of each other.
@@ -87,6 +103,9 @@ impl Watch {
             changed: false,
             still: [0.0; STILL_N],
             still_n: 0,
+            own: None,
+            slewed: false,
+            level_still: 0,
         }
     }
 
@@ -134,10 +153,15 @@ impl Watch {
         };
         // (A lower level: the lane holds more than it should by that much.)
         let d = was - hold;
+        self.changed = d.abs() >= 0.5;
+        self.level_still = if self.changed {
+            0
+        } else {
+            self.level_still.saturating_add(1)
+        };
         if d == 0.0 {
             return false;
         }
-        self.changed = d.abs() >= 0.5;
         if let Some(c) = &mut self.calm {
             c.moved += d;
         }
@@ -185,6 +209,32 @@ impl Watch {
         }
     }
 
+    /// Passing through, a cut or a pad of `off` ms asked for at `since` has found no quiet
+    /// moment yet: whether to filter again instead and let the servo bring the offset in.
+    /// Only after [`QUIET_WAIT`], and only for a change of the level alone, up to the
+    /// 5 ms of a jump. (Made at the front, crossfaded, a target coming down 1 ms every
+    /// 5 s was a cut in steady sound every few seconds for minutes: a phase jump in a
+    /// tone each time.) It says nothing about the clocks: the lane is trusted as before.
+    pub(super) fn filter_own(
+        &mut self,
+        rate: &mut Rate,
+        off: f64,
+        since: Instant,
+        now: Instant,
+    ) -> bool {
+        if !rate.is_through()
+            || self.own != Some(since)
+            || off.abs() > 5.0
+            || now.duration_since(since) < QUIET_WAIT
+        {
+            return false;
+        }
+        self.own = None;
+        self.slewed = true;
+        self.leave(rate, "level");
+        true
+    }
+
     /// Passing through, `off` ms from where it should be: at a millisecond, a cut or a pad
     /// in a quiet moment (`relevel`). The third such fix the same way, each within 5
     /// minutes of the last, ends it for drift: clocks that are not one go one way, and
@@ -192,8 +242,9 @@ impl Watch {
     /// whichever way: a source whose sound wanders a millisecond about its stamps, its
     /// clock locked to the site's, was taken for a drifting one about once in ten
     /// minutes, filtered for two, and never trusted again.) An offset the level's own
-    /// changes explain ([`level`](Self::level)) is set right the same way and is no such
-    /// fix: it proves nothing about the clocks.
+    /// changes explain ([`level`](Self::level)) is set right in a quiet moment too, or by
+    /// the filter without one ([`filter_own`](Self::filter_own)), and is no such fix: it
+    /// proves nothing about the clocks.
     ///
     /// An offset larger than the level's changes explain, the same way: the level's part
     /// is set right, and the rest is judged like any other. And an offset nothing
@@ -218,10 +269,12 @@ impl Watch {
             self.still_n = 0;
             if (off - moved).abs() < 1.0 {
                 *relevel = Some((off, now));
+                self.own = Some(now);
                 return;
             }
             if moved.abs() >= 1.0 && moved.signum() == off.signum() && off.abs() > moved.abs() {
                 *relevel = Some((moved, now));
+                self.own = Some(now);
                 return;
             }
         }
@@ -281,7 +334,9 @@ impl Watch {
         }
         let c = self.calm.get_or_insert_with(|| Calm::new(now));
         c.add(now, off, corr);
-        if trusted && !self.doubted && c.n >= TRUSTED_AFTER && off.abs() < 1.0 {
+        // (Filtering for the level's own steps: until those are over.)
+        let settled = !self.slewed || self.level_still >= LEVEL_STILL;
+        if trusted && settled && !self.doubted && c.n >= TRUSTED_AFTER && off.abs() < 1.0 {
             // (Not at another rate: nothing passes through there, and the calm goes on
             // measuring the drift.)
             rate.set_through(true);
@@ -290,6 +345,7 @@ impl Watch {
                 self.moved = 0.0;
                 self.fix = None;
                 self.timed = timed;
+                self.slewed = false;
                 return None;
             }
         }
@@ -298,8 +354,9 @@ impl Watch {
         }
         let drift = c.drift();
         self.calm = None;
-        if drift.abs() < 10.0 && off.abs() < 1.0 {
+        if settled && drift.abs() < 10.0 && off.abs() < 1.0 {
             rate.set_through(true);
+            self.slewed = false;
             self.moved = 0.0;
             self.fix = None;
             self.timed = timed;

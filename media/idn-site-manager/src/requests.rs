@@ -19,6 +19,15 @@ fn audited_body(b: &[u8]) -> serde_json::Value {
         .unwrap_or_default()
 }
 
+/// The JSON body `b` as a `T` (none sent: its default); an error says what is wrong with it,
+/// as the shared front does for a command's.
+pub(crate) fn json_body<'a, T: serde::Deserialize<'a> + Default>(b: &'a [u8]) -> Result<T, String> {
+    if b.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(b).map_err(|e| format!("bad JSON: {e}"))
+}
+
 impl State {
     /// A request the shared front leaves to the Site Manager (`crate::front`), for `user`
     /// (a session's, or a host's typed call): a change's role checked
@@ -65,8 +74,8 @@ impl State {
         resp
     }
 
-    /// Crash reports, logs and alerts (§N.16, §N.41): `GET /api/v1/reports` and the push
-    /// channel's `reports`.
+    /// Crash reports and logs (§N.16): `GET /api/v1/reports` and the push channel's
+    /// `reports`. (The machines' alerts are events, `crate::journal`.)
     pub(super) fn reports(&self) -> serde_json::Value {
         let a = &self.authority;
         let unix = |t: std::time::SystemTime| {
@@ -84,19 +93,7 @@ impl State {
                 .map(|(fp, snap, files)| serde_json::json!({"fingerprint": fp, "snapshot": snap,
                     "files": files.into_iter().map(|(f, s)| serde_json::json!({"file": f, "size": s})).collect::<Vec<_>>()}))
                 .collect();
-        // With the typed event each carries (§N.41): its name and fields.
-        let alerts: Vec<serde_json::Value> = a
-            .alert_entries()
-            .into_iter()
-            .take(200)
-            .map(|x| {
-                serde_json::json!({"at": x.at, "fingerprint": x.fingerprint, "app": x.app,
-                    "level": x.level, "text": x.text,
-                    "event": (!x.event.is_empty()).then_some(x.event),
-                    "detail": serde_json::from_str::<serde_json::Value>(&x.detail).ok()})
-            })
-            .collect();
-        serde_json::json!({"crashes": crashes, "logs": logs, "alerts": alerts})
+        serde_json::json!({"crashes": crashes, "logs": logs})
     }
 
     pub(super) fn respond(&self, r: Request, user: &str, role: Option<users::Role>) -> Response {
@@ -177,7 +174,8 @@ impl State {
                 .to_string(),
             )
             .with("Cache-Control", "no-store"),
-            // Typed events (§N.41): the newest first (`?n=`, 100 by default, 500 at most).
+            // Typed events (§N.41): the newest first (`?n=`, 100 by default, 500 at most), or
+            // those after a number (`?after=&limit=`).
             ("GET", "/api/v1/events/recent") => self.get_recent_events(&r, role),
             // A machine's settings form (idn-site-manager.md §SM.5.1): the groups and keys, and a machine's values.
             ("GET", "/api/v1/settings_schema") => {
@@ -193,6 +191,19 @@ impl State {
             // One device's settings as it says them now, its choices and the ops offered
             // for it (R.32 stage 2, idn-aoip-controller.md K.14): asked of a machine's Node.
             ("GET", "/api/v1/network-devices/settings") => self.get_network_device_settings(&r),
+            // What waits for a person's answer (crate::waiting): machines asking to join,
+            // programs asking for a key.
+            ("GET", "/api/v1/waiting") if role < Some(users::Role::Admin) => {
+                Response::json_err("403 Forbidden", "administrators only")
+            }
+            ("GET", "/api/v1/waiting") => {
+                let link = self.link_side.lock_ok().clone();
+                match crate::waiting::list(&self.authority, link.as_deref()) {
+                    Ok(v) => Response::json(serde_json::Value::Array(v).to_string())
+                        .with("Cache-Control", "no-store"),
+                    Err(e) => Response::json_coded("500 Internal Server Error", &e),
+                }
+            }
             // The audit (idn-site-manager.md §SM.3.3): everyone logged in reads it
             // (`?after=&n=`, as `GET /api/audit`: crate::site_api::audit).
             ("GET", "/api/v1/audit") => self.get_audit(&r),
@@ -234,7 +245,7 @@ impl State {
                 let offset = r.param("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
                 match self.updates.upload_piece(offset, &r.body) {
                     Ok(()) => ok(),
-                    Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
+                    Err(e) => Response::json_coded("400 Bad Request", &e.into()),
                 }
             }
             // Administrators', as the users are: who holds which program's key, for what.
@@ -354,19 +365,32 @@ impl State {
                 self.log(&format!("panel: wrong password from {peer}"));
                 self.users
                     .audit("", &peer, "login", &who, Some("wrong name or password"));
-                Response::json_err("403 Forbidden", "wrong name or password")
+                Response::json_refused("403 Forbidden", Code::NotSignedIn, "wrong name or password")
             }
         }
     }
 
-    /// `GET /api/v1/events/recent`: the newest typed events.
+    /// `GET /api/v1/events/recent`: the `n` newest typed events, newest first; with
+    /// `after`, those after that number instead, oldest first, `limit` at most.
     fn get_recent_events(&self, r: &Request, role: Option<users::Role>) -> Response {
-        let n = r
-            .param("n")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(100usize)
-            .min(500);
-        let mut list = self.watch.events.newest(n);
+        let most = |k: &str| {
+            r.param(k)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(100usize)
+                .min(500)
+        };
+        let mut list = match r.param("after").map(str::parse::<u64>) {
+            None => self.watch.events.newest(most("n")),
+            Some(Ok(after)) => match self.watch.events.after(after, most("limit")) {
+                Ok(list) => list,
+                Err(e) => {
+                    return Response::json_coded("500 Internal Server Error", &e.into());
+                }
+            },
+            Some(Err(_)) => {
+                return Response::json_err("400 Bad Request", "after: an event's number");
+            }
+        };
         // A request's payload only to an operator (§SM.3.2).
         if !role.is_some_and(|r| r >= users::Role::Operator) {
             list.iter_mut().for_each(crate::journal::without_payload);
@@ -387,9 +411,9 @@ impl State {
             )
             .with("Cache-Control", "no-store"),
             Err(e) if e.kind() == std::io::ErrorKind::NotConnected => {
-                Response::json_err("404 Not Found", &e.to_string())
+                Response::json_coded("404 Not Found", &e.into())
             }
-            Err(e) => Response::json_err("502 Bad Gateway", &e.to_string()),
+            Err(e) => Response::json_coded("502 Bad Gateway", &e.into()),
         }
     }
 
@@ -398,7 +422,7 @@ impl State {
         let p = |k: &str| r.param(k).unwrap_or_default().to_owned();
         match netaudio::settings_read(&self.authority, &p("device"), &p("machine")) {
             Ok(v) => Response::json(v.to_string()).with("Cache-Control", "no-store"),
-            Err(e) => Response::json_err("400 Bad Request", &e),
+            Err(e) => Response::json_coded("400 Bad Request", &e),
         }
     }
 
@@ -442,12 +466,15 @@ impl State {
                     resp
                 }
             }
-            Err(e) => Response::json_err("404 Not Found", &e.to_string()),
+            Err(e) => Response::json_coded("404 Not Found", &e.into()),
         }
     }
 
     /// `POST /api/v1/backup`: a backup of the site, as a file.
     fn post_backup(&self, r: &Request) -> Response {
+        if let Err(e) = json_body::<serde_json::Value>(&r.body) {
+            return Response::json_err("400 Bad Request", &e);
+        }
         let pass = field(&r.body, "passphrase").unwrap_or_default();
         match crate::backups::make(&self.dir, &backup_skip(), &pass) {
             Ok(b) => {
@@ -465,14 +492,14 @@ impl State {
                     &format!("attachment; filename=\"{name}\""),
                 )
             }
-            Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
+            Err(e) => Response::json_coded("400 Bad Request", &e.into()),
         }
     }
 
     /// `POST /api/v1/restore`: a backup staged, put in place at the next start.
     fn post_restore(&self, r: &Request) -> Response {
         if let Err(e) = crate::backups::only_on_redb(&self.dir, "restore") {
-            return Response::json_err("400 Bad Request", &e.to_string());
+            return Response::json_coded("400 Bad Request", &e.into());
         }
         if crate::backups::machines_joined(&self.authority, &self.dir) {
             return Response::json_err("409 Conflict", crate::backups::MACHINES_JOINED);
@@ -494,14 +521,17 @@ impl State {
             #[serde(default)]
             keep_login_tokens: bool,
         }
-        let body: Restore = serde_json::from_slice(&r.body).unwrap_or_default();
+        let body: Restore = match json_body(&r.body) {
+            Ok(b) => b,
+            Err(e) => return Response::json_err("400 Bad Request", &e),
+        };
         let pass = match &body.passphrase {
             serde_json::Value::String(s) => s.clone(),
             serde_json::Value::Number(n) => n.to_string(),
             _ => String::new(),
         };
         let r2 = idn_common::text::unbase64_r(body.data.trim())
-            .map_err(|_| std::io::Error::other("the file didn't arrive whole"))
+            .map_err(|_| idn_common::err::invalid_input("the file didn't arrive whole"))
             .and_then(|b| {
                 crate::backups::stage(
                     &self.dir,
@@ -522,7 +552,7 @@ impl State {
                         .to_string(),
                 )
             }
-            Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
+            Err(e) => Response::json_coded("400 Bad Request", &e.into()),
         }
     }
 }
@@ -661,6 +691,18 @@ mod tests {
             ("crash-x-2026-140501-1.txt", "x-2026-140501-1.txt"),
         ] {
             assert_eq!(super::crash_app(name), app, "{name}");
+        }
+    }
+
+    /// A body that isn't JSON is refused as that, not taken for an empty one.
+    #[test]
+    fn a_body_that_isnt_json_is_refused() {
+        use serde_json::Value;
+        assert_eq!(super::json_body::<Value>(b""), Ok(Value::Null));
+        assert_eq!(super::json_body::<Value>(b"{}"), Ok(serde_json::json!({})));
+        for b in [&b"passphrase=x"[..], b"{\"passphrase\": \"x\""] {
+            let e = super::json_body::<Value>(b).unwrap_err();
+            assert!(e.starts_with("bad JSON: "), "{e}");
         }
     }
 

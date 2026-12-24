@@ -74,6 +74,19 @@ fn offered(r: &NodeReport) -> Vec<String> {
         .collect()
 }
 
+/// No machine reads the device asked about.
+fn not_read() -> SiteError {
+    Code::MachineOffline.why(
+        "no machine (or not the one named) reads that device now with an IDN Node of this release",
+    )
+}
+
+/// The site only reads the network's devices.
+pub(super) fn devices_read_only() -> SiteError {
+    Code::NotAllowed
+        .why("the network's devices are read only on this site (a machine's network audio setting)")
+}
+
 /// The machine to make the setting `op` on `device`: one that reads it (the one named,
 /// if any), one offering `op` first; another one's Node then says why not.
 pub(super) fn settings_machine(
@@ -81,7 +94,7 @@ pub(super) fn settings_machine(
     device: &str,
     op: &str,
     machine: &str,
-) -> Result<String, String> {
+) -> Result<String, SiteError> {
     let readers: Vec<&NodeReport> = reports
         .iter()
         .filter(|r| lists(r, device) && (machine.is_empty() || r.fingerprint == machine))
@@ -91,10 +104,7 @@ pub(super) fn settings_machine(
         .find(|r| offered(r).iter().any(|o| o == op))
         .or(readers.first())
         .map(|r| r.fingerprint.clone())
-        .ok_or_else(|| {
-            "no machine (or not the one named) reads that device now with an IDN Node of this release"
-                .into()
-        })
+        .ok_or_else(not_read)
 }
 
 /// A dangerous op's confirmation (K.5): `confirm` is the device's current name as the
@@ -105,7 +115,7 @@ pub(super) fn confirm_ok(
     device: &str,
     op: &str,
     confirm: &str,
-) -> Result<(), String> {
+) -> Result<(), SiteError> {
     if !DANGEROUS_OPS.contains(&op) {
         return Ok(());
     }
@@ -117,7 +127,7 @@ pub(super) fn confirm_ok(
         .and_then(|d| d.attr("name"))
         .unwrap_or("");
     if name.is_empty() || confirm.trim() != name {
-        return Err(format!("{op}: give the device's name, {name}, as confirm"));
+        return Err(format!("{op}: give the device's name, {name}, as confirm").into());
     }
     Ok(())
 }
@@ -126,7 +136,7 @@ pub(super) fn confirm_ok(
 /// or channel renamed; (stage 2) a setting changed or a command sent (`value`, and
 /// `confirm` for reboot and the resets); by the Node of a machine that reads that device
 /// (or the one asked): what was done.
-pub(super) fn do_request(a: &Authority, v: &serde_json::Value) -> Result<String, String> {
+pub(super) fn do_request(a: &Authority, v: &serde_json::Value) -> Result<String, SiteError> {
     let t = |k: &str| {
         v.get(k)
             .and_then(|x| x.as_str())
@@ -149,15 +159,12 @@ pub(super) fn do_request(a: &Authority, v: &serde_json::Value) -> Result<String,
     }
     let reports = a.node_reports();
     if read_only(&reports) {
-        return Err(
-            "the network's devices are read only on this site (a machine's network audio setting)"
-                .into(),
-        );
+        return Err(devices_read_only());
     }
     if own_device(&reports, &device) {
-        return Err(format!(
-            "{device} is a machine's own IDN network audio device: set it in that machine's Node settings"
-        ));
+        return Err(Code::NotAllowed.why(format!(
+                "{device} is a machine's own IDN network audio device: set it in that machine's Node settings"
+            )));
     }
     let machine = t("machine");
     let op = t("op");
@@ -172,7 +179,7 @@ pub(super) fn do_request(a: &Authority, v: &serde_json::Value) -> Result<String,
             .filter(|r| lists(r, &device))
             .find(|r| machine.is_empty() || r.fingerprint == machine)
             .map(|r| r.fingerprint.clone())
-            .ok_or("no machine (or not the one named) reads that device now with an IDN Node of this release")?
+            .ok_or_else(not_read)?
     };
     confirm_ok(&reports, &fp, &device, &op, &t("confirm"))?;
     // `value`: a number (latency ms, rate Hz, encoding bits), true/false, or a word.
@@ -201,11 +208,11 @@ pub(super) fn do_request(a: &Authority, v: &serde_json::Value) -> Result<String,
         Ok(reply) if reply.attr("ok") == Some("true") => {
             Ok(reply.attr("did").unwrap_or("done").to_owned())
         }
-        Ok(reply) => Err(reply
-            .attr("error")
-            .unwrap_or("the machine refused")
-            .to_owned()),
-        Err(e) => Err(e.to_string()),
+        Ok(reply) => Err(crate::machine_ops::node_refusal(
+            &reply,
+            "the machine refused",
+        )),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -216,29 +223,27 @@ pub(super) fn settings_read(
     a: &Authority,
     device: &str,
     machine: &str,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, SiteError> {
     let device = device.trim();
     if device.is_empty() {
         return Err("which device?".into());
     }
     let reports = a.node_reports();
     if own_device(&reports, device) {
-        return Err(format!(
+        return Err(Code::NotAllowed.why(format!(
             "{device} is a machine's own IDN network audio device: see that machine's Node settings"
-        ));
+        )));
     }
     let fp = settings_machine(&reports, device, "", machine.trim())?;
     let e = Element::new("netaudio_do")
         .with_attr("op", "read_settings")
         .with_attr("device", device);
-    let reply = a
-        .netaudio_node(&fp, e, Duration::from_secs(12))
-        .map_err(|e| e.to_string())?;
+    let reply = a.netaudio_node(&fp, e, Duration::from_secs(12))?;
     if reply.attr("ok") != Some("true") {
-        return Err(reply
-            .attr("error")
-            .unwrap_or("the machine refused")
-            .to_owned());
+        return Err(crate::machine_ops::node_refusal(
+            &reply,
+            "the machine refused",
+        ));
     }
     let mut out = settings_json(&reply);
     out.insert("machine".into(), fp.into());

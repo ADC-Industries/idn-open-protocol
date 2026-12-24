@@ -175,8 +175,32 @@ impl Switcher {
     /// the list as read); a new one gets a new id. A layer with `global` set is that global
     /// layer's copy: all but its id and visibility come from the definition. Every layer's
     /// input must exist; no scene may come to contain itself, and scenes nest at most
-    /// [`crate::scene::MAX_DEPTH`] deep.
-    pub fn scene_items(&self, id: u32, mut items: Vec<crate::scene::Item>) -> Result<(), String> {
+    /// [`crate::scene::MAX_DEPTH`] deep. (A layer the scene has whose input was removed since
+    /// may stay, by its id: it shows nothing.)
+    pub fn scene_items(&self, id: u32, items: Vec<crate::scene::Item>) -> Result<(), String> {
+        let had = self.scene(id).unwrap_or_default();
+        self.put_scene_items(id, items, |it| {
+            had.iter().any(|h| h.id == it.id && h.source == it.source)
+        })
+    }
+
+    /// As [`scene_items`](Self::scene_items), for layers the scene had before (an undo's):
+    /// any may be of an input removed since.
+    pub(crate) fn scene_items_back(
+        &self,
+        id: u32,
+        items: Vec<crate::scene::Item>,
+    ) -> Result<(), String> {
+        self.put_scene_items(id, items, |_| true)
+    }
+
+    /// Replaces a scene's layers; `had` says which may be of an input that isn't here.
+    fn put_scene_items(
+        &self,
+        id: u32,
+        mut items: Vec<crate::scene::Item>,
+        had: impl Fn(&crate::scene::Item) -> bool,
+    ) -> Result<(), String> {
         let slot = self.slot(id)?;
         if !matches!(slot.source, Source::Scene) {
             return Err(format!("input {id} is not a scene"));
@@ -201,6 +225,7 @@ impl Switcher {
             for it in &items {
                 if let crate::scene::ItemSource::Input(src) = it.source
                     && !inputs.contains_key(&src)
+                    && !had(it)
                 {
                     return Err(format!("no input {src}"));
                 }

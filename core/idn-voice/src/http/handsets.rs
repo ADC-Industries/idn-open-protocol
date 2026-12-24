@@ -3,7 +3,7 @@
 //! SOS alerts. Every change is audited; credentials and codes are never logged.
 
 use super::{
-    OverTls, admin, asked_here, bad, needs_https, not_here, safe_for_handsets, says_https,
+    OverTls, admin, asked_here, bad, body_of, needs_https, not_here, safe_for_handsets, says_https,
 };
 use crate::Voice;
 use crate::model::{AtExpiry, Driver};
@@ -602,19 +602,23 @@ async fn sos_list(State(v): State<Voice>, headers: HeaderMap) -> Response {
     Json(json!(v.hub.sos_list())).into_response()
 }
 
+/// (A field it doesn't know is refused, by its name: a mistyped `by` left unread
+/// acknowledged the alert in the caller's own name.)
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct AckBody {
     /// Who acknowledged, where the caller is a program acting for a person (an
     /// application's dispatcher); the caller's own name when it isn't given (§V.13.7).
     by: Option<String>,
 }
 
-/// `POST /api/sos/{id}/ack [{"by"}]`: an alert acknowledged. The body may be left out.
+/// `POST /api/sos/{id}/ack [{"by"}]`: an alert acknowledged. The body may be left out;
+/// 400 for a field it doesn't know, nothing acknowledged.
 async fn sos_ack(
     State(v): State<Voice>,
     headers: HeaderMap,
     Path(id): Path<u64>,
-    body: Option<Json<AckBody>>,
+    body: axum::body::Bytes,
 ) -> Response {
     if !asked_here(&headers) {
         return not_here();
@@ -623,8 +627,12 @@ async fn sos_ack(
         Ok(u) => u,
         Err(e) => return e,
     };
+    let body: AckBody = match body_of(&body) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
     let by = body
-        .and_then(|Json(b)| b.by)
+        .by
         .filter(|b| crate::model::valid_name(b))
         .unwrap_or_else(|| who.name.clone());
     match v.hub.sos_ack(id, &by, None) {

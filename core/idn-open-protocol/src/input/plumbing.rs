@@ -43,7 +43,7 @@ pub(super) fn watch_machine(
 }
 
 /// The encrypted-multicast stream that carries sound (§E.17: video, low video, audio).
-const MC_AUDIO_STREAM: u8 = 2;
+pub(super) const MC_AUDIO_STREAM: u8 = 2;
 
 impl Incoming {
     pub(super) fn is_video(&self) -> bool {

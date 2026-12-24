@@ -8,6 +8,7 @@
 //! until they are ([`Left`]), or until they are discarded ([`discard`]).
 
 use super::mirror::{self, Puts};
+use crate::refused::{Code, Refusal};
 use idn_common::sync::LockOk as _;
 use idn_library::recording;
 use serde_json::{Value, json};
@@ -160,19 +161,19 @@ pub(super) fn discard(
     folder: Option<&str>,
     running: Option<&Path>,
     in_use: &InUse,
-) -> Result<Option<Discarded>, String> {
+) -> Result<Option<Discarded>, Refusal> {
     let mut these = left_in(root, running);
     if let Some(f) = folder {
         if running.is_some_and(|r| r.to_string_lossy() == f) {
-            return Err(format!(
+            return Err(Code::InUse.why(format!(
                 "the offline desk is running on {f}: stop it first (start: false)"
-            ));
+            )));
         }
         these.retain(|l| l.folder.to_string_lossy() == f);
         if these.is_empty() {
-            return Err(format!(
+            return Err(Code::NotFound.why(format!(
                 "{f} is not a folder `unsent` lists now (sent or discarded already?)"
-            ));
+            )));
         }
     }
     let mut done = Discarded::default();
@@ -188,7 +189,7 @@ pub(super) fn discard(
     // (Left by a Node that ended in the middle of it.)
     clear_out()
         .and_then(|()| std::fs::create_dir_all(&out))
-        .map_err(|e| format!("{}: {e}", out.display()))?;
+        .map_err(|e| Code::Internal.why(format!("{}: {e}", out.display())))?;
     {
         // (Held over the moves: a desk started now finds its folder in use or gone.)
         let used = in_use.0.lock_ok();

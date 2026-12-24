@@ -26,6 +26,7 @@ impl Default for SwitcherConfig {
             rate: super::DEFAULT_RATE,
             multicast_check: Duration::from_secs(1),
             data_timeout: Duration::from_secs(10),
+            title_pictures_check: Duration::from_secs(2),
             restart_within: Duration::from_secs(60),
             data_access: crate::data::Access::default(),
         }

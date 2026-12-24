@@ -291,6 +291,11 @@ pub const ALL: &[Switch] = &[
         "the sidecar's compose file (installer/docker): the endpoint's API key, handed to the Site Manager as IDN_API_KEY",
     ),
     s(
+        "IDN_EVENTS_BACK_S",
+        Value,
+        "Site Manager: seconds after its start the machines connected before it have to come back; one that hasn't by then is `offline` (default 60, at least 1; §SM.7.5)",
+    ),
+    s(
         "IDN_EVENTS_KEPT",
         Value,
         "Site Manager: journal events kept (default 100000, at least 1000; §SM.7.5)",

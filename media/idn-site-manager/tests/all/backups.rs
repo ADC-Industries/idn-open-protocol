@@ -100,7 +100,7 @@ fn scheduled_backups_are_made_kept_and_pruned() {
         force: None,
     };
     let e = h.run(admin, &remove).unwrap_err();
-    assert!(e.contains("site backup"), "{e}");
+    assert!(e.text.contains("site backup"), "{e}");
     // Away: the backup is made all the same, and the location says it.
     std::fs::rename(&out, base.join("away")).unwrap();
     let r = h.run(admin, &SiteCommand::BackupNow {}).unwrap();

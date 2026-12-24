@@ -101,8 +101,8 @@ pub const MAX_HOST_NAME: usize = 64;
 
 /// Starts of names a host program may not issue tokens for: the named API keys' subject
 /// (`key:<id>`, whose revocation such a name would share) and IDN Voice's handset keys
-/// (`handset:<id>`, `driver:<id>`, idn-voice.md §V.13.3).
-pub const RESERVED_NAME_PREFIXES: &[&str] = &["key:", "handset:", "driver:"];
+/// (`handset:<id>`, `driver:<id>`, `person:<id>`, idn-voice.md §V.13.3).
+pub const RESERVED_NAME_PREFIXES: &[&str] = &["key:", "handset:", "driver:", "person:"];
 
 /// Ends of names a host program may not issue tokens for: the names IDN Voice gives its
 /// guests (`NAME (guest)`) and its programs (`SOURCE (feed)`, `NAME (source)`).
@@ -166,6 +166,18 @@ impl std::fmt::Display for Refused {
             Refused::Token(e) => f.write_str(e),
             Refused::Unreadable(e) => write!(f, "the site's users can't be read now: {e}"),
         }
+    }
+}
+
+/// A token not taken is no sign-in, whatever is wrong with it; the users not read now, our
+/// own fault.
+impl From<Refused> for SiteError {
+    fn from(e: Refused) -> SiteError {
+        let code = match &e {
+            Refused::Token(_) => Code::NotSignedIn,
+            Refused::Unreadable(_) => Code::Internal,
+        };
+        code.why(e.to_string())
     }
 }
 
@@ -277,7 +289,7 @@ pub(crate) fn withdraw_on(
     authority: &idn_authority::Authority,
     dir: &std::path::Path,
     user: &str,
-) -> Result<(), String> {
+) -> Result<(), SiteError> {
     withdraw_before(authority, dir, user, idn_common::epoch::secs() + 1)
 }
 
@@ -289,7 +301,7 @@ pub(crate) fn withdraw_for_new_user(
     authority: &idn_authority::Authority,
     dir: &std::path::Path,
     name: &str,
-) -> Result<(), String> {
+) -> Result<(), SiteError> {
     withdraw_before(authority, dir, name, idn_common::epoch::secs())
 }
 
@@ -303,7 +315,7 @@ fn withdraw_before(
     dir: &std::path::Path,
     user: &str,
     at: u64,
-) -> Result<(), String> {
+) -> Result<(), SiteError> {
     let now = idn_common::epoch::secs();
     // A "not before" older than a token's longest life (and the skew) stops nothing.
     let stale = now.saturating_sub(token::MAX_LIFE + token::SKEW);
@@ -334,7 +346,7 @@ fn withdraw_before(
             &at.to_string(),
         )
         .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(SiteError::from)
 }
 
 /// A token request's body: `{aud: {engine, machine?}, scope, ttl_s?}`.
@@ -346,13 +358,14 @@ pub(crate) struct Ask {
 }
 
 impl Ask {
-    pub(crate) fn parse(v: &Value) -> Result<Ask, String> {
+    pub(crate) fn parse(v: &Value) -> Result<Ask, SiteError> {
         let engine = v["aud"]["engine"].as_str().unwrap_or("").to_owned();
         if !token::engine_ok(&engine) {
             return Err(format!(
                 "aud.engine: one of {}, or app:<name> (a-z, 0-9, - _ .)",
                 token::ENGINES.join(", ")
-            ));
+            )
+            .into());
         }
         let machine = v["aud"]["machine"]
             .as_str()
@@ -361,7 +374,7 @@ impl Ask {
             .to_owned();
         // Voice and the Site Manager's own API take tokens for any machine only.
         if machine != "*" && (engine == VOICE_APP || engine == SITE_API) {
-            return Err(format!("aud.machine: * for {engine}"));
+            return Err(format!("aud.machine: * for {engine}").into());
         }
         let scope = v["scope"]
             .as_str()
@@ -393,7 +406,7 @@ pub(crate) fn issue_on(
     user: &str,
     ask: &Ask,
     log_name: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<Value, SiteError> {
     if ask.machine != "*"
         && !authority
             .devices()
@@ -402,17 +415,16 @@ pub(crate) fn issue_on(
     {
         return Err("aud.machine: a machine of the site (its fingerprint), or *".into());
     }
-    let (tok, c) = authority
-        .issue_token(
-            user,
-            user,
-            &ask.engine,
-            &ask.machine,
-            ask.scope.clone(),
-            ask.ttl,
-        )
-        .map_err(|e| e.to_string())?;
-    record_issue(store, &c, log_name).map_err(|e| format!("the token wasn't recorded: {e}"))?;
+    let (tok, c) = authority.issue_token(
+        user,
+        user,
+        &ask.engine,
+        &ask.machine,
+        ask.scope.clone(),
+        ask.ttl,
+    )?;
+    record_issue(store, &c, log_name)
+        .map_err(|e| Code::Internal.why(format!("the token wasn't recorded: {e}")))?;
     Ok(answer(&tok, &c))
 }
 
@@ -470,7 +482,7 @@ impl State {
     }
 
     /// Signs a token for `user` as asked (the role already checked): its answer.
-    pub(super) fn issue(&self, user: &str, ask: &Ask) -> Result<Value, String> {
+    pub(super) fn issue(&self, user: &str, ask: &Ask) -> Result<Value, SiteError> {
         issue_on(
             &self.authority,
             self.settings.store(),
@@ -482,7 +494,7 @@ impl State {
 
     /// Withdraws `user`'s tokens issued until now ([`withdraw_on`]). `Err` (also logged):
     /// not written, the tokens still good.
-    pub(super) fn withdraw_tokens(&self, user: &str) -> Result<(), String> {
+    pub(super) fn withdraw_tokens(&self, user: &str) -> Result<(), SiteError> {
         withdraw_on(&self.authority, &self.dir, user).inspect_err(|e| {
             self.log(&format!("panel: {user}'s tokens not withdrawn: {e}"));
         })
@@ -494,7 +506,7 @@ impl SiteManagerPanel {
     /// here; the host asks for the scope its user may have): `{aud: {engine, machine?},
     /// scope, ttl_s?}` as `POST /api/v1/token` takes it. Written in the audit as the
     /// host's.
-    pub fn issue_token(&self, user: &str, ask: &Value) -> Result<Value, String> {
+    pub fn issue_token(&self, user: &str, ask: &Value) -> Result<Value, SiteError> {
         self.issue_token_for(user, &crate::host_api::Caller::default(), ask)
     }
 
@@ -505,9 +517,9 @@ impl SiteManagerPanel {
         user: &str,
         caller: &crate::host_api::Caller,
         ask: &Value,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, SiteError> {
         let r = match host_name_error(user) {
-            Some(why) => Err(why),
+            Some(why) => Err(why.into()),
             None => Ask::parse(ask).and_then(|a| self.state.issue(user, &a)),
         };
         self.state.users.audit_store().write(
@@ -516,14 +528,14 @@ impl SiteManagerPanel {
             &caller.client,
             "token (host)",
             ask,
-            r.as_ref().err().map(String::as_str),
+            r.as_ref().err().map(|e| e.text.as_str()),
         );
         r
     }
 
     /// Withdraws `user`'s tokens issued until now (a host's user removed or changed);
     /// `Err`: not written, the tokens still good.
-    pub fn withdraw_tokens(&self, user: &str) -> Result<(), String> {
+    pub fn withdraw_tokens(&self, user: &str) -> Result<(), SiteError> {
         self.state.withdraw_tokens(user)
     }
 }

@@ -22,6 +22,7 @@
 use super::{Entry, PassedOver, Place, PutAs, Space, Trouble, beside, stopped, told, top_kept};
 use crate::path::local;
 use crate::{Remote, walk};
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -112,6 +113,18 @@ fn open(at: &Path) -> io::Result<Option<(File, u64)>> {
     };
     let size = f.metadata().map_err(|e| about(at, e))?.len();
     Ok(Some((f, size)))
+}
+
+/// `name` with its plain letters in the other case.
+fn other_case(name: &str) -> String {
+    let other = |c: char| {
+        if c.is_ascii_lowercase() {
+            c.to_ascii_uppercase()
+        } else {
+            c.to_ascii_lowercase()
+        }
+    };
+    name.chars().map(other).collect()
 }
 
 /// When something last came to the file `m` is of, in seconds since 1970: the newer of its
@@ -566,7 +579,7 @@ impl Place for FolderPlace {
             if stop() {
                 return Err(stopped());
             }
-            if e.modified < before && super::is_temp(&e.path, PARTIAL) {
+            if e.modified < before && super::on_its_way(&e.path) {
                 old.push(e.path);
             }
             Ok(())
@@ -577,6 +590,12 @@ impl Place for FolderPlace {
                 return Err(stopped());
             }
             let path = crate::path::join(dir, path);
+            // (Its place empty: whole, and maybe the only copy.)
+            if let Some(file) = super::replaced_by(&path)
+                && self.size(file)?.is_none()
+            {
+                continue;
+            }
             let at = self.at(&path)?;
             match fs::symlink_metadata(&at) {
                 Ok(m) if last_touched(&m) < before => {}
@@ -614,6 +633,26 @@ impl Place for FolderPlace {
 
     fn keeps_times(&self) -> bool {
         true
+    }
+
+    /// (Seen by asking for the first name at its top that has a letter in the other case:
+    /// nothing is written. With none there, there is no copy to tell names apart in.)
+    fn ignores_case(&self) -> bool {
+        let Ok(entries) = self
+            .dir("")
+            .and_then(|d| fs::read_dir(&d).map_err(|e| about(&d, e)))
+        else {
+            return false;
+        };
+        let names: BTreeSet<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names
+            .iter()
+            .map(|n| other_case(n))
+            .find(|n| !names.contains(n))
+            .is_some_and(|n| fs::symlink_metadata(self.root.join(n)).is_ok())
     }
 
     /// (Its disk's; of a folder still to be made, the disk it will be on.)
@@ -746,6 +785,39 @@ mod tests {
             assert!(d.join(o).exists(), "{o}");
         }
         assert_eq!(p.clear_unfinished("none", later, &|| false).unwrap(), 0);
+    }
+
+    #[test]
+    fn one_left_by_a_replacement_goes_only_with_a_file_in_its_place() {
+        let d = TempDir::new("place-folder-unfinished-new");
+        let p = FolderPlace::new(&remote(d.path(), None, false)).unwrap();
+        let (beside, only) = (
+            "in/x.mov.0123abcd.new.partial",
+            "in/y.mov.0123abcd.new.partial",
+        );
+        for path in ["in/x.mov", beside, only] {
+            p.put_bytes(path, b"ha").unwrap();
+        }
+        let later = idn_common::epoch::secs() + 3_600;
+        assert_eq!(p.clear_unfinished("in", later, &|| false).unwrap(), 1);
+        assert_eq!(files(&p, "in").unwrap(), ["x.mov", &only[3..]]);
+    }
+
+    #[test]
+    fn whether_a_folder_tells_letters_case_apart_is_seen_without_a_write() {
+        assert_eq!(other_case("Song-1.Wav"), "sONG-1.wAV");
+        let d = TempDir::new("place-folder-case");
+        let p = FolderPlace::new(&remote(d.path(), None, false)).unwrap();
+        assert!(!p.ignores_case(), "nothing there");
+        fs::write(d.join("probe"), b"").unwrap();
+        let ignores = d.join("PROBE").exists();
+        assert_eq!(p.ignores_case(), ignores);
+        assert_eq!(files(&p, "").unwrap(), ["probe"]);
+        // Both there: two files, no sign of one.
+        if !ignores {
+            fs::write(d.join("PROBE"), b"").unwrap();
+            assert!(!p.ignores_case());
+        }
     }
 
     fn remote(path: &Path, mount: Option<&Path>, create: bool) -> Remote {

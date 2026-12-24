@@ -110,7 +110,8 @@ impl Sites {
 ///
 /// Remembered sites' (§N.43), in `fields`: `site_switched` with `from` and `to` (site
 /// ids; `from` null when none was active), `from_name`, `to_name` and `why` (exactly
-/// `"hand"` or `"auto"`); `site_revoked` with `site` (the site's id) and `server`;
+/// `"hand"` or `"auto"`); `site_revoked` with `site` (the site's id) and `server`,
+/// once a revocation, and once with `over: true` when the site let the machine in again;
 /// `too_many_sites` with `max`.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]

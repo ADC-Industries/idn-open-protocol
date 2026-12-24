@@ -18,7 +18,9 @@
 //! - Each route's `state` and `words` (a device subscription's status as the device gives
 //!   it, [`net_status`]).
 
+use crate::SiteError;
 use idn_authority::NodeReport;
+use idn_common::code::Code;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -581,7 +583,7 @@ pub(crate) enum CellAction {
 /// (from 0), `on` the state wanted (none: the other of now, as a click). As the page did:
 /// between two devices a subscription; between a device and IDN through a pool (cleared:
 /// the IDN receiver's route, or the device input's subscription); IDN to IDN a route.
-pub(crate) fn cell_action(m: &Value, v: &Value) -> Result<CellAction, String> {
+pub(crate) fn cell_action(m: &Value, v: &Value) -> Result<CellAction, SiteError> {
     let ch = v
         .get("ch")
         .and_then(num)
@@ -597,20 +599,20 @@ pub(crate) fn cell_action(m: &Value, v: &Value) -> Result<CellAction, String> {
     let rx = arr(&m["receivers"])
         .iter()
         .find(|r| s(r, "id") == rid)
-        .ok_or_else(|| format!("no receiver {rid:?} in the matrix"))?;
+        .ok_or_else(|| Code::NotFound.why(format!("no receiver {rid:?} in the matrix")))?;
     let tx = arr(&m["transmitters"])
         .iter()
         .find(|t| s(t, "id") == tid)
-        .ok_or_else(|| format!("no transmitter {tid:?} in the matrix"))?;
+        .ok_or_else(|| Code::NotFound.why(format!("no transmitter {tid:?} in the matrix")))?;
     let flag = |x: &Value, k: &str| x[k] == true;
     let (rx_net, tx_net) = (flag(rx, "net"), flag(tx, "netaudio"));
     let rx_channels = rx["channels"].as_i64().unwrap_or(0);
     let tx_channels = tx["channels"].as_i64().unwrap_or(0);
     if rx_net && ch >= rx_channels {
-        return Err(format!("{} has {rx_channels} inputs", s(rx, "devname")));
+        return Err(format!("{} has {rx_channels} inputs", s(rx, "devname")).into());
     }
     if tx_net && tx_ch >= tx_channels {
-        return Err(format!("{} has {tx_channels} channels", s(tx, "name")));
+        return Err(format!("{} has {tx_channels} channels", s(tx, "name")).into());
     }
     let now = arr(&rx["routes"])
         .iter()
@@ -631,10 +633,7 @@ pub(crate) fn cell_action(m: &Value, v: &Value) -> Result<CellAction, String> {
         && ((rx_net && !tx_net && flag(tx, "known"))
             || (!rx_net && !flag(rx, "readonly") && tx_net));
     if (net_cell || pool_cell) && m["read_only"] == true {
-        return Err(
-            "the network's devices are read only on this site (a machine's network audio setting)"
-                .into(),
-        );
+        return Err(crate::netaudio::devices_read_only());
     }
     let device = s(rx, "device");
     let unsubscribe = || json!({"op": "unsubscribe", "device": device, "channel": ch + 1});
@@ -689,14 +688,17 @@ pub(crate) fn cell_action(m: &Value, v: &Value) -> Result<CellAction, String> {
             CellAction::Post("/api/v1/route", route(None))
         }
     } else if unread {
-        return Err("a subscription to a channel no device's list has: read only here (clear it on the device: network-devices/do unsubscribe)".into());
+        return Err(Code::NotAllowed.why(
+            "a subscription to a channel no device's list has: read only here (clear it on the \
+             device: network-devices/do unsubscribe)",
+        ));
     } else if flag(tx, "own") && !rx_net {
-        return Err(format!(
+        return Err(Code::NotAllowed.why(format!(
             "{} is a machine's own IDN device: route from its IDN transmitter",
             s(tx, "devname")
-        ));
+        )));
     } else if flag(rx, "readonly") || tx_net {
-        return Err("this cell can't be routed".into());
+        return Err(Code::NotAllowed.why("this cell can't be routed"));
     } else {
         CellAction::Post("/api/v1/route", route(want.then(|| (s(tx, "name"), tx_ch))))
     })

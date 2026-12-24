@@ -80,15 +80,16 @@ impl Updates {
     }
 
     /// Removes `product`'s `version`; `false`: none kept. Refused (`InvalidInput`) while a
-    /// staged rollout of it waits to send it to the rest (they were never sent).
+    /// staged rollout of it waits to send it to the rest, or sends it to them.
     pub fn remove_release(&self, product: &str, version: &str, by: &str) -> io::Result<bool> {
         let rolling = self
             .job
             .lock_ok()
             .as_ref()
-            .is_some_and(|j| j.first.is_some() && j.product == product && j.version == version);
+            .is_some_and(|j| j.under_way() && j.product == product && j.version == version);
         if rolling {
-            return Err(invalid(
+            return Err(Code::Busy.io_as(
+                io::ErrorKind::InvalidInput,
                 "a staged rollout of this release is under way: stop it first",
             ));
         }

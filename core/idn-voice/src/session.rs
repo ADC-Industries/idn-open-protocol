@@ -514,11 +514,18 @@ impl PerSecond {
     }
 }
 
-/// The target a command names: `channel`, `user`, `all` or `call`.
+/// The target a command names: `channel`, `user`, `all` or `call`, or `channel` with
+/// `user` (one driver of a dispatch line; any other `user` with a channel is unreadable,
+/// never the whole channel).
 fn target(v: &Value) -> Option<Target> {
     if let Some(c) = v["channel"].as_u64() {
         // Past 32 bits no channel, not another one cut down.
-        return u32::try_from(c).ok().map(Target::Channel);
+        let c = u32::try_from(c).ok()?;
+        return match &v["user"] {
+            Value::Null => Some(Target::Channel(c)),
+            Value::String(key) => Some(Target::Driver(c, key.clone())),
+            _ => None,
+        };
     }
     if let Some(u) = v["user"].as_str() {
         return Some(Target::User(u.to_owned()));
@@ -736,6 +743,17 @@ mod tests {
         assert_eq!(target(&json!({"channel": 5})), Some(Target::Channel(5)));
         assert_eq!(target(&json!({"channel": (1u64 << 32) + 5})), None);
         assert_eq!(target(&json!({"all": true})), Some(Target::All));
+        // One driver of a dispatch line; a `user` that can't be read never makes it the
+        // whole line.
+        assert_eq!(
+            target(&json!({"channel": 5, "user": "driver:7"})),
+            Some(Target::Driver(5, "driver:7".into()))
+        );
+        assert_eq!(
+            target(&json!({"channel": 5, "user": null})),
+            Some(Target::Channel(5))
+        );
+        assert_eq!(target(&json!({"channel": 5, "user": 7})), None);
     }
 
     #[test]

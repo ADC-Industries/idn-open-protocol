@@ -24,6 +24,7 @@
 //! there would bring, and the restore, also of a program's folder that no program has told
 //! of here yet.
 
+use crate::refused::{Code, Refusal};
 use idn_cloud::backup::LIBRARY_JOB;
 use idn_cloud::runner::ANSWER_WAIT;
 use idn_cloud::verify::Only;
@@ -239,10 +240,12 @@ impl CloudCopy {
     }
 
     /// The site's plan deleted (the machine left the site, or the site revoked it): the copy
-    /// and a restore stopped.
+    /// and a restore stopped, and what the last restore did forgotten: it is no other site's
+    /// to see.
     pub fn forget_plan(&self) {
         // (Ended first: what it owes is forgotten too.)
         self.runner.stop_restore(Timing::default().stop);
+        self.runner.forget_restore();
         self.here.forget();
         self.runner.follow();
     }
@@ -261,7 +264,7 @@ impl CloudCopy {
 
     /// The folders a program here has ([`idn_open_protocol::node::folders`]), kept and
     /// copied from now on as the plan says. An error says why they aren't taken.
-    pub fn told(&self, folders: Vec<OwnFolder>) -> Result<(), String> {
+    pub fn told(&self, folders: Vec<OwnFolder>) -> Result<(), Refusal> {
         if self.here.told.take(folders)? {
             self.runner.poke();
         }
@@ -276,7 +279,7 @@ impl CloudCopy {
     /// restore that uses the kept one, not one that came with its own. `site`: the active
     /// site's id (the CA's fingerprint), kept with the plan: another site's taking over
     /// deletes it ([`CloudCopy::site_changed`]).
-    pub fn handle(&self, body: &[u8], site: Option<&str>) -> Result<Value, String> {
+    pub fn handle(&self, body: &[u8], site: Option<&str>) -> Result<Value, Refusal> {
         let v: Value = serde_json::from_slice(body).map_err(|e| format!("not JSON: {e}"))?;
         if v.get("plan").is_some() {
             if v["plan"].is_null() {
@@ -284,7 +287,7 @@ impl CloudCopy {
                 // (What a restore under way, or one stopped with no plan kept, still owes
                 // stays known: the copy made once a plan comes mustn't take it for
                 // deleted.)
-                if self.here.delete_plan().map_err(|e| e.to_string())? && !self.runner.restoring() {
+                if self.here.delete_plan()? && !self.runner.restoring() {
                     idn_cloud::restore::forget_owed(&self.here.state);
                 }
             } else {
@@ -322,7 +325,7 @@ impl CloudCopy {
     }
 
     /// The plan of the item `v` kept, unless it is the one kept.
-    fn keep(&self, v: &Value, site: Option<&str>) -> Result<(), String> {
+    fn keep(&self, v: &Value, site: Option<&str>) -> Result<(), Refusal> {
         // (Checked before it is kept. Its location may still be on its way.)
         Plan::check_json(&v["plan"])?;
         let mut plan = v["plan"].clone();
@@ -337,8 +340,7 @@ impl CloudCopy {
         if kept.ok().flatten().as_ref() == Some(&keep) {
             return Ok(());
         }
-        idn_common::fsutil::write_private(&file, keep.to_string().as_bytes())
-            .map_err(|e| e.to_string())
+        idn_common::fsutil::write_private(&file, keep.to_string().as_bytes()).map_err(Refusal::from)
     }
 
     /// What a program on this machine asks of restores (the `restore` request), with no site
@@ -356,20 +358,29 @@ impl CloudCopy {
     /// Runner::restore_state}`. A sign-in given is used for that call and not kept (a recovery
     /// file's, with `"keep": true`, is: refused with `in_site`, while the machine is in a site,
     /// whose list it is then). A raw rclone remote is refused: a program is no administrator.
-    pub fn here_asked(&self, v: &Value, in_site: bool) -> Result<Value, String> {
+    pub fn here_asked(&self, v: &Value, in_site: bool) -> Result<Value, Refusal> {
         self.here_asked_with(v, in_site, &crate::media::index_of)
     }
 
     /// The place a program names in `v`.
-    fn place_given(&self, v: &Value, in_site: bool) -> Result<Where, String> {
+    fn place_given(&self, v: &Value, in_site: bool) -> Result<Where, Refusal> {
         if in_site && v["keep"] == true {
-            return Err(
+            return Err(Code::InSite.why(
                 "keep: this machine is in a site: its storage locations are set at the Site \
-                 Manager"
-                    .into(),
-            );
+                 Manager",
+            ));
         }
-        Where::parse_allowed(v, &self.here.storage, &Allowed::NO_RAW)
+        // (By its id: one that isn't in the list is said apart from a field that is wrong.)
+        if let Some(id) = v["location"].as_str()
+            && self.here.storage.locations().listed(id).is_none()
+        {
+            return Err(Code::NotFound.why(format!("location: no storage location {id:?}")));
+        }
+        Ok(Where::parse_allowed(
+            v,
+            &self.here.storage,
+            &Allowed::NO_RAW,
+        )?)
     }
 
     fn here_asked_with(
@@ -377,7 +388,7 @@ impl CloudCopy {
         v: &Value,
         in_site: bool,
         library: &dyn Fn(&Path) -> Option<Arc<LibraryServer>>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, Refusal> {
         let text = |k: &str| v[k].as_str().unwrap_or("").trim().to_owned();
         match text("op").as_str() {
             "sources" => {
@@ -385,7 +396,9 @@ impl CloudCopy {
                     job: text("job"),
                     machine: text("machine"),
                 };
-                self.runner.sources(self.place_given(v, in_site)?, only)?;
+                self.runner
+                    .sources(self.place_given(v, in_site)?, only)
+                    .map_err(not_begun)?;
             }
             op @ ("preview" | "start") => {
                 let mut ask = v.clone();
@@ -405,10 +418,11 @@ impl CloudCopy {
     }
 
     /// The `"items"` of `v` fetched before the others ([`Runner::restore_first`]).
-    fn first(&self, v: &Value) -> Result<(), String> {
+    fn first(&self, v: &Value) -> Result<(), Refusal> {
         self.runner
             .restore_first(&idn_cloud::asked::items(v)?)
             .map(drop)
+            .map_err(|e| Code::Conflict.why(e))
     }
 
     /// The `restore` of the Site Manager's item ([`Asked::parse`], with the `"plan"` it is
@@ -420,7 +434,7 @@ impl CloudCopy {
         r: &Value,
         at: Option<Where>,
         library: &dyn Fn(&Path) -> Option<Arc<LibraryServer>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refusal> {
         let asked = Asked::parse(r).map_err(|e| format!("restore: {e}"))?;
         // (A stop needs no plan.)
         if asked.act == Act::Stop {
@@ -439,14 +453,15 @@ impl CloudCopy {
         } else {
             match self.here.kept() {
                 Kept::Plan(p, _) => *p,
-                Kept::Broken(why) => return Err(format!("restore: the plan kept here: {why}")),
+                Kept::Broken(why) => {
+                    return Err(Code::Internal.why(format!("restore: the plan kept here: {why}")));
+                }
                 Kept::None => {
-                    return Err(
+                    return Err(Code::Conflict.why(
                         "no backup plan is kept on this machine, and none came with the \
                          restore (if the Site Manager can't open its location's sign-in, enter \
-                         it again there)"
-                            .into(),
-                    );
+                         it again there)",
+                    ));
                 }
             }
         };
@@ -463,42 +478,52 @@ impl CloudCopy {
                      restore it there, with no other folder named",
                     asked.job,
                     f.job.source.display()
-                ));
+                )
+                .into());
             }
             None if !asked.to.is_empty() => self
                 .here
                 .told
                 .not_told_yet(&asked.job, Path::new(&asked.to), &self.here.library_dir())
-                .map_err(|why| format!("{}: {why}", asked.job))?,
+                .map_err(|r| r.said(|why| format!("{}: {why}", asked.job)))?,
             None if Part::of(&asked.job).is_some_and(|p| p != Part::Site) => {
-                return Err(format!(
+                return Err(Code::NotFound.why(format!(
                     "{}: no program on this machine has said where that folder is: start the \
                      program it is of once, with this Node, or name the folder (to), then \
                      restore",
                     asked.job
-                ));
+                )));
             }
             None => {
-                return Err(format!(
+                return Err(Code::NotFound.why(format!(
                     "{}: not a folder this machine's backup copies",
                     asked.job
-                ));
+                )));
             }
         };
         let library = if job.name == LIBRARY_JOB {
-            Some(library(&job.source).ok_or("the media library isn't open on this machine")?)
+            Some(library(&job.source).ok_or_else(|| {
+                Code::NotRunning.why("the media library isn't open on this machine")
+            })?)
         } else {
             None
         };
-        self.runner.restore(
-            &asked,
-            Source {
-                plan,
-                job,
-                library,
-                kept_plan: !own_plan,
-            },
-        )
+        let from = Source {
+            plan,
+            job,
+            library,
+            kept_plan: !own_plan,
+        };
+        self.runner.restore(&asked, from).map_err(not_begun)
+    }
+}
+
+/// Why the runner didn't begin what was asked: it is stopping, or another job runs.
+fn not_begun(why: String) -> Refusal {
+    if why.contains("stopping") {
+        Code::NotRunning.why(why)
+    } else {
+        Code::Busy.why(why)
     }
 }
 

@@ -135,6 +135,8 @@ impl MixSender {
     pub(super) fn new(out: Arc<Output>) -> MixSender {
         let (tx, rx) = std::sync::mpsc::sync_channel::<MixJob>(1);
         let o = out.clone();
+        #[cfg(feature = "gpu")]
+        let reads: Arc<crate::frame::ReadBack> = Arc::default();
         let spawned = std::thread::Builder::new()
             .name("idn-switcher-mix".into())
             .spawn(move || {
@@ -144,7 +146,7 @@ impl MixSender {
                             let _ = o.send_planes(pf);
                         }
                         #[cfg(feature = "gpu")]
-                        MixJob::Gpu(f, (w, h), stamps) => send_gpu(&o, f, w, h, stamps),
+                        MixJob::Gpu(f, (w, h), stamps) => send_gpu(&o, f, (w, h), stamps, &reads),
                     }
                 }
             });
@@ -162,14 +164,22 @@ impl MixSender {
 }
 
 /// A picture on the GPU: read back if something wants its samples (else only its sizes:
-/// the GPU's receivers, recorder and encoder take it there).
+/// the GPU's receivers, recorder and encoder take it there). `reads`: this mix's.
 #[cfg(feature = "gpu")]
-fn send_gpu(o: &Output, f: Frame, w: usize, h: usize, stamps: (i64, i64)) {
+fn send_gpu(
+    o: &Output,
+    f: Frame,
+    (w, h): (usize, usize),
+    stamps: (i64, i64),
+    reads: &Arc<crate::frame::ReadBack>,
+) {
     let Some(g) = f.gpu.clone() else { return };
     let from = g.picture.planes.clone();
     let wanted = o.samples_wanted();
     let planes = if wanted {
-        f.pixels().into_shared_planes()
+        Frame::on_gpu(g.picture.clone(), g.hand.clone(), reads.clone())
+            .pixels()
+            .into_shared_planes()
     } else {
         Arc::new(
             from.iter()

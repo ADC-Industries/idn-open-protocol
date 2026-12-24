@@ -26,11 +26,10 @@ use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{
     AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig, SamplePool,
 };
-use idn_open_protocol::audio::{Lane, LaneConfig, Mixer};
+use idn_open_protocol::audio::{Follow, LaneConfig, Mixer, RoutedLanes};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::routing::{AudioReceiver, Router, RouterConfig, RouterEvent};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -128,7 +127,7 @@ struct Net {
     _router: Option<Router>,
     /// What the router feeds (at the rate chosen), shared with its callback.
     input: Arc<Mutex<Arc<Mixer>>>,
-    lanes: Arc<Mutex<BTreeMap<String, Lane>>>,
+    lanes: Arc<Mutex<RoutedLanes>>,
     /// The desk on this machine the driver's clock follows (roadmap R.26).
     desk: Arc<DeskClock>,
 }
@@ -398,7 +397,7 @@ impl Driver {
             c.inputs.max(1),
             &c.name,
         )));
-        let lanes: Arc<Mutex<BTreeMap<String, Lane>>> = Arc::default();
+        let lanes: Arc<Mutex<RoutedLanes>> = Arc::default();
         let desk: Arc<DeskClock> = Arc::default();
         let target_ms = self.target_ms.clone();
         let router = match (&node, c.inputs) {
@@ -415,10 +414,7 @@ impl Driver {
                     .map_err(|e| format!("IDN inputs: {e}"))?,
                 );
                 // Each route's lane lock to the Node, for its status and the Site Manager's.
-                {
-                    let lanes = lanes.clone();
-                    rx.lanes_from(move |tx| lanes.lock_ok().get(tx).map(Lane::stats));
-                }
+                RoutedLanes::report_to(&lanes, &rx);
                 let (input, lanes2, latency) = (input.clone(), lanes.clone(), c.latency_ms);
                 let (desk2, target2) = (desk.clone(), target_ms.clone());
                 Some(
@@ -428,22 +424,12 @@ impl Driver {
                                 let mut l = lanes2.lock_ok();
                                 // Its own, unless the site sets the receiver's (§A.12).
                                 let want = b.latency_ms.unwrap_or(latency);
-                                // (Its name copied only when its lane is made: nothing
-                                // allocated per block.)
-                                let lane = match l.get_mut(b.tx) {
-                                    Some(lane) => lane,
-                                    None => l.entry(b.tx.to_owned()).or_insert_with(|| {
-                                        input.lock_ok().lane(&LaneConfig {
-                                            latency_ms: want,
-                                            max_correction_ppm: 1000.0,
-                                            ..Default::default()
-                                        })
-                                    }),
-                                };
                                 // The desk on this machine shares the program's clock (R.26):
                                 // its sound needs only a buffer and a block of room.
+                                // (Made at the driver's own latency all the same: a lane's
+                                // first block is taken to the desk's right after.)
                                 let near = desk2.want_ms.load(Ordering::Relaxed);
-                                let want = if b.audio.via == "machine"
+                                let held = if b.audio.via == "machine"
                                     && near > 0
                                     && b.latency_ms.is_none()
                                 {
@@ -451,18 +437,13 @@ impl Driver {
                                 } else {
                                     want
                                 };
-                                lane.follow_latency(want);
-                                let (at, paced) = idn_open_protocol::audio::site_stamp(
-                                    b.audio.header.timestamp,
-                                    b.audio.header.metadata.as_deref(),
-                                );
-                                lane.push_timed_paced(
-                                    b.audio.header.sample_rate,
-                                    &b.audio.channels,
-                                    Some(b.map),
-                                    at,
-                                    paced,
-                                );
+                                l.play(&b, Follow::Held(held), || {
+                                    Some(input.lock_ok().lane(&LaneConfig {
+                                        latency_ms: want,
+                                        max_correction_ppm: 1000.0,
+                                        ..Default::default()
+                                    }))
+                                });
                                 // A transmitter on this machine (shared memory): the desk,
                                 // whose clock the program's buffers follow.
                                 if b.audio.via == "machine" {
@@ -472,14 +453,12 @@ impl Driver {
                                         b.audio.header.sample_rate,
                                     );
                                 }
-                                let most = l.values().map(Lane::target_ms).max();
-                                target2.store(most.unwrap_or(0), Ordering::Relaxed);
+                                target2.store(l.target_ms(), Ordering::Relaxed);
                             }
                             RouterEvent::Gone(tx) => {
                                 let mut l = lanes2.lock_ok();
-                                l.remove(tx);
-                                let most = l.values().map(Lane::target_ms).max();
-                                target2.store(most.unwrap_or(0), Ordering::Relaxed);
+                                l.gone(tx);
+                                target2.store(l.target_ms(), Ordering::Relaxed);
                                 drop(l);
                                 desk2.gone(tx);
                             }

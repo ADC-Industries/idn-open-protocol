@@ -178,6 +178,12 @@ pub const RECORDING_PLAY: &str = "idn.library.recording_play";
 /// (or the mix's outline) at `per_s` pairs a second, `pairs` base64 of signed bytes
 /// (low, high; full scale ±127), as a browser's player takes it ([`crate::play`]).
 pub const RECORDING_PEAKS: &str = "idn.library.recording_peaks";
+/// `{"how"?: "status" | "start" | "stop"}` → `{"state", "files", "hashed", "bytes",
+/// "hashed_bytes", "skipped", "put_right", "new_ids", "kept_aside", "started", "ended"}`:
+/// every file read again in the background and compared with its item's SHA-256, and the
+/// items that carry another file's put right at the end
+/// ([`crate::server::LibraryServer::check_start`]).
+pub const CHECK: &str = "idn.library.check";
 // The archive tier, pins, protection and the listened-to log ([`crate::archive`]).
 /// `{"id"}` or `{"folder"}` → `{"queued": [ids], "skipped": [{"id", "why"}]}`: items'
 /// bytes moved into the library's bucket, a recording's sound files (`archived` and

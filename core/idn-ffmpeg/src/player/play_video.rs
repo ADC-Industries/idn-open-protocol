@@ -160,6 +160,20 @@ impl Play {
                     }
                 }
                 let hardware = gpu;
+                // The hardware decoder gives pictures decoded in software: the GPU can't
+                // take this video. Said once, and nothing measured (the measuring waited for
+                // GPU pictures, and the decoder was opened again at each keyframe).
+                if !gpu
+                    && self.pick.mode() == Way::Gpu
+                    && let Some(d) = self.vdec.as_ref().filter(|d| d.uses_device())
+                {
+                    idn_open_protocol::log::log(&format!(
+                        "player: {}",
+                        crate::line_refused(&self.vname, &d.video_format(&frame))
+                    ));
+                    self.pick.gpu_failed();
+                    self.want = None;
+                }
                 self.take_picture(frame, gpu, t);
                 let mut st = self.ctl.status.lock_ok();
                 if st.decoder.is_none() {

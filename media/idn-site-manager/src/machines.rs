@@ -75,6 +75,23 @@ pub(crate) fn name_now<'a>(
         .unwrap_or(enrolled)
 }
 
+/// [`name_now`] of the machine `fp`, looked up on the site authority `a` (its report, its
+/// enrolment); `record`: its link record's name. Empty: not known.
+pub(crate) fn name_on_site(a: &idn_authority::Authority, fp: &str, record: Option<&str>) -> String {
+    let reported = a
+        .node_reports()
+        .into_iter()
+        .find(|r| r.fingerprint == fp)
+        .and_then(|r| r.report.attr("name").map(str::to_owned));
+    let enrolled = a
+        .devices()
+        .into_iter()
+        .find(|d| d.fingerprint == fp)
+        .map(|d| d.name)
+        .unwrap_or_default();
+    name_now(reported.as_deref(), record, &enrolled).to_owned()
+}
+
 /// A machine's tags (§SM.4.5): its link record's when it has one (`link`), else those it
 /// was given on the LAN (`lan`).
 pub(crate) fn tags_of(

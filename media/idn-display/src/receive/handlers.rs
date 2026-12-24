@@ -277,6 +277,8 @@ pub(super) fn on_state(st: idn_open_protocol::input::ConnectionState, link: &Lin
         C::Lost(why) => {
             s.connected = false;
             s.reason = why;
+            // (Said again when a routing source sends it on again.)
+            s.routed_to = None;
         }
     }
 }

@@ -562,24 +562,29 @@ fn a_machine_too_old_or_too_new_stays_linked_and_says_so() {
     assert_eq!(c["engine"], env!("CARGO_PKG_VERSION"));
     assert!(c["min"].is_string() && c["max"].is_string() && c["reason"].is_string());
     assert_eq!(compat("new-1")["status"], "too_new");
-    // The journal says so, on its own event and on the link's.
+    // The journal says so, on its own event (once per change) and on the link's.
     let fp_old = hub.fingerprint_of("old-1");
     let mut events = Vec::new();
-    wait("version events", 20, || {
+    wait("compat_changed events", 20, || {
         events = hub.call("GET", "/api/events?after=0", None).1["events"]
             .as_array()
             .cloned()
             .unwrap_or_default();
-        events.iter().filter(|e| e["event"] == "version").count() >= 2
+        events
+            .iter()
+            .filter(|e| e["event"] == "compat_changed")
+            .count()
+            >= 2
             && events
                 .iter()
                 .any(|e| e["event"] == "online" && e["fingerprint"] == fp_old.as_str())
     });
     let v = events
         .iter()
-        .find(|e| e["event"] == "version" && e["fingerprint"] == fp_old.as_str())
+        .find(|e| e["event"] == "compat_changed" && e["fingerprint"] == fp_old.as_str())
         .unwrap();
-    assert_eq!(v["status"], "too_old", "{v}");
+    assert_eq!(v["to"], "too_old", "{v}");
+    assert_eq!(v["engine"], env!("CARGO_PKG_VERSION"));
     assert_eq!(v["version"], "0.2.5");
     assert_eq!(v["name"], "old-1");
     let on = events

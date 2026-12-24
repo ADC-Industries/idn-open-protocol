@@ -20,8 +20,23 @@ impl NodeCore {
         KeyFile::load_or_create(&dir.join("device.key"))
     }
 
-    /// Starts the Node with its state in `dir` (created, readable by this account only).
+    /// Starts the Node with its state in `dir` (created, readable by this account only), as
+    /// one user's ([`NodeCore::start_as`]).
     pub fn start(dir: &Path) -> io::Result<Arc<NodeCore>> {
+        NodeCore::start_as(dir, false)
+    }
+
+    /// [`NodeCore::start`], `service` saying whether it runs as the system's service (not by
+    /// hand): an update then stops and starts the service, and the media folder is the
+    /// service's own ([`crate::media::media_dir`]).
+    pub fn start_as(dir: &Path, service: bool) -> io::Result<Arc<NodeCore>> {
+        NodeCore::start_in(dir, service, crate::media::media_dir(dir, service))
+    }
+
+    /// [`NodeCore::start_as`] with the media folder `media`: known before the library is
+    /// first opened, which indexes the folder and begins its archive and its trash's rule
+    /// there.
+    pub(super) fn start_in(dir: &Path, service: bool, media: PathBuf) -> io::Result<Arc<NodeCore>> {
         std::fs::create_dir_all(dir)?;
         let _ = idn_common::fsutil::private_dir(dir);
         // Temporary files a write left behind (the Node stopped mid-write): cleared.
@@ -42,6 +57,16 @@ impl NodeCore {
         let device_open = Identity::from_key(device_key.clone())?;
         let link = LinkConfig::in_dir(dir)?;
         let (events, _) = tokio::sync::broadcast::channel(256);
+        // The media folder made now, not only when the service is installed or a file
+        // arrives: a Node run by hand had no folder to put a file in for media_send.
+        let made = if service {
+            crate::media::make_dir(&media)
+        } else {
+            std::fs::create_dir_all(&media)
+        };
+        if let Err(e) = made {
+            idn_open_protocol::log::log(&format!("the media folder {}: {e}", media.display()));
+        }
         // Typed events (§N.41): to the Site Manager as alerts carrying them, once a minute
         // at most per event and subject.
         let alerts: Arc<Mutex<VecDeque<Alert>>> = Arc::default();
@@ -105,6 +130,8 @@ impl NodeCore {
             site_holds: Mutex::default(),
             on_leave: Mutex::default(),
             own_site_manager: Mutex::default(),
+            damaged_said: Mutex::default(),
+            joined_again: Mutex::default(),
             link_state: Mutex::default(),
             link_status: Mutex::default(),
             sql_states: Mutex::default(),
@@ -112,16 +139,13 @@ impl NodeCore {
             pushed_settings: Mutex::default(),
             status_json: Mutex::default(),
             remote_support: Mutex::default(),
-            media: crate::media::Media::new(
-                crate::media::media_dir(dir, false),
-                NodeStorage::at(dir).locations().clone(),
-            ),
+            media: crate::media::Media::new(media, NodeStorage::at(dir).locations().clone()),
             offline: Default::default(),
             pin_lock: idn_web::PinLock::default(),
             search_now: AtomicBool::new(false),
             crash_kept: AtomicBool::new(false),
             update_available: Mutex::default(),
-            service: AtomicBool::new(false),
+            service,
             panel_running: AtomicBool::new(false),
             pairs: crate::pairs::Pairs::load(dir.join("pairs.xml")),
             cloud: CloudCopy::new(dir),
@@ -388,23 +412,20 @@ impl NodeCore {
     }
 
     /// Signs a TLS handshake for a program (§N.4.4).
-    pub(super) fn sign(&self, key: &str, data: &[u8]) -> Result<Vec<u8>, (&'static str, String)> {
+    pub(super) fn sign(&self, key: &str, data: &[u8]) -> Result<Vec<u8>, Refusal> {
         if !is_certificate_verify_input(data) {
-            return Err((
-                "denied",
-                "only TLS 1.3 CertificateVerify inputs are signed".into(),
-            ));
+            return Err(Code::NotAllowed.why("only TLS 1.3 CertificateVerify inputs are signed"));
         }
         let r = match key {
             "device" => self.device_key.sign(data),
             "link" => self.link.identity.sign(data),
             "site" => match self.member.read_ok().site.clone() {
                 Some(k) => k.sign(data),
-                None => return Err(("state", "no passphrase set".into())),
+                None => return Err(Code::NoSite.why("no passphrase set")),
             },
-            _ => return Err(("bad", format!("no key {key:?}"))),
+            _ => return Err(Code::NotFound.why(format!("no key {key:?}"))),
         };
-        r.map_err(|e| ("failed", e.to_string()))
+        r.map_err(Refusal::from)
     }
 
     /// The Site Managers found on the LAN (§N.11.4), while no server is set.
@@ -529,10 +550,10 @@ impl NodeCore {
     /// Joins the site with a code its Site Manager issued (idn-node.md §N.11.8,
     /// extensions §E.10.10): `"482 913"` or `"482913"`, used once, at once. The site whose
     /// address is set (a new one: the active site stays remembered, §N.43.2).
-    pub fn join_code(&self, code: &str) -> Result<(), String> {
+    pub fn join_code(&self, code: &str) -> Result<(), Refusal> {
         let e = self
             .enrollment()
-            .ok_or("no site to join: set the site's address first")?;
+            .ok_or_else(|| Code::Conflict.why("no site to join: set the site's address first"))?;
         // Already in this very site (it holds its certificate): a typed refusal (§N.41).
         if matches!(
             e.state(),
@@ -548,9 +569,9 @@ impl NodeCore {
                 &text,
                 serde_json::json!({"server": site}),
             );
-            return Err(text);
+            return Err(Code::InSite.why(text));
         }
-        e.join_with_code(code).map_err(|e| e.to_string())?;
+        e.join_with_code(code)?;
         self.log("site: a join code typed; asking the site with it");
         Ok(())
     }
@@ -561,17 +582,17 @@ impl NodeCore {
     /// its slot (certificates, pushed settings, routes, the audio pool) deleted; the machine
     /// in no site, on its own settings, with no search for one. Other remembered sites stay.
     /// Refused on a machine its site locked, or that runs the site (its Site Manager).
-    pub fn leave_site(&self) -> Result<(), String> {
+    pub fn leave_site(&self) -> Result<(), Refusal> {
         // A machine its site locked (N4, idn-site-manager.md §SM.3) is let go by its Site Manager, not here.
         if self.site_locked() {
-            return Err("this machine is locked by its site: its Site Manager removes it".into());
+            return Err(Code::SiteLocked
+                .why("this machine is locked by its site: its Site Manager removes it"));
         }
         let _one_at_a_time = self.changing.lock_ok();
         let before = self.settings();
         if self.runs_own_site_now(&before) {
-            return Err(
-                "this machine runs the site (its Site Manager): turn that off first".into(),
-            );
+            return Err(Code::Conflict
+                .why("this machine runs the site (its Site Manager): turn that off first"));
         }
         // Saved first, both files, then acted on: told the site and its settings handed
         // back before a save that then failed, the machine was half out of its site, and
@@ -581,7 +602,8 @@ impl NodeCore {
         let own_before = self.own_settings();
         let mut own = own_before.clone();
         own.auto_site = false;
-        self.save_own(&own).map_err(|e| format!("saving: {e}"))?;
+        self.save_own(&own)
+            .map_err(|e| Refusal::from(e).said(|e| format!("saving: {e}")))?;
         // Once saved, while its membership is still there: the site told it is left.
         let tell_site = || {
             if let Some(e) = self.enrollment() {
@@ -612,7 +634,7 @@ impl NodeCore {
         if let Err(e) = saved {
             // (Still in the site: its own settings as they were, as far as can be.)
             let _ = self.save_own(&own_before);
-            return Err(format!("saving: {e}"));
+            return Err(Refusal::from(e).said(|e| format!("saving: {e}")));
         }
         // In no site by choice: not switched back into a remembered one while the Node
         // runs (§N.43.3).
@@ -657,36 +679,22 @@ impl NodeCore {
         self.panel_running.load(Ordering::Relaxed)
     }
 
-    /// This Node runs as the system's service (not by hand): an update stops and starts the
-    /// service.
-    pub fn set_service(&self, v: bool) {
-        self.service.store(v, Ordering::Relaxed);
-        let dir = crate::media::media_dir(&self.dir, v);
-        // Made now, not only when the service is installed or a file arrives: a Node run
-        // by hand had no folder to put a file in for media_send.
-        let made = if v {
-            crate::media::make_dir(&dir)
-        } else {
-            std::fs::create_dir_all(&dir)
-        };
-        if let Err(e) = made {
-            idn_open_protocol::log::log(&format!("the media folder {}: {e}", dir.display()));
-        }
-        self.media.set_dir(dir);
-    }
-
-    /// [`NodeCore::set_service`]: the one word on it, the link's updates included (handed
-    /// to the link as it starts).
+    /// Whether this Node runs as the system's service ([`NodeCore::start_as`]): the one word
+    /// on it, the link's updates included (handed to the link as it starts).
     pub fn runs_as_service(&self) -> bool {
-        self.service.load(Ordering::Relaxed)
+        self.service
     }
 
     /// Asks the site for its newest release for this machine (its carrier's product, its
     /// track), now (idn-node.md §N.42): the answer arrives as `update.available` in the
     /// status. No carrier: nothing to ask for.
-    pub fn check_updates(&self) -> Result<(), String> {
-        let by = self.update_managed_by().ok_or(crate::update::NO_CARRIER)?;
-        let e = self.enrollment().ok_or("not in a site")?;
+    pub fn check_updates(&self) -> Result<(), Refusal> {
+        let by = self
+            .update_managed_by()
+            .ok_or_else(|| Code::Conflict.why(crate::update::NO_CARRIER))?;
+        let e = self
+            .enrollment()
+            .ok_or_else(|| Code::NoSite.why("not in a site"))?;
         e.send_to_authority(
             &Element::new("idn_update_check")
                 .with_attr("product", &by.product)
@@ -741,7 +749,7 @@ impl NodeCore {
     /// Where an update is: one being fetched (whichever way it was offered), else as
     /// the files say once handed over.
     pub fn update_progress(&self) -> Option<crate::update::Progress> {
-        crate::update::fetching(&self.dir).or_else(|| crate::update::from_files(&self.dir))
+        crate::update::progress_now(&self.dir)
     }
 
     /// An update offered by the Site Manager over the trust connection
@@ -763,12 +771,12 @@ impl NodeCore {
         let host = self
             .settings()
             .server
-            .ok_or_else(|| io::Error::other("update: not in a site"))?;
+            .ok_or_else(|| Code::NoSite.io("update: not in a site"))?;
         let piece = update::pieces_from_site_manager(&host, e, &manifest).map_err(refused)?;
         let core = self.clone();
         update::run_offer(
             &self.dir,
-            self.service.load(Ordering::Relaxed),
+            self.service,
             update::Offer {
                 manifest,
                 package,
@@ -799,16 +807,21 @@ impl NodeCore {
                 e.confirm_code(m.attr("matches") == Some("true"));
                 rq.ok()
             }
-            None => rq.error("bad", "no site being joined"),
+            None => rq.error(Code::Conflict, "no site being joined"),
         }
     }
 
-    /// A join code from the site's Site Manager, typed here (§N.11.8).
+    /// A join code from the site's Site Manager, typed here (§N.11.8), or an `IDNJ1-…`
+    /// token (`token`).
     pub(super) fn req_site_join(&self, rq: &Req<'_>) -> Element {
         let m = rq.m;
-        match self.join_code(m.attr("code").unwrap_or("")) {
+        let what = m
+            .attr("token")
+            .filter(|t| !t.trim().is_empty())
+            .or(m.attr("code"));
+        match self.join_any(what.unwrap_or("")) {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("bad", &e),
+            Err(e) => rq.refused(e),
         }
     }
 
@@ -818,7 +831,7 @@ impl NodeCore {
     pub(super) fn req_site_leave(&self, rq: &Req<'_>) -> Element {
         match self.leave_site() {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("bad", &e),
+            Err(e) => rq.refused(e),
         }
     }
 }

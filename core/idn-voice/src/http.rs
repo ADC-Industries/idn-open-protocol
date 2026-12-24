@@ -9,6 +9,7 @@ use crate::model::{
     valid_name,
 };
 use crate::{User, Voice};
+use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -18,6 +19,7 @@ use axum::{Json, Router};
 use idn_common::sync::LockOk as _;
 use idn_web::{PasswordChecks, SameSite, Sessions, cookie, set_cookie};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -272,6 +274,16 @@ fn denied(why: &str) -> Response {
 
 fn bad(why: impl ToString) -> Response {
     err(StatusCode::BAD_REQUEST, why)
+}
+
+/// A body that may be empty (all its fields left out): its fields, or why not. (Whatever
+/// its `Content-Type` says.)
+#[allow(clippy::result_large_err)] // (a response to hand back as it is)
+fn body_of<T: DeserializeOwned + Default>(b: &Bytes) -> Result<T, Response> {
+    if b.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(b).map_err(|e| bad(format!("the body: {e}")))
 }
 
 #[allow(clippy::result_large_err)] // (a response to hand back as it is)
@@ -610,8 +622,9 @@ struct ChannelBody {
     /// For `password`: a new password (empty: keep the one set).
     #[serde(default)]
     password: String,
+    /// The list as sent (read in [`channel_put`], where an entry's fields are checked).
     #[serde(default)]
-    allow: Vec<Allowed>,
+    allow: Value,
     record: Option<bool>,
     /// Walkie: an IDN source that talks into it while it has sound.
     #[serde(default)]
@@ -635,6 +648,10 @@ struct ChannelBody {
     /// A talkback channel (full-duplex Walkie only): members talk, don't hear each
     /// other. Left out: kept as it was (off for a new channel).
     talkback: Option<bool>,
+    /// A dispatch line (§V.4; Walkie of `auth` access only, half duplex by itself): each
+    /// driver in it talks with dispatch alone. Left out: kept as it was (off for a new
+    /// channel).
+    dispatch_line: Option<bool>,
 }
 
 /// A field that was given, `null` included (`Some(Value::Null)`); left out: `None` (by
@@ -704,6 +721,9 @@ async fn channel_put(
     if b.id != 0 && old.is_none() {
         return bad("no such channel");
     }
+    let dispatch_line = b
+        .dispatch_line
+        .unwrap_or_else(|| old.is_some_and(|c| c.dispatch_line));
     let kind = match b.kind.as_str() {
         "iem" => {
             // (`SOURCE|ch=N`: its channels N and N+1.)
@@ -715,7 +735,8 @@ async fn channel_put(
             }
         }
         "walkie" => Kind::Walkie {
-            half_duplex: b.half_duplex,
+            // (A dispatch line is always: in each driver's conversation.)
+            half_duplex: b.half_duplex || dispatch_line,
             limit_s: b.limit_s.unwrap_or(60).min(3600),
         },
         _ => return bad("kind: iem or walkie"),
@@ -734,7 +755,20 @@ async fn channel_put(
             };
             Access::Password { hash }
         }
-        "auth" => Access::Auth { allow: b.allow },
+        "auth" => {
+            let given = match b.allow {
+                Value::Null => json!([]),
+                given => given,
+            };
+            let allow: Vec<Allowed> = match serde_json::from_value(given.clone()) {
+                Ok(a) => a,
+                Err(e) => return bad(format!("allow: {e}")),
+            };
+            if let Some(why) = allowed_error("allow", &given, &allow) {
+                return bad(why);
+            }
+            Access::Auth { allow }
+        }
         _ => return bad("access: guest, open, password or auth"),
     };
     let iem = matches!(kind, Kind::Iem { .. });
@@ -768,6 +802,7 @@ async fn channel_put(
         jitter_max_ms: None,
         latency,
         talkback,
+        dispatch_line,
     };
     let o = |g: &Option<Value>, f: fn(&Channel) -> Option<u32>, n: &str| {
         override_of(g, old.and_then(f), n)
@@ -828,6 +863,29 @@ async fn channel_remove(
         Ok(false) => err(StatusCode::NOT_FOUND, "no such channel"),
         Err(e) => bad(e),
     }
+}
+
+/// Why a list of users and roles (`what`: the site's `dispatch`, a channel's `allow`)
+/// isn't taken (`given` as sent, `read` as understood): an entry with a field there is
+/// none of, or one naming no user and no role. (Either was stored as an entry that gave
+/// nobody the permission, without a word.)
+fn allowed_error(what: &str, given: &Value, read: &[Allowed]) -> Option<String> {
+    let unknown = given
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(|e| e.keys())
+        .find(|k| !["user", "role", "talk"].contains(&k.as_str()));
+    if let Some(k) = unknown {
+        return Some(format!(
+            "{what}: no field {k:?} in an entry (user, role, talk)"
+        ));
+    }
+    let blank = |n: &Option<String>| n.as_deref().is_none_or(|n| n.trim().is_empty());
+    read.iter()
+        .any(|a| blank(&a.user) && blank(&a.role))
+        .then(|| format!("{what}: each entry names a user or a role"))
 }
 
 async fn settings_get(State(v): State<Voice>, headers: HeaderMap) -> Response {
@@ -897,6 +955,12 @@ async fn settings_put(
         Ok(s) => s,
         Err(e) => return bad(e),
     };
+    // (The list given only: one stored before stays as it is.)
+    if let Some(list) = given.get("dispatch")
+        && let Some(why) = allowed_error("dispatch", list, &s.dispatch)
+    {
+        return bad(why);
+    }
     if let Err(e) = s.check() {
         return bad(e);
     }
@@ -1060,7 +1124,10 @@ mod error_format_tests {
             assert_eq!(r.headers()[header::CONTENT_TYPE], "application/json");
             let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
             let v: Value = serde_json::from_slice(&b).unwrap();
-            assert_eq!(v, json!({"ok": false, "error": "Failed to deserialize"}));
+            assert_eq!(
+                v,
+                json!({"ok": false, "error": "Failed to deserialize", "code": "bad_request"})
+            );
             // An empty 405 keeps its Allow and gets the status's reason.
             let mut empty = StatusCode::METHOD_NOT_ALLOWED.into_response();
             empty

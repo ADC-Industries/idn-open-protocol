@@ -177,9 +177,9 @@ impl Authority {
         let spki = m
             .attr("key")
             .and_then(unb64)
-            .ok_or_else(|| err("idn_join without a key"))?;
+            .ok_or_else(|| bad("idn_join without a key"))?;
         idn_open_protocol::trust::pki::public_from_spki(&spki)
-            .ok_or_else(|| err("not an Ed25519 key"))?;
+            .ok_or_else(|| bad("not an Ed25519 key"))?;
         let fp = idn_open_protocol::trust::pki::fingerprint(&spki);
         let name = display_name(m.attr("name").unwrap_or(""));
         let kind = match m.attr("kind") {
@@ -232,13 +232,13 @@ impl Authority {
         let by = std::time::Instant::now() + Duration::from_secs(30);
         let nonce = proto::recv_by(s, proto::MAX_PLAIN, by)?
             .filter(|e| e.name == "idn_nonce")
-            .ok_or_else(|| err("expected idn_nonce"))?;
+            .ok_or_else(|| bad("expected idn_nonce"))?;
         s.set_read_timeout(Some(Duration::from_secs(30)))?;
         let nd = nonce
             .attr("n")
             .and_then(unb64)
             .filter(|n| n.len() == 32)
-            .ok_or_else(|| err("bad nonce"))?;
+            .ok_or_else(|| bad("bad nonce"))?;
         // The device holds the key it joins with: nobody is asked about a join made with
         // another machine's public key (a deny would have named that machine's key; bug
         // run 2026-12). Before the reveal: no code is made for such a join.
@@ -250,7 +250,10 @@ impl Authority {
             )
         });
         if !proved {
-            return Err(err("the joining device did not prove it holds its key"));
+            return Err(Code::CodeWrong.io_as(
+                io::ErrorKind::Other,
+                "the joining device did not prove it holds its key",
+            ));
         }
         proto::send(s, &format!(r#"<idn_reveal n="{}"/>"#, b64(&na)))?;
         let code = proto::code(&spki, &ca_spki, &na, &nd);
@@ -606,10 +609,8 @@ impl Authority {
         // The confirmation counts only with the proof that the device holds its key
         // (§E.10.10): a join with another machine's public key is a wrong try.
         let confirm = match proto::recv_by(s, proto::MAX_PLAIN, by) {
-            Ok(Some(e)) if e.name == "idn_code_confirm" => e
-                .attr("confirm")
-                .and_then(unb64)
-                .filter(|_| {
+            Ok(Some(e)) if e.name == "idn_code_confirm" => {
+                e.attr("confirm").and_then(unb64).filter(|_| {
                     e.attr("sig").and_then(unb64).is_some_and(|sig| {
                         proto::join_proved(
                             w.spki,
@@ -617,7 +618,8 @@ impl Authority {
                             &sig,
                         )
                     })
-                }),
+                })
+            }
             _ => None,
         };
         let used = confirm.and_then(|c| {
@@ -683,10 +685,7 @@ impl Authority {
             // list).
             let mut st = self.0.lists.lock_ok();
             if st.denied.contains(&rec.info.fingerprint) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "this device was denied or revoked",
-                ));
+                return Err(super::devices::denied());
             }
             st.devices.push(rec.clone());
         }
@@ -710,7 +709,47 @@ pub(super) struct Joiner<'a> {
     pub(super) peer: Option<IpAddr>,
 }
 
-/// The `idn_join_status` answer in `state` (a joining device's wait and its end).
+/// The `idn_join_status` answer in `state` (a joining device's wait and its end), with the
+/// refusal's `code` when the state is one.
 fn join_status(state: &str) -> Element {
-    Element::new("idn_join_status").with_attr("state", state)
+    let e = Element::new("idn_join_status").with_attr("state", state);
+    match refused_by(state) {
+        Some(c) => e.with_attr("code", c.as_str()),
+        None => e,
+    }
+}
+
+/// The code of the join status `state`; `None` for one that refuses nothing.
+fn refused_by(state: &str) -> Option<Code> {
+    Some(match state {
+        "denied" => Code::CodeRevoked,
+        "wrong_code" => Code::CodeWrong,
+        "code_expired" => Code::CodeExpired,
+        "code_limited" => Code::TooMany,
+        "code_needed" => Code::BadRequest,
+        // The pairing window is shut.
+        "closed" => Code::Conflict,
+        _ => return None,
+    })
+}
+
+/// A message of a join that isn't what it should be.
+fn bad(why: &str) -> io::Error {
+    Code::BadRequest.io_as(io::ErrorKind::Other, why)
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    /// A join's refusal says its code beside its state; a wait and an approval have none.
+    #[test]
+    fn a_refused_join_has_a_code() {
+        let code = |s| join_status(s).attr("code").map(str::to_owned);
+        assert_eq!(code("denied").as_deref(), Some("code_revoked"));
+        assert_eq!(code("wrong_code").as_deref(), Some("code_wrong"));
+        assert_eq!(code("code_limited").as_deref(), Some("too_many"));
+        assert_eq!(code("pending"), None);
+        assert_eq!(code("approved"), None);
+    }
 }

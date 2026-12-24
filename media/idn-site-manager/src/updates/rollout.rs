@@ -1,56 +1,95 @@
 //! Offers and staged rollouts: started, ticked on, stopped, rolled back, and their state.
 
 use super::*;
+use idn_common::code::code_of;
 
 impl Updates {
-    /// Offers `product`'s `version` to the machines of `scope` (`all`,
-    /// `machine:<fingerprint>` or `tag:<key>=<value>`; a pinned one only when named),
-    /// `when` `now` or `restart`, each the way it is reached: the machines it went to and
-    /// those it didn't, with why. A machine named that doesn't take it is an error
-    /// (`InvalidInput`, its name and why); one neither way reaches: nothing.
-    pub fn offer(
+    /// Sends `product`'s `version` to the machines of `to`, `when` `now` or `restart`, each
+    /// the way it is reached; `staged`: one machine first, the rest once its install is
+    /// done. What it reached at once (every machine, or the first of a staged one), and the
+    /// rollout as [`state`](Self::state) shows its job (`null` when no machine took it).
+    ///
+    /// A pinned machine gets it only when named. Of a list, every machine refused is a
+    /// refusal; so is the one machine named ([`To::Machine`]) that doesn't take it, with
+    /// its name. One neither way reaches, and a tag nobody has: nothing sent.
+    pub fn send(
         &self,
         product: &str,
         version: &str,
-        scope: &str,
+        to: &To,
         when: &str,
+        staged: bool,
         by: &str,
-    ) -> io::Result<Offered> {
-        if when != "now" && when != "restart" {
-            return Err(invalid("when is now or restart"));
+    ) -> Result<(Offered, Value), SiteError> {
+        if matches!(to, To::These(list) if list.is_empty()) {
+            return Err("choose the machines".into());
         }
-        let r = self
-            .open(product, version)
-            .map_err(|e| invalid(e.to_string()))?;
-        let named = scope.strip_prefix("machine:");
-        let pinned = if named.is_some() {
-            Vec::new()
-        } else {
-            self.pins()?
-        };
+        if !matches!(when, "now" | "restart") {
+            return Err("when: now or restart".into());
+        }
+        // One start at a time, from the check below to the job set.
+        let _one = self.starting.lock_ok();
+        let r = self.open(product, version).map_err(|e| {
+            let code = match e.kind() {
+                io::ErrorKind::NotFound => Code::NotFound,
+                _ => code_of(&e),
+            };
+            code.why(e.to_string())
+        })?;
+        if let Some(j) = self.job.lock_ok().as_ref().filter(|j| j.under_way()) {
+            return Err(Code::Busy.why(if j.first.is_some() {
+                "an update is waiting for its first machine: wait, or stop it"
+            } else {
+                "an update is being sent to its machines: wait, or stop it"
+            }));
+        }
         let census = self.census();
-        let tag = match scope.strip_prefix("tag:") {
-            Some(t) => Some(
-                t.split_once('=')
-                    .ok_or_else(|| invalid("a tag scope is tag:<key>=<value>"))?,
-            ),
-            None if scope == "all" || named.is_some() => None,
-            None => {
-                return Err(invalid(
-                    "a scope is all, machine:<fingerprint> or tag:<key>=<value>",
-                ));
+        // Each refused here with why (another carrier, the track, an install, unreachable);
+        // the rest in order.
+        let mut refused: Vec<SendResult> = Vec::new();
+        let mut take: Vec<&Reach> = Vec::new();
+        for x in self.chosen(to, &census, &mut refused)? {
+            match self.refusal(&x.0, &x.2, &r) {
+                Some(why) => refused.push((x.0.clone(), Err(why))),
+                None => take.push(x),
             }
+        }
+        let name = |fp: &str| {
+            census
+                .iter()
+                .find(|(f, ..)| f == fp)
+                .map_or_else(|| fp.to_owned(), |(_, _, x)| x.name.clone())
         };
-        let chosen: Vec<&Reach> = census
-            .iter()
-            .filter(|(fp, _, f)| match (named, tag) {
-                (Some(n), _) => fp == n,
-                (None, Some((k, v))) => {
-                    f.tags.get(k).map(String::as_str) == Some(v) && !pinned.contains(fp)
+        if take.is_empty() {
+            match (to, refused.first()) {
+                (To::Machine(_), Some((fp, Err(why)))) => {
+                    return Err(one_refused(Code::Conflict, &name(fp), why));
                 }
-                (None, None) => !pinned.contains(fp),
-            })
-            .collect();
+                (To::These(_), _) => {
+                    let known = refused
+                        .iter()
+                        .any(|(fp, _)| census.iter().any(|(f, ..)| f == fp));
+                    let code = if known {
+                        Code::Conflict
+                    } else {
+                        Code::MachineOffline
+                    };
+                    return Err(code.why(all_refused(&refused)));
+                }
+                _ => return Ok((self.offered(&refused, &name), Value::Null)),
+            }
+        }
+        // The first of a staged one: of a whole site or a tag, a machine there now if any
+        // is (one away would hold the rest back until its time was over).
+        if staged
+            && matches!(to, To::All | To::Tag(..))
+            && let Some(i) = take
+                .iter()
+                .position(|(fp, ways, _)| ways.iter().any(|w| w.connected(fp)))
+        {
+            let first = take.remove(i);
+            take.insert(0, first);
+        }
         let token = self.new_token(&r.manifest.product, version);
         // The offer in the audit before any machine is sent it: each machine's delivery
         // has an entry of its own after it (`update.delivery`), and the link's answer
@@ -61,101 +100,13 @@ impl Updates {
             "update.offer",
             json!({
                 "version": version, "product": r.manifest.product, "track": r.manifest.track,
-                "scope": scope, "when": when,
-                "machines": chosen.iter().map(|(_, _, f)| f.name.as_str()).collect::<Vec<_>>(),
+                "to": to.to_json(), "when": when, "staged": staged && take.len() > 1,
+                "machines": take.iter().map(|(_, _, f)| f.name.as_str()).collect::<Vec<_>>(),
+                "refused": refused.iter().map(|(fp, r)| json!({
+                    "machine": name(fp), "why": r.as_ref().err(),
+                })).collect::<Vec<_>>(),
             }),
         );
-        let sent = self.send_all(&chosen, &r, &token, when, by);
-        let name = |fp: &str| {
-            census
-                .iter()
-                .find(|(f, ..)| f == fp)
-                .map_or_else(|| fp.to_owned(), |(_, _, x)| x.name.clone())
-        };
-        let mut out = Offered::default();
-        for (fp, res) in &sent {
-            match res {
-                Ok(Via::Unanswered) => out.unanswered.push(name(fp)),
-                Ok(via) => {
-                    out.via.insert(name(fp), via_name(*via).to_owned());
-                    out.machines.push(name(fp));
-                    if *via == Via::Link
-                        && !self
-                            .ways()
-                            .iter()
-                            .any(|w| w.name() == "link" && w.connected(fp))
-                    {
-                        out.held.push(name(fp));
-                    }
-                }
-                Err(why) if named.is_some() => {
-                    let hint = if why.contains(" track") {
-                        " (set its update.track to beta)"
-                    } else {
-                        ""
-                    };
-                    return Err(invalid(format!("{}: {why}{hint}", name(fp))));
-                }
-                Err(why) => out.refused.push((name(fp), why.clone())),
-            }
-        }
-        Ok(out)
-    }
-
-    /// Starts a rollout of `product`'s `version` to `to` (`when`: `now` or `restart`;
-    /// `staged`: one machine first, the rest once its install is done). The job as
-    /// [`state`](Self::state) shows it.
-    pub fn start(
-        &self,
-        product: &str,
-        version: &str,
-        to: Vec<String>,
-        when: &str,
-        staged: bool,
-        by: &str,
-    ) -> Result<Value, String> {
-        if to.is_empty() {
-            return Err("choose the machines".into());
-        }
-        if !matches!(when, "now" | "restart") {
-            return Err("when: now or restart".into());
-        }
-        // One start at a time, from the check below to the job set.
-        let _one = self.starting.lock_ok();
-        let r = self.open(product, version).map_err(|e| e.to_string())?;
-        if self
-            .job
-            .lock_ok()
-            .as_ref()
-            .is_some_and(|j| j.first.is_some())
-        {
-            return Err("an update is waiting for its first machine: wait, or stop it".into());
-        }
-        let census = self.census();
-        // Each refused here with why (another carrier, the track, an install, unreachable);
-        // the rest in order.
-        let mut refused: Vec<SendResult> = Vec::new();
-        let mut take: Vec<&Reach> = Vec::new();
-        for fp in &to {
-            match census.iter().find(|(f, ..)| f == fp) {
-                None => refused.push((
-                    fp.clone(),
-                    Err(
-                        "it isn't reporting on the LAN and isn't a machine of the link: try \
-                         again once it is online"
-                            .into(),
-                    ),
-                )),
-                Some(x) => match self.refusal(fp, &x.2, &r) {
-                    Some(why) => refused.push((fp.clone(), Err(why))),
-                    None => take.push(x),
-                },
-            }
-        }
-        if take.is_empty() {
-            return Err(all_refused(&refused));
-        }
-        let token = self.new_token(&r.manifest.product, version);
         let (first, rest) = if staged && take.len() > 1 {
             (
                 vec![take[0]],
@@ -165,6 +116,17 @@ impl Updates {
             (take, Vec::new())
         };
         let sent = self.send_all(&first, &r, &token, when, by);
+        if let (To::Machine(_), Some((fp, Err(why)))) = (to, sent.first()) {
+            let there = first
+                .iter()
+                .any(|(fp, ways, _)| ways.iter().any(|w| w.connected(fp)));
+            let code = if there {
+                Code::MachineRefused
+            } else {
+                Code::MachineOffline
+            };
+            return Err(one_refused(code, &name(fp), why));
+        }
         let first_ok = sent.first().is_some_and(|s| s.1.is_ok());
         let mut job = Job {
             product: r.manifest.product.clone(),
@@ -189,10 +151,75 @@ impl Updates {
             job.rest = rest;
             job.state = "stopped: the first machine refused it".into();
         }
-        let out = job_json(&job);
+        let out = (self.offered(&job.sent, &name), job_json(&job));
         self.keep_job(Some(&job));
         *self.job.lock_ok() = Some(job);
         Ok(out)
+    }
+
+    /// The machines of `to` in `census`; one of a list that isn't in it is put into
+    /// `refused`.
+    fn chosen<'a>(
+        &self,
+        to: &To,
+        census: &'a [Reach],
+        refused: &mut Vec<SendResult>,
+    ) -> Result<Vec<&'a Reach>, SiteError> {
+        let pinned = match to {
+            To::All | To::Tag(..) => self.pins()?,
+            To::Machine(_) | To::These(_) => Vec::new(),
+        };
+        let find = |fp: &str| census.iter().find(|(f, ..)| f == fp);
+        Ok(match to {
+            To::All => census
+                .iter()
+                .filter(|(fp, ..)| !pinned.contains(fp))
+                .collect(),
+            To::Tag(k, v) => census
+                .iter()
+                .filter(|(fp, _, f)| f.tags.get(k) == Some(v) && !pinned.contains(fp))
+                .collect(),
+            To::Machine(fp) => find(fp).into_iter().collect(),
+            To::These(list) => list
+                .iter()
+                .filter_map(|fp| {
+                    let there = find(fp);
+                    if there.is_none() {
+                        refused.push((
+                            fp.clone(),
+                            Err("it isn't reporting on the LAN and isn't a machine of the \
+                                 link: try again once it is online"
+                                .into()),
+                        ));
+                    }
+                    there
+                })
+                .collect(),
+        })
+    }
+
+    /// Results `sent` as an offer's answer says them, each machine by its `name`.
+    fn offered(&self, sent: &[SendResult], name: &dyn Fn(&str) -> String) -> Offered {
+        let mut out = Offered::default();
+        for (fp, res) in sent {
+            match res {
+                Ok(Via::Unanswered) => out.unanswered.push(name(fp)),
+                Ok(via) => {
+                    out.via.insert(name(fp), via_name(*via).to_owned());
+                    out.machines.push(name(fp));
+                    if *via == Via::Link
+                        && !self
+                            .ways()
+                            .iter()
+                            .any(|w| w.name() == "link" && w.connected(fp))
+                    {
+                        out.held.push(name(fp));
+                    }
+                }
+                Err(why) => out.refused.push((name(fp), why.clone())),
+            }
+        }
+        out
     }
 
     /// The staged rollout's next step (every few seconds): the first machine done → the
@@ -328,12 +355,13 @@ impl Updates {
     /// time, without the job locked (the status waits on it: else up to 10 s a machine).
     /// Each machine leaves `rest` only as its result is kept in `sent` (
     /// the job was kept "sent" with no rest before any was sent, and a stop lost them).
+    /// Stopped meanwhile ([`stop`](Self::stop)), the groups not yet begun aren't sent.
     pub(super) fn send_rest(&self, token: &str, census: &[Reach]) {
         let Some((rest, product, version, when, by)) = self
             .job
             .lock_ok()
             .as_ref()
-            .filter(|j| j.token == token)
+            .filter(|j| j.token == token && j.state == SENDING)
             .map(|j| {
                 (
                     j.rest.clone(),
@@ -376,7 +404,7 @@ impl Updates {
             .collect();
         for some in reach.chunks(sends_at_once()) {
             // The site stopping: the job stays as it is, sending, for the next start.
-            if self.authority.closing() {
+            if self.authority.closing() || !self.sending(token) {
                 return;
             }
             let sent = self.send_some(some, &r, token, &when, &by);
@@ -389,38 +417,54 @@ impl Updates {
             .map(|fp| (fp.clone(), Err("no longer reachable".to_owned())))
             .collect();
         // Just after a restart a LAN machine isn't listed until it reports again: left
-        // waiting (the job still sending, a later tick sends it), not said gone.
-        if !gone.is_empty() && self.made.elapsed() < SEEN_WAIT {
+        // waiting (the job still sending, a later tick sends it), not said gone. (Nor are
+        // they once it was stopped: they weren't to be sent.)
+        if !gone.is_empty() && (self.made.elapsed() < SEEN_WAIT || !self.sending(token)) {
             return;
         }
         self.rest_sent(token, gone, Some("sent"));
     }
 
+    /// Whether rollout `token` is still sending to its rest (not stopped, nor another in
+    /// its place).
+    fn sending(&self, token: &str) -> bool {
+        self.job
+            .lock_ok()
+            .as_ref()
+            .is_some_and(|j| j.token == token && j.state == SENDING)
+    }
+
     /// Results `sent` of rollout `token` kept: each machine moved from `rest` to `sent`,
-    /// and the state set to `state` if given; nothing if another rollout took its place.
+    /// and the state set to `state` if given and it wasn't stopped meanwhile; nothing if
+    /// another rollout took its place.
     pub(super) fn rest_sent(&self, token: &str, sent: Vec<SendResult>, state: Option<&str>) {
         if let Some(job) = self.job.lock_ok().as_mut()
             && job.token == token
         {
             job.rest.retain(|fp| !sent.iter().any(|(f, _)| f == fp));
             job.sent.extend(sent);
-            if let Some(s) = state {
+            if let Some(s) = state
+                && job.state == SENDING
+            {
                 job.state = s.into();
             }
             self.keep_job(Some(&*job));
         }
     }
 
-    /// Stops a staged rollout before the rest are sent.
-    pub fn stop(&self) {
+    /// Stops the staged rollout under way: the rest aren't sent it, or, while they are,
+    /// those whose turn hasn't come (the up to `IDN_UPDATE_SENDS` being sent it at that
+    /// moment still are). The machines not sent it stay listed as waiting. `false`: none
+    /// was under way, nothing stopped.
+    pub fn stop(&self) -> bool {
         let mut g = self.job.lock_ok();
-        if let Some(j) = g.as_mut()
-            && j.first.is_some()
-        {
-            j.first = None;
-            j.state = "stopped".into();
-            self.keep_job(Some(&*j));
-        }
+        let Some(j) = g.as_mut().filter(|j| j.under_way()) else {
+            return false;
+        };
+        j.first = None;
+        j.state = "stopped".into();
+        self.keep_job(Some(&*j));
+        true
     }
 
     /// The rollout under way as [`state`](Self::state)'s `job` shows it (`null`: none):
@@ -467,6 +511,16 @@ impl Updates {
             "keys": self.store().key_count(),
         })
     }
+}
+
+/// The refusal of the one machine named, `name`, that didn't take a release, with `why`.
+fn one_refused(code: Code, name: &str, why: &str) -> SiteError {
+    let hint = if why.contains(" track") {
+        " (set its update.track to beta)"
+    } else {
+        ""
+    };
+    code.why(format!("{name}: {why}{hint}"))
 }
 
 pub(super) fn job_json(j: &Job) -> Value {

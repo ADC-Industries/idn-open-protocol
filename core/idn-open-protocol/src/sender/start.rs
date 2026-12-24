@@ -87,14 +87,11 @@ impl Sender {
                 scaled: cache.scaled.planes.clone(),
                 slots: Mutex::default(),
                 coded: Mutex::default(),
+                plain: Default::default(),
                 passed: Default::default(),
                 encoded: Default::default(),
                 #[cfg(feature = "gpu")]
                 gpu: Mutex::default(),
-                #[cfg(feature = "gpu")]
-                gpu_ok: AtomicBool::new(false),
-                #[cfg(feature = "gpu")]
-                gpu_missed: Mutex::default(),
             }))
         });
         if let Some(h) = &codec_hub {

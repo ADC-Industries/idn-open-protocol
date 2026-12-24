@@ -377,6 +377,8 @@ pub struct UdpStats {
     pub recovered: u64,
     pub lost: u64,
     pub messages: u64,
+    /// Messages known to be missing: cut by a loss, or lost from their start (several lost
+    /// whole in a row count as one: how many there were isn't known).
     pub dropped_messages: u64,
 }
 
@@ -393,6 +395,9 @@ pub struct UdpReassembler {
     groups: BTreeMap<u64, Group>,
     msg: Vec<u8>,
     in_msg: bool,
+    /// Between a message given up (counted) and the next one's first packet; so too before
+    /// the stream's first message.
+    broken: bool,
     /// Packets far from `next` that agree with each other: a sender restart (or a jump
     /// ahead) is believed once there are [`JUMP_CONFIRM`] of them.
     jump: Vec<(u64, Vec<u8>)>,
@@ -427,10 +432,20 @@ impl UdpReassembler {
             groups: BTreeMap::new(),
             msg: Vec::new(),
             in_msg: false,
+            broken: true,
             jump: Vec::new(),
             stats: UdpStats::default(),
             wrap: None,
         }
+    }
+
+    /// The message being read can't be completed, or the next one's start is lost: counted
+    /// once, however many of its packets are missing.
+    fn message_lost(&mut self) {
+        self.stats.dropped_messages += u64::from(!self.broken);
+        self.broken = true;
+        self.in_msg = false;
+        self.msg.clear();
     }
 
     fn unwrap_seq(&self, seq: u16) -> u64 {
@@ -486,11 +501,11 @@ impl UdpReassembler {
                 // Ahead: the skipped data packets are lost.
                 self.stats.lost += (start - next) * GROUP_DATA / 16;
             }
-            if self.in_msg {
-                self.stats.dropped_messages += 1;
+            if start > next || self.in_msg {
+                self.message_lost();
             }
-            self.in_msg = false;
-            self.msg.clear();
+            // (Where the next message starts isn't known yet.)
+            self.broken = true;
             self.groups.clear();
             self.next = Some(start);
             self.top = [0; JUMP_CONFIRM];
@@ -547,11 +562,7 @@ impl UdpReassembler {
                 if past >= (gi + 1) * 16 + REORDER || past > next + LOSS_HORIZON {
                     // Give up on this packet: the current message is lost.
                     self.stats.lost += 1;
-                    if self.in_msg {
-                        self.stats.dropped_messages += 1;
-                    }
-                    self.in_msg = false;
-                    self.msg.clear();
+                    self.message_lost();
                     self.next = Some(next + 1);
                     continue;
                 }
@@ -564,16 +575,23 @@ impl UdpReassembler {
             let flags = p[2];
             if flags & FLAG_FIRST != 0 {
                 if self.in_msg {
-                    self.stats.dropped_messages += 1;
+                    // (The fields by themselves: `p` borrows the groups.)
+                    self.stats.dropped_messages += u64::from(!self.broken);
+                    self.broken = true;
+                    self.in_msg = false;
+                    self.msg.clear();
                 }
                 self.msg.clear();
                 self.in_msg = true;
+                self.broken = false;
             }
             if !self.in_msg {
                 continue;
             }
             if self.msg.len() + p.len() - HEADER > self.limits.max_data_len as usize + 4096 {
-                self.stats.dropped_messages += 1;
+                // (The fields by themselves: `p` borrows the groups.)
+                self.stats.dropped_messages += u64::from(!self.broken);
+                self.broken = true;
                 self.in_msg = false;
                 self.msg.clear();
                 continue;

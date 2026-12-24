@@ -13,7 +13,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The driver's pipe for commands.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -155,8 +155,7 @@ pub fn ensure_settings() -> io::Result<()> {
         })?;
     let xml = std::fs::read_to_string(pkg)?;
     let xml = with_count(&xml, 0).unwrap_or(xml);
-    std::fs::create_dir_all(settings_dir())?;
-    std::fs::write(f, xml)
+    idn_common::fsutil::write(f, xml)
 }
 
 fn read() -> io::Result<String> {
@@ -214,6 +213,22 @@ pub fn state() -> State {
     }
 }
 
+/// The settings `old` put back in `file` after the driver failed with `e`: that error, and
+/// with it why they couldn't be put back, if so (the file then asks for screens the driver
+/// didn't make).
+fn put_back(file: &Path, old: &str, e: io::Error) -> io::Error {
+    match idn_common::fsutil::write(file, old) {
+        Ok(()) => e,
+        Err(w) => io::Error::new(
+            e.kind(),
+            format!(
+                "{e}; and {} couldn't be put back as it was: {w}",
+                file.display()
+            ),
+        ),
+    }
+}
+
 /// One more screen, `mode` its preferred one: how many there are now, and whether
 /// Windows wants a restart first (the driver just installed). The settings are put back
 /// as they were when the driver can't take them.
@@ -228,7 +243,7 @@ pub fn add(mode: (u32, u32, u32)) -> io::Result<(u32, bool)> {
     let xml = with_mode(&old, mode)
         .and_then(|x| with_count(&x, n))
         .ok_or_else(|| io::Error::other("vdd_settings.xml: not the layout expected"))?;
-    std::fs::write(settings_file(), xml)?;
+    idn_common::fsutil::write(settings_file(), xml)?;
     let r = if installed {
         reload().map(|()| false)
     } else {
@@ -236,10 +251,7 @@ pub fn add(mode: (u32, u32, u32)) -> io::Result<(u32, bool)> {
     };
     match r {
         Ok(reboot) => Ok((n, reboot)),
-        Err(e) => {
-            let _ = std::fs::write(settings_file(), old);
-            Err(e)
-        }
+        Err(e) => Err(put_back(&settings_file(), &old, e)),
     }
 }
 
@@ -250,15 +262,14 @@ pub fn remove() -> io::Result<u32> {
     let n = count_of(&old).unwrap_or(0).saturating_sub(1);
     let out =
         with_count(&old, n).ok_or_else(|| io::Error::other("vdd_settings.xml: no <count>"))?;
-    std::fs::write(settings_file(), out)?;
+    idn_common::fsutil::write(settings_file(), out)?;
     let r = if n == 0 {
         crate::drivers::win::remove(&crate::drivers::DISPLAY)
     } else {
         reload()
     };
     if let Err(e) = r {
-        let _ = std::fs::write(settings_file(), old);
-        return Err(e);
+        return Err(put_back(&settings_file(), &old, e));
     }
     Ok(n)
 }
@@ -329,7 +340,32 @@ mod tests {
         // Listed but not first: moved to the top, not listed twice.
         let y = with_mode(&x, (1920, 1080, 60)).unwrap();
         let y = with_mode(&y, (3840, 2160, 120)).unwrap();
-        assert_eq!(modes_of(&y), vec![(3840, 2160, 120), (1920, 1080, 60), (800, 600, 30)]);
+        assert_eq!(
+            modes_of(&y),
+            vec![(3840, 2160, 120), (1920, 1080, 60), (800, 600, 30)]
+        );
         assert_eq!(with_mode(&y, (3840, 2160, 120)).unwrap(), y);
+    }
+
+    /// The driver's error is the one told; settings that can't be put back are told with it.
+    #[test]
+    fn settings_not_put_back_are_told() {
+        let d = idn_common::testing::TempDir::new("vdd-put-back");
+        let f = d.join("vdd_settings.xml");
+        std::fs::write(&f, with_count(XML, 2).unwrap()).unwrap();
+        let failed = || io::Error::new(io::ErrorKind::NotFound, "no pipe");
+        let e = put_back(&f, XML, failed());
+        assert_eq!(e.to_string(), "no pipe");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), XML);
+        // (A folder where the file goes: it can't be written.)
+        let taken = d.join("taken.xml");
+        std::fs::create_dir(&taken).unwrap();
+        let e = put_back(&taken, XML, failed());
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        let e = e.to_string();
+        assert!(
+            e.starts_with("no pipe; and ") && e.contains("taken.xml"),
+            "{e}"
+        );
     }
 }

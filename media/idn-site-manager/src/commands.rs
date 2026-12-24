@@ -5,6 +5,7 @@
 //! restore, a release's pieces) is in requests.rs.
 
 use super::*;
+use idn_common::code::Code;
 
 mod changes;
 
@@ -31,8 +32,11 @@ impl State {
             },
             "update" => self.cmd_update(body, user),
             "update/stop" => {
-                self.updates.stop();
-                ok()
+                if self.updates.stop() {
+                    ok()
+                } else {
+                    Response::json_err("409 Conflict", "no staged update is under way")
+                }
             }
             "rollback" => self.cmd_rollback(body, user),
             // The one revoke rule (§SM.4.5, crate::site_api::revoke), by this user.
@@ -45,20 +49,20 @@ impl State {
             }
             "apply" => match self.apply(body) {
                 Ok(v) => Response::json(v.to_string()),
-                Err(e) => Response::json_err("400 Bad Request", &e),
+                Err(e) => refused(&e),
             },
             "apply_template" => match self.apply_template(body) {
                 Ok(v) => Response::json(v.to_string()),
-                Err(e) => Response::json_err("400 Bad Request", &e),
+                Err(e) => refused(&e),
             },
             "copy_settings" => match self.copy_settings(body) {
                 Ok(v) => Response::json(v.to_string()),
-                Err(e) => Response::json_err("400 Bad Request", &e),
+                Err(e) => refused(&e),
             },
             // One cell of the matrix (crate::matrix): the change it means, made.
             "route_cell" => match self.route_cell(body) {
                 Ok(v) => Response::json(v.to_string()),
-                Err(e) => Response::json_err("400 Bad Request", &e),
+                Err(e) => refused(&e),
             },
             // A change to a network device answered with what was done: for a setting
             // (R.32 stage 2), the value the device reads back (K.14).
@@ -104,7 +108,7 @@ impl State {
                 let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
                 match self.storage_command(cmd, &v) {
                     Ok(v) => Response::json(v.to_string()),
-                    Err(e) => Response::json_err("400 Bad Request", &e),
+                    Err(e) => refused(&e),
                 }
             }
             // A restore onto a new machine (§SM.8.2), in the order it is made: what a
@@ -123,7 +127,7 @@ impl State {
                 Ok(name) => {
                     Response::json(serde_json::json!({"ok": true, "file": name}).to_string())
                 }
-                Err(e) => Response::json_err("400 Bad Request", &e),
+                Err(e) => refused(&e),
             },
             // A token for an engine (idn-site-manager.md §SM.3.5), for this user, as their role allows.
             "token" => self.token_request(body, user, role.unwrap_or(users::Role::Viewer)),
@@ -132,8 +136,25 @@ impl State {
             "user" => self.cmd_user(body, user),
             _ => match self.change(cmd, body) {
                 Ok(()) => ok(),
-                Err(e) => Response::json_err("400 Bad Request", &e),
+                Err(e) if e.code == Code::NotFound && self.no_such_machine(cmd, body) => {
+                    Response::json_coded("404 Not Found", &e)
+                }
+                Err(e) => refused(&e),
             },
+        }
+    }
+
+    /// Whether what command `cmd`, refused as `not_found`, didn't find is the machine its
+    /// `body` names (a 404, as `revoke` answers), not something on that machine.
+    fn no_such_machine(&self, cmd: &str, body: &[u8]) -> bool {
+        match cmd {
+            // (Nothing else it could miss.)
+            "relay" => true,
+            "restart" | "identify" | "logs" | "node" | "route" | "receiver_latency" => {
+                let fp = field(body, "fingerprint").unwrap_or_default();
+                !self.ways().known(&fp)
+            }
+            _ => false,
         }
     }
 
@@ -152,30 +173,29 @@ impl State {
                         .to_string(),
                 )
             }
-            Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
+            Err(e) => refused(&e.into()),
         }
     }
 
-    /// `update`: an update sent to the machines named, now or when asked.
+    /// `update`: an update sent to the machines named (`to`: a list of fingerprints, `all`,
+    /// `machine:<fingerprint>` or `tag:<key>=<value>`), now or when asked, one machine first
+    /// unless `staged` is false. Another field is refused.
     fn cmd_update(&self, body: &[u8], user: &str) -> Response {
         let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-        let to: Vec<String> = v["to"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        match self.updates.start(
-            v["product"].as_str().unwrap_or(""),
-            v["version"].as_str().unwrap_or(""),
-            to,
-            v["when"].as_str().unwrap_or("now"),
-            v["staged"].as_bool().unwrap_or(true),
-            user,
-        ) {
-            Ok(j) => {
+        let to = only_fields(&v, &["product", "version", "to", "when", "staged"])
+            .and_then(|()| crate::updates::To::from_json(&v["to"]));
+        let sent = to.and_then(|to| {
+            self.updates.send(
+                v["product"].as_str().unwrap_or(""),
+                v["version"].as_str().unwrap_or(""),
+                &to,
+                v["when"].as_str().unwrap_or("now"),
+                v["staged"].as_bool().unwrap_or(true),
+                user,
+            )
+        });
+        match sent {
+            Ok((_, j)) => {
                 self.log(&format!(
                     "panel: update {} sent ({})",
                     v["version"].as_str().unwrap_or(""),
@@ -183,7 +203,7 @@ impl State {
                 ));
                 Response::json(j.to_string())
             }
-            Err(e) => Response::json_err("400 Bad Request", &e),
+            Err(e) => refused(&e),
         }
     }
 
@@ -210,17 +230,14 @@ impl State {
                 self.log(&format!("panel: network audio: {did}"));
                 Response::json(serde_json::json!({"ok": true, "did": did}).to_string())
             }
-            Err(e) => Response::json_err("400 Bad Request", &e),
+            Err(e) => refused(&e),
         }
     }
 
     /// `mqtt`: the site's MQTT broker on or off, and its address.
     fn cmd_mqtt(&self, body: &[u8]) -> Response {
         let Some(m) = &self.mqtt else {
-            return Response::json_err(
-                "503 Service Unavailable",
-                "the MQTT broker couldn't open its store",
-            );
+            return no_broker();
         };
         let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
         // Either left out: as it is now (only `listen` sent turned the broker off:
@@ -242,17 +259,14 @@ impl State {
                 ));
                 ok()
             }
-            Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
+            Err(e) => refused(&e.into()),
         }
     }
 
     /// `mqtt_user`: one of the broker's logins set or removed.
     fn cmd_mqtt_user(&self, body: &[u8]) -> Response {
         let Some(m) = &self.mqtt else {
-            return Response::json_err(
-                "503 Service Unavailable",
-                "the MQTT broker couldn't open its store",
-            );
+            return no_broker();
         };
         let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
         // As the broker matches logins: without spaces around it, never empty.
@@ -264,7 +278,7 @@ impl State {
             return match m.remove_user(name) {
                 Ok(true) => ok(),
                 Ok(false) => Response::json_err("404 Not Found", "no such MQTT user"),
-                Err(e) => Response::json_err("500 Internal Server Error", &e.to_string()),
+                Err(e) => Response::json_coded("500 Internal Server Error", &e.into()),
             };
         }
         let Some(password) = v["password"].as_str() else {
@@ -272,10 +286,8 @@ impl State {
         };
         match m.set_user(name, password) {
             Ok(()) => ok(),
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                Response::json_err("400 Bad Request", &e.to_string())
-            }
-            Err(e) => Response::json_err("500 Internal Server Error", &e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => refused(&e.into()),
+            Err(e) => Response::json_coded("500 Internal Server Error", &e.into()),
         }
     }
 
@@ -293,15 +305,25 @@ impl State {
                         self.log("panel: a new metrics token");
                         Response::json(serde_json::json!({"ok": true, "token": token}).to_string())
                     }
-                    Err(e) => Response::json_err("500 Internal Server Error", &e.to_string()),
+                    Err(e) => Response::json_coded("500 Internal Server Error", &e.into()),
                 }
             }
-            "off" => {
-                let _ = std::fs::remove_file(&path);
-                crate::files::changed(&self.dir);
-                self.log("panel: metrics off");
-                ok()
-            }
+            // (Said off only once it is: with its file still there the token goes on
+            // opening the metrics.)
+            "off" => match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    self.log(&format!("panel: metrics not turned off: {e}"));
+                    Response::json_err(
+                        "500 Internal Server Error",
+                        &format!("the metrics token can't be removed: {e}"),
+                    )
+                }
+                _ => {
+                    crate::files::changed(&self.dir);
+                    self.log("panel: metrics off");
+                    ok()
+                }
+            },
             _ => Response::json_err("400 Bad Request", "action: new or off"),
         }
     }
@@ -315,15 +337,15 @@ impl State {
                 Ok(n) => {
                     Response::json(serde_json::json!({"ok": true, "receivers": n}).to_string())
                 }
-                Err(e) => Response::json_err("400 Bad Request", &e),
+                Err(e) => refused(&e),
             },
             "recall" => match self.recall_preset(&name) {
                 Ok(v) => Response::json(v.to_string()),
-                Err(e) => Response::json_err("400 Bad Request", &e),
+                Err(e) => refused(&e),
             },
             "delete" => match self.delete_preset(&name) {
                 Ok(()) => ok(),
-                Err(e) => Response::json_err("400 Bad Request", &e),
+                Err(e) => refused(&e),
             },
             _ => Response::json_err("400 Bad Request", "action: save, recall or delete"),
         }
@@ -335,7 +357,7 @@ impl State {
         let settings = (!v["delete"].as_bool().unwrap_or(false)).then(|| v["settings"].clone());
         match self.save_template(v["name"].as_str().unwrap_or(""), settings) {
             Ok(()) => ok(),
-            Err(e) => Response::json_err("400 Bad Request", &e),
+            Err(e) => refused(&e),
         }
     }
 
@@ -345,7 +367,7 @@ impl State {
         if let Some(id) = v["cancel"].as_u64() {
             return match self.authority.cancel_join_code(id) {
                 Ok(()) => ok(),
-                Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
+                Err(e) => refused(&e.into()),
             };
         }
         match self.authority.issue_join_code(user) {
@@ -361,7 +383,7 @@ impl State {
                     .to_string(),
                 )
             }
-            Err(e) => Response::json_err("500 Internal Server Error", &e.to_string()),
+            Err(e) => Response::json_coded("500 Internal Server Error", &e.into()),
         }
     }
 
@@ -370,7 +392,7 @@ impl State {
         let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
         match self.api_key_new(&v, user) {
             Ok(a) => Response::json(a.to_string()),
-            Err(e) => Response::json_err("400 Bad Request", &e),
+            Err(e) => refused(&e),
         }
     }
 
@@ -379,7 +401,7 @@ impl State {
         let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
         match self.api_key_revoke(&v) {
             Ok(()) => ok(),
-            Err(e) => Response::json_err("400 Bad Request", &e),
+            Err(e) => refused(&e),
         }
     }
 
@@ -388,7 +410,7 @@ impl State {
         let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
         match self.api_key_rename(&v) {
             Ok(()) => ok(),
-            Err(e) => Response::json_err("400 Bad Request", &e),
+            Err(e) => refused(&e),
         }
     }
 
@@ -397,7 +419,7 @@ impl State {
         let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
         match self.backup_schedule(&v) {
             Ok(()) => ok(),
-            Err(e) => Response::json_err("400 Bad Request", &e),
+            Err(e) => refused(&e),
         }
     }
 
@@ -417,15 +439,15 @@ impl State {
         };
         match r {
             Ok(v) => Response::json(v.to_string()),
-            Err(e) => Response::json_err("400 Bad Request", &e),
+            Err(e) => refused(&e),
         }
     }
 
     /// What a call of a restore onto a new machine answered.
-    fn cmd_restore(&self, r: Result<serde_json::Value, String>) -> Response {
+    fn cmd_restore(&self, r: Result<serde_json::Value, SiteError>) -> Response {
         match r {
             Ok(v) => Response::json(v.to_string()),
-            Err(e) => Response::json_err("400 Bad Request", &e),
+            Err(e) => refused(&e),
         }
     }
 
@@ -433,7 +455,7 @@ impl State {
     fn cmd_link(&self, cmd: &str, body: &[u8]) -> Response {
         let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
         let Some(l) = self.link_side.lock_ok().clone() else {
-            return Response::json_err("503 Service Unavailable", "the link isn't running");
+            return crate::machine_ops::no_link().lan();
         };
         let r = if cmd == "link_test" {
             l.link_test(v["fingerprint"].as_str().unwrap_or(""), &v)
@@ -471,7 +493,7 @@ impl State {
     /// `POST /api/v1/route_cell`: what a click on the cell means ([`crate::matrix::cell_action`]),
     /// made through the change it maps to: `{"ok": true, "did": path, "body"}`, or `{"ok":
     /// true, "did": "nothing", "why"}` when it is so already.
-    pub(super) fn route_cell(&self, b: &[u8]) -> Result<serde_json::Value, String> {
+    pub(super) fn route_cell(&self, b: &[u8]) -> Result<serde_json::Value, SiteError> {
         let v: serde_json::Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
         let m = crate::matrix::build(&self.authority.node_reports(), &self.ds_sources());
         match crate::matrix::cell_action(&m, &v)? {
@@ -498,9 +520,16 @@ impl State {
         }
     }
 
+    /// The site CA's lists (devices, revocations, denials) sent to the store's copy of the
+    /// folder at once: a container replaced within the 30 s sync must not trust a machine
+    /// revoked here.
+    fn lists_changed(&self) {
+        crate::files::changed(&self.dir);
+    }
+
     /// A change from the panel, by its command's name (`route`; a path, `/api/v1/route`, as
     /// the matrix's cells give it, is taken too).
-    pub(super) fn change(&self, cmd: &str, b: &[u8]) -> Result<(), String> {
+    pub(super) fn change(&self, cmd: &str, b: &[u8]) -> Result<(), SiteError> {
         let cmd = crate::requests::action_of(cmd);
         let a = &self.authority;
         let s = |k: &str| field(b, k).unwrap_or_default();
@@ -515,11 +544,8 @@ impl State {
                 a.close_pairing();
                 Ok(())
             }
-            "approve" => self.change_approve(b),
-            "deny" => s("id")
-                .parse()
-                .map_err(|_| io::Error::other("no request"))
-                .and_then(|id| a.deny(id)),
+            "approve" => return self.change_approve(b),
+            "deny" => return self.change_deny(b),
             // A pairing relay, or not.
             "relay" => a.set_relay(&s("fingerprint"), field_bool(b, "on").unwrap_or(false)),
             // A service on a machine restarted, the machine identified on its screens, or its
@@ -529,8 +555,9 @@ impl State {
                 use idn_open_protocol::node::command::Command;
                 let fp = s("fingerprint");
                 let c = match cmd {
-                    "restart" => Command::restart(&s("service"))
-                        .ok_or_else(|| "service: the service to restart".to_owned())?,
+                    "restart" => {
+                        Command::restart(&s("service")).ok_or("service: the service to restart")?
+                    }
                     "identify" => Command::identify(
                         field(b, "seconds").and_then(|v| v.trim().parse::<u64>().ok()),
                     ),
@@ -572,7 +599,7 @@ impl State {
                     "device" => OptionScope::Device(s("target")),
                     "output" => OptionScope::Output(s("target")),
                     "input" => OptionScope::Input(s("target")),
-                    other => return Err(format!("no scope {other:?}")),
+                    other => return Err(format!("no scope {other:?}").into()),
                 };
                 if cmd == "option" {
                     a.set_option(&scope, &s("key"), &s("value")).map(|_| ())
@@ -596,16 +623,41 @@ impl State {
                 }
                 r
             }
-            _ => Err(io::Error::other("unknown request")),
+            _ => Err(Code::NotFound.io_as(io::ErrorKind::Other, "unknown request")),
         };
-        // The site CA's lists (devices, revocations, denials) sent to the store's copy of
-        // the folder at once: a container replaced within the 30 s sync must not trust a
-        // machine revoked here.
-        if r.is_ok() && matches!(cmd, "approve" | "deny" | "clear") {
-            crate::files::changed(&self.dir);
+        if r.is_ok() && cmd == "clear" {
+            self.lists_changed();
         }
-        r.map_err(|e| e.to_string())
+        r.map_err(SiteError::from)
     }
+}
+
+/// Refuses the request `v` when it has a field not among `known`, by its name: one left
+/// unread would change something else than was asked.
+pub(crate) fn only_fields(v: &serde_json::Value, known: &[&str]) -> Result<(), SiteError> {
+    let mut fields = v.as_object().into_iter().flat_map(|o| o.keys());
+    match fields.find(|k| !known.contains(&k.as_str())) {
+        Some(k) => Err(Code::BadRequest.why(format!(
+            "unknown field `{k}`, expected one of: {}",
+            known.join(", ")
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// A change not made: 400 with why and its code (whatever the code: the statuses by door
+/// are in docs/MEDIA-API.md).
+fn refused(e: &SiteError) -> Response {
+    Response::json_coded("400 Bad Request", e)
+}
+
+/// The site's MQTT broker doesn't run.
+fn no_broker() -> Response {
+    Response::json_refused(
+        "503 Service Unavailable",
+        Code::Internal,
+        "the MQTT broker couldn't open its store",
+    )
 }
 
 /// The keys of the `node` command (`SiteCommand::Node`) besides `video_<key>`.

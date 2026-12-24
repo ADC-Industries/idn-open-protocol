@@ -62,6 +62,13 @@ fn the_cap_holds_and_trouble_slows_the_right_transfers() {
     video_trouble(Some("aa11"));
     assert!(trouble_with(Some("aa11")) && trouble_with(None));
     assert!(!trouble_with(Some("bb22")));
+    // Over once the hold has passed.
+    if let Some(past) = Instant::now().checked_sub(TROUBLE_HOLD) {
+        let mut t = TROUBLE.lock_ok();
+        t.by_device.insert("aa11".into(), past);
+        drop(t);
+        assert!(!trouble_with(Some("aa11")));
+    }
 
     // A transfer slowed by trouble runs at half the speed it had: here 4 MB in its last
     // second, so 2 MB/s. (The speed it had is set, not timed with sleeps a loaded host

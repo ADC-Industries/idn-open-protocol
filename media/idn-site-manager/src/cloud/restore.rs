@@ -21,7 +21,9 @@
 //!   one alone (the machine doesn't keep it): a machine that holds nothing yet was sent
 //!   none.
 //! - Voice's recordings are not restored this way: Voice only keeps recordings its
-//!   database knows, so they come back with a restore of the site.
+//!   database knows, which comes back with a restore of the site. The backup of the site
+//!   leaves the recordings themselves out: their files are put back by hand after it, from
+//!   their copy.
 //!
 //! A restore that ended is said once ([`event_of`]): `cloud_backup_restored`, or
 //! `cloud_backup_restore_failed` when it couldn't be done or some files couldn't; a look,
@@ -29,6 +31,7 @@
 
 use super::machines::Machine;
 use super::*;
+use crate::machine_ops::machine_refusal;
 use idn_cloud::backup::LIBRARY_JOB;
 use idn_cloud::folders::SITE_JOB;
 use idn_cloud::runner::ANSWER_WAIT;
@@ -36,8 +39,10 @@ use idn_cloud::{Act, Asked, Source, Where};
 use std::time::Instant;
 
 /// Why Voice's recordings are not restored here.
-const VOICE_REFUSED: &str = "Voice's recordings come back with a restore of the site: Voice only \
-                             keeps recordings its database knows";
+const VOICE_REFUSED: &str = "Voice's recordings are put back by hand: restore the site first (its \
+                             backup holds their list, not their sound), then copy the files of \
+                             recordings-voice/MACHINE/current in the backup's folder into \
+                             voice/rec of the Site Manager's folder while it is stopped";
 
 /// How long a machine that is connected to the site, but whose link isn't up yet, is waited
 /// for (the link comes up a few seconds after a join), and how often it is looked at.
@@ -70,7 +75,7 @@ fn reached_within(wait: Duration, look: impl Fn() -> Reached) -> Reached {
 
 /// Whether `a` is done here (the site's backups, the library served with the Site
 /// Manager) rather than by a machine.
-fn is_here(a: &Asked) -> Result<bool, String> {
+fn is_here(a: &Asked) -> Result<bool, SiteError> {
     if a.job == SITE_JOB || (a.job.is_empty() && a.machine.is_empty()) {
         return Ok(true);
     }
@@ -81,7 +86,8 @@ fn is_here(a: &Asked) -> Result<bool, String> {
         return Err(format!(
             "job: {} is no copy that can be restored (site, library, recordings-…, settings-…)",
             a.job
-        ));
+        )
+        .into());
     }
     if a.machine.is_empty() {
         // (A library with no machine named: the one served with the Site Manager.)
@@ -128,7 +134,7 @@ pub(super) fn relay(
     link: &dyn crate::machine_ops::LinkSide,
     fp: &str,
     body: &Value,
-) -> Result<Value, String> {
+) -> Result<Value, SiteError> {
     match link.request(
         fp,
         idn_cloud::LINK_CLOUD,
@@ -138,20 +144,12 @@ pub(super) fn relay(
         Ok((st, b)) if st == idn_link::wire::ST_OK => {
             Ok(serde_json::from_slice(&b).unwrap_or(Value::Null))
         }
-        Ok((_, b)) => {
-            let why = String::from_utf8_lossy(&b).trim().to_owned();
-            Err(if why.is_empty() {
-                "the machine refused".into()
-            } else {
-                why
-            })
-        }
-        Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(
+        Ok((_, b)) => Err(machine_refusal(&b)),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(Code::Timeout.why(
             "no answer in time: the machine may have just gone (it shows as offline within a \
-             minute)"
-                .into(),
-        ),
-        Err(e) => Err(e.to_string()),
+             minute)",
+        )),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -261,7 +259,7 @@ impl State {
     /// `cloud_backup_restore` (admins; this module's docs for its fields): a copy looked at
     /// or restored (or that stopped), here for the site's backups, else by the machine:
     /// `{"ok": true, "restore": {running, last}}`.
-    pub(crate) fn cloud_backup_restore(&self, v: &Value) -> Result<Value, String> {
+    pub(crate) fn cloud_backup_restore(&self, v: &Value) -> Result<Value, SiteError> {
         let mut a = Asked::parse(v)?;
         if !a.to.is_empty() {
             return Err(
@@ -275,13 +273,13 @@ impl State {
             _ => Where::given(v, &self.storage.here)?,
         };
         if a.act != Act::Stop && at.is_none() && s.location.is_empty() {
-            return Err(NO_LOCATION.into());
+            return Err(settings::no_location());
         }
         if let Some(f) = s.machines.get(&a.from) {
             a.from.clone_from(f);
         }
         if self.cloud.running.lock_ok().stopped {
-            return Err("the Site Manager is stopping".into());
+            return Err(Code::NotRunning.why("the Site Manager is stopping"));
         }
         if here {
             self.restore_here(&s, &a, at)
@@ -296,18 +294,18 @@ impl State {
         s: &Settings,
         a: &Asked,
         at: Option<Where>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, SiteError> {
         let (fp, folder) = match machine_of(&s.machines, &a.machine) {
             Some(m) => m,
             // (One without a folder yet: only from another's.)
             None if !a.from.is_empty() || a.act == Act::Stop => self.member_named(&a.machine)?,
             None => {
-                return Err(format!(
+                return Err(Code::NotFound.why(format!(
                     "machine: {} is no machine of the cloud backup (its folder's name or its \
-                     fingerprint); one that has no copy of its own is restored from another's \
-                     (from)",
+                         fingerprint); one that has no copy of its own is restored from another's \
+                         (from)",
                     a.machine
-                ));
+                )));
             }
         };
         let link = self.link_to(&fp, &folder)?;
@@ -330,10 +328,10 @@ impl State {
                 .listed(&p.location.id)
                 .is_some()
             {
-                return Err(format!(
+                return Err(Code::Conflict.why(format!(
                     "location: {} is on another machine: {folder} can't read it",
                     p.location.name
-                ));
+                )));
             }
         }
         let answer =
@@ -352,7 +350,7 @@ impl State {
 
     /// The site's machine named `name` (its fingerprint, or the one machine of that name):
     /// (fingerprint, the folder's name it would be given).
-    pub(super) fn member_named(&self, name: &str) -> Result<(String, String), String> {
+    pub(super) fn member_named(&self, name: &str) -> Result<(String, String), SiteError> {
         let mut found: Vec<_> = self
             .authority
             .devices()
@@ -369,10 +367,8 @@ impl State {
                 d.fingerprint.clone(),
                 idn_cloud::backup::machine_folder(&d.name, &d.fingerprint, 6),
             )),
-            [] => Err(format!("machine: {name} is no machine of the site")),
-            _ => Err(format!(
-                "machine: more than one is named {name}: its fingerprint"
-            )),
+            [] => Err(Code::NotFound.why(format!("machine: {name} is no machine of the site"))),
+            _ => Err(format!("machine: more than one is named {name}: its fingerprint").into()),
         }
     }
 
@@ -383,12 +379,12 @@ impl State {
         &self,
         fp: &str,
         folder: &str,
-    ) -> Result<Arc<dyn crate::machine_ops::LinkSide>, String> {
+    ) -> Result<Arc<dyn crate::machine_ops::LinkSide>, SiteError> {
         let link = self
             .link_side
             .lock_ok()
             .clone()
-            .ok_or("the link isn't running")?;
+            .ok_or_else(|| Code::NoLink.why("the link isn't running"))?;
         // (No lock is held between two looks.)
         let look = || {
             let devices = self.authority.devices();
@@ -400,10 +396,10 @@ impl State {
         };
         match reached_within(LINK_WAIT, look) {
             Reached::Linked => Ok(link),
-            Reached::Joined => Err(format!(
+            Reached::Joined => Err(Code::MachineOffline.why(format!(
                 "{folder} has joined; its link isn't up yet: try again in a few seconds"
-            )),
-            Reached::Away => Err(format!("{folder} isn't connected")),
+            ))),
+            Reached::Away => Err(Code::MachineOffline.why(format!("{folder} isn't connected"))),
         }
     }
 
@@ -414,7 +410,7 @@ impl State {
         fp: &str,
         folder: &str,
         body: &Value,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, SiteError> {
         let answer = relay(link, fp, body)?;
         let news = {
             let mut c = self.cloud.running.lock_ok();
@@ -442,7 +438,7 @@ impl State {
     }
 
     /// `a` for the site's backups, or the library served here.
-    fn restore_here(&self, s: &Settings, a: &Asked, at: Option<Where>) -> Result<Value, String> {
+    fn restore_here(&self, s: &Settings, a: &Asked, at: Option<Where>) -> Result<Value, SiteError> {
         let runner = &self.cloud.runner;
         let state = || Ok(json!({"ok": true, "restore": runner.restore_state()}));
         if a.act == Act::Stop {
@@ -458,11 +454,10 @@ impl State {
             false => None,
         };
         if !of_library && crate::backups::on_postgres(&self.dir) {
-            return Err(
+            return Err(Code::Conflict.why(
                 "nothing to restore here: the site's state is in Postgres, backed up with the \
-                 database"
-                    .into(),
-            );
+                 database",
+            ));
         }
         // The copy's folder: this Site Manager's, or another one's named (a machine taking
         // over from one whose folder it isn't).
@@ -478,7 +473,10 @@ impl State {
         let kept_plan = at.is_none();
         let plan = match at {
             Some(at) => at.plan(machine),
-            None => s.plan(self.location_of(s)?.ok_or(NO_LOCATION)?, machine),
+            None => s.plan(
+                self.location_of(s)?.ok_or_else(settings::no_location)?,
+                machine,
+            ),
         };
         if self
             .storage
@@ -499,7 +497,7 @@ impl State {
             library,
             kept_plan,
         };
-        runner.restore(a, from)?;
+        runner.restore(a, from).map_err(busy)?;
         self.log(&format!(
             "cloud backup: a restore {} of {} began{}",
             a.act.name(),
@@ -535,11 +533,14 @@ mod tests {
         assert_eq!(here(json!({"do": "look", "job": "site"})), Ok(true));
         assert_eq!(here(json!({"do": "stop"})), Ok(true));
         assert_eq!(here(json!({"do": "stop", "machine": "ab"})), Ok(false));
-        // Voice's recordings: with the site; a machine's job needs the machine.
+        // Voice's recordings: by hand, after the site; a machine's job needs the machine.
         let e = here(json!({"do": "look", "job": "recordings-voice"})).unwrap_err();
-        assert!(e.contains("restore of the site"), "{e}");
+        assert!(
+            e.text.contains("by hand") && e.text.contains("voice/rec"),
+            "{e}"
+        );
         let e = here(json!({"do": "look", "job": "recordings-desk"})).unwrap_err();
-        assert!(e.starts_with("machine:"), "{e}");
+        assert!(e.text.starts_with("machine:"), "{e}");
         // Whatever folder a program says it has; the machine's Node knows which.
         for job in ["recordings-extra", "settings-switcher"] {
             let v = json!({"do": "look", "job": job, "machine": "ab"});
@@ -548,7 +549,7 @@ mod tests {
         // A library with no machine: the one served with the Site Manager.
         assert_eq!(here(json!({"do": "look", "job": "library"})), Ok(true));
         let e = here(json!({"do": "look", "job": "x", "machine": "ab"})).unwrap_err();
-        assert!(e.contains("no copy that can be restored"), "{e}");
+        assert!(e.text.contains("no copy that can be restored"), "{e}");
     }
 
     #[test]
@@ -681,7 +682,8 @@ mod tests {
     #[test]
     fn a_machines_answer_or_refusal_passed_on() {
         let running = json!({"restore": {"running": {"do": "start", "job": "library",
-            "mode": "merge", "as_of": null, "started": 5, "bytes": 10, "file": "a.mp4"},
+            "mode": "merge", "as_of": null, "started": 5, "bytes": 10, "file": "a.mp4",
+            "now": {"item": "1111111111111111", "file": "a.mp4", "bytes": 10, "of": 20}},
             "last": null}});
         let link = FakeLink {
             answer: Ok((idn_link::wire::ST_OK, serde_json::to_vec(&running).unwrap())),
@@ -705,13 +707,15 @@ mod tests {
         };
         assert_eq!(
             relay(&link, "ab", &body),
-            Err("a restore is running".to_owned())
+            Err(Code::MachineRefused.why("a restore is running"))
         );
         let link = FakeLink {
             answer: Err(io::Error::new(io::ErrorKind::TimedOut, "late")),
             sent: Mutex::default(),
         };
-        assert!(relay(&link, "ab", &body).unwrap_err().contains("in time"));
+        let e = relay(&link, "ab", &body).unwrap_err();
+        assert_eq!(e.code, Code::Timeout);
+        assert!(e.text.contains("in time"), "{e}");
         // An answer of its restore alone leaves the backup's status as it was.
         let mut m = Machine {
             answer: json!({"backup": {"jobs": []}, "has": {"library": true}}),

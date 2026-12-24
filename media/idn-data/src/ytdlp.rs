@@ -3,7 +3,8 @@
 //! against the release's SHA2-256SUMS, whose signature by yt-dlp's pinned key is checked
 //! first ([`sig`]), and checked again weekly (a new file only when the published
 //! checksum changed), since sites change and yt-dlp follows within days. A release that
-//! fails a check leaves the yt-dlp already here in use (and the Node alerted).
+//! fails a check, or whose time of signing can't be kept (none signed earlier is taken
+//! after it), leaves the yt-dlp already here in use (and the Node alerted).
 //! A yt-dlp of the system's can be named instead (then it is left as it is).
 
 pub mod sig;
@@ -25,6 +26,8 @@ const DOWNLOAD: &str = "https://github.com/yt-dlp/yt-dlp/releases/download/";
 const RETRY_AFTER: Duration = Duration::from_secs(24 * 3600);
 /// How often the release is checked.
 pub const CHECK_EVERY: Duration = Duration::from_secs(7 * 24 * 3600);
+/// Beside the program: when the newest release taken was signed (Unix seconds).
+const FLOOR: &str = "yt-dlp.signed";
 /// The largest file taken (the builds are about 35 MB).
 const MAX_SIZE: usize = 200 << 20;
 
@@ -177,6 +180,53 @@ impl YtDlp {
             .ok_or_else(|| format!("not a release tag: {tag}"))
     }
 
+    /// When the newest release taken was signed ([`FLOOR`]; at least the one this was
+    /// written against): none signed before it is taken. An error when it is there and can't
+    /// be read.
+    fn floor(&self) -> Result<u64, (&'static str, String)> {
+        let kept = match std::fs::read_to_string(self.dir.join(FLOOR)) {
+            Ok(s) => s.trim().parse::<u64>().unwrap_or(0),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(("file", format!("{FLOOR} can't be read: {e}"))),
+        };
+        Ok(kept.max(sig::SIGNED_2026_10_26))
+    }
+
+    /// Keeps `signed` as the [`floor`](Self::floor).
+    fn keep_floor(&self, signed: u64) -> Result<(), (&'static str, String)> {
+        idn_common::fsutil::write(self.dir.join(FLOOR), signed.to_string())
+            .map_err(|e| ("file", format!("{FLOOR} can't be written: {e}")))
+    }
+
+    /// The checked release `body`, signed at `signed`, put in place as `path`. Its time is
+    /// kept first: with that not written, a restart would take an older release again, so the
+    /// program here stays.
+    fn put_in_place(
+        &self,
+        path: &Path,
+        body: &[u8],
+        signed: u64,
+    ) -> Result<(), (&'static str, String)> {
+        let io = |e: std::io::Error| ("file", e.to_string());
+        self.keep_floor(signed)?;
+        let tmp = self.dir.join(format!("{}.new", local_name()));
+        std::fs::write(&tmp, body).map_err(io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        }
+        // Windows: a running program can't be replaced, but it can be renamed (a
+        // download in progress keeps running from the old one).
+        #[cfg(windows)]
+        if path.exists() {
+            let old = self.dir.join("yt-dlp.old.exe");
+            let _ = std::fs::remove_file(&old);
+            std::fs::rename(path, &old).map_err(|e| ("in use", e.to_string()))?;
+        }
+        std::fs::rename(&tmp, path).map_err(io)
+    }
+
     fn fetch(&self) -> Result<(), (&'static str, String)> {
         let file = asset().ok_or(("file", "no yt-dlp build for this system".to_owned()))?;
         let t = Duration::from_secs(30);
@@ -197,12 +247,7 @@ impl YtDlp {
         // Never an older release than one already taken (or than the one this was written
         // against): a genuine old release, its known faults and all, put up again as the
         // latest is refused.
-        let floor_file = self.dir.join("yt-dlp.signed");
-        let floor = std::fs::read_to_string(&floor_file)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-            .max(sig::SIGNED_2026_10_26);
+        let floor = self.floor()?;
         if signed < floor {
             return Err((
                 "older",
@@ -217,7 +262,9 @@ impl YtDlp {
         ))?;
         let path = self.dir.join(local_name());
         let have = std::fs::read(&path).ok().map(|b| sha256_hex(&b));
-        if have.as_deref() != Some(want.as_str()) {
+        if have.as_deref() == Some(want.as_str()) {
+            self.keep_floor(signed)?;
+        } else {
             let body = idn_web::httpc::get_up_to(&format!("{base}{file}"), t, MAX_SIZE)
                 .map_err(|e| net(file, e.to_string()))?;
             let got = sha256_hex(&body);
@@ -227,27 +274,9 @@ impl YtDlp {
                     format!("{file}: its checksum is {got}, the release says {want}: not used"),
                 ));
             }
-            let io = |e: std::io::Error| ("file", e.to_string());
-            std::fs::create_dir_all(&self.dir).map_err(io)?;
-            let tmp = self.dir.join(format!("{}.new", local_name()));
-            std::fs::write(&tmp, &body).map_err(io)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
-            }
-            // Windows: a running program can't be replaced, but it can be renamed (a
-            // download in progress keeps running from the old one).
-            #[cfg(windows)]
-            if path.exists() {
-                let old = self.dir.join("yt-dlp.old.exe");
-                let _ = std::fs::remove_file(&old);
-                std::fs::rename(&path, &old).map_err(|e| ("in use", e.to_string()))?;
-            }
-            std::fs::rename(&tmp, &path).map_err(io)?;
+            self.put_in_place(&path, &body, signed)?;
             idn_open_protocol::log::log(&format!("idn-data: yt-dlp {tag} {file} fetched ({want})"));
         }
-        let _ = std::fs::write(&floor_file, signed.to_string());
         let at = now();
         let _ = std::fs::write(self.dir.join("yt-dlp.checked"), at.to_string());
         let mut s = self.state.lock_ok();
@@ -290,6 +319,28 @@ pub fn answers(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A release is put in place only once its time is kept, so that an older one is refused
+    /// after a restart too; not kept, the program here stays.
+    #[test]
+    fn a_release_whose_time_cant_be_kept_is_not_used() {
+        let dir = idn_common::testing::TempDir::new("ytdlp-floor");
+        let y = YtDlp::new(dir.to_path_buf(), None);
+        let path = dir.join(local_name());
+        assert_eq!(y.floor().unwrap(), sig::SIGNED_2026_10_26);
+        let newer = sig::SIGNED_2026_10_26 + 10;
+        y.put_in_place(&path, b"one", newer).unwrap();
+        assert_eq!(y.floor().unwrap(), newer);
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        // (A folder where the file goes: it can be neither written nor read.)
+        std::fs::remove_file(dir.join(FLOOR)).unwrap();
+        std::fs::create_dir(dir.join(FLOOR)).unwrap();
+        let (kind, e) = y.put_in_place(&path, b"two", newer + 10).unwrap_err();
+        assert_eq!(kind, "file");
+        assert!(e.contains(FLOOR), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        assert_eq!(y.floor().unwrap_err().0, "file");
+    }
 
     /// yt-dlp's latest release fetched for real: its signature, checksum and program
     /// (network; `cargo nextest run -p idn-data --run-ignored only`).

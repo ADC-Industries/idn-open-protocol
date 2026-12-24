@@ -13,7 +13,7 @@ use crate::ffi::Demuxer;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{Output, OutputConfig, Publisher};
 use idn_open_protocol::color::ColorConfig;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,22 @@ pub struct ListItem {
     pub path: String,
     /// Seconds a picture shows (a video or a sound plays to its end).
     pub seconds: f32,
+    /// Its number in its list (1 to [`MAX_ID`]), kept when the items are replaced: which of
+    /// them it is, also when its file is in the list twice. `None`: the list gives it one
+    /// ([`ListPlayer::items`]).
+    pub id: Option<u64>,
+}
+
+/// The largest item id (every whole number up to it is exact in JSON).
+pub const MAX_ID: u64 = (1 << 53) - 1;
+
+/// An item that couldn't be played, and why.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skipped {
+    /// The item's id ([`ListItem::id`]).
+    pub id: u64,
+    pub path: String,
+    pub error: String,
 }
 
 /// How a list plays.
@@ -67,8 +83,11 @@ pub struct ListStatus {
     pub paused: bool,
     /// It reached the end of its last item and doesn't loop.
     pub ended: bool,
-    /// The last item that couldn't be played, and why (it is skipped).
+    /// Why the item just tried couldn't be played, until another one plays.
     pub error: Option<String>,
+    /// The last item skipped as it couldn't be played: kept while others play, until it
+    /// plays to its end or leaves the list.
+    pub skipped: Option<Skipped>,
 }
 
 enum ListCmd {
@@ -90,6 +109,8 @@ struct ListCtl {
 /// A playlist playing as an output. Dropping it stops the output.
 pub struct ListPlayer {
     out: Arc<Output>,
+    /// The items as last given, each with its id.
+    items: Mutex<Vec<ListItem>>,
     ctl: Arc<ListCtl>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -109,7 +130,7 @@ impl ListPlayer {
     pub fn open(
         publisher: &Publisher,
         mut out_cfg: OutputConfig,
-        items: Vec<ListItem>,
+        mut items: Vec<ListItem>,
         ff: Arc<Ffmpeg>,
         mut cfg: ListConfig,
     ) -> io::Result<Self> {
@@ -118,6 +139,7 @@ impl ListPlayer {
                 "at most {MAX_ITEMS} items"
             )));
         }
+        number(&mut items, &[]);
         out_cfg.codec = None;
         // (A colour description of the application's stands for every item.)
         let own_colour = out_cfg.color_info.is_none();
@@ -133,15 +155,17 @@ impl ListPlayer {
                 paused: cfg.paused,
                 ended: false,
                 error: None,
+                skipped: None,
             }),
             stop: AtomicBool::new(false),
         });
-        let (o, c) = (out.clone(), ctl.clone());
+        let (o, c, first) = (out.clone(), ctl.clone(), items.clone());
         let thread = std::thread::Builder::new()
             .name("idn-list-player".into())
-            .spawn(move || run(&o, &c, items, &ff, &cfg, own_colour))?;
+            .spawn(move || run(&o, &c, first, &ff, &cfg, own_colour))?;
         Ok(ListPlayer {
             out,
+            items: Mutex::new(items),
             ctl,
             thread: Some(thread),
         })
@@ -182,13 +206,23 @@ impl ListPlayer {
         self.cmd(ListCmd::Restart);
     }
 
-    /// Replaces the items; the one showing goes on if it is still in the list.
-    pub fn set_items(&self, items: Vec<ListItem>) -> Result<(), String> {
+    /// Replaces the items; the one showing goes on if it is still in the list: the one with
+    /// its id, else (given without ids) the one with its file, a file listed twice told
+    /// apart by the order.
+    pub fn set_items(&self, mut items: Vec<ListItem>) -> Result<(), String> {
         if items.len() > MAX_ITEMS {
             return Err(format!("at most {MAX_ITEMS} items"));
         }
+        let mut now = self.items.lock_ok();
+        number(&mut items, &now);
+        now.clone_from(&items);
         self.cmd(ListCmd::Items(items));
         Ok(())
+    }
+
+    /// The items as last given, each with its id.
+    pub fn items(&self) -> Vec<ListItem> {
+        self.items.lock_ok().clone()
     }
 
     pub fn status(&self) -> ListStatus {
@@ -203,6 +237,53 @@ impl Drop for ListPlayer {
             let _ = t.join();
         }
     }
+}
+
+/// Gives every item of `items` its id: its own where it has one no item before it has;
+/// else that of an item of `was` (the list before) with the same file, in order, which
+/// `items` doesn't name otherwise; else a new one, in neither list.
+pub(super) fn number(items: &mut [ListItem], was: &[ListItem]) {
+    let mut used = BTreeSet::new();
+    for i in items.iter_mut() {
+        i.id =
+            i.id.filter(|id| (1..=MAX_ID).contains(id) && used.insert(*id));
+    }
+    let old: BTreeSet<u64> = was.iter().filter_map(|i| i.id).collect();
+    let mut last = old.union(&used).copied().max().unwrap_or(0);
+    for i in items.iter_mut().filter(|i| i.id.is_none()) {
+        let same = was
+            .iter()
+            .filter(|w| w.path == i.path)
+            .filter_map(|w| w.id)
+            .find(|id| !used.contains(id));
+        let id = same.unwrap_or_else(|| {
+            loop {
+                last = last % MAX_ID + 1;
+                if !used.contains(&last) && !old.contains(&last) {
+                    return last;
+                }
+            }
+        });
+        used.insert(id);
+        i.id = Some(id);
+    }
+}
+
+/// Where item `k` of `was` is in `items`: the one with its id, else the one with its file
+/// (listed several times: the same one of them in order, or the last there is).
+pub(super) fn place_of(was: &[ListItem], k: usize, items: &[ListItem]) -> Option<usize> {
+    let item = was.get(k)?;
+    if let Some(i) = items.iter().position(|i| i.id == item.id) {
+        return Some(i);
+    }
+    let before = was[..k].iter().filter(|i| i.path == item.path).count();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.path == item.path)
+        .map(|(n, _)| n)
+        .take(before + 1)
+        .last()
 }
 
 /// The order a list's `n` items play in.
@@ -354,6 +435,13 @@ fn run(
         s.ended = ended;
     };
     let mut ended = false;
+    let skip = |item: &ListItem, error: String| {
+        ctl.status.lock_ok().skipped = Some(Skipped {
+            id: item.id.unwrap_or(0),
+            path: item.path.clone(),
+            error,
+        });
+    };
     while !ctl.stop.load(Ordering::Relaxed) {
         if let Some(place) = want.take() {
             if let Some(p) = now.take() {
@@ -370,6 +458,7 @@ fn run(
                     Err(e) => {
                         // Skipped, after a moment (a list of missing files doesn't spin).
                         ctl.status.lock_ok().error = Some(format!("{}: {e}", item.path));
+                        skip(item, e.to_string());
                         std::thread::sleep(Duration::from_millis(500));
                         want = next_place(at, ord.len(), cfg.looped);
                         ended = want.is_none();
@@ -406,15 +495,30 @@ fn run(
                     }
                 }
                 ListCmd::Items(new) => {
-                    // The item showing keeps playing where it is now in the list.
-                    let current = ord
-                        .get(at)
-                        .and_then(|&i| items.get(i))
-                        .map(|i| i.path.clone());
+                    // The item showing (or about to) keeps playing where it is now in the
+                    // list; one that is another file now starts.
+                    let aim = ord.get(want.unwrap_or(at)).copied();
+                    let place = aim.and_then(|k| place_of(&items, k, &new));
+                    let same = aim
+                        .zip(place)
+                        .is_some_and(|(k, i)| items[k].path == new[i].path);
                     items = new;
                     ord = order(items.len(), cfg.shuffle);
-                    match current.and_then(|c| items.iter().position(|i| i.path == c)) {
-                        Some(i) => at = ord.iter().position(|&p| p == i).unwrap_or(0),
+                    {
+                        let mut s = ctl.status.lock_ok();
+                        if let Some(id) = s.skipped.as_ref().map(|x| x.id)
+                            && !items.iter().any(|i| i.id == Some(id))
+                        {
+                            s.skipped = None;
+                        }
+                    }
+                    match place {
+                        Some(i) => {
+                            at = ord.iter().position(|&p| p == i).unwrap_or(0);
+                            if want.is_some() || !same {
+                                want = Some(at);
+                            }
+                        }
                         None => {
                             at = 0;
                             want = (!items.is_empty()).then_some(0);
@@ -434,14 +538,18 @@ fn run(
             && let Some(p) = now.as_ref()
         {
             let state = p.ctl.status.lock_ok().state.clone();
+            let item = ord.get(at).and_then(|&i| items.get(i));
+            let failed = matches!(state, PlayerState::Failed(_));
             let done = match state {
                 PlayerState::Ended => true,
                 PlayerState::Failed(e) => {
-                    ctl.status.lock_ok().error = Some(e);
+                    ctl.status.lock_ok().error = Some(e.clone());
+                    if let Some(item) = item {
+                        skip(item, e);
+                    }
                     true
                 }
                 _ => {
-                    let item = ord.get(at).and_then(|&i| items.get(i));
                     p.picture
                         && item.is_some_and(|i| {
                             p.shown + p.since.map_or(Duration::ZERO, |t| t.elapsed())
@@ -449,6 +557,15 @@ fn run(
                         })
                 }
             };
+            if done && !failed {
+                // Played to its end: no longer the one skipped.
+                let mut s = ctl.status.lock_ok();
+                if let Some(id) = s.skipped.as_ref().map(|x| x.id)
+                    && item.is_some_and(|i| i.id == Some(id))
+                {
+                    s.skipped = None;
+                }
+            }
             if done {
                 want = next_place(at, ord.len(), cfg.looped);
                 if want == Some(0) && cfg.shuffle {

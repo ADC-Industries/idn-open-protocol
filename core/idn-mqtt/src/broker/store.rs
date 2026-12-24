@@ -9,9 +9,9 @@ impl Broker {
     /// writes go one at a time, so the copy saved last is the newest, and a sequence
     /// number a message was stored under is never saved lower (one copied before a
     /// message was routed and saved after it made the numbers start over at the next
-    /// start, writing over the queue).
+    /// start, writing over the queue). A failure is logged, once an outage.
     pub(super) fn save_session(&self, client: &str, forget: bool) -> io::Result<()> {
-        self.db_write(|w| {
+        let saved = self.db_write(|w| {
             let from = queue_key(client, 0);
             let to = queue_key(client, u64::MAX);
             if forget {
@@ -31,7 +31,21 @@ impl Broker {
                     Ok(())
                 }
             }
-        })
+        });
+        let failed = saved.is_err();
+        let was = self
+            .0
+            .sessions_unsaved
+            .swap(failed, std::sync::atomic::Ordering::Relaxed);
+        match &saved {
+            Err(e) if !was => idn_open_protocol::log::log(&format!(
+                "mqtt: the sessions can't be saved ({client:?}: {e}); a subscription to keep \
+                 is refused until they can"
+            )),
+            Ok(()) if was => idn_open_protocol::log::log("mqtt: the sessions are saved again"),
+            _ => {}
+        }
+        saved
     }
 
     /// Publishes `msg` as [`Broker::publish`]; when nothing takes it (no persistent

@@ -44,7 +44,7 @@ use events::*;
 mod handle;
 mod services;
 mod startup;
-pub use handle::{Handle, PARTS_MOST, STORE_CLOSE_MOST};
+pub use handle::{Handle, PARTS_MOST, STORE_ANSWER_MOST, STORE_CLOSE_MOST};
 use services::*;
 pub use startup::start;
 #[cfg(test)]

@@ -470,6 +470,37 @@ impl NodeFiles {
         Ok(info)
     }
 
+    /// What a fetch of offer `o` came to: told and logged; the offer dropped only on the
+    /// Site Manager's last word, or for a file too large to take here. A failure here (the
+    /// disk, a folder's or a part's permissions), though of the same kind, is tried again.
+    fn fetch_ended(&self, o: &Offer, r: io::Result<FileInfo>) {
+        match r {
+            Ok(info) => {
+                idn_open_protocol::log::log(&format!(
+                    "files: {} ({} bytes) received from the Site Manager",
+                    info.name, info.size
+                ));
+                let _ = self.events.send(info);
+            }
+            Err(e) if lf::is_final_answer(&e) => {
+                idn_open_protocol::log::log(&format!(
+                    "files: {} not fetched: {e}; offer dropped",
+                    o.name
+                ));
+                let _ = self.delete(&o.id);
+            }
+            Err(e) => {
+                static SAID: Mutex<idn_open_protocol::log::Throttle> = Mutex::new(
+                    idn_open_protocol::log::Throttle::new(Duration::from_secs(60)),
+                );
+                SAID.lock_ok().log(
+                    &format!("files: {} not fetched yet: {e} (tried again)", o.name),
+                    "fetch failures",
+                );
+            }
+        }
+    }
+
     /// Answers the Site Manager's fetch of a file this machine offered (`OP_FETCH`); the
     /// copy goes once it was taken whole.
     pub(crate) async fn serve(
@@ -563,40 +594,7 @@ pub(crate) async fn run(node: impl Fn() -> Option<LinkClient> + Send + 'static) 
                     let _permit = files2.fetches.clone().acquire_owned().await;
                     let r = files2.fetch(&link2, &o).await;
                     files2.fetching.lock_ok().remove(&o.id);
-                    match r {
-                        Ok(info) => {
-                            idn_open_protocol::log::log(&format!(
-                                "files: {} ({} bytes) received from the Site Manager",
-                                info.name, info.size
-                            ));
-                            let _ = files2.events.send(info);
-                        }
-                        // For good: the offer dropped (the Site Manager no longer has it,
-                        // it is too large here, or refused).
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::NotFound
-                                    | io::ErrorKind::FileTooLarge
-                                    | io::ErrorKind::PermissionDenied
-                            ) =>
-                        {
-                            idn_open_protocol::log::log(&format!(
-                                "files: {} not fetched: {e}; offer dropped",
-                                o.name
-                            ));
-                            let _ = files2.delete(&o.id);
-                        }
-                        Err(e) => {
-                            static SAID: Mutex<idn_open_protocol::log::Throttle> = Mutex::new(
-                                idn_open_protocol::log::Throttle::new(Duration::from_secs(60)),
-                            );
-                            SAID.lock_ok().log(
-                                &format!("files: {} not fetched yet: {e} (tried again)", o.name),
-                                "fetch failures",
-                            );
-                        }
-                    }
+                    files2.fetch_ended(&o, r);
                 });
             }
         }
@@ -641,6 +639,35 @@ mod tests {
         assert_eq!(hex16(&"0f".repeat(16)), Some([0x0f; 16]));
         assert_eq!(hex16("../"), None);
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A failure of this machine's own disk keeps the offer, whatever its kind; the Site
+    /// Manager's last word drops it.
+    #[test]
+    fn only_a_last_word_drops_an_offer() {
+        let d = std::env::temp_dir().join(format!("idn-node-files-{}", lf::new_id()));
+        let f = NodeFiles::new(&d, None);
+        let o = Offer {
+            id: lf::new_id(),
+            name: "show.mp4".into(),
+            size: 1 << 20,
+            sha256: "ab".repeat(32),
+        };
+        assert_eq!(f.offered(&serde_json::to_vec(&o).unwrap()).0, wire::ST_OK);
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::FileTooLarge,
+        ] {
+            f.fetch_ended(&o, Err(io::Error::new(kind, "this disk")));
+            assert_eq!(f.pending(), vec![o.clone()], "{kind:?}");
+        }
+        f.fetch_ended(
+            &o,
+            Err(lf::final_answer(io::ErrorKind::NotFound, "no such file")),
+        );
+        assert!(f.pending().is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

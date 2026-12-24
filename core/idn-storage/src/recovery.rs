@@ -4,7 +4,8 @@
 //! is of the same make as a site's backup, whose rules for the passphrase it has.
 
 use crate::{Location, Locations};
-use idn_common::err::{invalid_data, invalid_input};
+use idn_common::code::Code;
+use idn_common::err::invalid_input;
 use serde_json::{Value, json};
 use std::io;
 
@@ -23,10 +24,13 @@ pub fn export(locations: &Locations, passphrase: &str) -> io::Result<Vec<u8>> {
         match l.location {
             Ok(l) => all.push(l),
             Err(e) => {
-                return Err(invalid_input(format!(
-                    "{}: {e}: enter its sign-in again, or remove it, first",
-                    l.name
-                )));
+                return Err(Code::OutsideFailed.io_as(
+                    io::ErrorKind::InvalidInput,
+                    format_args!(
+                        "{}: {e}: enter its sign-in again, or remove it, first",
+                        l.name
+                    ),
+                ));
             }
         }
     }
@@ -75,6 +79,11 @@ pub fn open(bytes: &[u8], passphrase: &str) -> io::Result<Vec<Location>> {
         .flatten()
         .map(|l| Location::from_json(l).map_err(invalid_data))
         .collect()
+}
+
+/// What is wrong with the file given.
+fn invalid_data(why: impl std::fmt::Display) -> io::Error {
+    Code::BadRequest.io_as(io::ErrorKind::InvalidData, why)
 }
 
 /// An empty folder, removed when done.

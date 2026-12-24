@@ -399,6 +399,24 @@ pub struct Capture {
     sent: Arc<AtomicU64>,
     /// What was opened: the device, its picture size.
     pub what: String,
+    /// Why its thread ended, once it has.
+    over: Option<String>,
+}
+
+/// Why the capture's `thread` ended, once it has: kept in `over`, so it is said however
+/// often it is asked.
+fn thread_ended(
+    thread: &mut Option<std::thread::JoinHandle<io::Result<()>>>,
+    over: &mut Option<String>,
+) -> Option<String> {
+    if let Some(t) = thread.take_if(|t| t.is_finished()) {
+        *over = Some(match t.join() {
+            Ok(Ok(())) => "stopped".into(),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "the capture thread failed".into(),
+        });
+    }
+    over.clone()
 }
 
 impl Capture {
@@ -543,6 +561,7 @@ impl Capture {
             shared_area: None,
             sent,
             what,
+            over: None,
         })
     }
 
@@ -606,6 +625,7 @@ impl Capture {
                         shared_area,
                         sent,
                         what,
+                        over: None,
                     });
                 }
                 Err(e) => {
@@ -654,6 +674,7 @@ impl Capture {
             shared_area,
             sent,
             what,
+            over: None,
         })
     }
 
@@ -696,7 +717,8 @@ impl Capture {
         self.sent.load(Ordering::Relaxed)
     }
 
-    /// `Some` once the capture has ended (the device went away): why.
+    /// `Some` once the capture has ended (the device went away): why, at every call from
+    /// then on.
     pub fn ended(&mut self) -> Option<String> {
         #[cfg(target_os = "linux")]
         if let Some(s) = &self.share {
@@ -706,15 +728,7 @@ impl Capture {
         if let Some(d) = &self.direct {
             return d.ended();
         }
-        if self.thread.as_ref().is_some_and(|t| t.is_finished()) {
-            let r = self.thread.take().map(|t| t.join());
-            return Some(match r {
-                Some(Ok(Ok(()))) => "stopped".into(),
-                Some(Ok(Err(e))) => e.to_string(),
-                _ => "the capture thread failed".into(),
-            });
-        }
-        None
+        thread_ended(&mut self.thread, &mut self.over)
     }
 }
 
@@ -1000,6 +1014,27 @@ impl Drop for Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn why_a_capture_ended_is_said_each_time() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let mut thread = Some(std::thread::spawn(move || {
+            let _ = wait.recv();
+            Err(io::Error::other("the device went away"))
+        }));
+        let mut over = None;
+        assert_eq!(thread_ended(&mut thread, &mut over), None, "still running");
+        drop(go);
+        while thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                thread_ended(&mut thread, &mut over).as_deref(),
+                Some("the device went away")
+            );
+        }
+    }
 
     #[test]
     fn an_age_is_plausible_from_0_to_500_ms() {

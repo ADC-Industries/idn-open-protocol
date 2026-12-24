@@ -20,6 +20,7 @@
 
 use crate::machine::client::LinkClient;
 use crate::punch::{DIRECT_ASK, DIRECT_STUN};
+use idn_common::code::{Code, Refusal};
 use idn_common::sync::LockOk;
 use idn_nat::punch::PUNCH_PACKET;
 use std::collections::HashMap;
@@ -158,7 +159,7 @@ impl Direct {
         if self.asker.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
-                "this machine has no site link",
+                Code::NoLink.why("this machine has no site link"),
             ));
         }
         // Looked up and added under one lock: two asking at once get one port.
@@ -265,17 +266,19 @@ impl Direct {
         let asker = self
             .asker
             .as_ref()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no site link"))?;
+            .ok_or_else(|| Code::NoLink.io("no site link"))?;
         let (sock, public) = bind_public(&asker.stun().await, to.ip()).await?;
         let body = serde_json::json!({ "to": to.to_string(), "addr": public.to_string() });
         let (st, answer) = asker
             .ask(serde_json::to_vec(&body).unwrap_or_default())
             .await?;
         if st != crate::wire::ST_OK {
-            return Err(io::Error::other(format!(
-                "the Site Manager said: {}",
-                String::from_utf8_lossy(&answer)
-            )));
+            // (The other machine's own answer comes through the Site Manager as it is.)
+            let no = Refusal::read(&answer, Code::MachineRefused);
+            return Err(no.code.io_as(
+                io::ErrorKind::Other,
+                format_args!("the Site Manager said: {no}"),
+            ));
         }
         let far = far_addr(&answer)?;
         punch(&sock, far).await;

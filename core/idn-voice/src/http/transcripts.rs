@@ -8,7 +8,7 @@
 //! those kept need neither.
 
 use super::recordings::{LIST_MAX, ListQuery, entry, pick_of, yes};
-use super::{admin, asked_here, bad, err, not_here};
+use super::{admin, asked_here, bad, body_of, err, not_here};
 use crate::Voice;
 use crate::model::{model_name_form, transcript_language_form};
 use crate::store::Transmission;
@@ -20,7 +20,6 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -28,15 +27,6 @@ use std::sync::Arc;
 pub const SEARCH_TEXT_MAX: usize = 200;
 /// Recordings a search gives when no `limit` is asked.
 pub const SEARCH_DEFAULT: usize = 50;
-
-/// A body that may be empty (all its fields left out): its fields, or why not.
-#[allow(clippy::result_large_err)] // (a response to hand back as it is)
-fn body_of<T: DeserializeOwned + Default>(b: &Bytes) -> Result<T, Response> {
-    if b.iter().all(u8::is_ascii_whitespace) {
-        return Ok(T::default());
-    }
-    serde_json::from_slice(b).map_err(|e| bad(format!("the body: {e}")))
-}
 
 /// The host's transcriber, or the answer of a server that makes no transcripts.
 #[allow(clippy::result_large_err)]
@@ -361,6 +351,8 @@ pub(super) struct BulkBody {
     channel: Option<String>,
     from_id: Option<String>,
     handset: Option<String>,
+    /// One conversation of a dispatch line: its driver's key.
+    conversation: Option<String>,
     language: Option<String>,
     model: Option<String>,
     #[serde(default)]
@@ -429,11 +421,15 @@ pub(super) async fn bulk(State(v): State<Voice>, headers: HeaderMap, body: Bytes
                     channel: b.channel.clone(),
                     from_id: b.from_id.clone(),
                     handset: b.handset.clone(),
-                    limit: Some((limit + 1).min(LIST_MAX)),
+                    conversation: b.conversation.clone(),
                     order: Some("asc".into()),
                     ..ListQuery::default()
                 };
-                let (pick, keep) = pick_of(&v2, &q).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                let (mut pick, keep) =
+                    pick_of(&v2, &q).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                // (One more than is queued tells whether others are left; past the
+                // list's own limit too.)
+                pick.limit = limit + 1;
                 let jobs = &v2.hub.transcripts;
                 let wanted = |r: &Transmission| {
                     keep(r)
@@ -580,6 +576,8 @@ pub(super) struct SearchQuery {
     channel: Option<String>,
     from_id: Option<String>,
     handset: Option<String>,
+    /// One conversation of a dispatch line: its driver's key.
+    conversation: Option<String>,
     /// Recordings at most ([`SEARCH_DEFAULT`], at most the list's most).
     limit: Option<usize>,
     before_id: Option<u64>,
@@ -640,6 +638,7 @@ pub(super) async fn search(
             channel: q.channel,
             from_id: q.from_id,
             handset: q.handset,
+            conversation: q.conversation,
             limit: Some(q.limit.unwrap_or(SEARCH_DEFAULT).clamp(1, LIST_MAX)),
             before_id: q.before_id,
             order: q.order,

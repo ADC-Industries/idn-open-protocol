@@ -284,6 +284,15 @@ impl Live {
     }
 }
 
+/// What [`Broker::keep`] stored: for how many sessions; the messages for clients connected
+/// now (client, its connection, message), to hand over once stored; the connections whose
+/// queue grew.
+type Kept = (
+    usize,
+    Vec<(String, u64, Msg)>,
+    Vec<mpsc::UnboundedSender<Out>>,
+);
+
 #[derive(Default)]
 struct State {
     live: HashMap<String, Live>,
@@ -457,6 +466,16 @@ struct Inner {
     /// the two never interleave (a message published twice, or a newer one going before
     /// an older one of its topic).
     held: Mutex<Option<Held>>,
+    /// Held over a stored message's write and its hand-over to the clients connected, so
+    /// that they get the messages in the order the store took them (the last one given is
+    /// the one retained).
+    order: Mutex<()>,
+    /// Whether the last save of a session failed: said once an outage, not for each
+    /// client's.
+    sessions_unsaved: std::sync::atomic::AtomicBool,
+    /// The store's writes fail at their end (the tests' full disk).
+    #[cfg(test)]
+    fail_writes: std::sync::atomic::AtomicBool,
 }
 
 /// What is held ([`Broker::publish_or_hold`]), as the store has it.
@@ -501,7 +520,33 @@ impl Broker {
         &self,
         f: impl FnOnce(&idn_store::Write<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
-        off_runtime(|| self.0.db.write(f))
+        off_runtime(|| self.store_write(f))
+    }
+
+    /// [`db_write`](Self::db_write) on the thread it is called on.
+    fn store_write<T>(
+        &self,
+        f: impl FnOnce(&idn_store::Write<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        #[cfg(test)]
+        if self
+            .0
+            .fail_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // As a full disk does: all of it done, then not kept.
+            return self
+                .0
+                .db
+                .write(|w| f(w).and_then(|_| Err(err("the write failed"))));
+        }
+        self.0.db.write(f)
+    }
+
+    /// The program stops: the broker's store closes by `until`
+    /// ([`idn_store::Store::closing`]).
+    pub fn store_closing(&self, until: std::time::Instant, call: std::time::Duration) {
+        self.0.db.closing(until, call);
     }
 
     /// A read of the broker's store. On Postgres it goes off the runtime's threads
@@ -621,6 +666,10 @@ impl Broker {
                 ..Default::default()
             }),
             held: Mutex::new(None),
+            order: Mutex::new(()),
+            sessions_unsaved: false.into(),
+            #[cfg(test)]
+            fail_writes: false.into(),
         }));
         // Sessions whose expiry passed are forgotten, with their queues. Held weakly: a
         // broker let go of (stopped, or a start that failed after this) closes its store
@@ -710,70 +759,95 @@ impl Broker {
         // the order they were taken (a client reading its queue after a later number
         // never skips an earlier one). The broker's state is locked only to decide and
         // take the numbers, never across a store call: a slow store (Postgres) holds up
-        // the publishers storing, not every client.
-        let (stored, sent, notify) = self.db_write(|w| {
-            let (mut stored, mut sent) = (0, 0);
-            let mut notify = Vec::new();
-            // (Client, its sequence, the message as stored.)
-            let mut rows: Vec<(String, u64, Vec<u8>)> = Vec::new();
-            // The sessions given a new number, as they are after it.
-            let mut changed: Vec<(String, Vec<u8>)> = Vec::new();
-            {
-                let mut st = self.0.state.lock_ok();
-                let State { live, sessions, .. } = &mut *st;
-                for (client, s) in sessions.iter_mut() {
-                    // The subscription granting the most, of those matching.
-                    let best = s
-                        .subs
-                        .iter()
-                        .filter(|f| !(f.nolocal && from == Some(client.as_str())))
-                        .filter(|f| mb::matches(&msg.topic, &f.filter))
-                        .max_by_key(|f| f.qos);
-                    let Some(sub) = best else { continue };
-                    let mut m = msg.clone();
-                    m.qos = msg.qos.min(sub.qos);
-                    m.retain = sub.rap && msg.retain;
-                    if s.expiry_s > 0 && m.qos >= 1 {
-                        // Taken in memory before it is stored: a write that fails leaves
-                        // a gap in the numbers, never a number used twice.
-                        s.next_seq += 1;
-                        rows.push((client.clone(), s.next_seq, m.encode()));
-                        changed.push((client.clone(), serde_json::to_vec(&*s).map_err(err)?));
-                        stored += 1;
-                        if let Some(l) = live.get(client) {
-                            notify.push(l.tx.clone());
-                        }
-                    } else if !persistent_only && let Some(l) = live.get(client) {
-                        l.deliver(m);
-                        sent += 1;
+        // the publishers storing, not every client. The clients connected get it once it is
+        // stored: a write that fails has handed nothing over, and the message sent again
+        // comes once.
+        off_runtime(|| {
+            let _order = self.0.order.lock_ok();
+            let (stored, direct, notify) =
+                self.store_write(|w| self.keep(w, msg, from, persistent_only))?;
+            for n in notify {
+                let _ = n.send(Out::Queued);
+            }
+            let mut sent = 0;
+            let st = self.0.state.lock_ok();
+            for (client, conn, m) in direct {
+                // (The same connection still: one made meanwhile has its own subscriptions.)
+                if let Some(l) = st.live.get(&client).filter(|l| l.conn == conn) {
+                    l.deliver(m);
+                    sent += 1;
+                }
+            }
+            Ok((stored, sent))
+        })
+    }
+
+    /// Stores `msg` in the write `w`, for the sessions kept and as retained; how many
+    /// sessions, and who is to be told once the write is done.
+    fn keep(
+        &self,
+        w: &idn_store::Write<'_>,
+        msg: &Msg,
+        from: Option<&str>,
+        persistent_only: bool,
+    ) -> io::Result<Kept> {
+        let mut stored = 0;
+        let mut direct = Vec::new();
+        let mut notify = Vec::new();
+        // (Client, its sequence, the message as stored.)
+        let mut rows: Vec<(String, u64, Vec<u8>)> = Vec::new();
+        // The sessions given a new number, as they are after it.
+        let mut changed: Vec<(String, Vec<u8>)> = Vec::new();
+        {
+            let mut st = self.0.state.lock_ok();
+            let State { live, sessions, .. } = &mut *st;
+            for (client, s) in sessions.iter_mut() {
+                // The subscription granting the most, of those matching.
+                let best = s
+                    .subs
+                    .iter()
+                    .filter(|f| !(f.nolocal && from == Some(client.as_str())))
+                    .filter(|f| mb::matches(&msg.topic, &f.filter))
+                    .max_by_key(|f| f.qos);
+                let Some(sub) = best else { continue };
+                let mut m = msg.clone();
+                m.qos = msg.qos.min(sub.qos);
+                m.retain = sub.rap && msg.retain;
+                if s.expiry_s > 0 && m.qos >= 1 {
+                    // Taken in memory before it is stored: a write that fails leaves
+                    // a gap in the numbers, never a number used twice.
+                    s.next_seq += 1;
+                    rows.push((client.clone(), s.next_seq, m.encode()));
+                    changed.push((client.clone(), serde_json::to_vec(&*s).map_err(err)?));
+                    stored += 1;
+                    if let Some(l) = live.get(client) {
+                        notify.push(l.tx.clone());
                     }
+                } else if !persistent_only && let Some(l) = live.get(client) {
+                    direct.push((client.clone(), l.conn, m));
                 }
             }
-            if msg.retain && !persistent_only {
-                if msg.payload.is_empty() {
-                    w.remove(RETAINED, msg.topic.as_str())?;
-                } else {
-                    w.insert(RETAINED, msg.topic.as_str(), msg.encode().as_slice())?;
-                }
-            }
-            for (client, seq, m) in &rows {
-                w.insert(QUEUE, queue_key(client, *seq).as_slice(), m.as_slice())?;
-                // The newest MAX_QUEUED kept for a session (its numbers follow on, so the
-                // one that many back goes): an application gone for good grew the store
-                // until the disk filled.
-                if let Some(old) = seq.checked_sub(MAX_QUEUED) {
-                    w.remove(QUEUE, queue_key(client, old).as_slice())?;
-                }
-            }
-            for (client, rec) in &changed {
-                w.insert(SESSIONS, client.as_str(), rec.as_slice())?;
-            }
-            Ok((stored, sent, notify))
-        })?;
-        for n in notify {
-            let _ = n.send(Out::Queued);
         }
-        Ok((stored, sent))
+        if msg.retain && !persistent_only {
+            if msg.payload.is_empty() {
+                w.remove(RETAINED, msg.topic.as_str())?;
+            } else {
+                w.insert(RETAINED, msg.topic.as_str(), msg.encode().as_slice())?;
+            }
+        }
+        for (client, seq, m) in &rows {
+            w.insert(QUEUE, queue_key(client, *seq).as_slice(), m.as_slice())?;
+            // The newest MAX_QUEUED kept for a session (its numbers follow on, so the
+            // one that many back goes): an application gone for good grew the store
+            // until the disk filled.
+            if let Some(old) = seq.checked_sub(MAX_QUEUED) {
+                w.remove(QUEUE, queue_key(client, old).as_slice())?;
+            }
+        }
+        for (client, rec) in &changed {
+            w.insert(SESSIONS, client.as_str(), rec.as_slice())?;
+        }
+        Ok((stored, direct, notify))
     }
 
     // ---- connections

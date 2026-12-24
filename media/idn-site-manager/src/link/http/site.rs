@@ -66,9 +66,9 @@ pub(super) async fn machine_link_test(
         match serde_json::from_slice(&body) {
             Ok(v) => v,
             Err(e) => {
-                return api_err(&crate::site_api::ApiError::BadRequest(format!(
-                    "the body: {e}"
-                )));
+                return api_err(&crate::site_api::ApiError::BadRequest(
+                    format!("the body: {e}").into(),
+                ));
             }
         }
     };
@@ -77,7 +77,7 @@ pub(super) async fn machine_link_test(
     // (A machine not on the link is looked for in the store: off the runtime's workers.)
     let r = tokio::task::spawn_blocking(move || sm.link_test(&fp2, &b2).map_err(Into::into))
         .await
-        .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string())));
+        .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string().into())));
     match r {
         Ok(v) => {
             app.sm.audit(&c.name, &fp, "machine.link_test", v.clone());

@@ -293,6 +293,16 @@ fn input_state(
             .as_ref()
             .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(30))
             .map(|(_, e)| e.clone()),
+        read_back_error: {
+            #[cfg(feature = "gpu")]
+            {
+                i.pics.reads.error()
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                None
+            }
+        },
         // Lost while in use (§S.37): why, and the attempts to reach it since.
         lost: i.status.lost.lock_ok().clone(),
         attempts: {

@@ -310,6 +310,7 @@ pub(super) fn wire_parts(
     log_name: Option<String>,
 ) -> io::Result<crate::SiteParts> {
     let journal = crate::journal::Journal::open(store, log_name.clone())?;
+    journal.take_alerts(a);
     let updates = crate::updates::Updates::new(dir, a.clone(), store.clone(), log_name.clone());
     {
         let u = users.clone();

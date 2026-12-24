@@ -46,7 +46,8 @@ programs_dir, place, … })`, then the services it names run from IDN's programs
 
 - **JSON** both ways. A refusal or failure: a 4xx/5xx status and `{"ok": false, "error":
   "…"}` (`Content-Type: application/json`; the error is a sentence for a person), in
-  every IDN program (Voice and the link API too, since 2026-12-02). The status: 401 not
+  every IDN program (Voice and the link API too, since 2026-12-02). A refusal also has
+  `code`, for the program to act on ("Refusal codes" below). The status: 401 not
   logged in (no credential, or one expired or refused: log in again), 403 logged in but
   not allowed (a role, a token's scope, the change header missing, another site's page),
   400 bad input, 404 nothing such, 421 the wrong host name, 423 locked, 429 too many
@@ -100,7 +101,9 @@ programs_dir, place, … })`, then the services it names run from IDN's programs
   self-signed certificate instead. Renewed by itself (7 days' life, renewed at half);
   joining, leaving and renewals apply without a restart; a revoked machine's lapses within
   7 days. A machine **not in a site** presents the program's self-signed certificate: pin
-  the fingerprint the program prints. (A phone pinning a desk's own certificate stops
+  the fingerprint the program prints. (It is made once. While its key file can't be read
+  the port stays off the network and the log says why; a damaged key is set aside and a new
+  certificate made, to be pinned again.) (A phone pinning a desk's own certificate stops
   connecting once that machine joins a site: pin the site CA instead.) The Site
   Manager's own port (29202) stays self-signed.
 - **Comparison codes** (a machine joining the site, two computers linking): six digits,
@@ -109,6 +112,63 @@ programs_dir, place, … })`, then the services it names run from IDN's programs
   `pairs/answer` and `pairs/confirm` `code`), it is taken with or without the space. The
   Site Manager's pending joins (`status`) and the Node's `status` (`code` while pending or
   to confirm) carry it; the library: `trust::show_code`, `trust::same_code`.
+
+### Refusal codes
+
+A refusal of the Site Manager or the Node has `code` beside `ok` and `error`: `{"ok": false,
+"error": "no such machine", "code": "not_found"}`; over a machine link it is `{"error",
+"code"}`. Act on the code and show the text; the text's words may change. The list is closed:
+a client that meets a code it doesn't know (a newer program's) shows the text. In Rust it is
+`idn_common::code::Code`, and `idn_common::code::Refusal {code, text}` the error with one: the
+Site Manager's hosting calls return it as `SiteError`, `code::code_of` reads it from an
+`io::Error`. The Node.js binding's `IdnError` has it as `code`. Where the Node says it: "Why
+the Node refuses" (§6).
+
+| `code` | It means |
+|---|---|
+| `not_signed_in` | No sign-in, no key, or a session, key or access token that isn't (or is no longer) good |
+| `not_allowed` | The caller is known but may not do this |
+| `needs_approval` | This program waits for approval on the Node, or is blocked there |
+| `site_locked` | The machine is locked by its site: change it at the Site Manager |
+| `not_found` | No such request, code, user, machine, file, release or page |
+| `bad_request` | Something in the request is missing or wrong |
+| `machine_offline` | The machine isn't online or connected, or runs no Node |
+| `machine_refused` | The machine answered, and said no |
+| `timeout` | No answer in time |
+| `code_wrong` | A join or link code, a PIN or a token's proof doesn't match |
+| `code_used` | The join code or token was used already |
+| `code_expired` | The join code or token is past its time |
+| `code_revoked` | The join code or token was taken back, or the machine was removed or refused |
+| `no_link` | This Site Manager or Node runs no link |
+| `no_site` | This machine is in no site |
+| `in_site` | This machine is in a site already |
+| `in_use` | The name, id, port or thing is taken or used by something |
+| `conflict` | The right request, but not in the state things are in now |
+| `busy` | The same work, or too much work, runs now: try later |
+| `too_many` | Too many tries, or too many of a thing |
+| `too_large` | Over a size limit |
+| `no_room` | The store is full |
+| `not_running` | The program or part asked isn't started, is starting or is stopping |
+| `unsupported` | This build, system or older machine can't do it |
+| `outside_failed` | Something outside failed: a storage place, a DNS or tunnel service, a router, a database, a driver |
+| `archived` | The file is in the archive: restore it first |
+| `ffmpeg_not_found` | FFmpeg is missing |
+| `internal` | A fault of IDN's own |
+
+The code is the same at every door of the Site Manager; the HTTP status is not always:
+
+| Refused because | LAN API (`/api/v1/…`, 29202) | Link API (`/api/…`, 8080) |
+|---|---|---|
+| A field is missing, unknown (old names too) or of the wrong kind | 400 `bad_request` | 422 `bad_request` where the body is read as a whole (`POST /api/updates` with `scope`, `POST /api/users` with `username`); 400 for a value it doesn't take, and for a body that isn't JSON |
+| The body isn't sent as `application/json` | not looked at | 415 `bad_request` |
+| No such machine | 404 `not_found` | 404 `not_found` |
+| The machine is known but isn't connected | 400 `machine_offline` (`link_test`: 503) | 503 `machine_offline` |
+| The machine didn't answer in time | 400 `timeout` (`rollback`: 504) | 504 `timeout` |
+| An update is offered while one is under way | 400 `busy` | 409 `busy` |
+| No staged update to stop | 409 `conflict` | 409 `conflict` |
+| Not signed in; not allowed | 401; 403 | 401; 403 |
+
+Most other refusals of a LAN command are 400 whatever their code, so go by the code.
 
 ### The push channel
 
@@ -127,7 +187,7 @@ programs_dir, place, … })`, then the services it names run from IDN's programs
   events as they happen, unasked (`{"type": "event", "event", "level", "text", …}`; see
   "Events and problems" below).
 - From the client: `{"id": 1, "cmd": "cut", "body": {…}}` → `{"type": "reply", "id": 1,
-  "ok": true, "result": {…}}` or `{…, "ok": false, "error"}`, in the order sent (the
+  "ok": true, "result": {…}}` or `{…, "ok": false, "error", "code"}`, in the order sent (the
   reply has no `id` when the message had none). A command refused (403) is also followed
   by a `denied` event on that channel only.
 
@@ -143,8 +203,14 @@ log (through the Node; the same event about the same thing once a minute at most
   (or `recovered`, `desk_link`).
 - A problem: `{"problem", "level", "text", …fields}` in `problems`.
 - `GET /api/v1/events/recent?n=` (switcher, desk, Site Manager): the newest events first
-  (the desk's: not for a bus's or an IEM mix's token).
-- The Site Manager's `GET reports` `alerts[]` have `event` and `detail` for typed ones.
+  (the desk's: not for a bus's or an IEM mix's token). The Site Manager's also takes
+  `?after=&limit=`: the events after that number, oldest first, 500 at most.
+- The Site Manager keeps every event in one journal, its own and the machines' (with
+  `fingerprint` and `app`): `GET /api/v1/events/recent` and the push channel give the same
+  entries. A program's alert without a name of its own is a `note`. `GET reports` has the
+  crash reports and logs, no alerts. An event about a machine has the machine's `name` for
+  people (not `site_link_*`, `cloud_backup_*` and what a machine says of its own sites,
+  whose `machine` or `fingerprint` says it).
 - Library: `idn_web::problems` (`Events`, `LogForward`, `event`,
   `problem`, `denied`, `loss_cause`), `Node::event`.
 
@@ -155,7 +221,7 @@ log (through the Node; the same event about the same thing once a minute at most
 | switcher | `other_site` | input, label, reason |
 | switcher | `reconnecting` | input, label, attempt, reason |
 | switcher | `recovered` | input, label |
-| switcher | `gone` | input, source (`over` when listed again) |
+| switcher | `gone` | input, source (`over` when listed again); with no source listed at all, only for inputs not connected |
 | switcher | `renamed` | input, source, to |
 | switcher | `format_mismatch` | input, label, size, fps, program {size, fps}, rate |
 | switcher | `camera_unreachable` | input, label, error (`over`) |
@@ -174,7 +240,7 @@ log (through the Node; the same event about the same thing once a minute at most
 | desk | `lost` | source, label, inputs, reason, cause (`not_found`, `unreachable`) |
 | desk | `recovered` | source, label, inputs |
 | desk | `failover` | channel, name, input, backup (`over`: back on its first input) |
-| desk | `plugin_failed` | strip (`host`: the plugin host restarted, with restarts), error (`over`) |
+| desk | `plugin_failed` | strip (`host`: the plugin host crashed and was started again, with restarts; not one that ended with no plugin in use), error (`over`) |
 | desk | `recorder_failed` | folder, path, error |
 | desk | `disk_low` | folder, path, free_gb, free_bytes (`over`) |
 | desk | `x32_unreachable` | address, error (`over`) |
@@ -186,23 +252,29 @@ log (through the Node; the same event about the same thing once a minute at most
 | desk | `feedback` | bus, strip, name, hz, level_db, notch_db (null in `detect` mode); `over` (a ring gone, or cleared): bus, strip, name, hz |
 | desk | `osc_client` | what (`joined`, `left`, `subscribed`, `unsubscribed`) and the sender as `osc_clients` lists it (`info`; §4) |
 | listening | `listener_dropped` | channel, peer, reason (on the Node's channel and log) |
-| Node | `join_denied`, `revoked`, `join_code_expired`, `join_code_burned`, `site_error` | error |
+| Node | `join_denied`, `join_code_expired`, `join_code_burned`, `site_error` | error |
 | Node | `join_code_wrong` | tries_left (again at each wrong try) |
 | Node | `already_in_site` | server (a join code typed for the site the machine is already in: refused) |
 | Node | `site_switched` | from, to, from_name, to_name, why (`hand`, `auto`): another remembered site made active (§N.43) |
-| Node | `site_revoked` | site, server: a remembered site revoked this machine |
+| Node | `site_revoked` | site, server (`over`): the site removed this machine, said once; once more with `over: true` when it is let in again. The only event for it: a site that refuses a machine it had before is this too, not `join_denied` |
+| Node | `site_record_damaged` | site, slot: what this machine kept of a remembered site was damaged and set aside: its address, passphrase and pushed settings are gone until the machine reaches it again |
 | Node | `too_many_sites` | max: joining another refused until one is forgotten |
 | Node | `site_manager_unreachable` | for_s |
 | Node | `two_sites` | sites |
 | Node | `clock_unlocked` | state (a lock lost; `over` when locked again) |
 | Node | `offline_desk_unsent` | recording, folder, files: mix versions or edit lists made on the offline desk that the site's library doesn't have yet (§4) |
 | Node | `offline_desk_discarded` | recording, folder, files: that work discarded on request, one event per folder (`info`; §4) |
-| Node | `storage_location_failed`, `storage_location_working` | id (the location's), name, kind, state, code, error, since, last_ok, used_by: a storage location stopped working on this machine (`error`), once until a use or a test of it works again (`ok`, `over`, `since` when the outage began); one tried out that never worked and that nothing uses is not told of |
+| Node | `storage_location_failed` | id (the location's), name, kind, state, code, error, since, last_ok, used_by: a storage location stopped working on this machine (`error`), once until a use or a test of it works again (`ok`, `over`, `since` when the outage began); one tried out that never worked and that nothing uses is not told of |
 | Node | any program's event | its fields, `app` |
-| Site Manager | `offline`, `service_failed`, `update_failed`, `update_rolled_back`, `version_mismatch` | fingerprint, machine, service/line, version/error, version/build/compat/site_manager (`over`; `version_mismatch` only for a version the Site Manager does not work with, its `compat` not `ok`) |
-| Site Manager | `clock_unlocked`, `clock_offset`, `link_down`, `link_slow`, `stream_loss` | fingerprint, link / stream (`over`) |
-| Site Manager | `join_denied`, `join_refused`, `device_revoked` | machine, fingerprint |
-| Site Manager | `join_code_wrong` | machine, address, tries_left |
+| Site Manager | `online`, `offline` | fingerprint, name, machine (its MQTT topic level); `online` over the link also tags, version, transport, address, clock_offset_ms, compat, on the LAN transport (`trust`): a machine's first connection and the end of its last, one entry each however it is connected; a machine that stays connected over a restart of the Site Manager isn't `online` again (an orderly stop of the Site Manager closes the links, so a machine connected only by its link is `offline` at the stop and `online` after it), one not back 60 s after it (`IDN_EVENTS_BACK_S`) is `offline`; none beside a `left` or `revoked` |
+| Site Manager | `joined` | fingerprint, name, machine, kind, method (`code`, `approval`, `token`) |
+| Site Manager | `left`, `revoked` | fingerprint, name, machine: a machine left the site by itself; was removed from it |
+| Site Manager | `compat_changed` | fingerprint, name, machine, tags, from, to (`ok`, `too_old`, `too_new`, `unknown`), version, previous_version, engine, min, max, reason: a machine's version started or stopped working with this Site Manager, once per change (the problem `version_mismatch` stays in the lists while it lasts) |
+| Site Manager | `service_failed`, `update_failed`, `update_rolled_back` | fingerprint, machine, name, service/line, version/error (`over`) |
+| Site Manager | `clock_unlocked` | fingerprint, name, state (`over`): told by the machine or by site monitoring, whichever sees it first, once |
+| Site Manager | `clock_offset`, `link_down`, `link_slow`, `stream_loss` | fingerprint, name, link / stream (`over`) |
+| Site Manager | `join_denied`, `join_refused` | machine, name, fingerprint. `join_refused`: a machine denied or removed before asks to join again; told once while it goes on asking (a machine left switched on does, every few seconds), and again after `clear` or once a day. It has no `over` |
+| Site Manager | `join_code_wrong` | machine, name, address, tries_left |
 | Site Manager | `join_code_burned` | id, why |
 | Site Manager | `join_code_expired` | id |
 | Site Manager | `site_link_slow` | machine, fingerprint, reasons (`rtt`, `loss`, `test_up`, `test_down`), rtt_ms, bandwidth: a machine's link to the Site Manager counts as slow, once as it starts (`warning`) and once as it ends (`ok`, `over`) |
@@ -212,13 +284,18 @@ log (through the Node; the same event about the same thing once a minute at most
 | Site Manager | `cloud_backup_overdue` | machine, fingerprint, job, folder, last_ok, days, since: a copy not finished for `overdue_days` (`over` when it finishes; `gone` as above) |
 | Site Manager | `cloud_backup_verify_failed`, `cloud_backup_verified` | copies, failed, files, checked, bytes, missing, mismatched, unreadable, took_ms, error, only {job, machine}, folders (the copies not whole) |
 | Site Manager | `cloud_backup_restored`, `cloud_backup_restore_failed` | job, machine (its folder; "" for the Site Manager), fingerprint, mode, as_of, fetched, bytes, aside, beside_count, failed_count, error: a cloud restore ended (`info`; `error` when it couldn't be done or some files couldn't be restored; nothing for a look or one stopped) |
-| Site Manager | `storage_location_failed`, `storage_location_working` | id (the location's), name, kind, state, code, error, since, last_ok, used_by: a storage location stopped working on the Site Manager's own machine (a machine's own comes from its Node) (`error`), once until a use or a test of it works again (`ok`, `over`, `since` when the outage began); one tried out that never worked and that nothing uses is not told of |
-| Site Manager | any machine's event | its fields, fingerprint, app |
+| Site Manager | `storage_location_failed` | id (the location's), name, kind, state, code, error, since, last_ok, used_by: a storage location stopped working on the Site Manager's own machine (a machine's own comes from its Node) (`error`), once until a use or a test of it works again (`ok`, `over`, `since` when the outage began); one tried out that never worked and that nothing uses is not told of |
+| Site Manager | any machine's event | its fields, fingerprint, app, name (the machine's, unless the event has its own); not a machine's `join_denied` or `join_code_*`, which the Site Manager tells itself |
+| Site Manager | `note` | fingerprint, app, name: a program's alert without a name |
 
 `problems` per engine: switcher `lost`, `format_mismatch`, `camera_unreachable`,
 `desk_link_lost`, `gone`, `renamed`, `overloaded`, `stream_auth_expired`,
 `stream_failed`, `setting_not_restored` (`{input, label, setting, error}`: a saved setting
-that couldn't be given back; a problem only, no event); display `lost`/`gave_up`, `screen_failed`, `card_lost`; desk `lost`, `failover`,
+that couldn't be given back; a problem only, no event), `input_not_restored` (`{label, uid,
+error}`: a saved input that couldn't be made at the start or from a setup, kept in the saved
+inputs and tried again once the Node is there; a problem only), `gpu_read_failed` (`{input, error}`,
+the input's `read_back_error`: its pictures, kept on the GPU, can't be read back from there and
+the last one read stays; a problem only); display `lost`/`gave_up`, `screen_failed`, `card_lost`; desk `lost`, `failover`,
 `plugin_failed`, `recorder_failed`, `disk_low`, `x32_unreachable`, `card_lost`,
 `clock_device_missing`, `overloaded` (with `for_s`); Node (`status.problems`) as its events above; Site Manager
 `status.attention` (below).
@@ -381,7 +458,8 @@ certificate their IDN Node holds. A machine not in a site keeps its LAN password
   `run_as(who, Command)`, `events_as(ws, who)`; the desk's `Console::command_as`,
   `events_as`, `command_answer_as`, and for a bus or IEM token `permits`, `state_for`,
   `meters_for`, `controls_for`; `Service::token_check()` / `Console::token_check()` for a network
-  front of the host's own (`web::lan::front`).
+  front of the host's own (`web::lan::front`); a switcher whose Node may come later
+  (`Service::attach_node`): `Service::token_check_to_come()`, which refuses every token until then.
 - **OSC and the desk's Mackie surface** stay full control on the LAN (OSC limited by
   `--osc-allow`, no token), written in the audit as `osc ADDR` and `surface`.
 
@@ -412,8 +490,8 @@ The OBS model (spec §S.3, §S.5, §S.7, §S.12):
 - **Layers.** A scene's `items` are its layers, bottom to top, at most 16, each with a
   stable `id`, `name`, `volunteer` (volunteers may toggle it; a flag for the UI), `fade`
   (seconds, default 0.5) and `global` (a global layer's copy, or null). `scene_items {id,
-  items}` still replaces the list; a layer sent with an `id` the scene has keeps it, one
-  without gets a new id. `scene_layer_visible {scene, layer, on}` shows or hides one layer
+  items}` still replaces the list; a layer sent with an `id` the scene has keeps it (also
+  when its input was removed since), one without gets a new id. `scene_layer_visible {scene, layer, on}` shows or hides one layer
   by id, fading over its `fade`; live (not an undo step). `scene_item_sound`
   takes `layer` (the id) or `item` (the place).
 - A scene of one full-frame layer passes its input through: the bus shows the input's
@@ -480,6 +558,9 @@ What a UI no longer works out for itself:
   characters); `inputs[].source.virtual.crop`/`to_crop` (`[x, y, w, h]`, the engine's);
   `streams[].kind` (`stream`|`recording`) and `streams[].sent_history` (`[{at, kbps}]`,
   every 2 s, 2 minutes); `network_sources` without this switcher's outputs.
+- State: `media[id].list.items[]` have an `id` (`list_items` takes them back, so a file
+  listed twice stays the item it was), and `media[id].list.skipped` (`{id, path, error}`) is
+  the last item that couldn't be played, until it plays or leaves the list.
 - State: `streams[].disk_cuts` (a recording: files ended and begun again because the disk
   couldn't keep up; a warning while above 0). A stopped recording whose file couldn't be
   finished stays in `streams` as `failed`, with `stream_failed`, until removed again.
@@ -508,8 +589,10 @@ What a UI no longer works out for itself:
 
 **Added 2026-11-18.** `add_mix {format, name, follow: true}`: a version of
 the program in another shape (its scenes and transitions, centre-cropped; its own bus
-commands refused). `destination_save {id?, name, body}` → `{id}` (body: as `stream_add`),
-`destination_remove {id}`, `go_live {ids}` → `{started, errors}`; the state's
+commands refused). `destination_save {id?, name, body}` → `{id}` (body: as `stream_add`; a `size` in it, as in
+`stream_add`, has even sides of 64 to 8192, else `bad_request`),
+`destination_remove {id}`, `go_live {ids}` → `{started, errors}` (one that runs already isn't
+started again: `already running` in `errors`); the state's
 `destinations: [{id, name, kind, target (no key), codec}]`. `streams[].live_since` (Unix
 s) and, for recordings, `disk_free`/`disk_total`. `GET /api/v1/scene.jpg?id=N&w=320`.
 `scene_snapshot {id, desk, snapshot}` (inputs' `on_air_snapshot`). `scene_layer_visible
@@ -547,7 +630,7 @@ State, for drawing the desk without knowing its layout:
   (the samples pass through untouched; `detail` says how many ms were adjusted) or
   `correcting N ppm` (the drift measured, resampled); `why_stopped`: why passing through
   last stopped (`the source paused`, `a jump in time`, `the clocks drifted`, `the site
-  clock came or went`), null if it never has. The figures behind it: `through`,
+  clock came or went`, `the latency held changed`), null if it never has. The figures behind it: `through`,
   `through_fixed_ms`, `calm_drift_ppm`, `through_ended`, `correction_ppm`.
 - What each of those lanes costs, beside `lock`: `cost` (`LaneStats::cost`; null in
   `cards.input` while it has no lane). Smoothed over the last few seconds:
@@ -935,7 +1018,9 @@ there. Played back, a control the version has set follows the version until it i
 released, then the recorded moves again; the recorded moves' file is never written for a
 version. A version is kept in one of two places, as the operator chooses, and nothing
 goes to the library by itself: **local** (on this machine only, in the machine's
-versions folder, `versions/RECORDING/mix.NAME.jsonl`, one for every desk of the machine:
+versions folder, `versions/ID/mix.NAME.jsonl`, one for every desk of the machine; `ID` is
+the recording's, `id` in its `session.json`, so another recording that gets its name later
+has none of them; a recording without an `id` goes by its folder's name:
 `ConsoleConfig::versions`, `OfflineConfig::versions`, the program's state folder by default: never in the recording's folder, never sent
 to the library's copy, not seen by other machines; a new version starts here) or
 **library** (with the recording, in its folder: for a recording of the media library, or
@@ -962,8 +1047,9 @@ nowhere is made locally; its changes may be `{"at_s", "release": […]}`), `mix_
 `moves.store`, and each recording's `"mixes"` in `GET /api/v1/recordings` (`[{"name",
 "store"}]`, both places, by name) say what there is. A desk following a recording that is
 still being made always mixes a version (`follow` when none is named: local, unless
-the operator stored it with the recording). Renaming or
-deleting a recording of the desk's own folder takes its local versions with it.
+the operator stored it with the recording). A recording's
+local versions stay with it when it is renamed or moved; deleting one of the desk's own
+folder deletes them too (not while a copy with the same `id` is there).
 
 **Clip editing** (idn-mixer.md §M.37). An offline desk cuts, moves and fades the loaded
 recording through an **edit list**, a file `edit.NAME.json` (`NAME` as a mix version's)
@@ -990,7 +1076,7 @@ for what belongs to no one track); a lane holds **regions** (`{"id", "lane", "in
 still being made, `at` on the timeline). A new list holds one region a lane, the whole of
 it. Lists are kept as mix versions are: a new one is made only where `edit_open` gives
 `store`, `"local"` on this machine only (the machine's
-versions folder, `versions/RECORDING/edit.NAME.json`, its history beside it as
+versions folder, `versions/ID/edit.NAME.json`, its history beside it as
 `edit.NAME.undo.jsonl`) or `"library"` with the recording (its folder); one that exists is
 opened where it is kept; a name in both places is the local one. Opening never makes a
 list: a name the recording hasn't, with no `store`, is refused, so a list another machine
@@ -1114,8 +1200,10 @@ Exports and waveform data through a list:
 the desk asks a Node to start one as a process: `Handle::offline_desk(&json!({"recording":
 NAME_OR_ITEM_ID, "start": true}))` on this machine, `Handle::offline_desk_on(machine, …)`
 on another machine of the site (through the Node's connection: `<offline_desk json="…"
-[to="MACHINE"]/>`). The answer is `{"state": "none" | "fetching" | "running" | "failed",
-…}`; running, it has the API's `port` on that machine, and `address`, `lan_port` and `key`
+[to="MACHINE"]/>`). The answer is `{"state": "none" | "fetching" | "starting" | "running" |
+"failed", …}`. A start is answered at once, with `starting` (or `fetching`): ask again with
+`{}` until it is `running`, or `failed` with its `error`. The same recording asked for
+meanwhile gets the same answer, another is refused. Running, it has the API's `port` on that machine, and `address`, `lan_port` and `key`
 for reaching it from another: `https://ADDRESS:LAN_PORT/api/v1/…` with a site token for
 the desk, or logged in with the key (`POST /api/v1/login {"password": KEY}`). A recording
 the machine doesn't hold is fetched from the site's library first (`fetching`, with `done`
@@ -1125,7 +1213,8 @@ A track the recording's `session.json` names that the library doesn't have is wa
 desk starts without it; the answer's `missing` (in `fetching`, and in `running`'s
 `mirror`, which stays while one is missing) names those files. A recording still being
 made of which nothing changes at the library for 10 s is taken as finished (its desk
-stopped), as a desk following it on its own machine takes it. `{"start": false}` stops it; `{}` tells how it is. One per
+stopped), as a desk following it on its own machine takes it. `{"start": false}` stops it, one
+still starting too; `{}` tells how it is. One per
 machine, and one recording fetched at a time: opening another removes the one before, once
 the mix versions and edit lists made on it are in the site's library. Those that can't be
 sent (the library away) stay on the machine without the sound, are named in every answer
@@ -1149,7 +1238,9 @@ and the Node raises `offline_desk_beside_live`.
 **Recordings: format, desk settings, waveform data, place** (spec §M.34). The desk's
 `record_format` is `"float32"` (default) or `"pcm24"`, fixed for a recording at its start
 (`session.json`'s `format`). Each recording keeps the desk's settings as it started and as
-it stopped (`desk.json`, `desk-end.json`, as a snapshot holds them): `recording_desk
+it stopped, also when the desk closes while it records (`desk.json`, `desk-end.json`, as a
+snapshot holds them; at a close, a plugin that takes over a second to answer has its last
+saved state): `recording_desk
 {"recording", "end"}` answers `{"desk": …}`, `snapshot_from_recording {"recording",
 "name", "end", "include_iem"}` saves them as a snapshot. Each track has a peaks file
 (`NN Name.peaks`: min/max of every 256 samples, 8-bit), written as it records;
@@ -1163,13 +1254,16 @@ site's library; `Console::use_library`) new recordings go in its `Recordings/` w
 marked growing (`recording.lock`) while they record. `GET /api/v1/recordings` lists both
 places, each entry with `place` and `peaks`; `recording_move {"recording", "to": "library"
 | "folder"}` moves a finished one (`recording_moved` / `recording_move_failed`); it is in
-the new place whole or not at all, and a move cut short by a crash can be done again. An entry
+the new place whole or not at all, and a move cut short by a crash can be done again. A new
+recording whose name either place has gets the next free one (`NAME (2)`); one that can't be
+started leaves no folder. An entry
 also has `growing` (the one being made is listed too), `channels` (`[{"channel", "name",
 "input", "file", "files", "bytes"}]`: `channel` is the number `peaks` takes as `track`),
 `bytes`, `format` and `start` (as `idn_library::recording::facts` gives them).
 `recording_rename {"recording", "name"}` and `recording_delete {"recording"}` rename and
 delete (for good) a finished recording of the desk's own folder: refused while it is
-being made, loaded in the soundcheck, moved or having its peaks made, and for one in the
+being made, loaded in the soundcheck, moved or having its peaks made, while an export of it
+runs or waits (as `recording_move` is: the answer names the export), and for one in the
 library (an item of the library, renamed and deleted there). A soundcheck of the
 recording the desk is still making is refused, saying so. On an offline desk whose
 recording is still being fetched to its machine, the state's `soundcheck.seconds_whole`
@@ -1306,7 +1400,9 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
   Manager; idn-node.md §N.42.3):
   - The relay box: `Enrollment::request_key(client, pin)` returns a ticket, and
     `key_answer(ticket)` returns `None` while waiting, then a `KeyGrant { approved, id,
-    key, scope, engine, error }`. This works through the box's IDN Node as well.
+    key, scope, engine, error }`. This works through the box's IDN Node as well; a ticket
+    the Node no longer knows (it was restarted) is answered too: `approved` false, `error`
+    why. Ask for a new one then.
     `withdraw_key_request(ticket)` takes a waiting request back (a client that typed a
     wrong code and asks again): it leaves the host's list (`KeyRequestCancelled`).
   - The host: `SiteEvent::KeyRequested { id, client, via, via_fingerprint, pin }` tells
@@ -1355,6 +1451,41 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     moves an item with its id kept, refused while held in use unless `confirm` types back
     its file's name or id, like a delete. Every catalog item has its lasting id and its
     `path`; a catalog's `version` is the index's place, not a time.
+  - An item keeps its id when its file is moved or renamed by hand in the library's folder,
+    seen by the file's size and time, with the file's name where several files share these (a
+    folder renamed). Files that can't be told apart so (several of one size, written in the
+    same second, and renamed) are recognised by their content: each shows under a new id for a
+    moment, until its SHA-256 is worked out in the background, then under its own again
+    (`removed` for the new id and `added` for the old one in the changes; `merged` with `into`
+    when the new id was marked in use or put in a set meanwhile: it answers as the old one).
+    The SHA-256 of an item moved by hand is checked in the background too: when the file has
+    other content after all, it becomes an item of its own (`removed`, then `added` with
+    another id). An item whose file is away is kept aside for 24 hours (at most 10,000 of
+    them); one with a SHA-256 for as long as a file of its size is still to be read, which
+    may be it (at most 100,000 of these). Meanwhile it stays in its sets, and marks naming
+    it are kept.
+  - **Checking a library's items.** Before items were told apart by content, files of one size
+    written in the same second could take one another's id, title, tags, sets and SHA-256 when
+    they were renamed or moved together; such a library stays so until it is checked. Signs of
+    it: a title on the wrong clip, a fetch that fails with "SHA-256 mismatch", a backup check
+    that goes on saying `mismatched`. Run the check once after updating a library where that may
+    have happened: `Library::check("start")`, `LibraryServer::check_start()`, the request
+    `idn.library.check {"how": "start"}`, or `{"op": "check", "how": "start"}` of the Node's
+    local `library` request (not with a read-only token). Every file with a SHA-256 is read
+    again in the background, after new files and at most 40 MiB/s: about 26 s a GB, 7 hours a
+    TB. Nothing changes until all are read; then, in one step, each file whose item carries
+    another file's SHA-256 is given the item its bytes are, with its id, title, tags, data and
+    sets, or a new id when there is none, and an item whose own file isn't found is kept aside
+    for 24 hours in case the file comes back. Marks and sets go on naming the same item, so an
+    item in use may have another file afterwards: run it while no show plays from the library.
+    Recordings and archived items are left as they are.
+    `check("status")` (`{"how": "status"}`, or no `how`) answers `{"state": "none" | "running" |
+    "finishing" | "done" | "stopped", "files", "hashed", "bytes", "hashed_bytes", "skipped",
+    "put_right", "new_ids", "kept_aside", "started", "ended"}`; `start` and `stop` answer the
+    same. `skipped` counts files that changed meanwhile or couldn't be read. `start` is refused
+    while a check is under way; `stop` ends one with nothing changed. A check ends with the
+    program: start it again after a restart. The items' changes are told in the changes as any
+    other, and one line in the log says how it went.
   - `Library::upload(path, folder, progress)` puts a file into the library, checked by
     its SHA-256. A push cut part way (a connection lost or stalled) is sent again after a
     short wait (1 s, doubling up to 8 s), from the bytes the library already holds, up to
@@ -1680,7 +1811,8 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
       whose files were read within `recording_idle` (10 min: a machine following it, a mix
       of it being exported, a play link asked for or a segment of it fetched), asked by hand or by the rule, with why. It follows the
       archived lifecycle as an item: restored, moved, trashed with its small files, its
-      objects deleted once the trash's days are up. Progress (`archive_progress`,
+      objects deleted once the trash's days are up (but not those of one that came from a
+      copy: below). Progress (`archive_progress`,
       `restore_progress`) counts its bytes over all its files.
     - Reading: `idn.library.link` answers a link as for any item (`size` too) that
       streams from the bucket through the library, ranges of at most 8 MiB fetched as
@@ -1720,7 +1852,9 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
       location's speed limit; `Library::archive_stop()`
       (`idn.library.archive_stop`) stops the job under way and drops the rest:
       `{"stopped", "dropped"}`. A bucket that doesn't answer is waited for: 5 s
-      (`retry_min`), doubling to 5 min (`retry_max`), its job tried again first.
+      (`retry_min`), doubling to 5 min (`retry_max`), its job tried again first, under the
+      key it began with. A job that failed or was stopped lets go of its key: archived
+      again, the item gets one that nothing is under then.
     - The rule, off by default: `after_days` (`IDN_LIBRARY_ARCHIVE_AFTER_DAYS`) archives
       the items not read and not changed for that many days, at least `min_bytes` big
       (1 MiB; `IDN_LIBRARY_ARCHIVE_MIN_MB`), looked for every `rule_every` (1 h).
@@ -1731,9 +1865,27 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
       `unpin(id)` (`idn.library.pin`, `idn.library.unpin`) answer the item
       (`pinned: true`); asked by hand, a pinned item is archived.
     - Deleting an archived item puts it in the trash with its object kept; once the
-      trash's days are up the object is deleted, then the entry leaves the trash. A delete
+      trash's days are up the object is deleted, then the entry leaves the trash (an item
+      that came from a cloud copy: its object is left, see below). A delete
       the bucket refuses (versions kept, a locked object) is tried `delete_tries` (3)
       times, then left in the bucket, counted (`delete_failed`) and said once in the log.
+    - Restored from a cloud copy (a new machine, or this one): the copy has no file of an
+      archived item, but its entry. The item is listed again at once, `archived: true`,
+      with its id, title, tags, programs' data and sets; an archived recording once its
+      small files are back. It plays and is brought back as any archived item when this
+      library's archive is set to the same location and the same folder as the one the copy
+      was made of (the location's id may be another). With no archive set, a link or a
+      fetch of it is refused with `bucket unreachable: the library has no bucket set`, and
+      `archive_restore` with `the library has no bucket set`.
+    - The object of an item that came from a copy is never deleted by this library, not when
+      the item is brought back and not when it leaves the trash: the library the copy was
+      made of may still run and have its item there. When that library is gone for good,
+      such objects stay in the bucket; delete them there by hand. Archived again, the item
+      gets an object of its own, `NAME (ID-2).EXT`; no archived item is ever sent over an
+      object that is in the bucket already.
+    - Restored as of an older day, an item may be listed as archived whose object has been
+      deleted since (it was brought back, or left the trash, after that day). Bringing it back
+      then fails with `its archived copy isn't in the bucket`.
     - `Library::archive_status()` (`idn.library.archive_status`; also `space()`'s
       `archive`): `{"location", "folder", "location_state",
       "archived_items", "archived_bytes", "queued", "running": {"id", "what", "done",
@@ -1741,7 +1893,8 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
       location does, as "Storage locations" has it: `ok`, `failing`, `never_used`…, or
       `not_here`: the machine doesn't have it yet, and jobs wait for it;
       `archived_bytes`: a recording's sound files counted; `last_error`: null again once
-      a job goes through). Events on the changes feed:
+      a job goes through, and one of the bucket not answering also once the location works
+      again or has another address or sign-in, though jobs may still wait: `waiting_s`). Events on the changes feed:
       `archived` (`{"key", "at"}`, a recording's with `"files"`), `restored`, `archive_progress` and
       `restore_progress` (`{"done", "total"}`, every 2 s at most) and `archive_failed`
       (`{"what": "archive" | "restore", "error"}`).
@@ -1964,6 +2117,10 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
 - Leaving: a machine's IDN Node leaving the site tells the site first. The machine is no
   longer listed (`SiteEvent::DeviceLeft`) and may join again. A program with its own
   enrolment calls `Enrollment::tell_leaving()` before forgetting its membership.
+- Removing: `POST revoke {fingerprint}` (the link API's `POST /api/machines/{fp}/revoke`)
+  takes the machine out of the site and keeps it out: no join code, token, passphrase or
+  approval lets it in again until `POST clear {fingerprint}` (admin; `Authority::
+  clear_denied`), which lets it ask to join; it doesn't join it.
 - `device_health()`: each machine of the site (not removed), however it is connected
   (the LAN trust connection, the link, or both: once), as `DeviceHealth {
   fingerprint, name, kind, online, connections, last_seen, version, node_started, machine,
@@ -2015,6 +2172,9 @@ Joining (extensions §E.10.10, idn-node.md §N.11.8):
     digits.
   - A pending join from a machine that typed a code (`code_and_approval`) has `by_code:
     true` and an empty `code`.
+  - A code alone doesn't let a machine back in that was removed from the site or denied
+    before: its join is refused (`code_revoked`) until an administrator clears it with
+    `POST clear {"fingerprint"}`. Then it joins as any other.
   - The audit has the issue (the request), and the site's own `join_code/use`,
     `join_code/wrong` and `join_code/burn`.
 - **Library:** `Authority::join_mode`, `set_join_mode`, `issue_join_code`, `join_codes`,
@@ -2133,6 +2293,21 @@ certificate's: see `SiteCommand::Approve` below). Releases list `product` and `t
 track is the device option `update.track` (`stable`/`beta`). Machines: `node.uptime_s`,
 `node.cpu_percent`, `node.last_seen_s`; `pending[].asked_at`.
 
+**What waits for a person's answer** is one list, `GET /api/v1/waiting` (administrators; on
+the link API `GET /api/waiting`), the longest waiting first. Each entry has `kind`, `id`,
+`name`, `fingerprint` and `asked_at` (Unix seconds):
+- `lan`: a machine that asked to join on the LAN, with `device`, `code`, `address` and
+  `by_code`. `id` is a number, for `POST approve` and `POST deny`.
+- `token`: a machine that asked with a waiting enrolment token, with the token's `tags`.
+  `id` is the token's, a text: `POST approve` and `POST deny` take it too, as the link API's
+  `POST /api/tokens/{id}/admit` and `…/refuse` do.
+- `program`: a program that asked for a key through a machine, with `via` (that machine's
+  name; `fingerprint` is its) and `code_ok`. The hosting program answers it
+  (`Handle::approve_key_request`, `deny_key_request`).
+
+A machine whose enrolment token was withdrawn is told `code_revoked` until the token would
+have run out, then `not_found`, as for a token that never was.
+
 **Releases of the carrying application** (idn-site-manager.md §SM.9, idn-node.md §N.12).
 IDN makes no releases of its own: the Site Manager delivers the signed releases of the
 application that carries IDN on each machine, and that application installs them.
@@ -2149,7 +2324,14 @@ application that carries IDN on each machine, and that application installs them
   `IDN_RELEASE_KEYS=PRODUCT:HEX,…`, or `PRODUCT HEX` lines in `carrier-keys.txt` in the
   Site Manager's folder. Releases are kept by product and version.
 - `POST update {product, version, to, when, staged}` and `POST release/delete {product,
-  version}` name the release by both. `POST update` sends it only to the machines its product carries: the others each in
+  version}` name the release by both. `to` is `"all"`, `"machine:<fingerprint>"`,
+  `"tag:<key>=<value>"` or a list of fingerprints; `when` `now` (the default) or `restart`.
+  `staged` is `true` unless set: one machine first, the others once its install is done;
+  `false`: all at once. `POST update/stop` stops a staged one (409, `conflict`, when none is
+  under way). The link API's `POST /api/updates` and `POST /api/updates/stop` are the same.
+  Any other field is refused by its name (`bad_request`), and another update while one is
+  under way as `busy` (the statuses: "Refusal codes", §2).
+  `POST update` sends it only to the machines its product carries: the others each in
   `job.sent` with `ok: false` and why (`carried by other-app, not example-player: its
   releases only`, `no carrier registered: …`; every machine chosen refused: a 400 with the
   reasons). The machine checks it again (the signature by its carrier's key, the
@@ -2302,6 +2484,9 @@ The list is `{"locations": [the location, "state", "used_by", "machines": {MACHI
 under way, "machine_errors": {MACHINE: error}}`. A health is
 one machine's: `{"state", "since", "last_ok", "next_retry", "error", "code", "space": {"used"?,
 "free"?, "total"?} | null, "used_by": [name]}`. `last_ok` is the last test or use that worked.
+`next_retry` is when a feature that failed there tries again (Unix seconds); `null` when none
+waits to: a try runs now, or the next one is only made when it is due anyway (the cloud backup's
+next hours) or asked for.
 `space` is in bytes; what a place can't tell is left out, never 0 (an S3 store tells nothing).
 
 `state`, from bad to good; `worst` is the worst of all locations, for one sign:
@@ -2318,7 +2503,7 @@ one machine's: `{"state", "since", "last_ok", "next_retry", "error", "code", "sp
 A change of a location's `remote` (its sign-in or its address) drops a failure at once, in the
 list and on each machine as it takes the change: `never_used` until the next use or test says
 how it does (`storage.location_test` asks now). A new name, limit or scope drops none. The
-outage's end, `storage_location_working`, is told when a use or a test works, not at the
+outage's end, `storage_location_failed` with `over: true`, is told when a use or a test works, not at the
 change; one that still fails is the same outage, and not told of again.
 
 **While the site is live**, `storage.live` with `mode` `pause` holds transfers where they are
@@ -2503,7 +2688,8 @@ and sends the mouse and keys itself, over one WebSocket per session. On the HTTP
    `{"events": [...]}`, each event one of `{"t": "move", "x", "y"}` (0–65535 of the
    picture across and down), `{"t": "button", "button": "left"|"middle"|"right"|"back"|"forward",
    "down"}`, `{"t": "wheel", "dx", "dy"}` (notches, `dy` positive up), `{"t": "key",
-   "code", "down"}` (`KeyboardEvent.code`: `KeyA`, `Enter`, `ControlLeft`, …), `{"t":
+   "code", "down"}` (`KeyboardEvent.code`: `KeyA`, `Enter`, `ControlLeft`, …; one the
+   machine doesn't know is skipped, and said once in its log), `{"t":
    "cad"}` (Ctrl+Alt+Del), `{"t": "clipboardset", "text"}` and `{"t": "clipboardget"}`.
    A `clipboardget` is answered with the text message `{"clipboard": "…"}`; a clipboard
    too large (over 256 KiB) with `{"error": "…"}`. At most 512 KiB a message.
@@ -2532,9 +2718,28 @@ IDN Node has no pages (since 2026-12-03): the application that carries it shows 
 (§2). A routable receiver says what it is with `AudioReceiver::register_as(…, kind)`; an
 output says where its sound comes from with `Output::set_audio_origin`.
 
+#### Why the Node refuses: `code`
+
+Every refusal of the Node carries a word of the list in §2 ("Refusal codes") beside the
+sentence for a person: the panel's API and the local API (29208) as `{"ok": false, "error",
+"code"}`, a program request as `<error id code text/>` (in the library: `node::Refused`, its
+`code` an `idn_common::code::Code`; the word is in brackets at the end of the error's text), a
+setting pushed by the Site Manager as `error` and `code` of its `idn_node_set_result`, and an
+answer over the machine link as the payload `{"error", "code"}`. The HTTP statuses are as in
+§2. Here `machine_offline` is also said of the Site Manager when it can't be reached, and with
+`machine_refused` the sentence is the other machine's own.
+
+A few fields named `code` are not this: the digits people compare or type (a program
+approval's, a link's, `<site_join code/>`), and `<key_answer code="wrong">`. And the states of
+a machine's own join (`state`: `pending`, `code_needed`, `code_accepted`, `wrong_code`,
+`code_expired`, `denied`) are not refusal codes: on the trust connection `state` says where
+the join is and `code` beside it why something was refused. `state="code_expired"` is a
+typed join code the site no longer has, and the machine may be given another;
+`code="code_expired"` is the answer to one request.
+
 Joining with a code from the Site Manager (idn-node.md §N.11.8):
 - The ways in: `POST /api/v1/site/join {"code": "482 913"}` (the Node's API),
-  `POST /join {"code": "482 913"}` (the local API on 29208), `<site_join code/>` (IPC),
+  `POST /join {"code": "482 913"}` (the local API on 29208), `<site_join code/>` or `<site_join token/>` (IPC),
   or `idn-node join CODE`. Both HTTP joins also take a token instead,
   `{"token": "IDNJ1-…"}` (one join for either; 2026-12-07, consolidation E2).
 - The local API (29208): `GET /status` answers the same status as `GET /api/v1/status`
@@ -2609,10 +2814,20 @@ them: it fails, sends nothing and moves nothing away (a disk that isn't
 mounted looks like that). Files moved to other folders don't count. With 0, or a copy of
 fewer than 10 files, only a folder with no files at all is held back. A run cut short may
 leave a file half sent: in a folder one named `NAME.XXXXXXXX.partial`, in an S3 store an
-upload in parts that was never ended. As a round begins, those nothing came to for
-`leftover_hours` (1–8760, default 24) are removed, whichever machine left them, in the
-copies under the plan's `folder` and nowhere else; a file another machine is finishing just
-then is left alone, and so is a file of your own whose name only ends in `.partial`. An rclone
+upload in parts that was never ended; a changed file or one renamed there may be left as
+`NAME.XXXXXXXX.new.partial`. The next run of the same copy removes its own half-sent files at
+once, however young (a machine makes one copy at a time, so none of them is on its way then).
+What any machine left, one that is gone too, is removed as a round begins once nothing came to
+it for `leftover_hours` (1–8760, default 24), in the copies under the plan's `folder` and
+nowhere else: in a folder or an S3 store by every machine that copies there, in the other
+kinds of location (SMB, Google Drive, rclone) by the Site Manager alone, when it copies the
+site's backups (`site` on, with a backup to copy). A file another machine is finishing just
+then is left alone, and so are a file of your own whose name only ends in `.partial` and a
+`.new.partial` whose `NAME` isn't there (it is whole, and may be the only copy; the next run
+of that copy gives it its name, or moves it to `removed`). A file renamed here only in its
+letters' case is renamed in the copy too; where the location takes both names for one (an SMB
+share, a folder on such a disk), a folder in the copy keeps the letters it was made with, and
+a check or a merging restore takes the two for the same. An rclone
 remote that can neither move nor copy a file by itself gets a new file under its own name
 at once: one cut short is removed again, unless the program was killed (the next run then
 sends it again). The location's `limit` is shared on each
@@ -2633,7 +2848,13 @@ made with it from here ("" when it can: it is gone, or its sign-in is to be give
 meanwhile machines keep the plan they hold, and `cloud_backup_now` and settings changes other
 than turning the backup off are refused. A job that failed because of its location has
 `location_failed` true: the location's health and event say so, once for all that use it, and
-no `cloud_backup_failed` is made of it. A backup that is on with no location to copy to (none
+no `cloud_backup_failed` is made of it. A copy that fails is tried again after 1 minute, the
+wait doubling to at most 15 minutes, while the hours last (the job's `retry_at`, 0 when it
+doesn't wait). One asked for with `cloud_backup_now` is tried again once, or, when it failed
+because of its location, with the same waits until it works, the next hours begin (their own
+round then goes on with it), or the backup is turned off or its plan changed; ask again to try
+at once. While a job waits for its location, the time is the `next_retry` of the location's
+health too. A backup that is on with no location to copy to (none
 chosen, or one not in the list) is said by `cloud_backup_failed`, once, with `job` and `folder`
 empty and why in `error`; it ends (`over`) when a location is set or the backup is turned off.
 
@@ -2680,7 +2901,9 @@ plan and lists no such copy) is not dropped: it stays in `cloud.copies` with its
 finished run, failing (`no_files: true`, `last_error` "MACHINE holds no files for JOB now
 (its copy has some): a disk not attached, or the folder emptied?"), `cloud_backup_failed`
 is emitted once (with `no_files: true`), it goes overdue like any other, and both end
-when its files are back and a run finishes. Such a copy is let go of (`over`, `gone`)
+when its files are back and a run finishes. A machine that holds files and has no plan it can
+use yet (its answer `has` them, `backup` `null`) hasn't lost them: its copies stay as they
+were. A copy without files is let go of (`over`, `gone`)
 when its machine leaves the site, the backup or its job (`library`, `recordings`) is
 turned off, the plan's `folder` changes, or after 90 days without files. A copy that
 never finished is let go of at once, and a machine that never had a copy and holds
@@ -2725,7 +2948,7 @@ keep_free?, location? | remote? | recovery?, folder?}` (admins) brings one copy 
   `missing_bytes` (to fetch), `differing`, `differing_bytes` (here with other content),
   `only_here` (here, not in the copy), `items` (a library's: the items in the copy; else
   null), `archived` (a library's items, recordings among them, whose files are in the archive
-  and so not in the copy; 0 when none); `room` (`need`, `free`, `keep_free`, `fits`: the bytes to fetch against those free on
+  and so not in the copy: they come back listed as archived; 0 when none); `room` (`need`, `free`, `keep_free`, `fits`: the bytes to fetch against those free on
   that folder's disk, of which `keep_free`, 2 GiB unless given, stay free); and `days` (a list, empty when there are none), the days `as_of` gives another result than now for (the day before each day a run changed the copy).
 - `start`: the restore, with `mode` (required, no default; ended with an error starting `no
   room:`, nothing changed, when it can't fit): `merge` brings in what is
@@ -2772,24 +2995,42 @@ tags, programs' data, sets) from the index the copy carries, recordings among th
 item that is in the trash here comes back under its own id, and the trash entry takes a
 new one; in a `merge`, an item only moved here still comes in as a second item at its old
 place. After the files, the restore fetches the items' transcripts, thumbnails, preview
-copies and facts that aren't here. Items whose files are in the archive tier are left
-alone, archived recordings too: the copy has no file for them (of a recording, only its small
-files, without its sound). On a machine that has them already they stay as they are. **They are
-not brought back onto a new machine**: `archived`, in the preview and in `done`, counts
-them, and their entries stay in the old machine's copy (see "Restore onto a new machine", 6).
+copies and facts that aren't here. Items of this library whose files are in the archive tier
+are left alone, archived recordings too. The copy's archived items that aren't here come back
+listed as archived, an archived recording with its small files. An archived item (not a
+recording) deleted here that is still in the trash with the same archived file stays there, in
+a `replace` too, and is named in `done`'s `left`: restore it from the trash before the trash's
+days end, when that file may be deleted. The sound and files of all of them stay in
+the archive (see "Archive tier" above: on a new machine, set it to the same location and
+folder). `archived`, in the preview and in `done`, counts the copy's archived items. An
+archived recording that an earlier restore brought in as a recording with no sound is put right
+by a `merge` run again from the copy that lists it as archived (the old machine's): it takes
+that one's place under its own id. Another recording at its place (one with sound of its own, in
+use, or not known to be the same) is left, and named in `done`'s `left` (`path: why`).
 The machine's backup waits while its restore runs. Voice's recordings
 (`recordings-voice`) are not restored this way: Voice only keeps recordings its database
-knows, so they come back with a restore of the site. Refused with no remote set, while
+knows. That database comes back with a restore of the site; the recordings themselves are
+not in a site backup and are put back by hand: restore the site first, then, with the Site
+Manager stopped, copy the files of `recordings-voice/MACHINE/current` (in the backup's
+folder at the destination) into `voice/rec` of the Site Manager's folder. Do it before new
+talks are recorded: a recording made after that backup has no entry in it, and Voice moves
+its file aside (`voice/rec/unlisted`). While Voice sends its recordings to a storage
+location, only those from before that (which stay in the folder) are copied as
+`recordings-voice`, not those waiting to be sent; with none, the job has a `note` and no
+copy. Refused with no remote set, while
 the Site Manager stops, for an unknown job or machine, and while a restore, a look or a
 check of the copies runs here.
 
 The answer is at once: `{"ok": true, "restore": {running, last}}`. The status's
 `cloud.restore` is `{site: {running, last}, machines: {FOLDER: {running, last}}}` (only
 machines that say one). `running`: `null` or `{do, job, mode, as_of, started, bytes,
-file}` (a library's also `items`: `{of, here, coming, owed_bytes}`; `from` where asked with
+file, now}` (`now`: `null`, or the file on its way, `{item, file, bytes, of}`: the library item
+it is of (`null` for a file of none), its path here, its bytes here so far and its size; a
+library's also `items`: `{of, here, coming, owed_bytes}`; `from` where asked with
 it); `last`: `null` or `{do, job, mode, as_of, started, ended, stopped, error,
 preview, days, done}`, `done` (a start) `{fetched, bytes, side_files, archived, aside, beside: [[here, came in
-as], …], beside_count, failed, failed_count, stopped, before}` (at most 50 per list). A
+as], …], beside_count, failed, failed_count, left, left_count, stopped, owed, before}` (at most 50 per list; `owed`: how many
+files it meant to fetch and didn't). A
 start that ends emits `cloud_backup_restored` (`info`) or `cloud_backup_restore_failed`
 (`error`: it couldn't be done, or some files couldn't); a look or one stopped is not
 said.
@@ -2885,9 +3126,18 @@ Where the calls are:
    folder (or its fingerprint, where the site knows it). The items of the copy's index are
    listed **at once**, before their files are here:
    - in the catalog, an item still to come has `coming`: `{files, owed_files, bytes,
-     owed_bytes}` (null for any other); `{"coming": true}` lists only those. It has its name,
-     size, kind, tags and folder. Fetching or playing it is refused with `coming: the item's
+     owed_bytes, fetching}` (null for any other); `{"coming": true}` lists only those. It has
+     its name, size, kind, tags and folder. Fetching or playing it is refused with `coming: the item's
      files are still being restored`. It is in its sets once it is here;
+   - **a progress bar under each**: `(bytes - owed_bytes) / bytes`. `owed_bytes` falls while a
+     file is on its way, at most about twice a second, whatever the kind of destination;
+     `fetching` is true for the item whose file is on its way now, false for those waiting.
+     A file that was cut is fetched from its beginning: `owed_bytes` goes up again by what had
+     come of it. (An item of 0 bytes has `bytes` 0.) The steps are **not** told on the change
+     feed: ask the catalog with `{"coming": true}` about once a second while the restore runs
+     and something shows them. For the file on its way alone, the restore state's
+     `running.now` is enough; a machine's, through the Site Manager's status, is up to about
+     3 s old;
    - on the change feed it is `added` when it is listed, and `changed` when its files are in: an
      item as any other from then on (within about 2 s);
    - items whose files didn't come (the restore stopped, or a file failed) are `removed` from
@@ -2902,11 +3152,10 @@ Where the calls are:
    one's; `machine` is its fingerprint, folder or name (none: the Site Manager itself). The
    answer: `{ok, machine, folder, was}`. Refused while the lost machine is connected. Do it once
    the media restore has **ended whole** (`owed` files are held back from the copy, but a
-   machine that has restored nothing yet has nothing to copy). **Before it, look at `archived`**
-   in the preview or in `done`: those items weren't brought back, and only the lost machine's
-   index in the copy has their entries. Once the new machine copies into that folder its own
-   index takes that one's place, and the old one is kept in `removed` for `keep_days` days only.
-   So a host should show the count and warn before it adopts.
+   machine that has restored nothing yet has nothing to copy). Once the new machine copies
+   into that folder its own index takes the lost one's place, and the old one is kept in
+   `removed` for `keep_days` days only. The copy's archived items (`archived` in the preview
+   and in `done`) are in the new machine's list by then, as archived items.
 
 Errors are a sentence, starting with the field it is about where there is one (`from:`, `to:`,
 `remote:`, `machine:`, `as_of:`, `passphrase:`). One job runs at a time on each machine: a call
@@ -2929,9 +3178,10 @@ Media files in-process (`idn_ffmpeg::media`, rustdoc): `probe` (*added 2026-11-2
 common rate, or `frame_rate`), deinterlaced where interlaced, turned upright, fitted in
 `max_size`, AAC stereo at `audio_rate` (48 kHz); the GPU's encoder where there is one,
 else the CPU's; progress about four times a second, `cancel` stops it (an `Interrupted`
-error); written as `OUTPUT.part` and renamed when whole; the calling thread at a low
-priority. `ConvertResult` says the encoder, size, rate, frames repeated, dropped and
-deinterlaced, and `notes` (HDR made SDR without tone mapping, alpha left out).
+error); written as `OUTPUT.part` and renamed when whole (removed when it can't be); at a
+low priority on a thread of its own, `progress` called on the caller's. `ConvertResult`
+says the encoder, size, rate, frames repeated, dropped and deinterlaced, and `notes`
+(HDR made SDR without tone mapping, alpha left out).
 
 The programs' logs (§N.42): `GET /api/v1/logs` lists `{programs: [{app, file}]}` (each
 program's newest log it told the Node of); `GET /api/v1/logs?app=NAME&lines=N` gives its
@@ -2971,7 +3221,7 @@ if let Some(endpoint) = host::running_node() {
   HTTP API (`panel_port`, `Some(0)`: any free port), `programs_dir` for IDN's programs,
   `product` (and `release_key`) for the product's releases: the Site Manager offers this
   machine that product's signed releases (`managed_by`, source `host`) and
-  `host::on_host_release` installs them. Without the API, `panel_token` is refused (`no_panel`) and the status reports
+  `host::on_host_release` installs them. Without the API, `panel_token` is refused (`not_running`) and the status reports
   `panel_port` 0 and no LAN API, so the Site Manager offers no link to it.
 - **The link in-process** (idn-link.md §L.9.1): `Config::hosted` runs the link to the Site
   Manager and the modules (`link: true`) with no local API (`local_api: None`): no port on
@@ -3056,11 +3306,13 @@ if let Some(endpoint) = host::running_node() {
   active one remembered (it no longer has to leave first); `set_site(None)` leaves every
   site inactive, still remembered. `sites()` lists them (`RememberedSite`: `slot`, `id`
   (the `site` of its tokens), `name`, `server`, `last_address`, `role` admin/member,
-  `active`, `found`, `locked`, `revoked`, `joined`, `last_active`); `switch_site(which)`
-  makes one active without asking it again (a slot, id or name); `forget_site(which)`
+  `active`, `found`, `locked`, `revoked`, `damaged` (what was kept of it was damaged: its
+  address, passphrase and settings are gone until the machine reaches it again), `joined`,
+  `last_active`); `switch_site(which)` makes one active without asking it again (a slot, id or name); `forget_site(which)`
   deletes one not active. Each site's pushed settings apply only while it is active.
   The `site_switched` notice (`from`, `to`, `from_name`, `to_name`, `why`: `hand` or
-  `auto`) and the problems `site_revoked` and `too_many_sites` come through
+  `auto`) and the notices `site_revoked` (once a revocation; once more with
+  `over: true` when the site let the machine in again) and `too_many_sites` come through
   `notices_since`. When the active site is out of reach for two minutes and exactly one
   other remembered site's Site Manager is found on the network, the Node switches to it;
   `Config::auto_switch = Some(false)` stops that while the host runs (a server whose
@@ -3177,6 +3429,17 @@ The broker's logins for clients on other computers are changed with one command
 `mqtt.users` lists them (administrators only). `POST /api/v1/mqtt {on?, listen?}` turns
 the broker on and off. (The `/api/mqtt-users` paths are gone.)
 
+**A login reads everything on the broker.** There are no limits by topic: any login can
+subscribe to all of `idn/site/…`, and so to `idn/site/voice/#`, which carries who is on, who
+talks to whom, each SOS with its position, and the text of every message in a Voice channel,
+with the driver's `conversation` and `conversation_name` in a dispatch line, whose drivers
+are kept from each other in Voice itself (VOICE-CLIENT.md §4.4). Make a login only for a
+program that may read all of that.
+
+While the broker can't save a session that outlives its connection (its disk is full), a
+SUBSCRIBE of that session is refused (reason 0x80, in MQTT 3.1.1 too) and changes nothing:
+check the SUBACK, and subscribe again later.
+
 ## 9. The display service
 
 One per computer (idn-display.md §D.8): each screen of the computer shows a **feed** (a
@@ -3240,9 +3503,9 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
 - **Commands** (`POST /api/v1/<command>`, the push channel, `GET /api/v1/schema`):
   - `feed {screen, source}`: `screen` a number or an `id`; `source` `HOST (name)`, a
     routing source (the screen follows wherever it is switched; the state's
-    `routed_to` says where), or `address:port`; `""`: nothing (the screen goes back to
-    the desktop). The picture on the screen stays until the new feed's first picture:
-    no black between, and the screen's window and process stay.
+    `routed_to` says where, null while the feed is lost), or `address:port`; `""`:
+    nothing (the screen goes back to the desktop). The picture on the screen
+    stays until the new feed's first picture: no black between, and the screen's window and process stay.
   - `settings {screen, rotation?, overscan?, fit?, audio?, fallback?, wall?, mode?,
     idle?, cec?, decode_limit?}`: the fields given (each of `audio`, `fallback`, `wall` as
     a whole):

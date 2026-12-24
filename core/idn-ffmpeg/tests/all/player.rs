@@ -567,14 +567,17 @@ fn a_list_plays_its_items_in_turn() {
         ListItem {
             path: red,
             seconds: 5.0,
+            id: None,
         },
         ListItem {
             path: blue,
             seconds: 5.0,
+            id: None,
         },
         ListItem {
             path: green.to_string_lossy().into_owned(),
             seconds: 0.6,
+            id: None,
         },
     ];
     let p = publisher();
@@ -633,6 +636,52 @@ fn a_list_plays_its_items_in_turn() {
     }
     assert!(back, "blue again after goto(1)");
     assert_eq!(list.status().index, 1);
+}
+
+/// An item that can't be played is still told, with why, once the next one has played.
+#[test]
+fn a_skipped_item_is_told_after_the_next_one_played() {
+    use idn_ffmpeg::player::{ListConfig, ListItem, ListPlayer};
+    let d = dir("a_skipped_item_is_told");
+    let green = d.join("green.bmp");
+    write_bmp(&green, [0, 200, 0]);
+    let item = |path: std::path::PathBuf| ListItem {
+        path: path.to_string_lossy().into_owned(),
+        seconds: 0.3,
+        id: None,
+    };
+    let p = publisher();
+    let list = ListPlayer::open(
+        &p,
+        OutputConfig {
+            port: free_port(),
+            ..OutputConfig::new("Skips one")
+        },
+        vec![item(d.join("not-there.mp4")), item(green)],
+        Arc::new(Ffmpeg::probe()),
+        ListConfig {
+            looped: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while !list.status().ended && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let s = list.status();
+    assert!(s.ended && s.index == 1 && s.error.is_none(), "{s:?}");
+    let skipped = s.skipped.expect("told");
+    assert_eq!(Some(skipped.id), list.items()[0].id);
+    assert!(skipped.path.ends_with("not-there.mp4"), "{skipped:?}");
+    assert!(!skipped.error.is_empty());
+    // Out of the list: no longer told.
+    list.set_items(list.items().split_off(1)).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while list.status().skipped.is_some() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(list.status().skipped, None);
 }
 
 /// A file that isn't looped is shown to its last picture: the decoder holds that one (it
@@ -732,7 +781,11 @@ fn a_lists_items_keep_their_own_colours() {
     };
     let rgb = d.join("rgb.bmp");
     write_bmp(&rgb, [0, 200, 0]);
-    let item = |path: String| ListItem { path, seconds: 1.0 };
+    let item = |path: String| ListItem {
+        path,
+        seconds: 1.0,
+        id: None,
+    };
     let p = publisher();
     let list = ListPlayer::open(
         &p,

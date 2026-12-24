@@ -170,3 +170,51 @@ fn live_peaks_are_made_peaks() {
     std::fs::remove_file(d.join("02 Keys.peaks")).unwrap();
     assert_eq!(recordings(&root)[0]["peaks"], false);
 }
+
+/// A channel's name far too long for a file's is cut in its track's file name, at a
+/// character's edge, and whole in the session; the recording's own name likewise.
+#[test]
+fn long_names_are_cut_for_files() {
+    let root = dir("long-names");
+    let long = "\u{e9}t\u{e9} ".repeat(80);
+    let tracks = vec![Track {
+        input: 0,
+        channel: 1,
+        name: long.clone(),
+    }];
+    let rec = Recorder::start(&root, Some(&long), tracks, 48_000, 96).unwrap();
+    rec.push(&[vec![0.25f32; 96]]);
+    let d = rec.dir.clone();
+    rec.stop();
+    assert!(d.file_name().unwrap().len() <= 200);
+    let files = track_files(&d).unwrap();
+    let file = files[0].1.file_name().unwrap().to_string_lossy();
+    assert!(
+        file.starts_with("01 \u{e9}t\u{e9} ") && file.len() <= 107,
+        "{file}"
+    );
+    assert!(!file.contains(" .wav"), "{file}");
+    let session: Value = serde_json::from_slice(&std::fs::read(d.join(SESSION)).unwrap()).unwrap();
+    assert_eq!(session["tracks"][0]["name"], long.as_str());
+}
+
+/// A recording that can't be started leaves no folder behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_start_leaves_nothing() {
+    let top = idn_common::testing::TempDir::new("mixer-start-failed");
+    // (As deep as a path goes: the recording's folder can be made, no file in it.)
+    let mut root = top.path().to_owned();
+    loop {
+        let left = 4085 - root.as_os_str().len() - 1;
+        let n = if left > 200 { 150 } else { left };
+        root.push("d".repeat(n));
+        if n == left {
+            break;
+        }
+    }
+    let e = Recorder::start(&root, Some("Take"), tracks(), 48_000, 96).err();
+    assert!(e.is_some(), "no file fits there");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    assert!(!made_here(&root.join("Take")));
+}

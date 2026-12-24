@@ -9,7 +9,8 @@
 //! receives from it.
 
 use super::*;
-use crate::site_api::ApiError;
+use crate::site_api::{ApiError, Why};
+use idn_common::code::Code;
 use idn_link::bandwidth::{self as bw, Ask, Dir, Leg};
 
 /// How often a link is sampled by default ([`LinkLimits::sample`]).
@@ -198,10 +199,10 @@ impl From<TestRefused> for ApiError {
     fn from(r: TestRefused) -> ApiError {
         let m = r.to_string();
         match r {
-            TestRefused::NoSuchMachine => ApiError::NotFound(m),
-            TestRefused::NotLinked => ApiError::Unavailable(m),
-            TestRefused::Busy(_) => ApiError::Conflict(m),
-            TestRefused::Bad(_) => ApiError::BadRequest(m),
+            TestRefused::NoSuchMachine => ApiError::NotFound(m.into()),
+            TestRefused::NotLinked => ApiError::Unavailable(Why::new(Code::MachineOffline, m)),
+            TestRefused::Busy(_) => ApiError::Conflict(Why::new(Code::Busy, m)),
+            TestRefused::Bad(_) => ApiError::BadRequest(m.into()),
         }
     }
 }
@@ -329,28 +330,22 @@ impl SiteManager {
         Ok(need)
     }
 
+    /// A machine's name by the machine list's one rule; `None` when it has none.
+    pub(super) fn name_of(&self, fp: &str) -> Option<String> {
+        let record = self.machine(fp).map(|m| m.name);
+        Some(crate::machines::name_on_site(
+            &self.0.authority,
+            fp,
+            record.as_deref(),
+        ))
+        .filter(|n| !n.is_empty())
+    }
+
     /// A machine's name in the events about it: the machine list's one rule
     /// (`crate::machines::name_now`); its fingerprint's start when it has none.
     fn event_name(&self, fp: &str) -> String {
-        let a = &self.0.authority;
-        let reported = a
-            .node_reports()
-            .into_iter()
-            .find(|r| r.fingerprint == fp)
-            .and_then(|r| r.report.attr("name").map(str::to_owned));
-        let enrolled = a
-            .devices()
-            .into_iter()
-            .find(|d| d.fingerprint == fp)
-            .map(|d| d.name)
-            .unwrap_or_default();
-        let record = self.machine(fp).map(|m| m.name);
-        let name = crate::machines::name_now(reported.as_deref(), record.as_deref(), &enrolled);
-        if name.is_empty() {
-            fp.get(..16).unwrap_or(fp).to_owned()
-        } else {
-            name.to_owned()
-        }
+        self.name_of(fp)
+            .unwrap_or_else(|| fp.get(..16).unwrap_or(fp).to_owned())
     }
 
     /// A typed event about machine `fp` into the journal, off the runtime's workers: `text`

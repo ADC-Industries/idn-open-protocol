@@ -34,6 +34,7 @@
 
 use crate::link::input::{self, Event};
 use crate::link::screen::{self, ScreenParams};
+use crate::refused::{Code, Refusal};
 use idn_common::sync::LockOk as _;
 use std::collections::HashMap;
 use std::io;
@@ -166,7 +167,7 @@ impl WorkerConn {
                 // again isn't ignored as one it holds.
                 self.stop_capture(session);
                 Err(io::Error::other(
-                    "the helper didn't start the capture in time",
+                    Code::Timeout.why("the helper didn't start the capture in time"),
                 ))
             }
         }
@@ -214,7 +215,7 @@ impl WorkerConn {
         user: &str,
         control: bool,
         wait: Duration,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refusal> {
         let (tx, rx) = oneshot::channel();
         self.asks.lock_ok().insert(session.to_owned(), tx);
         self.send(serde_json::json!({
@@ -225,16 +226,18 @@ impl WorkerConn {
         self.asks.lock_ok().remove(session);
         match r {
             Ok(Ok((true, _))) => Ok(()),
-            Ok(Ok((false, why))) if !why.is_empty() => Err(why),
-            Ok(Ok((false, _))) => Err("refused by the person at the machine".into()),
-            Ok(Err(_)) => Err("the desktop helper went away while asking".into()),
+            Ok(Ok((false, why))) if !why.is_empty() => Err(Code::MachineRefused.why(why)),
+            Ok(Ok((false, _))) => {
+                Err(Code::MachineRefused.why("refused by the person at the machine"))
+            }
+            Ok(Err(_)) => Err(Code::NotRunning.why("the desktop helper went away while asking")),
             Err(_) => {
                 // The question taken off the screen.
                 self.send(serde_json::json!({ "op": "ask_end", "session": session }));
-                Err(format!(
+                Err(Code::Timeout.why(format!(
                     "no answer from the person at the machine in {} s",
                     wait.as_secs()
-                ))
+                )))
             }
         }
     }

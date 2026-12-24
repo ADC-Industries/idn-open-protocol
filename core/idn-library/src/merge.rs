@@ -345,6 +345,33 @@ impl LibraryServer {
     }
 }
 
+/// Where an item was referred to before [`Index::move_refs`].
+pub(crate) struct Refs {
+    /// Each set it was in: `[set, its place, its folder]` (no folder: the set's top).
+    pub(crate) places: Vec<Value>,
+    /// Each set's entry whose content it was: `[set, entry]`.
+    pub(crate) entry_places: Vec<Value>,
+    /// Who held it in use.
+    pub(crate) holders: Vec<String>,
+}
+
+/// Item `k` given what `d` has beside it: its tags added (`k`'s title stays), programs'
+/// data where `k` has none, its last use if later.
+pub(crate) fn add_info(k: &mut Entry, d: &Entry) {
+    for t in &d.tags {
+        if k.tags.len() >= MAX_TAGS {
+            break;
+        }
+        if !k.tags.iter().any(|x| x.to_lowercase() == t.to_lowercase()) {
+            k.tags.push(t.clone());
+        }
+    }
+    for (h, data) in &d.data {
+        k.data.entry(h.clone()).or_insert_with(|| data.clone());
+    }
+    k.used = k.used.max(d.used);
+}
+
 impl Index {
     /// Item `id` as it is now kept (by `by`) as the version a change carrying `seen`
     /// replaces, when `seen` overwrites a newer revision ([`Rev::overwrites`]): the
@@ -539,6 +566,10 @@ impl Index {
         let (Some(a), Some(b)) = (&k.sha256, &d.sha256) else {
             return Some("its SHA-256 isn't worked out yet: try again shortly".into());
         };
+        // (Just moved: the SHA-256 it had may not be its file's.)
+        if k.unsettled || d.unsettled {
+            return Some("its SHA-256 is being checked: try again shortly".into());
+        }
         if a != b {
             return Some("not the same file (another SHA-256)".into());
         }
@@ -624,6 +655,81 @@ impl Index {
         let followers = self.aliases_of(drop);
         self.take(drop);
         self.put_alias(drop, keep);
+        let Refs {
+            places,
+            entry_places,
+            holders,
+        } = self.move_refs(drop, keep);
+        if let Some(k) = self.items.get_mut(keep) {
+            add_info(k, &d);
+        }
+        // Its attachments: to the kept item, or merged into one of the kept item's with
+        // the same role and SHA-256.
+        let mut repointed = Vec::new();
+        for (aid, role) in self.attachments_of(drop) {
+            let same = self
+                .items
+                .get(&aid)
+                .filter(|a| !a.unsettled)
+                .and_then(|a| a.sha256.clone())
+                .and_then(|sha| {
+                    self.attachments_of(keep)
+                        .into_iter()
+                        .find(|(kid, krole)| {
+                            *krole == role
+                                && self
+                                    .items
+                                    .get(kid)
+                                    .filter(|k| !k.unsettled)
+                                    .and_then(|k| k.sha256.as_ref())
+                                    == Some(&sha)
+                        })
+                        .map(|(kid, _)| kid)
+                });
+            if let Some(kid) = same
+                && self
+                    .items
+                    .get(&aid)
+                    .is_some_and(|a| self.may_write(&a.path))
+                && self.merge_into(&kid, &aid, by).is_ok()
+            {
+                self.note("changed", &kid);
+                continue;
+            }
+            if let Some(mut a) = self.take(&aid) {
+                a.attached_to = Some(keep.to_owned());
+                self.put(a);
+                self.note("changed", &aid);
+                repointed.push(aid);
+            }
+        }
+        // Into the trash under its id, with what it had (what an unmerge puts back).
+        let mut had = json!({"into": keep, "sets": places, "holders": holders});
+        if !entry_places.is_empty() {
+            had["entries"] = json!(entry_places);
+        }
+        if !repointed.is_empty() {
+            had["attachments"] = json!(repointed);
+        }
+        if !followers.is_empty() {
+            had["aliases"] = json!(followers);
+        }
+        self.trash.insert(
+            drop.to_owned(),
+            Trashed {
+                entry: d,
+                at: idn_common::epoch::secs(),
+                by: by.to_owned(),
+                merged: Some(had),
+            },
+        );
+        Ok(())
+    }
+
+    /// What refers to item `drop` refers to item `keep` from now on: its places in sets,
+    /// the sets' entries whose content it is, and its holders' marks. The sets' changes
+    /// are told on the feed.
+    pub(crate) fn move_refs(&mut self, drop: &str, keep: &str) -> Refs {
         // Its places in sets: the kept item there instead (once), in the same folder; the
         // entries whose content it is: the kept item theirs.
         let in_sets: Vec<String> = self
@@ -692,77 +798,11 @@ impl Index {
                 holders.push(h.clone());
             }
         }
-        // Tags added (the kept item's title stays); programs' data where it has none; its
-        // last use, if later.
-        if let Some(k) = self.items.get_mut(keep) {
-            for t in &d.tags {
-                if k.tags.len() >= MAX_TAGS {
-                    break;
-                }
-                if !k.tags.iter().any(|x| x.to_lowercase() == t.to_lowercase()) {
-                    k.tags.push(t.clone());
-                }
-            }
-            for (h, data) in &d.data {
-                k.data.entry(h.clone()).or_insert_with(|| data.clone());
-            }
-            k.used = k.used.max(d.used);
+        Refs {
+            places,
+            entry_places,
+            holders,
         }
-        // Its attachments: to the kept item, or merged into one of the kept item's with
-        // the same role and SHA-256.
-        let mut repointed = Vec::new();
-        for (aid, role) in self.attachments_of(drop) {
-            let same = self
-                .items
-                .get(&aid)
-                .and_then(|a| a.sha256.clone())
-                .and_then(|sha| {
-                    self.attachments_of(keep)
-                        .into_iter()
-                        .find(|(kid, krole)| {
-                            *krole == role
-                                && self.items.get(kid).and_then(|k| k.sha256.as_ref()) == Some(&sha)
-                        })
-                        .map(|(kid, _)| kid)
-                });
-            if let Some(kid) = same
-                && self
-                    .items
-                    .get(&aid)
-                    .is_some_and(|a| self.may_write(&a.path))
-                && self.merge_into(&kid, &aid, by).is_ok()
-            {
-                self.note("changed", &kid);
-                continue;
-            }
-            if let Some(mut a) = self.take(&aid) {
-                a.attached_to = Some(keep.to_owned());
-                self.put(a);
-                self.note("changed", &aid);
-                repointed.push(aid);
-            }
-        }
-        // Into the trash under its id, with what it had (what an unmerge puts back).
-        let mut had = json!({"into": keep, "sets": places, "holders": holders});
-        if !entry_places.is_empty() {
-            had["entries"] = json!(entry_places);
-        }
-        if !repointed.is_empty() {
-            had["attachments"] = json!(repointed);
-        }
-        if !followers.is_empty() {
-            had["aliases"] = json!(followers);
-        }
-        self.trash.insert(
-            drop.to_owned(),
-            Trashed {
-                entry: d,
-                at: idn_common::epoch::secs(),
-                by: by.to_owned(),
-                merged: Some(had),
-            },
-        );
-        Ok(())
     }
 
     /// Puts item `id` back from the trash ([`LibraryServer::restore_as`]): an ordinary
@@ -788,10 +828,10 @@ impl Index {
         }
     }
 
-    /// Trashed item `t`'s file put back where it was ("NAME (2)" beside one of its name):
-    /// its library path now. On an indexed share only while the library may write there
-    /// (refused while its write switch is off); one no longer indexed: into the library's
-    /// own folder.
+    /// Trashed item `t`'s file put back where it was ("NAME (2)" beside one of its name, or
+    /// beside an archived item that has its place): its library path now. On an indexed share
+    /// only while the library may write there (refused while its write switch is off); one no
+    /// longer indexed: into the library's own folder.
     pub(crate) fn put_back(&self, t: &Trashed) -> Result<String, String> {
         let path = &t.entry.path;
         let name = file_name(path);
@@ -816,11 +856,11 @@ impl Index {
         };
         let at = base.join(folder);
         std::fs::create_dir_all(&at).map_err(|x| x.to_string())?;
-        let to = index::free_place(&at, name);
-        move_file(&from, &to).map_err(|x| x.to_string())?;
+        let folder = format!("{prefix}{folder}");
+        let to = self.free_path(folder.trim_end_matches('/'), &at, name);
+        move_file(&from, &at.join(file_name(&to))).map_err(|x| x.to_string())?;
         let _ = std::fs::remove_dir(from.parent().unwrap_or(&from));
-        let rel = index::rel(&base, &to).ok_or("put back outside the library")?;
-        Ok(format!("{prefix}{rel}"))
+        Ok(to)
     }
 
     /// Entry `e` put back: attached to the item it was attached to, if that is still an

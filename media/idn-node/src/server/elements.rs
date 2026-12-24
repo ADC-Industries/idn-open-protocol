@@ -39,10 +39,7 @@ pub(super) fn receiver_latency(e: &Element) -> io::Result<Option<u32>> {
 
 /// The answer to a change made on a machine the site has locked (N4, idn-site-manager.md §SM.3).
 pub(super) fn locked() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "this machine is locked by the site: change it from the Site Manager",
-    )
+    Code::SiteLocked.io("this machine is locked by the site: change it from the Site Manager")
 }
 
 /// The panels' simple-mode PIN as the status and report show it (§N.20): whether there is

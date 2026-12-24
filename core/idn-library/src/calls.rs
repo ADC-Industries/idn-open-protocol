@@ -187,6 +187,14 @@ impl Library {
         self.ask_json(kinds::SPACE, b"{}")
     }
 
+    /// The check of the library's files against their items: `how` is `start`, `stop` or
+    /// `status`; its state ([`LibraryServer::check_status`](crate::server::LibraryServer::check_status)).
+    /// Run it once on a library where files of one size, written in the same second, may
+    /// have been renamed or moved together before items were told apart by content.
+    pub fn check(&self, how: &str) -> io::Result<Value> {
+        self.ask_json(kinds::CHECK, json!({ "how": how }).to_string().as_bytes())
+    }
+
     /// Indexes the folder `path` on the library's machine (a NAS share mounted there; a
     /// full path) in place as `name`: its files listed as `@NAME/…`, with ids and SHA-256s,
     /// read-only to the library until [`set_share`](Self::set_share) turns writing on.

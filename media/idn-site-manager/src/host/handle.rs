@@ -1,7 +1,13 @@
 //! The running Site Manager's [`Handle`]: what it tells and does, and its stop.
 
 use super::*;
+use crate::{Code, SiteError};
 use std::time::Instant;
+
+/// The API isn't there to run it.
+fn no_api() -> SiteError {
+    Code::NotRunning.why("the Site Manager's API isn't running")
+}
 
 /// The Site Manager running in this process; stopped with [`Handle::stop`] or when dropped.
 pub struct Handle {
@@ -97,12 +103,9 @@ impl Handle {
     /// Changes the remote access setting as a whole ([`remote_access`](Self::remote_access);
     /// checked first, each part at once). `NotConnected` without the link component.
     pub fn set_remote_access(&self, ra: crate::link::server::RemoteAccess) -> io::Result<()> {
-        let l = self.link().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotConnected,
-                "the link component doesn't run",
-            )
-        })?;
+        let l = self
+            .link()
+            .ok_or_else(|| Code::NoLink.io("the link component doesn't run"))?;
         l.set_remote_access(ra)
     }
 
@@ -142,7 +145,7 @@ impl Handle {
         &self,
         user: &str,
         c: &crate::typed::SiteCommand,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<serde_json::Value, SiteError> {
         self.run_from(user, &Caller::default(), c)
     }
 
@@ -153,11 +156,8 @@ impl Handle {
         user: &str,
         caller: &Caller,
         c: &crate::typed::SiteCommand,
-    ) -> Result<serde_json::Value, String> {
-        self.api
-            .as_ref()
-            .ok_or("the Site Manager's API isn't running")?
-            .run(user, caller, c)
+    ) -> Result<serde_json::Value, SiteError> {
+        self.api.as_ref().ok_or_else(no_api)?.run(user, caller, c)
     }
 
     /// The status's `cloud` part (§SM.8.2), as `GET /api/v1/status` answers it: the
@@ -219,7 +219,7 @@ impl Handle {
         aud: &crate::typed::TokenAud,
         scope: &str,
         ttl: Option<Duration>,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<serde_json::Value, SiteError> {
         self.issue_token_from(user, &Caller::default(), aud, scope, ttl)
     }
 
@@ -232,10 +232,10 @@ impl Handle {
         aud: &crate::typed::TokenAud,
         scope: &str,
         ttl: Option<Duration>,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<serde_json::Value, SiteError> {
         // (Not a name of the API keys' nor of Voice's own principals: §SM.3.5.)
         if let Some(why) = crate::tokens::host_name_error(user) {
-            return Err(why);
+            return Err(why.into());
         }
         let mut ask = serde_json::json!({"aud": aud, "scope": scope});
         if let Some(t) = ttl {
@@ -264,15 +264,19 @@ impl Handle {
     /// ([`crate::tokens::verify_site_token`]: a site user their role now, at most the
     /// token's; a name this program issued it for an operator for `control`, never an
     /// administrator; a named key its scope's), or why not.
-    pub fn verify_token(&self, token: &str, app: &str) -> Result<crate::tokens::SiteToken, String> {
+    pub fn verify_token(
+        &self,
+        token: &str,
+        app: &str,
+    ) -> Result<crate::tokens::SiteToken, SiteError> {
         use idn_open_protocol::trust::token;
         let engine = format!("{}{app}", token::APP_PREFIX);
         if !token::engine_ok(&engine) {
-            return Err(format!("{engine:?}: not an app audience (a-z, 0-9, - _ .)"));
+            return Err(format!("{engine:?}: not an app audience (a-z, 0-9, - _ .)").into());
         }
         crate::tokens::verify_site_token(&self.authority, &self.users, token, &engine)
             .inspect(|t| self.key_used(t))
-            .map_err(|e| e.to_string())
+            .map_err(SiteError::from)
     }
 
     /// A named API key checked here: its `last_used` (and this machine as its
@@ -368,6 +372,18 @@ impl Handle {
         self.authority.key_requests()
     }
 
+    /// What waits for a person's answer, the longest waiting first: machines that asked to
+    /// join (`kind` `lan`, or `token` with a waiting enrolment token) and programs that
+    /// asked for a key through a machine (`program`), as `GET /api/v1/waiting` lists them.
+    /// With or without the API.
+    pub fn waiting(&self) -> Result<Vec<serde_json::Value>, SiteError> {
+        let asked = match self.link() {
+            Some(l) => l.waiting()?,
+            None => Vec::new(),
+        };
+        Ok(crate::waiting::with_tokens(&self.authority, &asked))
+    }
+
     /// Approves relayed pairing `id` as `user` for `caller`: a named API key for the
     /// client (`aud`, `scope`, `days` as [`SiteCommand::ApiKey`](crate::typed::SiteCommand::ApiKey)),
     /// made here and sent back through its machine (which keeps nothing of it). Answered
@@ -381,16 +397,13 @@ impl Handle {
         aud: &crate::typed::TokenAud,
         scope: &str,
         days: Option<u32>,
-    ) -> Result<serde_json::Value, String> {
-        let p = self
-            .api
-            .as_ref()
-            .ok_or("the Site Manager's API isn't running")?;
+    ) -> Result<serde_json::Value, SiteError> {
+        let p = self.api.as_ref().ok_or_else(no_api)?;
         let r = self
             .key_requests()
             .into_iter()
             .find(|r| r.id == id)
-            .ok_or(format!("no pairing {id} waiting"))?;
+            .ok_or_else(|| Code::NotFound.why(format!("no pairing {id} waiting")))?;
         let mut ask = serde_json::json!({"name": r.client, "aud": aud, "scope": scope});
         if let Some(d) = days {
             ask["days"] = d.into();
@@ -412,7 +425,7 @@ impl Handle {
         let made = match made {
             Ok(m) => m,
             Err(e) => {
-                audit(Some(&e));
+                audit(Some(&e.text));
                 return Err(e);
             }
         };
@@ -427,8 +440,8 @@ impl Handle {
         if let Err(e) = self.authority.answer_key_request(id, &grant) {
             // It didn't reach the client: the key goes again.
             let _ = p.state.api_key_revoke(&serde_json::json!({"id": grant.id}));
-            let e = e.to_string();
-            audit(Some(&e));
+            let e = SiteError::from(e);
+            audit(Some(&e.text));
             return Err(e);
         }
         audit(None);
@@ -443,11 +456,11 @@ impl Handle {
         user: &str,
         caller: &Caller,
         why: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), SiteError> {
         let r = self
             .authority
             .answer_key_request(id, &KeyGrant::refused(why))
-            .map_err(|e| e.to_string());
+            .map_err(SiteError::from);
         if let Some(p) = &self.api {
             p.state.users.audit_store().write(
                 user,
@@ -455,7 +468,7 @@ impl Handle {
                 &caller.client,
                 "key_request/deny",
                 &serde_json::json!({"id": id, "why": why}),
-                r.as_ref().err().map(String::as_str),
+                r.as_ref().err().map(|e| e.text.as_str()),
             );
         }
         r
@@ -472,7 +485,7 @@ impl Handle {
     /// Withdraws `user`'s engine tokens issued until now (a host's user removed, or their
     /// role changed): their "not before", sent to every machine. With the LAN API or
     /// without. `Err`: not written, the tokens still good.
-    pub fn withdraw_tokens(&self, user: &str) -> Result<(), String> {
+    pub fn withdraw_tokens(&self, user: &str) -> Result<(), SiteError> {
         match &self.api {
             Some(p) => p.withdraw_tokens(user),
             None => crate::tokens::withdraw_on(&self.authority, &self.dir, user),
@@ -525,7 +538,7 @@ impl Handle {
     ) -> io::Result<idn_open_protocol::backup::Manifest> {
         crate::backups::only_on_redb(&self.dir, "restore")?;
         if crate::backups::machines_joined(&self.authority, &self.dir) {
-            return Err(io::Error::other(crate::backups::MACHINES_JOINED));
+            return Err(Code::Conflict.io(crate::backups::MACHINES_JOINED));
         }
         let m = crate::backups::stage(
             &self.dir,
@@ -547,9 +560,10 @@ impl Handle {
     /// said in the log when it took over a second). A handle only dropped stops the same
     /// without that wait.
     ///
-    /// Every part of the stop is waited for only so long (the link, then the others
-    /// [`PARTS_MOST`] in all): one held up, by a database that doesn't answer or a call
-    /// to another program, is said in the log and left to end by itself.
+    /// The parts of the stop are waited for [`PARTS_MOST`] in all, the link's too: one
+    /// held up, by a database that doesn't answer or a call to another program, is said in
+    /// the log and left to end by itself. A database that gives no answer within
+    /// [`STORE_ANSWER_MOST`] isn't asked again.
     pub fn stop(self) {
         let dir = self.dir.clone();
         let name = self.log_name.clone();
@@ -573,7 +587,11 @@ impl Handle {
     }
 
     pub(super) fn end(&mut self) {
+        // (One deadline for all of it. Each part had a wait of its own after the ones
+        // before it: with a database gone they added up past the stop's limit.)
+        let until = Instant::now() + PARTS_MOST;
         self.stop.store(true, Ordering::Relaxed);
+        self.stores_closing(until);
         // Whatever waits for a machine's answer stops waiting: such a wait, on a thread of
         // its own, kept the site's files open for its whole timeout.
         self.authority.close();
@@ -602,10 +620,10 @@ impl Handle {
             l.stop();
             slow("the link", began);
         }
-        let until = Instant::now() + PARTS_MOST;
-        let part = |what: &str, f: Box<dyn FnOnce() + Send>| {
+        // (`after`: how many parts come after this one, each with its least time kept.)
+        let part = |what: &str, after: u32, f: Box<dyn FnOnce() + Send>| {
             let began = Instant::now();
-            if done_by(until, f) {
+            if done_by(until - PART_LEAST * after, f) {
                 slow(what, began);
             } else {
                 crate::link::server::log_as(
@@ -617,10 +635,9 @@ impl Handle {
                 );
             }
         };
-        // (Its writer finishes what it was handed: a write to a database that doesn't
-        // answer took as long as the database's own timeouts.)
+        // (Its writer finishes what it was handed.)
         if let Some(v) = self.voice.take() {
-            part("Voice", Box::new(move || drop(v)));
+            part("Voice", 2, Box::new(move || drop(v)));
         }
         self._announcer.take();
         self.server.take();
@@ -629,6 +646,7 @@ impl Handle {
         let (api, events) = (self.api.take(), self.events.take());
         part(
             "the API and the events",
+            1,
             Box::new(move || {
                 drop(api);
                 if let Some(t) = events {
@@ -637,26 +655,51 @@ impl Handle {
             }),
         );
         // What changed in the folder since the last sync sent to the store, then its last
-        // handle here (the link's gone with it): the database closes.
+        // handle here (the link's gone with it): the database closes. (A little less
+        // than the part has: one out of time says so itself.)
         let dir = self.dir.clone();
+        let sent_by = until.max(Instant::now() + PART_LEAST) - LAST_SYNC_WORD;
         part(
             "the folder's last changes sent to the store",
-            Box::new(move || crate::files::changed(&dir)),
+            0,
+            Box::new(move || crate::files::last(&dir, sent_by)),
         );
         crate::files::unregister(&self.dir);
     }
+
+    /// The site's databases told that they close by `until`: its own store, Voice's and the
+    /// broker's.
+    fn stores_closing(&self, until: Instant) {
+        let own = crate::files::store_of(&self.dir);
+        let voice = crate::files::voice_store_of(&self.dir.join("voice"));
+        for s in [own, voice].into_iter().flatten() {
+            s.closing(until, STORE_ANSWER_MOST);
+        }
+        if let Some(l) = &self.link {
+            l.sm.broker().store_closing(until, STORE_ANSWER_MOST);
+        } else if let Some(m) = self.api.as_ref().and_then(|p| p.state.mqtt.as_ref()) {
+            m.broker().store_closing(until, STORE_ANSWER_MOST);
+        }
+    }
 }
 
-/// The most a stop waits for its parts after the link (Voice, the API with the cloud
-/// copy, the events, the folder's last sync), together: a web connection has 3 s and the
-/// cloud copy 5 s of their own in it.
+/// The most a stop waits for its parts (the link, Voice, the API with the cloud copy, the
+/// events, the folder's last sync), together, whatever the database does: the link has 4 s,
+/// a web connection 3 s and the cloud copy 5 s of their own in it.
 pub const PARTS_MOST: Duration = Duration::from_secs(10);
+
+/// The most a stop waits for one answer of a Postgres database (longer by a second for each
+/// megabyte of a file sent); after one that didn't come that connection isn't asked again.
+pub const STORE_ANSWER_MOST: Duration = Duration::from_secs(2);
 
 /// A part of the stop that took this long or longer is named in the log.
 const PART_SLOW: Duration = Duration::from_secs(1);
 
 /// The least each part gets, the parts before it having used up [`PARTS_MOST`].
 const PART_LEAST: Duration = Duration::from_millis(500);
+
+/// How long before its part's time is over the folder's last sync begins no other file.
+const LAST_SYNC_WORD: Duration = Duration::from_millis(200);
 
 /// Runs `f` on a thread of its own and waits for its end until `until` ([`PART_LEAST`] at
 /// least); whether it ended. One that didn't goes on by itself.

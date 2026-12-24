@@ -462,3 +462,33 @@ fn a_package_that_doesnt_match_its_release_is_refused() {
     assert!(e.to_string().contains("asked for"), "{e}");
     assert_eq!(std::fs::read_dir(&download).unwrap().count(), 0);
 }
+
+/// What earlier downloads left goes at a start, the package staged for it stays; nothing
+/// goes while an update is under way.
+#[test]
+fn left_downloads_are_swept_but_the_staged_package() {
+    let state = TempDir::new("update-sweep");
+    let put = |product: &str, version: &str, name: &str| {
+        let d = download_dir(&state, product, version).unwrap();
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(name), b"x").unwrap();
+        d.join(name)
+    };
+    let old = put("app", "1.0.0", "app.tar.gz");
+    let cut = put("app", "2.0.0", "app.tar.gz.part");
+    let other = put("other", "2.0.0", "other.tar.gz");
+    let staged = put("app", "2.0.0", "app.tar.gz");
+    stage(&state, "2.0.0", &staged, &Value::Null).unwrap();
+    let busy = take_busy(&state).unwrap();
+    sweep_downloads(&state);
+    assert!(cut.exists(), "one is under way");
+    drop(busy);
+    sweep_downloads(&state);
+    assert!(!old.exists() && !cut.exists() && !other.exists());
+    assert!(!download_dir(&state, "app", "1.0.0").unwrap().exists());
+    assert_eq!(take_staged(&state).unwrap().package, staged);
+    assert!(staged.exists());
+    // Taken, and not installed: the next start removes it.
+    sweep_downloads(&state);
+    assert!(!staged.exists());
+}

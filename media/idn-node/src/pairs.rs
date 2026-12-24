@@ -4,6 +4,7 @@
 //! is in no site), whose requests wait for this machine's person to compare the codes and
 //! accept or reject; and asking another computer.
 
+use crate::refused::{Code, Refusal};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::discovery::service::{Found, ServiceAnnouncer};
 use idn_open_protocol::trust::pair::{self, Linked, Peer};
@@ -301,21 +302,21 @@ impl Pairs {
     /// Answers the request waiting. An acceptance names the code it was given for: the
     /// request it answers, not whichever waits when it arrives (one ended, another came
     /// with the same computer's name, and an answer read from the old one accepted it).
-    pub fn answer(&self, accept: bool, remember: bool, code: Option<&str>) -> Result<(), String> {
+    pub fn answer(&self, accept: bool, remember: bool, code: Option<&str>) -> Result<(), Refusal> {
         let mut i = self.incoming.lock_ok();
         match i.as_mut() {
             Some(r)
                 if accept
                     && code.is_none_or(|c| !idn_open_protocol::trust::same_code(c, &r.code)) =>
             {
-                Err("that isn't the code of the request waiting (look again)".into())
+                Err(Code::CodeWrong.why("that isn't the code of the request waiting (look again)"))
             }
             Some(r) if r.answer.is_none() => {
                 r.answer = Some((accept, remember));
                 self.answered.notify_all();
                 Ok(())
             }
-            _ => Err("no request to link waits".into()),
+            _ => Err(Code::Conflict.why("no request to link waits")),
         }
     }
 
@@ -545,13 +546,14 @@ impl Pairs {
     /// link is kept once the other accepts) or not / cancel (`false`).
     /// `code`: the one the person saw (the panel sends it): refused if it is no longer the
     /// request's (another replaced it).
-    pub fn confirm(&self, ok: bool, code: Option<&str>) -> Result<(), String> {
+    pub fn confirm(&self, ok: bool, code: Option<&str>) -> Result<(), Refusal> {
         let mut o = self.outgoing.lock_ok();
         match o.as_mut() {
             Some(x)
                 if ok && code.is_some_and(|c| !idn_open_protocol::trust::same_code(c, &x.code)) =>
             {
-                Err("that code is no longer this request's: look at the code shown now".into())
+                Err(Code::CodeWrong
+                    .why("that code is no longer this request's: look at the code shown now"))
             }
             Some(x) if matches!(x.state, "waiting" | "accepted") => {
                 x.confirmed = Some(ok);
@@ -561,7 +563,7 @@ impl Pairs {
                 }
                 Ok(())
             }
-            _ => Err("no request to link is waiting".into()),
+            _ => Err(Code::Conflict.why("no request to link is waiting")),
         }
     }
 
@@ -607,9 +609,9 @@ impl Pairs {
             if o.as_ref()
                 .is_some_and(|o| matches!(o.state, "asking" | "waiting" | "accepted"))
             {
-                return Err(io::Error::other(
-                    "already asking a computer: wait for its answer, or cancel it",
-                ));
+                return Err(
+                    Code::Busy.io("already asking a computer: wait for its answer, or cancel it")
+                );
             }
             *o = Some(Outgoing {
                 to: addr.to_string(),
@@ -631,7 +633,7 @@ impl Pairs {
                     o.reason = e.to_string();
                 }
                 changed();
-                return Err(e);
+                return Err(not_asked(&e));
             }
         };
         let (to, code) = (asking.peer.name.clone(), asking.code.clone());
@@ -785,6 +787,44 @@ impl Pairs {
                 .with_attr("left_s", &left.to_string()),
         )
     }
+}
+
+/// The longest a computer's typed name may take to be looked up (the system's lookup has
+/// no limit of its own, and held the panel's request).
+const LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `host` (`name[:port]`, the link's port when none) looked up on a thread of its own, for
+/// at most [`LOOKUP_WAIT`]: its first IPv4 address.
+pub(crate) fn lookup_v4(host: &str) -> Option<std::net::SocketAddr> {
+    let host = idn_common::net::with_default_port(host, LINK_PORT);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("idn-lookup".into())
+        .spawn(move || {
+            use std::net::ToSocketAddrs;
+            let a = host
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut a| a.find(|x| x.is_ipv4()));
+            let _ = tx.send(a);
+        });
+    rx.recv_timeout(LOOKUP_WAIT).ok().flatten()
+}
+
+/// Why a computer asked to link didn't take the request: it said no, or it didn't answer.
+fn not_asked(e: &io::Error) -> io::Error {
+    let code = match e.kind() {
+        io::ErrorKind::PermissionDenied => Code::MachineRefused,
+        // (What it sent made no sense.)
+        io::ErrorKind::InvalidData => Code::OutsideFailed,
+        _ => crate::refused::of_peer(e),
+    };
+    io::Error::new(e.kind(), code.why(e.to_string()))
+}
+
+/// A computer asked for by its name that [`lookup_v4`] didn't find.
+pub(crate) fn not_looked_up() -> Refusal {
+    Code::NotFound.why("the computer to ask: its name or address (not found)")
 }
 
 /// The computers that take links on the network now, found within two seconds.
@@ -963,5 +1003,16 @@ mod tests {
         p.tick(&changed);
         assert!(p.list().is_empty());
         assert_eq!(told.load(Ordering::Relaxed), 1);
+    }
+
+    /// A typed computer looked up off the request: its IPv4 address, the link's port
+    /// unless one is given; an IPv6 address only is none.
+    #[test]
+    fn a_typed_computer_is_looked_up() {
+        let at = |s: &str| lookup_v4(s).map(|a| a.to_string());
+        let port = LINK_PORT;
+        assert_eq!(at("192.0.2.7"), Some(format!("192.0.2.7:{port}")));
+        assert_eq!(at("192.0.2.7:4000").as_deref(), Some("192.0.2.7:4000"));
+        assert_eq!(at("[::1]:4000"), None);
     }
 }

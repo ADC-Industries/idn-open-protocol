@@ -561,7 +561,7 @@ fn requests_take_their_parameters_and_big_answers_go_as_messages() {
             &json!({"query": "customers", "params": {"from": "x"}})
         )
         .unwrap_err()
-        .contains("\"to\"")
+        .text.contains("\"to\"")
     );
     assert!(e.request("r3", &json!({"query": "nope"})).is_err());
     // Over the size: the rows go as messages, the answer says how many.
@@ -593,7 +593,7 @@ fn a_scheduled_query_cant_be_run_on_request() {
     assert!(
         e.request("r", &json!({"query": "loads"}))
             .unwrap_err()
-            .contains("schedule")
+            .text.contains("schedule")
     );
 }
 
@@ -897,17 +897,29 @@ fn a_read_brought_by_a_command_runs_only_where_allowed() {
     let e = engine(run_cfg(), run.clone(), out.clone(), d.path());
     // Not on a connection that doesn't say so, never a write, the `?`s counted.
     let no = |b: Json| e.run_now(&b).unwrap_err();
-    assert!(no(json!({"connection": "closed", "sql": "SELECT 1"})).contains("allow_run"));
-    assert!(no(json!({"connection": "nope", "sql": "SELECT 1"})).contains("no connection"));
+    assert!(
+        no(json!({"connection": "closed", "sql": "SELECT 1"}))
+            .text
+            .contains("allow_run")
+    );
+    assert!(
+        no(json!({"connection": "nope", "sql": "SELECT 1"}))
+            .text
+            .contains("no connection")
+    );
     assert!(
         e.run_now(&json!({"connection": "batch", "sql": "DELETE FROM t"}))
             .is_err()
     );
     assert!(
-        no(json!({"connection": "batch", "sql": "SELECT ? AS n", "params": []})).contains("`?`")
+        no(json!({"connection": "batch", "sql": "SELECT ? AS n", "params": []}))
+            .text
+            .contains("`?`")
     );
     assert!(
-        no(json!({"connection": "batch", "sql": "SELECT 1", "query": "loads"})).contains("both")
+        no(json!({"connection": "batch", "sql": "SELECT 1", "query": "loads"}))
+            .text
+            .contains("both")
     );
     assert!(
         run.jobs.lock_ok().is_empty(),
@@ -971,7 +983,8 @@ fn reads_brought_by_commands_are_counted_a_minute() {
         ask().unwrap();
     }
     let why = ask().unwrap_err();
-    assert!(why.contains("3 a minute"), "{why}");
+    assert!(why.text.contains("3 a minute"), "{why}");
+    assert_eq!(why.code, crate::refused::Code::Busy);
     // A dry run counts on its connection too.
     assert!(e.run_now(&json!({"query": "loads"})).is_err());
     assert_eq!(run.jobs.lock_ok().len(), 3);

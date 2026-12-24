@@ -15,6 +15,7 @@
 
 use crate::cloud::CloudCopy;
 use crate::link::client::{Command, LinkClient};
+use crate::refused::{Code, Refusal, link_payload};
 use crate::storage::NodeStorage;
 use idn_common::sync::LockOk as _;
 /// The settings' types (shared with the Site Manager, which checks what it pushes).
@@ -321,11 +322,48 @@ pub fn write_pushed(state: &Path, pushed: &serde_json::Value) -> io::Result<bool
     for (f, text) in want {
         let p = dir.join(&f);
         if std::fs::read_to_string(&p).ok().as_deref() != Some(text.as_str()) {
-            idn_common::fsutil::write_atomic(&p, text.as_bytes())?;
+            // (Private: it may hold a password.)
+            idn_common::fsutil::write_private(&p, text.as_bytes())?;
             changed = true;
         }
     }
     Ok(changed)
+}
+
+/// An outage of something a module asks (a device, a web server): its values go bad once,
+/// told until the outbox took it. (Told once whether or not it was taken, a full outbox left
+/// the Site Manager with the last good values for the whole outage.)
+#[derive(Debug, Default)]
+pub(crate) struct Outage {
+    /// It doesn't answer.
+    down: bool,
+    /// Its bad values aren't in the outbox yet.
+    untold: bool,
+}
+
+impl Outage {
+    /// It didn't answer: whether that is new (to be logged once).
+    pub(crate) fn failed(&mut self) -> bool {
+        let new = !self.down;
+        self.untold |= new;
+        self.down = true;
+        new
+    }
+
+    /// Whether its bad values are still to be told.
+    pub(crate) fn untold(&self) -> bool {
+        self.untold
+    }
+
+    /// They were told, and the outbox took them (`taken`) or not.
+    pub(crate) fn told(&mut self, taken: bool) {
+        self.untold &= !taken;
+    }
+
+    /// It answers: its values are good again.
+    pub(crate) fn answered(&mut self) {
+        *self = Outage::default();
+    }
 }
 
 struct Running {
@@ -447,25 +485,31 @@ impl Supervisor {
         // site's cloud backup plan, with its sign-in (kept for the same site under a new
         // certificate).
         let me = s.clone();
-        s.node.set_on_site(move || {
-            me.remote.set_unattended(false);
-            {
-                let (cloud, site) = (me.cloud.clone(), me.node.status().site);
-                let storage = me.storage.clone();
-                std::thread::spawn(move || {
-                    cloud.site_changed(site.as_deref());
-                    storage.site_changed(site.as_deref());
-                });
-            }
-            match write_pushed(&me.state, &serde_json::json!({})) {
-                Ok(true) => me.reload(),
-                Ok(false) => {}
-                Err(e) => {
-                    idn_open_protocol::log::log(&format!("modules: the pushed settings: {e}"))
-                }
-            }
-        });
+        s.node.set_on_site(move || me.site_changed());
         s
+    }
+
+    /// Another site is the active one, or none: the last one's pushed files, plan and choices
+    /// go, and everything said only when it changes is said again (the outbox was emptied:
+    /// the new Site Manager was told none of it).
+    fn site_changed(&self) {
+        self.remote.set_unattended(false);
+        {
+            let (cloud, site) = (self.cloud.clone(), self.node.status().site);
+            let storage = self.storage.clone();
+            std::thread::spawn(move || {
+                cloud.site_changed(site.as_deref());
+                storage.site_changed(site.as_deref());
+            });
+        }
+        crate::link::update::forget_said(&self.state);
+        *self.restart_said.lock_ok() = None;
+        if let Err(e) = write_pushed(&self.state, &serde_json::json!({})) {
+            idn_open_protocol::log::log(&format!("modules: the pushed settings: {e}"));
+        }
+        // (Whether or not a file went: a module keeps what it last said, and one started
+        // anew says all its values.)
+        self.reload();
     }
 
     /// Stops the modules for good (the Node stopping): each ends at its next look. A
@@ -673,13 +717,13 @@ impl Supervisor {
                 other => sites
                     .run_command(&other)
                     .map(|()| serde_json::json!({ "ok": true }))
-                    .map_err(|e| e.to_string()),
+                    .map_err(Refusal::from),
             })
             .await
-            .unwrap_or_else(|e| Err(e.to_string()));
+            .unwrap_or_else(|e| Err(Code::Internal.why(e.to_string())));
             match r {
                 Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
-                Err(e) => c.answer(false, e.into_bytes()),
+                Err(e) => c.answer(false, link_payload(e)),
             }
             return None;
         }
@@ -691,14 +735,14 @@ impl Supervisor {
             let slot = c.slot().to_owned();
             let r = tokio::task::spawn_blocking(move || {
                 let m = idn_open_protocol::xml::parse(&text)
-                    .ok_or_else(|| "not an idn_node_set".to_owned())?;
-                sites.node_set(&m, &slot).map_err(|e| e.to_string())
+                    .ok_or_else(|| Code::BadRequest.why("not an idn_node_set"))?;
+                sites.node_set(&m, &slot).map_err(Refusal::from)
             })
             .await
-            .unwrap_or_else(|e| Err(e.to_string()));
+            .unwrap_or_else(|e| Err(Code::Internal.why(e.to_string())));
             match r {
                 Ok(reply) => c.answer(true, reply.to_xml().into_bytes()),
-                Err(e) => c.answer(false, e.into_bytes()),
+                Err(e) => c.answer(false, link_payload(e)),
             }
             return None;
         }
@@ -710,17 +754,19 @@ impl Supervisor {
             let slot = c.slot().to_owned();
             let r = tokio::task::spawn_blocking(move || {
                 if sites.active().is_none_or(|a| a.slot != slot) {
-                    return Err("this machine's active site changed: not answered".to_owned());
+                    return Err(
+                        Code::Conflict.why("this machine's active site changed: not answered")
+                    );
                 }
                 sites
                     .node_report()
-                    .ok_or_else(|| "this needs the IDN Node".to_owned())
+                    .ok_or_else(|| Code::Unsupported.why("this needs the IDN Node"))
             })
             .await
-            .unwrap_or_else(|e| Err(e.to_string()));
+            .unwrap_or_else(|e| Err(Code::Internal.why(e.to_string())));
             match r {
                 Ok(report) => c.answer(true, report.to_xml().into_bytes()),
-                Err(e) => c.answer(false, e.into_bytes()),
+                Err(e) => c.answer(false, link_payload(e)),
             }
             return None;
         }
@@ -730,10 +776,10 @@ impl Supervisor {
             let site = self.node.status().site;
             let r = tokio::task::spawn_blocking(move || cloud.handle(&payload, site.as_deref()))
                 .await
-                .unwrap_or_else(|e| Err(e.to_string()));
+                .unwrap_or_else(|e| Err(Code::Internal.why(e.to_string())));
             match r {
                 Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
-                Err(e) => c.answer(false, e.into_bytes()),
+                Err(e) => c.answer(false, link_payload(e)),
             }
             return None;
         }
@@ -745,10 +791,10 @@ impl Supervisor {
                 storage.handle(&payload, || node.status().site)
             })
             .await
-            .unwrap_or_else(|e| Err(e.to_string()));
+            .unwrap_or_else(|e| Err(Code::Internal.why(e.to_string())));
             match r {
                 Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
-                Err(e) => c.answer(false, e.into_bytes()),
+                Err(e) => c.answer(false, link_payload(e)),
             }
             return None;
         }
@@ -768,10 +814,10 @@ impl Supervisor {
                 }
             })
             .await
-            .unwrap_or_else(|e| Err(e.to_string()));
+            .unwrap_or_else(|e| Err(Code::Internal.why(e.to_string())));
             match r {
                 Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
-                Err(e) => c.answer(false, e.into_bytes()),
+                Err(e) => c.answer(false, link_payload(e)),
             }
             return None;
         }
@@ -779,19 +825,16 @@ impl Supervisor {
         // change anything).
         if c.kind == "sql.query" {
             let Some(e) = self.sql() else {
-                c.answer(
-                    false,
-                    b"the SQL module is off or has no queries on this machine".to_vec(),
-                );
+                c.answer(false, link_payload(no_sql()));
                 return None;
             };
             let id = c.id.clone();
             let r = tokio::task::spawn_blocking(move || e.request(&id, &body))
                 .await
-                .unwrap_or_else(|e| Err(e.to_string()));
+                .unwrap_or_else(|e| Err(Code::Internal.why(e.to_string())));
             match r {
                 Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
-                Err(e) => c.answer(false, e.into_bytes()),
+                Err(e) => c.answer(false, link_payload(e)),
             }
             return None;
         }
@@ -803,9 +846,9 @@ impl Supervisor {
                     let b = body.clone();
                     tokio::task::spawn_blocking(move || e.run_now(&b))
                         .await
-                        .unwrap_or_else(|e| Err(e.to_string()))
+                        .unwrap_or_else(|e| Err(Code::Internal.why(e.to_string())))
                 }
-                None => Err("the SQL module is off or has no queries on this machine".into()),
+                None => Err(no_sql()),
             };
             let audit = serde_json::json!({
                 "command": c.kind,
@@ -814,7 +857,7 @@ impl Supervisor {
                 "ok": r.is_ok(),
                 "rows": r.as_ref().ok().map(|v| v["row_count"].clone()),
                 "cut": r.as_ref().ok().map(|v| v["cut"].clone()),
-                "error": r.as_ref().err(),
+                "error": r.as_ref().err().map(|e| &e.text),
             });
             let node = self.node.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -823,7 +866,7 @@ impl Supervisor {
             .await;
             match r {
                 Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
-                Err(e) => c.answer(false, e.into_bytes()),
+                Err(e) => c.answer(false, link_payload(e)),
             }
             return None;
         }
@@ -869,10 +912,14 @@ impl Supervisor {
         .await;
         match r {
             Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
-            Err(e) => c.answer(false, e.to_string().into_bytes()),
+            Err(e) => c.answer(false, link_payload(e)),
         }
         None
     }
+}
+
+fn no_sql() -> Refusal {
+    Code::NotRunning.why("the SQL module is off or has no queries on this machine")
 }
 
 /// The Node's logs for the Site Manager's "logs" request: the end of each log file in its
@@ -1077,6 +1124,72 @@ mod tests {
         // Withdrawn by the Site Manager: removed.
         assert!(write_pushed(&d, &serde_json::json!({"modules": {}})).unwrap());
         assert!(load(&d).settings.modbus.iter().all(|m| m.name != "pump"));
+    }
+
+    /// The bad values of an outage are told until they are taken, once; the next outage's
+    /// anew.
+    #[test]
+    fn an_outage_is_told_until_it_is_taken() {
+        let mut o = Outage::default();
+        assert!(!o.untold());
+        for _ in 0..2 {
+            assert!(o.failed(), "new: logged");
+            assert!(o.untold());
+            o.told(false);
+            assert!(!o.failed(), "the same outage: not logged again");
+            assert!(o.untold(), "not taken: told again");
+            o.told(true);
+            assert!(!o.failed());
+            assert!(!o.untold(), "once taken");
+            o.answered();
+        }
+        // It answers before they were taken: nothing bad left to tell.
+        assert!(o.failed());
+        o.answered();
+        assert!(!o.untold());
+    }
+
+    /// After a change of the active site the modules start anew and what is said only when it
+    /// changes is said again, with no pushed file to take away.
+    #[test]
+    fn another_site_is_told_everything_again() {
+        let d = idn_common::testing::TempDir::new("modules-site");
+        let node = LinkClient::start(crate::link::client::LinkConfig {
+            state_dir: d.to_path_buf(),
+            name: "site".into(),
+            version: "test".into(),
+            sites: None,
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        let sup = Supervisor::start(node.clone(), d.to_path_buf());
+        let update = idn_open_protocol::update::Progress {
+            state: "done".into(),
+            version: "2.0.0".into(),
+            ..Default::default()
+        };
+        let say = || crate::link::update::report(&node, &d, &update);
+        let queued = || node.status().queued;
+        // (The modules' own values: the health module and the rest are off here.)
+        let modules = || sup.running.lock_ok().as_ref().unwrap().stop.clone();
+        // (`node/restart_needed` as they started, and `node/carrier` from the updates' watch.)
+        idn_common::testing::wait_for("the first values", Duration::from_secs(20), || {
+            queued() == 2
+        });
+        say();
+        let before = queued();
+        say();
+        sup.reload();
+        assert_eq!(queued(), before, "nothing new to say");
+        let old = modules();
+        sup.site_changed();
+        assert!(old.load(Ordering::Relaxed), "the modules started anew");
+        assert_eq!(queued(), before + 1, "node/restart_needed said again");
+        say();
+        assert_eq!(queued(), before + 2, "node/update said again");
+        sup.stop();
+        node.stop();
     }
 
     #[test]

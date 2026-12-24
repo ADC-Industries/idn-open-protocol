@@ -5,7 +5,7 @@
 //! token, §SM.11). Every operation both offer is one function here, with typed inputs and
 //! a typed answer or an [`ApiError`]. The routers are adapters: each checks its caller its
 //! own way, reads its own body shape, calls the operation and writes the answer, an error
-//! in the one format (`{"ok": false, "error"}`) with [`ApiError::status`]: the same status
+//! in the one format (`{"ok": false, "error", "code"}`) with [`ApiError::status`]: the same status
 //! for the same refusal on both.
 //!
 //! What a side keeps of its own (the LAN API's sessions, the link's revoke rule) it gives
@@ -30,33 +30,70 @@ pub(crate) mod support;
 use crate::status::MachineStatus;
 use crate::users::{Role, Users};
 use idn_authority::Authority;
+use idn_common::code::{Code, Refusal};
 use std::io;
 use std::path::Path;
+
+/// The words of an [`ApiError`], with the [`Code`] a program acts on where it isn't the one
+/// the kind says by itself ([`ApiError::code`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Why {
+    code: Option<Code>,
+    text: String,
+}
+
+impl Why {
+    /// `text` with its own `code`.
+    pub fn new(code: Code, text: impl std::fmt::Display) -> Why {
+        code.why(text).into()
+    }
+}
+
+impl From<String> for Why {
+    fn from(text: String) -> Why {
+        Why { code: None, text }
+    }
+}
+
+impl From<&str> for Why {
+    fn from(text: &str) -> Why {
+        text.to_owned().into()
+    }
+}
+
+impl From<Refusal> for Why {
+    fn from(e: Refusal) -> Why {
+        Why {
+            code: Some(e.code),
+            text: e.text,
+        }
+    }
+}
 
 /// Why an operation wasn't done. Each kind is one HTTP status on both APIs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
     /// 400: the request is wrong (a field, a value).
-    BadRequest(String),
+    BadRequest(Why),
     /// 403: the caller may not (its role, the token it presented).
-    Forbidden(String),
+    Forbidden(Why),
     /// 404: no such machine, user, release.
-    NotFound(String),
+    NotFound(Why),
     /// 409: the name asked for is another's (a file id a machine's file has). No I/O
     /// error kind is read as it: an operation says it.
-    Conflict(String),
+    Conflict(Why),
     /// 413: what was sent is too large (a chat message over remote support's cap). No I/O
     /// error kind is read as it: an operation says it.
-    TooLarge(String),
+    TooLarge(Why),
     /// 507: no room left to keep it (the file store full). No I/O error kind is read as
     /// it: an operation says it.
-    InsufficientStorage(String),
+    InsufficientStorage(Why),
     /// 503: what it needs isn't there now (the link, a store).
-    Unavailable(String),
+    Unavailable(Why),
     /// 504: a machine didn't answer in time.
-    Timeout(String),
+    Timeout(Why),
     /// 500: the Site Manager's own failure.
-    Internal(String),
+    Internal(Why),
 }
 
 impl ApiError {
@@ -90,8 +127,19 @@ impl ApiError {
         }
     }
 
+    /// The refusal's code, as the answer's `code` says it: its own, else its kind's.
+    pub fn code(&self) -> Code {
+        let why = self.why();
+        why.code
+            .unwrap_or_else(|| Code::of_answer(self.status(), &why.text))
+    }
+
     /// Why, as the answer's `error` says it.
     pub fn message(&self) -> &str {
+        &self.why().text
+    }
+
+    fn why(&self) -> &Why {
         match self {
             ApiError::BadRequest(m)
             | ApiError::Forbidden(m)
@@ -107,13 +155,13 @@ impl ApiError {
 
     /// The LAN API's answer for it.
     pub(crate) fn lan(&self) -> idn_web::Response {
-        idn_web::Response::json_err(self.status_line(), self.message())
+        idn_web::Response::json_refused(self.status_line(), self.code(), self.message())
     }
 
     /// As an I/O error (for the Rust methods that answer `io::Result`): the kind its
     /// status means.
     pub fn into_io(self) -> io::Error {
-        let kind = match self {
+        let kind = match &self {
             ApiError::BadRequest(_) => io::ErrorKind::InvalidInput,
             ApiError::Forbidden(_) => io::ErrorKind::PermissionDenied,
             ApiError::NotFound(_) => io::ErrorKind::NotFound,
@@ -125,7 +173,7 @@ impl ApiError {
             ApiError::Timeout(_) => io::ErrorKind::TimedOut,
             ApiError::Internal(_) => io::ErrorKind::Other,
         };
-        io::Error::new(kind, self.message().to_owned())
+        self.code().io_as(kind, self.message())
     }
 }
 
@@ -137,11 +185,19 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+/// The refusal as the Rust methods and the host's commands give it: its code and its text.
+impl From<ApiError> for Refusal {
+    fn from(e: ApiError) -> Refusal {
+        e.code().why(e.message())
+    }
+}
+
 /// An I/O error by its kind: invalid input 400, not found 404, permission denied 403,
-/// not connected 503, timed out 504, anything else 500.
+/// not connected 503, timed out 504, anything else 500; its code kept
+/// ([`code_of`]).
 impl From<io::Error> for ApiError {
     fn from(e: io::Error) -> Self {
-        let m = e.to_string();
+        let m = Why::from(Refusal::from(&e));
         match e.kind() {
             io::ErrorKind::InvalidInput => ApiError::BadRequest(m),
             io::ErrorKind::NotFound => ApiError::NotFound(m),
@@ -430,26 +486,31 @@ pub(crate) fn engine_token(
     ask: &serde_json::Value,
     log_name: Option<&str>,
 ) -> Result<serde_json::Value, ApiError> {
-    let mut a = crate::tokens::Ask::parse(ask).map_err(ApiError::BadRequest)?;
+    let mut a = crate::tokens::Ask::parse(ask).map_err(|e| ApiError::BadRequest(e.into()))?;
     if let Some(left) = who.token_left {
         if left == 0 {
-            return Err(ApiError::Forbidden(
-                "the token presented is at its end: sign in again".into(),
-            ));
+            return Err(ApiError::Forbidden(Why::new(
+                Code::NotSignedIn,
+                "the token presented is at its end: sign in again",
+            )));
         }
         if a.engine == crate::tokens::SITE_API {
-            return Err(ApiError::Forbidden(format!(
-                "no token for {} from a token (it would outlive this one): sign in \
-                 (POST /api/v1/token on the Site Manager's API) for a new one",
-                crate::tokens::SITE_API
+            return Err(ApiError::Forbidden(Why::new(
+                Code::NotSignedIn,
+                format!(
+                    "no token for {} from a token (it would outlive this one): sign in \
+                     (POST /api/v1/token on the Site Manager's API) for a new one",
+                    crate::tokens::SITE_API
+                ),
             )));
         }
         a.ttl = a.ttl.min(left);
     }
     if let Some(why) = crate::tokens::refusal(who.role, &a) {
-        return Err(ApiError::Forbidden(why));
+        return Err(ApiError::Forbidden(why.into()));
     }
-    crate::tokens::issue_on(authority, store, who.sub, &a, log_name).map_err(ApiError::BadRequest)
+    crate::tokens::issue_on(authority, store, who.sub, &a, log_name)
+        .map_err(|e| ApiError::BadRequest(e.into()))
 }
 
 #[cfg(test)]
@@ -502,7 +563,17 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&lan.body).unwrap();
         assert_eq!(
             body,
-            serde_json::json!({"ok": false, "error": "no such user"})
+            serde_json::json!({"ok": false, "error": "no such user", "code": "not_found"})
+        );
+        // Its own code where the kind's isn't it: kept through an I/O error and back.
+        let gone = ApiError::Unavailable(Why::new(Code::NoLink, "the link isn't running"));
+        assert_eq!((gone.status(), gone.code()), (503, Code::NoLink));
+        let back = ApiError::from(gone.clone().into_io());
+        assert_eq!(back, gone);
+        assert_eq!(Refusal::from(back).code, Code::NoLink);
+        assert_eq!(
+            ApiError::from(io::Error::new(io::ErrorKind::NotConnected, "gone")).code(),
+            Code::MachineOffline
         );
     }
 

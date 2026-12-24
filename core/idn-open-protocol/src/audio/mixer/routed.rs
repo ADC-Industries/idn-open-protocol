@@ -1,0 +1,347 @@
+//! The lanes of a routable receiver, one per transmitter ([`RoutedLanes`]): what every
+//! program that plays routed sound does with a router's blocks, once.
+
+use super::{Lane, site_stamp};
+use crate::node::routing::{AudioReceiver, RoutedBlock};
+use idn_common::sync::LockOk as _;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+/// The latency a routed block's lane holds, by its receiver's own rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Follow {
+    /// This many ms, not adapted ([`Lane::follow_latency`]).
+    Held(u32),
+    /// The site's when it sets the receiver's, else the lane's own configuration, adapting
+    /// if it was made so ([`Lane::follow_site`]).
+    Site(Option<u32>),
+}
+
+/// The lanes routed sound plays on, by transmitter. Kept in a mutex by its receiver (the
+/// router's callback pushes; a status or a change of device looks in): a receiver that
+/// must decide something together with a block does it under the same lock.
+#[derive(Default)]
+pub struct RoutedLanes {
+    lanes: BTreeMap<String, Lane>,
+}
+
+impl RoutedLanes {
+    /// Each route's lane lock and cost to the Node with `rx`'s state, for its status and
+    /// the Site Manager's ([`AudioReceiver::lanes_from`]).
+    pub fn report_to(lanes: &Arc<Mutex<RoutedLanes>>, rx: &AudioReceiver) {
+        let lanes = lanes.clone();
+        rx.lanes_from(move |tx| lanes.lock_ok().get(tx).map(Lane::stats));
+    }
+
+    /// Plays a routed block on its transmitter's lane: the lane made by `make` when there
+    /// is none yet, its latency followed (`follow`), the block pushed with its site time
+    /// and its sender's pacing ([`site_stamp`]). False: `make` had no lane to give (the
+    /// device away), the block dropped.
+    ///
+    /// The latency is the receiver's own rule, given twice on purpose: what a lane is made
+    /// with (`make`: where it starts, and what it goes back to) and what it follows with
+    /// every block needn't be the same. Nothing is allocated for a transmitter that has
+    /// its lane (its name is copied only when the lane is made).
+    pub fn play(
+        &mut self,
+        b: &RoutedBlock<'_>,
+        follow: Follow,
+        make: impl FnOnce() -> Option<Lane>,
+    ) -> bool {
+        let lane = match self.lanes.get_mut(b.tx) {
+            Some(lane) => lane,
+            None => {
+                let Some(lane) = make() else {
+                    return false;
+                };
+                self.lanes.entry(b.tx.to_owned()).or_insert(lane)
+            }
+        };
+        match follow {
+            Follow::Held(ms) => lane.follow_latency(ms),
+            Follow::Site(ms) => lane.follow_site(ms),
+        }
+        let h = &b.audio.header;
+        let (at, paced) = site_stamp(h.timestamp, h.metadata.as_deref());
+        lane.push_timed_paced(h.sample_rate, &b.audio.channels, Some(b.map), at, paced);
+        true
+    }
+
+    /// A transmitter no longer routed: its lane let go (what it holds fades out).
+    pub fn gone(&mut self, tx: &str) {
+        self.lanes.remove(tx);
+    }
+
+    /// Every lane let go (the device lost, the sound no longer taken): made afresh with
+    /// the next blocks.
+    pub fn clear(&mut self) {
+        self.lanes.clear();
+    }
+
+    /// A transmitter's lane, once it has one.
+    pub fn get(&self, tx: &str) -> Option<&Lane> {
+        self.lanes.get(tx)
+    }
+
+    /// The lanes with their transmitters, by name.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Lane)> {
+        self.lanes.iter().map(|(tx, l)| (tx.as_str(), l))
+    }
+
+    /// The largest latency target of the lanes, ms (0: no lane).
+    pub fn target_ms(&self) -> u32 {
+        self.lanes.values().map(Lane::target_ms).max().unwrap_or(0)
+    }
+}
+
+/// What each program did with its blocks before it used [`RoutedLanes`]: the expected
+/// configurations and latencies are worked out from those programs' own code, one test
+/// each, not taken from a run.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::{LaneConfig, Mixer};
+    use crate::input::AudioIn;
+    use crate::media::AudioHeader;
+    use idn_common::net::Path;
+
+    const TX: &str = "DESK (Main)";
+    const GM: &str = "00-1d-00-00-00-00-5e-21";
+
+    /// 2 ms of a ramp in stereo, `metadata` with it.
+    fn audio(metadata: Option<String>) -> AudioIn {
+        let ch: Vec<f32> = (0..96).map(|i| i as f32 / 960.0).collect();
+        AudioIn {
+            header: AudioHeader {
+                fourcc: AudioHeader::FOWT,
+                samples: 96,
+                channels: 2,
+                sample_rate: 48_000,
+                timecode: 0,
+                timestamp: crate::api::timestamp_now(),
+                metadata,
+            },
+            channels: vec![ch.clone(), ch],
+            via: "tcp",
+            received: std::time::Instant::now(),
+            present_at: None,
+            present_site_us: None,
+            home: None,
+        }
+    }
+
+    fn block(audio: &AudioIn, latency_ms: Option<u32>, path: Path) -> RoutedBlock<'_> {
+        RoutedBlock {
+            tx: TX,
+            audio,
+            map: &[(0, 0), (1, 1)],
+            latency_ms,
+            path,
+        }
+    }
+
+    /// The latency the lane holds now, and whether it adapts.
+    fn holds(l: &RoutedLanes) -> (u32, bool) {
+        let c = l.get(TX).expect("a lane").cfg.lock_ok();
+        (c.latency_ms, c.adaptive)
+    }
+
+    fn adapting(latency_ms: u32) -> LaneConfig {
+        LaneConfig {
+            latency_ms,
+            adaptive: true,
+            ..Default::default()
+        }
+    }
+
+    /// The routed side of a host's plugin (60 ms; the site's never under 30): made at and
+    /// held at the wanted latency, and changed with it.
+    #[test]
+    fn held_at_a_floor() {
+        let mixer = Mixer::new(48_000, 2, "test");
+        let a = audio(None);
+        let mut l = RoutedLanes::default();
+        for (site, want) in [(None, 60), (Some(10), 30), (Some(80), 80), (None, 60)] {
+            let held = site.map_or(60, |ms: u32| ms.max(30));
+            assert!(
+                l.play(&block(&a, site, Path::Wired), Follow::Held(held), || {
+                    Some(mixer.lane(&LaneConfig {
+                        latency_ms: held,
+                        ..Default::default()
+                    }))
+                })
+            );
+            assert_eq!(holds(&l), (want, false));
+            assert_eq!(l.target_ms(), want);
+        }
+        assert_eq!(l.get(TX).unwrap().stats().blocks_in, 4);
+    }
+
+    /// The ASIO driver: made at its own latency, held at the nearer one of a desk on this
+    /// machine from the first block on; the site's wins.
+    #[test]
+    fn made_at_one_latency_and_held_at_another() {
+        let mixer = Mixer::new(48_000, 2, "test");
+        let a = audio(None);
+        let mut l = RoutedLanes::default();
+        let make = || {
+            Some(mixer.lane(&LaneConfig {
+                latency_ms: 10,
+                ..Default::default()
+            }))
+        };
+        l.play(&block(&a, None, Path::Local), Follow::Held(6), make);
+        assert_eq!(l.get(TX).unwrap().own.latency_ms, 10);
+        assert_eq!((holds(&l), l.target_ms()), ((6, false), 6));
+        l.play(&block(&a, Some(25), Path::Local), Follow::Held(25), make);
+        assert_eq!((holds(&l), l.target_ms()), ((25, false), 25));
+    }
+
+    /// A sound card's receiver, adapting: from the path's start, whatever it is; the
+    /// site's latency held while it sets one, then adapting again.
+    #[test]
+    fn adapting_from_the_paths_start() {
+        let mixer = Mixer::new(48_000, 2, "test");
+        let a = audio(None);
+        let mut l = RoutedLanes::default();
+        for (site, want) in [(None, (60, true)), (Some(12), (12, false))] {
+            let b = block(&a, site, Path::Tunnel);
+            l.play(&b, Follow::Site(b.latency_ms), || {
+                Some(mixer.lane(&adapting(b.path.start_ms())))
+            });
+            assert_eq!(holds(&l), want);
+        }
+        l.play(&block(&a, None, Path::Tunnel), Follow::Site(None), || None);
+        assert!(holds(&l).1, "adapting again");
+    }
+
+    /// An editor's return and the switcher: from the path's start, at most their own
+    /// buffer; the switcher's delay on top of a latency the site sets, and in the lane's
+    /// own configuration otherwise.
+    #[test]
+    fn adapting_with_a_delay_on_top() {
+        let mixer = Mixer::new(48_000, 2, "test");
+        let a = audio(None);
+        let (own, delay) = (20, 80);
+        let play = |l: &mut RoutedLanes, site: Option<u32>| {
+            let b = block(&a, site, Path::Wireless);
+            l.play(&b, Follow::Site(b.latency_ms.map(|m| m + delay)), || {
+                Some(mixer.lane(&LaneConfig {
+                    extra_ms: delay,
+                    ..adapting(b.latency_ms.unwrap_or(b.path.start_ms().min(own)))
+                }))
+            });
+        };
+        let mut l = RoutedLanes::default();
+        play(&mut l, None);
+        assert_eq!(holds(&l), (20, true));
+        assert_eq!(l.get(TX).unwrap().own.extra_ms, 80);
+        play(&mut l, Some(15));
+        assert_eq!(holds(&l), (95, false));
+        // Set by the site from its first block: held at once.
+        let mut l = RoutedLanes::default();
+        play(&mut l, Some(15));
+        assert_eq!((holds(&l), l.target_ms()), ((95, false), 95));
+    }
+
+    /// The network audio device: never under its floor, and held at it once it has grown.
+    #[test]
+    fn adapting_over_a_floor_that_grows() {
+        let mixer = Mixer::new(48_000, 2, "test");
+        let a = audio(None);
+        let at_start = 9;
+        let play = |l: &mut RoutedLanes, site: Option<u32>, floor: u32| {
+            let b = block(&a, site, Path::Local);
+            let follow = Follow::Site(if floor > at_start {
+                Some(b.latency_ms.unwrap_or(0).max(floor))
+            } else {
+                b.latency_ms.map(|l| l.max(floor))
+            });
+            l.play(&b, follow, || {
+                Some(mixer.lane(&LaneConfig {
+                    min_ms: floor,
+                    ..adapting(b.latency_ms.unwrap_or(b.path.start_ms().min(20)).max(floor))
+                }))
+            });
+        };
+        let mut l = RoutedLanes::default();
+        play(&mut l, None, at_start);
+        assert_eq!(holds(&l), (9, true));
+        assert_eq!(l.get(TX).unwrap().own.min_ms, 9);
+        play(&mut l, Some(4), at_start);
+        assert_eq!(holds(&l), (9, false));
+        play(&mut l, None, 13);
+        assert_eq!(holds(&l), (13, false));
+    }
+
+    /// The device away: the block dropped, no lane kept; made with the next block once it
+    /// is back. A lane there is isn't made again.
+    #[test]
+    fn no_lane_to_give_drops_the_block() {
+        let mixer = Mixer::new(48_000, 2, "test");
+        let a = audio(None);
+        let b = block(&a, None, Path::Wired);
+        let mut l = RoutedLanes::default();
+        assert!(!l.play(&b, Follow::Site(None), || None));
+        assert!(l.get(TX).is_none());
+        assert_eq!(l.target_ms(), 0);
+        assert!(l.play(&b, Follow::Site(None), || Some(mixer.lane(&adapting(10)))));
+        assert!(l.play(&b, Follow::Site(None), || panic!("made again")));
+        l.gone(TX);
+        assert!(l.iter().next().is_none());
+    }
+
+    /// The samples and where they lie in the lane are those of the calls the programs made
+    /// themselves: the follow, then the push with the block's map and stamp.
+    #[test]
+    fn the_sound_lies_where_a_push_puts_it() {
+        let (m1, m2) = (Mixer::new(48_000, 2, "test"), Mixer::new(48_000, 2, "test"));
+        let cfg = LaneConfig::default();
+        let a = audio(None);
+        let b = block(&a, None, Path::Wired);
+        let mut l = RoutedLanes::default();
+        let by_hand = m2.lane(&cfg);
+        // (Enough for the resampler to give some out, too little to start playing.)
+        for _ in 0..12 {
+            l.play(&b, Follow::Held(60), || Some(m1.lane(&cfg)));
+            by_hand.follow_latency(60);
+            by_hand.push_timed(48_000, &a.channels, Some(b.map), None);
+        }
+        let ring = |l: &Lane| l.shared.ring.lock_ok().data.clone();
+        assert!(!ring(&by_hand).is_empty());
+        assert_eq!(ring(l.get(TX).unwrap()), ring(&by_hand));
+    }
+
+    /// The stamp: by time on this machine's grandmaster only, the sender's pacing told as
+    /// its mark says it; it changes nothing on a mixer that isn't paced by the site (the
+    /// programs that didn't pass it on).
+    #[test]
+    fn stamps_and_pacing_come_from_the_mark() {
+        crate::node::clock::set_test(GM);
+        let mark = crate::ext::clock_metadata(GM);
+        let other = crate::ext::clock_metadata("00-1d-00-00-00-00-5e-22");
+        let paced = crate::ext::with_paced(mark.clone());
+        for (metadata, want) in [
+            (None, (false, false)),
+            (Some(other), (false, false)),
+            (Some(mark), (true, false)),
+            (Some(paced), (true, true)),
+        ] {
+            let mixer = Mixer::new(48_000, 2, "test");
+            let a = audio(metadata);
+            let mut l = RoutedLanes::default();
+            l.play(&block(&a, None, Path::Wired), Follow::Held(60), || {
+                Some(mixer.lane(&LaneConfig::default()))
+            });
+            let lane = l.get(TX).unwrap();
+            let i = lane.inner.lock_ok();
+            assert_eq!((i.timed, i.paced), want);
+            assert!(
+                !lane
+                    .shared
+                    .site_paced
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
+        }
+    }
+}

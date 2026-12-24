@@ -24,16 +24,37 @@ pub(in crate::server) struct SiteRecord {
     /// The settings it pushed (idn-site-manager.md §SM.5.1), as the attributes they came
     /// as; a service it switched on or off as `service:ID` ([`PUSHED_SERVICE`]).
     pub pushed: BTreeMap<String, String>,
+    /// Its file was damaged and set aside: what it held (the address, the passphrase, the
+    /// pushed values) is gone, until this machine reaches the site again.
+    pub damaged: bool,
 }
 
 impl SiteRecord {
-    /// The record in the slot folder `dir`; the default (no site yet) when there is none
-    /// or it can't be read. Read through [`NodeCore::record`], which keeps it.
+    /// The record in the slot folder `dir`; the default (no site yet) when there is
+    /// none; one that can't be read is logged, and an empty one marked [`Self::damaged`]
+    /// takes its place. Read through [`NodeCore::record`], which keeps it.
     pub(in crate::server) fn load(dir: &Path) -> SiteRecord {
-        let Ok(Some(e)) = idn_common::fsutil::load_saved(&dir.join(RECORD), |b| {
+        let file = dir.join(RECORD);
+        let e = match idn_common::fsutil::load_saved(&file, |b| {
             idn_open_protocol::xml::parse(std::str::from_utf8(b).ok()?)
-        }) else {
-            return SiteRecord::default();
+        }) {
+            Ok(Some(e)) => e,
+            Ok(None) => return SiteRecord::default(),
+            Err(why) => {
+                idn_open_protocol::log::log(&format!("sites: a remembered site's record: {why}"));
+                let empty = SiteRecord {
+                    damaged: true,
+                    ..Default::default()
+                };
+                // (In its place at once: a slot without a record is swept away, with its
+                // certificate. Not over one written meanwhile.)
+                if !file.exists()
+                    && let Err(e) = empty.save(dir)
+                {
+                    idn_open_protocol::log::log(&format!("sites: {}: {e}", file.display()));
+                }
+                return empty;
+            }
         };
         let a = |k: &str| e.attr(k).unwrap_or("").trim().to_owned();
         SiteRecord {
@@ -47,6 +68,7 @@ impl SiteRecord {
                 .and_then(|k| k.as_slice().try_into().ok()),
             last_active: a("last_active").parse().unwrap_or(0),
             revoked: e.attr("revoked") == Some("true"),
+            damaged: e.attr("damaged") == Some("true"),
             pushed: e
                 .children_named("set")
                 .filter_map(|c| Some((c.attr("k")?.to_owned(), c.attr("v")?.to_owned())))
@@ -64,7 +86,8 @@ impl SiteRecord {
             .with_attr("last_address", self.last_address.as_deref().unwrap_or(""))
             .with_attr("psk", &self.psk.map(|k| b64(&k)).unwrap_or_default())
             .with_attr("last_active", &self.last_active.to_string())
-            .with_attr("revoked", if self.revoked { "true" } else { "false" });
+            .with_attr("revoked", if self.revoked { "true" } else { "false" })
+            .with_attr("damaged", if self.damaged { "true" } else { "false" });
         for (k, v) in &self.pushed {
             e = e.with_child(Element::new("set").with_attr("k", k).with_attr("v", v));
         }
@@ -216,7 +239,7 @@ impl NodeCore {
                 Err(e) => return Err(e),
             }
         }
-        Err(io::Error::other("no free slot for another site"))
+        Err(Code::TooMany.io("no free slot for another site"))
     }
 
     /// This machine's key in a slot (one key for every site: the same fingerprint), put
@@ -374,6 +397,28 @@ mod tests {
         // Gone: the default again.
         std::fs::remove_file(&p).unwrap();
         assert_eq!(cache.get("site-1", &dir, true), SiteRecord::default());
+    }
+
+    /// A damaged record is set aside and said to be damaged from then on, in a record of its
+    /// own (its slot isn't swept away); one saved later without the mark is as any other.
+    #[test]
+    fn a_damaged_record_says_so() {
+        let dir = idn_common::testing::TempDir::new("idn-node-record-damaged");
+        let cache = RecordCache::default();
+        std::fs::write(dir.join(RECORD), b"<idn_site name=\"Chur").unwrap();
+        for _ in 0..2 {
+            let r = cache.get("site-1", &dir, true);
+            assert!(r.damaged && r.server.is_empty(), "{r:?}");
+        }
+        assert!(SiteRecord::load(&dir).damaged, "after a restart too");
+        let aside = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bad-"))
+            .count();
+        assert_eq!(aside, 1);
+        named("Church").save(&dir).unwrap();
+        assert!(!cache.get("site-1", &dir, true).damaged);
     }
 
     /// Two slots are kept apart; with no CA, a record without an id stays without one.

@@ -355,8 +355,9 @@ impl PasswordGate {
                 if let Some(why) = r.change_refused(self.header) {
                     err("403 Forbidden", &why)
                 } else if self.hash.is_none() {
-                    err(
+                    Response::json_refused(
                         "403 Forbidden",
+                        Code::NotSignedIn,
                         "no password here: use a token from the Site Manager",
                     )
                 } else {
@@ -394,7 +395,11 @@ impl PasswordGate {
                         }
                         Err(LoginRefused::Wrong) => {
                             log(&format!("wrong password from {}", r.peer));
-                            err("403 Forbidden", "wrong password")
+                            Response::json_refused(
+                                "403 Forbidden",
+                                Code::NotSignedIn,
+                                "wrong password",
+                            )
                         }
                     }
                 }

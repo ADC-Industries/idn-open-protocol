@@ -546,6 +546,37 @@ fn undo_and_setups_after_whole_changes(svc: &std::sync::Arc<Service>, dir: &std:
         items.iter().all(|it| it["source"].as_u64() == Some(new)),
         "{items:?}"
     );
+    // A layer whose input is removed: the scene is taken back as it was read, without that
+    // layer or with it; a layer new to it of an input not here is refused.
+    let blue = cmd("add_input", json!({"colour": "#0000ff", "label": "Blue 2"}))["id"].clone();
+    let mixed = cmd("add_input", json!({"scene": true, "label": "Mixed"}))["id"].clone();
+    let of = |src: &Value| json!({"source": src, "rect": [0.0, 0.0, 1.0, 1.0]});
+    cmd(
+        "scene_items",
+        json!({"id": mixed, "items": [of(&json!(new)), of(&blue)]}),
+    );
+    cmd("remove_input", json!({"id": blue}));
+    let read = items_of("Mixed");
+    assert_eq!(read.len(), 2);
+    cmd("scene_items", json!({"id": mixed, "items": read}));
+    let more = json!({"id": mixed, "items": [of(&blue)]});
+    assert!(svc.command("scene_items", &more).is_err());
+    // That scene removed and brought back: once, with its layers.
+    cmd("remove_input", json!({"id": mixed}));
+    cmd("undo", json!({}));
+    let mixed = json!(id_of("Mixed"));
+    assert_eq!(items_of("Mixed").len(), 2);
+    let named = |label: &str| {
+        let st = svc.state();
+        let all = st["inputs"].as_array().unwrap();
+        all.iter().filter(|i| i["label"] == label).count()
+    };
+    assert_eq!(named("Mixed"), 1);
+    // (Back to where this began: the scene sent, Blue's removal, the layers, the two added.)
+    for _ in 0..5 {
+        cmd("undo", json!({}));
+    }
+    assert_eq!((named("Mixed"), named("Blue 2")), (0, 0), "{mixed}");
     // The scene's edit before the removal, undone: its layer names the new id.
     cmd("undo", json!({}));
     let items = items_of("Red scene");
@@ -1435,6 +1466,72 @@ fn a_services_program_recording_gets_its_pictures() {
         std::fs::metadata(&file).map(|m| m.len()).ok(),
         svc.state()["streams"]
     );
+}
+
+/// A saved destination that runs isn't started again; one that failed or ended is. A
+/// recording refused leaves no file. The streams' changes end a long poll's wait.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_destination_goes_live_once() {
+    use idn_web::engine::Engine as _;
+    let dir = idn_common::testing::TempDir::new("idn-switcher-service-live");
+    let svc = Service::start(ServiceConfig {
+        switcher: SwitcherConfig {
+            name: "ServiceLive".into(),
+            width: 320,
+            height: 180,
+            fps: (25, 1),
+            mdns: Some(false),
+            gpu: false,
+            data_access: idn_switcher::data::Access {
+                dirs: vec![dir.to_path_buf()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        dir: Some(dir.to_path_buf()),
+        inputs: Vec::new(),
+        node: None,
+        rate: Some(48_000),
+        machine_rate: None,
+        recordings: None,
+    })
+    .expect("it starts");
+    let cmd = |c: &str, v: Value| svc.command(c, &v).unwrap_or_else(|e| panic!("{c}: {e}"));
+    let file = dir.join("live.mkv").to_string_lossy().into_owned();
+    let id = cmd(
+        "destination_save",
+        json!({"name": "Live", "body": {"file": file}}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first = cmd("go_live", json!({"ids": [id]}));
+    let stream = first["started"][&id].clone();
+    assert!(stream.is_u64(), "{first}");
+    let again = cmd("go_live", json!({"ids": [id]}));
+    assert_eq!(again["started"], json!({}), "{again}");
+    assert_eq!(again["errors"][&id], "already running", "{again}");
+    // Stopped: it may go again. (The stop, between two polls, is told at the next.)
+    let before = svc.version();
+    cmd("stream_remove", json!({"id": stream}));
+    let t = std::time::Instant::now();
+    svc.wait_change(before, Duration::from_secs(20));
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    let third = cmd("go_live", json!({"ids": [id]}));
+    assert!(third["started"][&id].is_u64(), "{third}");
+    // An ISO of no input, a recording with the sound of none: no empty file.
+    for (c, name, mut body) in [
+        ("iso_add", "none.mp4", json!({"input": 999})),
+        ("stream_add", "tracks.mp4", json!({"tracks": [999]})),
+        ("stream_add", "mix.mp4", json!({"mix": 999})),
+    ] {
+        let path = dir.join(name);
+        body["file"] = json!(path.to_string_lossy());
+        assert!(svc.command(c, &body).is_err(), "{c} {name}");
+        assert!(!path.exists(), "{c} {name}");
+    }
+    svc.close(Duration::from_secs(5));
 }
 
 /// At a stop every recording is finished, an input's own (ISO) and a mix's too, not only

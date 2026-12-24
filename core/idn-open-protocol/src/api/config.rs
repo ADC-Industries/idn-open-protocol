@@ -187,6 +187,10 @@ pub struct OutputConfig {
     pub adapt: bool,
     /// The lowest quality `adapt` may choose. Default: 50.
     pub quality_floor: u8,
+    /// Pictures or sound messages lost on the way to an IDN receiver lower its quality
+    /// (`adapt`), and slow file transfers with its device, only above this share of a
+    /// second's, in %; one alone never does. Default: 0.5.
+    pub loss_pct: f64,
     /// Changed regions only (`regions/1`): IDN receivers with the option on get only the
     /// parts of each picture that changed, so static slides, lyrics and lower thirds cost
     /// almost no bandwidth. A whole picture still goes out every 2 s. Default: off.
@@ -231,8 +235,8 @@ pub struct OutputConfig {
 impl OutputConfig {
     /// Fills in what the site sets for this output (`options/1`, §E.20): `link.enabled`
     /// is a publisher matter, so here `quality`, `frames.enabled`, `regions.enabled`,
-    /// `adapt.enabled`, `adapt.floor`, `mcast.*` and `codec.policy` (the encoder stays
-    /// the application's; not when the machine's IDN Node sets an encoding,
+    /// `adapt.enabled`, `adapt.floor`, `adapt.loss_pct`, `mcast.*` and `codec.policy` (the
+    /// encoder stays the application's; not when the machine's IDN Node sets an encoding,
     /// [`crate::node::video`]). Call it first, then set the user's own values: local wins.
     pub fn apply_site(&mut self, site: &crate::trust::Resolved) {
         if let Some(q) = site.u32("quality") {
@@ -249,6 +253,9 @@ impl OutputConfig {
         }
         if let Some(q) = site.u32("adapt.floor") {
             self.quality_floor = q.clamp(1, 100) as u8;
+        }
+        if let Some(p) = site.f64("adapt.loss_pct") {
+            self.loss_pct = p.clamp(0.0, 100.0);
         }
         match site.get("mcast.mode") {
             Some("off") => self.multicast = None,
@@ -299,6 +306,7 @@ impl OutputConfig {
             frame_streams: false,
             adapt: false,
             quality_floor: 50,
+            loss_pct: crate::sender::LOSS_PCT,
             regions: false,
             multicast: None,
             codec: None,

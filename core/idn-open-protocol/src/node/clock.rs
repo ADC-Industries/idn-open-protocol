@@ -15,7 +15,6 @@ use crate::ptp::{Mapping, Ns, State, Status, identity_str, mono_ns};
 use crate::xml::Element;
 use idn_common::sync::RwLockOk as _;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicI64, Ordering};
 
 /// The clock as a program last heard it from the Node.
 #[derive(Debug, Clone, PartialEq)]
@@ -115,10 +114,13 @@ impl ClockInfo {
     }
 }
 
-static HEARD: RwLock<Option<ClockInfo>> = RwLock::new(None);
+/// The clock as last heard, and when ([`mono_ns`]): the Node sends it at least every 10 s.
+struct Heard {
+    info: ClockInfo,
+    at: i64,
+}
 
-/// When the clock was last heard ([`mono_ns`]): the Node sends it at least every 10 s.
-static HEARD_AT: AtomicI64 = AtomicI64::new(i64::MIN);
+static HEARD: RwLock<Option<Heard>> = RwLock::new(None);
 
 /// The clock not heard for this long (ns): the Node is gone (three of its 10 s sends
 /// missed), not restarting, for [`site_usable_mapping`].
@@ -126,22 +128,18 @@ const GONE_NS: i64 = 30_000_000_000;
 
 /// Takes a `<clock>` from the Node (at connection and at every change).
 pub(crate) fn heard(e: &Element) {
-    *HEARD.write_ok() = Some(ClockInfo::from_element(e));
-    HEARD_AT.store(mono_ns(), Ordering::Relaxed);
+    set_here(ClockInfo::from_element(e));
 }
 
 /// Takes the clock from the Node running in this very process (`idn_node::host::start`,
 /// and the Node itself): its programs' senders and receivers here read site time as
 /// those in other processes hear it.
 pub fn set_here(info: ClockInfo) {
-    *HEARD.write_ok() = Some(info);
-    HEARD_AT.store(mono_ns(), Ordering::Relaxed);
-}
-
-/// Whether a clock last heard at `at` ([`mono_ns`]) is still the Node's at `now`: heard
-/// within [`GONE_NS`].
-fn heard_lately(at: i64, now: i64) -> bool {
-    now.saturating_sub(at) < GONE_NS
+    let mut h = HEARD.write_ok();
+    *h = Some(Heard {
+        info,
+        at: mono_ns(),
+    });
 }
 
 /// The Node running in this process stopped ([`set_here`]): no clock heard, so
@@ -153,60 +151,87 @@ pub fn clear_here() {
 /// The clock as last heard from the Node; `None` when this program doesn't use the Node
 /// or the Node has no clock (an older one).
 pub fn status() -> Option<ClockInfo> {
-    HEARD.read_ok().clone()
+    HEARD.read_ok().as_ref().map(|h| h.info.clone())
 }
 
-/// The mapping of the clock last heard, when site time is usable ([`ClockInfo::usable`]):
-/// read without copying the rest (no allocation, for clocks that look at it every block
-/// on a real-time thread).
+/// `f` of the clock last heard, when site time is usable ([`ClockInfo::usable`]).
+fn when_usable<R>(f: impl FnOnce(&Heard) -> R) -> Option<R> {
+    HEARD.read_ok().as_ref().filter(|h| h.info.usable()).map(f)
+}
+
+/// A usable mapping of the clock with when it was heard ([`heard_mapping`]): each user
+/// says how old a one it still takes ([`within`](Self::within)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeardMapping {
+    /// Monotonic time to site time.
+    pub mapping: Mapping,
+    /// When the Node last said it ([`mono_ns`]).
+    pub heard_at: i64,
+    /// It is the site's PTP clock ([`ClockInfo::site_usable`]), not this machine's own
+    /// clock given in its place.
+    pub ptp: bool,
+}
+
+impl HeardMapping {
+    /// How long before `now` ([`mono_ns`]) it was heard, ns.
+    pub fn age_ns(&self, now: i64) -> i64 {
+        now.saturating_sub(self.heard_at)
+    }
+
+    /// The mapping while it was heard less than `limit_ns` before `now`.
+    pub fn within(&self, limit_ns: i64, now: i64) -> Option<Mapping> {
+        (self.age_ns(now) < limit_ns).then_some(self.mapping)
+    }
+}
+
+/// The mapping of the clock last heard, when site time is usable ([`ClockInfo::usable`]),
+/// however long ago that was, and when: the one place every reader of the mapping goes
+/// through. Read without copying the rest (no allocation, for clocks that look at it every
+/// block on a real-time thread).
+pub fn heard_mapping() -> Option<HeardMapping> {
+    when_usable(|h| {
+        Some(HeardMapping {
+            mapping: h.info.mapping?,
+            heard_at: h.at,
+            ptp: h.info.site_usable(),
+        })
+    })
+    .flatten()
+}
+
+/// [`heard_mapping`] of any age: once the Node is gone, its last mapping is kept (sound and
+/// its stamps go on from it, without a step).
 pub fn usable_mapping() -> Option<Mapping> {
-    HEARD
-        .read_ok()
-        .as_ref()
-        .filter(|c| c.usable())
-        .and_then(|c| c.mapping)
+    heard_mapping().map(|h| h.mapping)
 }
 
-/// [`usable_mapping`] while the clock is the site's PTP clock ([`ClockInfo::site_usable`])
+/// [`heard_mapping`] while the clock is the site's PTP clock ([`ClockInfo::site_usable`])
 /// and the Node is there: `None` on this machine's own clock (state `machine`), and once
 /// the Node hasn't been heard for 30 s (gone: [`usable_mapping`] keeps the last mapping,
 /// which then no longer follows the site). A Node restarting within that is not a change.
 /// Read as cheaply.
 pub fn site_usable_mapping() -> Option<Mapping> {
-    if !heard_lately(HEARD_AT.load(Ordering::Relaxed), mono_ns()) {
-        return None;
-    }
-    HEARD
-        .read_ok()
-        .as_ref()
-        .filter(|c| c.site_usable())
-        .and_then(|c| c.mapping)
+    heard_mapping()
+        .filter(|h| h.ptp)?
+        .within(GONE_NS, mono_ns())
 }
 
 /// Site time now (TAI ns since the PTP epoch), when the machine's Node is master or a
 /// locked slave; else `None`. Cheap: no request to the Node.
 pub fn site_now() -> Option<Ns> {
-    let c = HEARD.read_ok();
-    let c = c.as_ref().filter(|c| c.usable())?;
-    Some(c.mapping?.site(mono_ns()))
+    usable_mapping().map(|m| m.site(mono_ns()))
 }
 
 /// The grandmaster's identity when site time is usable: senders put it in their
 /// metadata (`<x_idn_clock gm="…"/>`) so receivers know two senders share a clock.
 pub fn grandmaster() -> Option<String> {
-    let c = HEARD.read_ok();
-    c.as_ref()
-        .filter(|c| c.usable())
-        .map(|c| c.grandmaster.clone())
+    with_grandmaster(str::to_owned)
 }
 
 /// `f` of the grandmaster's identity when site time is usable: [`grandmaster`] without
 /// copying it, for what looks at it every frame.
 pub fn with_grandmaster<R>(f: impl FnOnce(&str) -> R) -> Option<R> {
-    let c = HEARD.read_ok();
-    c.as_ref()
-        .filter(|c| c.usable())
-        .map(|c| f(c.grandmaster.as_str()))
+    when_usable(|h| f(h.info.grandmaster.as_str()))
 }
 
 /// Whether a block's or frame's metadata says its timestamp is site time from the
@@ -254,10 +279,11 @@ pub(crate) fn set_test(gm: &str) {
 /// [`grandmaster`] when it is a PTP clock's (not this machine's own clock, state
 /// `machine`): what AES67 and other PTP equipment may be told (`ts-refclk:ptp=…`).
 pub fn ptp_grandmaster() -> Option<String> {
-    let c = HEARD.read_ok();
-    c.as_ref()
-        .filter(|c| c.site_usable())
-        .map(|c| c.grandmaster.clone())
+    HEARD
+        .read_ok()
+        .as_ref()
+        .filter(|h| h.info.site_usable())
+        .map(|h| h.info.grandmaster.clone())
 }
 
 #[cfg(test)]
@@ -344,9 +370,23 @@ mod tests {
     #[test]
     fn a_clock_not_heard_for_30_s_is_gone() {
         let now = 1_000_000_000_000;
-        assert!(heard_lately(now - 10_000_000_000, now));
-        assert!(heard_lately(now - 29_000_000_000, now));
-        assert!(!heard_lately(now - 30_000_000_000, now));
-        assert!(!heard_lately(i64::MIN, now));
+        let mapping = Mapping {
+            mono_ns: 0,
+            site_ns: 1_761_400_000_000_000_000,
+            rate: 1.0,
+        };
+        let at = |heard_at| HeardMapping {
+            mapping,
+            heard_at,
+            ptp: true,
+        };
+        let s = 1_000_000_000;
+        assert_eq!(at(now - 10 * s).age_ns(now), 10 * s);
+        assert_eq!(at(now - 10 * s).within(GONE_NS, now), Some(mapping));
+        assert_eq!(at(now - 29 * s).within(GONE_NS, now), Some(mapping));
+        assert_eq!(at(now - 30 * s).within(GONE_NS, now), None);
+        assert_eq!(at(i64::MIN).within(GONE_NS, now), None);
+        // A user with a limit of its own.
+        assert_eq!(at(now - 3 * s).within(2 * s, now), None);
     }
 }

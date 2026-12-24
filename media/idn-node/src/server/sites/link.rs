@@ -150,7 +150,7 @@ impl crate::link::sites::SiteStore for NodeCore {
             .me
             .get()
             .and_then(std::sync::Weak::upgrade)
-            .ok_or_else(|| io::Error::other("the Node is stopping"))?;
+            .ok_or_else(|| Code::NotRunning.io("the Node is stopping"))?;
         me.do_command(c).map(drop).map_err(io::Error::other)
     }
 
@@ -163,7 +163,7 @@ impl crate::link::sites::SiteStore for NodeCore {
             .me
             .get()
             .and_then(std::sync::Weak::upgrade)
-            .ok_or_else(|| io::Error::other("the Node is stopping"))?;
+            .ok_or_else(|| Code::NotRunning.io("the Node is stopping"))?;
         Ok(me.apply_link_node_set(m, slot))
     }
 }
@@ -180,14 +180,14 @@ impl NodeCore {
     /// Whether a token join may go ahead (asked before the token is used, and again
     /// before its result is kept): not on a machine its site locked (its Site Manager
     /// lets it go), nor on one that runs its site's Site Manager.
-    pub(crate) fn may_join_by_token(&self) -> Result<(), String> {
+    pub(crate) fn may_join_by_token(&self) -> Result<(), Refusal> {
         if self.site_locked() {
-            return Err(
-                "this machine is locked by its site: its Site Manager lets it go first".into(),
-            );
+            return Err(Code::SiteLocked
+                .why("this machine is locked by its site: its Site Manager lets it go first"));
         }
         if self.runs_own_site_now(&self.settings()) {
-            return Err("this machine runs its site's Site Manager: turn that off first".into());
+            return Err(Code::Conflict
+                .why("this machine runs its site's Site Manager: turn that off first"));
         }
         Ok(())
     }
@@ -246,9 +246,13 @@ impl NodeCore {
                 }
                 None => {}
             }
-            r.revoked = false;
+            let was_revoked = std::mem::take(&mut r.revoked);
             r.last_active = idn_common::epoch::secs();
+            *self.joined_again.lock_ok() = Some((slot.clone(), Instant::now()));
             self.save_record(&slot, &r);
+            if was_revoked {
+                self.say_revoked(&r, true);
+            }
             slot
         };
         self.log(&format!("sites: joined a site by token, kept as {slot}"));
@@ -256,9 +260,11 @@ impl NodeCore {
         // new certificate from the slot by itself, within the trust code's 15 s retry of
         // a refused device; nothing to switch.)
         self.switch_site(&slot, false).map_err(|e| {
-            io::Error::other(format!(
-                "joined the site (remembered as {slot}), but it couldn't be made active: {e}"
-            ))
+            io::Error::other(e.said(|e| {
+                format!(
+                    "joined the site (remembered as {slot}), but it couldn't be made active: {e}"
+                )
+            }))
         })?;
         let _ = self.events.send(self.identity().to_xml());
         Ok(slot)
@@ -301,20 +307,16 @@ impl NodeCore {
 
     /// Joins the site an `IDNJ1-…` token names, through the link (the one join, §N.46:
     /// a join code goes to [`NodeCore::join_code`]).
-    pub(crate) fn join_token(&self, token: &str) -> Result<(), String> {
-        let f = self
-            .token_join
-            .lock_ok()
-            .clone()
-            .ok_or("the link isn't running: a token join needs it")?;
-        match f(token) {
-            Some(r) => r.map_err(|e| e.to_string()),
-            None => Err("the link isn't running: a token join needs it".into()),
+    pub(crate) fn join_token(&self, token: &str) -> Result<(), Refusal> {
+        let f = self.token_join.lock_ok().clone();
+        match f.and_then(|f| f(token)) {
+            Some(r) => r.map_err(Refusal::from),
+            None => Err(Code::NoLink.why("the link isn't running: a token join needs it")),
         }
     }
 
     /// Joins a site by a join code or an `IDNJ1-…` token, whichever `what` is.
-    pub(crate) fn join_any(&self, what: &str) -> Result<(), String> {
+    pub(crate) fn join_any(&self, what: &str) -> Result<(), Refusal> {
         let what = what.trim();
         if what.starts_with("IDNJ1-") {
             self.join_token(what)

@@ -9,6 +9,7 @@ use idn_plugin_kit::{
     ColorSpace, FrameFormat, OutputFormat, OutputSettings, OutputSide, PixelFormat, PlaneRef,
     Range, VideoFrame,
 };
+use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -142,6 +143,17 @@ unsafe extern "C" fn get_properties(_: *mut c_void) -> *mut ffi::obs_properties_
     }
 }
 
+/// Why output `o` can't start, told to OBS: whoever started it (OBS, a script, the panel)
+/// reads it there.
+///
+/// # Safety
+/// `o` is an output of ours that OBS still has.
+unsafe fn say_why(o: &IdnOutput, why: &str) {
+    let text = CString::new(why.replace('\0', " ")).unwrap_or_default();
+    // SAFETY: our output (the caller's promise); OBS copies the text.
+    unsafe { ffi::obs_output_set_last_error(o.output, text.as_ptr()) };
+}
+
 unsafe extern "C" fn start(data: *mut c_void) -> bool {
     // SAFETY: `data` is the output from `create`, alive until `destroy`.
     let o = unsafe { get(data) };
@@ -156,6 +168,7 @@ unsafe extern "C" fn start(data: *mut c_void) -> bool {
         let video = ffi::obs_output_video(o.output);
         let vinfo = ffi::video_output_get_info(video);
         if vinfo.is_null() {
+            say_why(o, "OBS has no video to send");
             return false;
         }
         let (width, height, fps) = (
@@ -190,6 +203,7 @@ unsafe extern "C" fn start(data: *mut c_void) -> bool {
         let out = match o.side.start(&cfg, fmt) {
             Ok(out) => out,
             Err(e) => {
+                say_why(o, &e);
                 crate::panel::note(o.side.is_preview(), None, Some(e));
                 return false;
             }
@@ -197,6 +211,9 @@ unsafe extern "C" fn start(data: *mut c_void) -> bool {
         crate::panel::note(o.side.is_preview(), Some(&out), None);
         if !ffi::obs_output_begin_data_capture(o.output, 0) {
             o.side.abort();
+            let why = "OBS didn't start giving its picture and sound";
+            say_why(o, why);
+            crate::panel::note(o.side.is_preview(), None, Some(why.into()));
             return false;
         }
     }

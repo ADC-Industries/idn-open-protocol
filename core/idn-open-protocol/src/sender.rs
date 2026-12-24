@@ -322,6 +322,21 @@ struct EncSlot {
     /// Passing pictures that came compressed straight through, not encoding: its
     /// receivers need no decoded pictures ([`Sender::needs_pictures`]).
     passing: AtomicBool,
+    /// How it gets on with pictures on the GPU.
+    #[cfg(feature = "gpu")]
+    gpu: GpuUse,
+}
+
+/// Whether one shared encoder takes its pictures from the application's GPU (§E.27). Its
+/// own, not the output's: one on the CPU, or one the GPU fails for, asks for samples while
+/// the others go on without.
+#[cfg(feature = "gpu")]
+#[derive(Default)]
+struct GpuUse {
+    /// It took its last picture from there (its receivers need no samples).
+    took: AtomicBool,
+    /// When it last couldn't.
+    missed: Mutex<Option<Instant>>,
 }
 
 /// An output's hardware encoders (`codec/1`, §E.18.3): one per [`EncKey`] in use, each
@@ -335,6 +350,8 @@ struct CodecHub {
     slots: Mutex<Vec<Arc<EncSlot>>>,
     /// Pictures that came already compressed, by content id (the latest few).
     coded: Mutex<VecDeque<(u64, Arc<crate::codec::CodedPicture>)>>,
+    /// Pictures in a row that came without a compressed form.
+    plain: std::sync::atomic::AtomicUsize,
     /// The output's scaled pictures (`ScaledPictures::planes_for`): an encoder and a SpeedHQ
     /// receiver that want the same smaller size share one.
     scaled: Arc<Scaled>,
@@ -345,12 +362,6 @@ struct CodecHub {
     /// there where the encoder takes them (`VideoEncoder::encode_gpu`, §E.27).
     #[cfg(feature = "gpu")]
     gpu: Mutex<Option<crate::gpu::GpuHandIn>>,
-    /// An encoder took a picture from the GPU (its receivers need no samples), and when
-    /// one last couldn't (samples again for a while).
-    #[cfg(feature = "gpu")]
-    gpu_ok: AtomicBool,
-    #[cfg(feature = "gpu")]
-    gpu_missed: Mutex<Option<Instant>>,
 }
 
 /// One cached payload, set once its encode finishes.
@@ -433,16 +444,20 @@ type EveryRequest = Option<u32>;
 /// The picture rates a receiver may ask for: one picture in 2 to 600 (`x_idn_every`).
 const EVERY_RANGE: std::ops::RangeInclusive<u32> = 2..=600;
 
-/// `adapt/1` (§E.16.1): quality down 4 steps on trouble (skipped or abandoned frames,
-/// new losses or late frames at the receiver), up 1 step after 3 clean seconds; never
-/// below the floor nor above the output's quality.
+/// The share of a second's messages, in %, that may be lost on the way to a receiver before
+/// quality (`adapt/1`) and file transfers react ([`SenderConfig::loss_pct`]).
+pub const LOSS_PCT: f64 = 0.5;
+
+/// `adapt/1` (§E.16.1): quality down 4 steps on trouble (skipped or abandoned frames, at
+/// the receiver a second with too many losses, HX pictures held back or late frames), up 1
+/// step after 3 clean seconds; never below the floor nor above the output's quality.
 struct Adapt {
     q: f64,
     max: f64,
     floor: f64,
     checked: Instant,
     clean_since: Instant,
-    seen: (u64, u64, u64), // skipped, v_lost, v_late
+    seen: (u64, u64, u64), // skipped, lost (seconds with too many, pictures held), v_late
 }
 
 /// Per-receiver quality control: moves Q so that video message sizes approach a target.
@@ -553,6 +568,9 @@ pub struct ClientShared {
     pub audio_dropped: std::sync::atomic::AtomicU64,
     /// The receiver's latest `x_idn_stats` report (§E.5).
     pub report: Mutex<Option<crate::ext::ReceiverReport>>,
+    /// Its reports (one a second) that said too many pictures were lost on the way
+    /// ([`SenderConfig::loss_pct`]).
+    lossy: std::sync::atomic::AtomicU64,
     /// The session with this receiver is encrypted (secure/1).
     pub encrypted: AtomicBool,
     /// The receiver's latest tally: (on program, on preview).

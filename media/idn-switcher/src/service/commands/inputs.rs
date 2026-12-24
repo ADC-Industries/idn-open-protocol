@@ -50,12 +50,11 @@ impl Service {
     #[cfg(feature = "ffmpeg")]
     fn add_list_input(&self, c: &Call<'_>) -> Result<Value, String> {
         let (sw, v) = (c.sw, c.v);
-        let (addr, player) = self.media.open_list(&v["list"])?;
+        let (addr, made, player) = self.media.open_list(&v["list"])?;
         let label = v["label"].as_str().unwrap_or("List");
         let i = sw
             .add_input_as(label, Source::Network(addr), &c.uid())
             .map_err(|e| e.to_string())?;
-        let made = list_made(&v["list"], &self.media)?;
         self.media.lists.lock_ok().insert(i, (made, player));
         self.save_sources();
         Ok(json!({"id": i}))
@@ -97,15 +96,14 @@ impl Service {
     fn set_list_items(&self, i: u32, v: &Value) -> Result<Value, String> {
         // Resolved (library files fetched) before the lists are locked: the lock held
         // through a download froze the state and its long poll.
-        let (items, made_items) = (
-            list_items(v, &self.media)?,
-            list_made(v, &self.media)?["items"].clone(),
-        );
+        let mut new = list_made(v, &self.media)?;
+        let items = list_items(&new, &self.media)?;
         {
             let mut lists = self.media.lists.lock_ok();
             let (made, p) = lists.get_mut(&i).ok_or("not a list")?;
             p.set_items(items)?;
-            made["items"] = made_items;
+            number_items(&mut new, &p.items());
+            made["items"] = new["items"].take();
         }
         self.save_sources();
         Ok(json!({}))

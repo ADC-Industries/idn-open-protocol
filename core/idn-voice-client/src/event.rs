@@ -27,6 +27,13 @@ pub struct Talker {
     /// Their session (the `talker` of their sound frames).
     pub sid: u32,
     pub name: String,
+    /// Who they are for good (`driver:…`, `handset:…`, a site user's name), if told.
+    pub key: Option<String>,
+    /// In a dispatch line: the driver (by key, and name) whose conversation the talk is in;
+    /// a dispatcher answers with [`Target::Driver`](crate::Target::Driver). None for an
+    /// announcement, and in any other channel.
+    pub conversation: Option<String>,
+    pub conversation_name: Option<String>,
 }
 
 /// An event.
@@ -92,7 +99,10 @@ impl Event {
             }
             Event::Talking { channel, talkers } => json!({
                 "event": "talking", "channel": channel,
-                "talkers": talkers.iter().map(|t| json!({"sid": t.sid, "name": t.name})).collect::<Vec<_>>(),
+                "talkers": talkers.iter().map(|t| json!({
+                    "sid": t.sid, "name": t.name, "key": t.key,
+                    "conversation": t.conversation, "conversation_name": t.conversation_name,
+                })).collect::<Vec<_>>(),
             }),
             Event::Talk { on, why } => json!({"event": "talk", "on": on, "why": why}),
             Event::Message(m) => json!({"event": "message", "message": m}),

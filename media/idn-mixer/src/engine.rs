@@ -1096,17 +1096,19 @@ impl Console {
     }
 }
 
+/// The longest a desk that stops while it records asks its plugins for their states, for the
+/// settings kept with the recording: its files are finished after that, in the time a
+/// program's stop has.
+const STATES_AT_CLOSE: Duration = Duration::from_secs(1);
+
 /// On a stop (a signal through `shutdown`, or the console dropped): a recording
 /// finished, its headers written, the plugins' states and the desk saved.
 fn final_save(shared: &Shared) {
     // A recording finished, its headers written (the
     // Node's restart of its network desk, on a rate change, cut its last
     // seconds).
-    let recording = shared.recorder.lock_ok().take();
-    if let Some(r) = recording {
-        let _ = r.stop();
-    }
-    store_states(shared, false);
+    let _ = recording::end_recording(shared, Some(STATES_AT_CLOSE), || {});
+    store_states(shared, false, None);
     save_desk(shared, &mut workers::SavedDesk::default());
 }
 

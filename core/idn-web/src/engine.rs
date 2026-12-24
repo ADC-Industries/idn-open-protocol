@@ -7,26 +7,37 @@
 //! order. Each engine says what is its own through [`Engine`].
 
 use super::events::{self, Sequencer};
-use super::{Request, Response, WebSocket, Who, audit};
+use super::{Code, Request, Response, WebSocket, Who, audit};
+use idn_common::code;
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// A command refused or failed: the HTTP status it answers with, and why. A refusal for
-/// the caller's rights (403) or a locked engine (423) is also told on the push channel as
+/// A command refused or failed: the HTTP status it answers with, its code, and why. A
+/// refusal for the caller's rights (403) or a locked engine (423) is also told on the push channel as
 /// a `denied` event.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Refusal {
     pub status: &'static str,
+    pub code: Code,
     pub why: String,
 }
 
 impl Refusal {
+    /// With the code its status says; [`coded`](Self::coded) where another one is right.
     pub fn new(status: &'static str, why: impl Into<String>) -> Refusal {
+        let why = why.into();
+        let code = Code::of_answer(super::status_number(status), &why);
+        Refusal { status, code, why }
+    }
+
+    /// With `status` and the code and text of `e`.
+    pub fn coded(status: &'static str, e: code::Refusal) -> Refusal {
         Refusal {
             status,
-            why: why.into(),
+            code: e.code,
+            why: e.text,
         }
     }
 
@@ -71,6 +82,11 @@ pub trait Engine: Send + Sync + 'static {
     fn permits(&self, who: &Who, cmd: &str, body: &Value) -> Result<(), String> {
         let _ = (cmd, body);
         who.may_change().map_err(str::to_owned)
+    }
+    /// Whether `who` is signed in as somebody known now: what [`permits`](Self::permits)
+    /// refuses to a caller who isn't is `not_signed_in`, not `not_allowed`.
+    fn signed_in(&self, who: &Who) -> bool {
+        who.ready()
     }
     /// Runs `cmd` for `who`, written in the audit as theirs by the engine: its answer (an
     /// object, merged into `{"ok": true}`), or why not.
@@ -168,7 +184,7 @@ fn post<E: Engine>(e: &Arc<E>, r: &Request, path: &str, who: &Who) -> Response {
     // audit.
     if let Err(why) = e.permits(who, cmd, &body) {
         e.audit().record(who, cmd, &body, Some(&why));
-        return Response::json_err("403 Forbidden", &why);
+        return Response::json_refused("403 Forbidden", not_permitted(&**e, who), &why);
     }
     // A change older than one already applied to its control: not applied.
     let key = Sequencer::of_request(r);
@@ -184,8 +200,17 @@ fn post<E: Engine>(e: &Arc<E>, r: &Request, path: &str, who: &Who) -> Response {
             if let Some((c, _)) = &key {
                 e.http_sequencer().lock_ok().revert(c);
             }
-            Response::json_err(no.status, &no.why)
+            Response::json_refused(no.status, no.code, &no.why)
         }
+    }
+}
+
+/// The code of what [`Engine::permits`] refuses `who`.
+fn not_permitted<E: Engine>(e: &E, who: &Who) -> Code {
+    if e.signed_in(who) {
+        Code::NotAllowed
+    } else {
+        Code::NotSignedIn
     }
 }
 
@@ -210,7 +235,7 @@ fn merged(extra: Value) -> Value {
 ///
 /// A subscription's reply: `{"type": "subscribe", "ok": true}`; a topic refused (the
 /// audit to a scoped token) leaves the others subscribed, and is said: `"ok": false`,
-/// `"refused": [names]`, `"error"` (the first one's why). A token given later that may
+/// `"refused": [names]`, `"error"` (the first one's why) and its `"code"`. A token given later that may
 /// not have the audit ends its subscription, said the same way.
 pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
     // (The channel's 50 ms tick, less its jitter: a tick a little early isn't skipped.)
@@ -301,7 +326,8 @@ pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
                 {
                     audit_seen.set(None);
                     denied.borrow_mut().push(
-                        json!({"type": "subscribe", "ok": false, "refused": ["audit"], "error": why})
+                        json!({"type": "subscribe", "ok": false, "refused": ["audit"], "error": why,
+                            "code": Code::NotAllowed})
                             .to_string(),
                     );
                 }
@@ -333,7 +359,8 @@ pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
                     return Some(match why_first {
                         None => json!({"type": k, "ok": true}),
                         Some(why) => {
-                            json!({"type": k, "ok": false, "refused": refused, "error": why})
+                            json!({"type": k, "ok": false, "refused": refused, "error": why,
+                                "code": Code::NotAllowed})
                         }
                     });
                 }
@@ -344,10 +371,9 @@ pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
             let who = caller.who();
             if let Err(why) = e.permits(&who, &cmd, &body) {
                 e.audit().record(&who, &cmd, &body, Some(&why));
-                denied
-                    .borrow_mut()
-                    .push(super::problems::denied(&cmd, &why));
-                return Some(events::reply(id, Err(why)));
+                let no = not_permitted(&**e, &who).why(why);
+                denied.borrow_mut().push(super::problems::denied(&cmd, &no));
+                return Some(events::reply(id, Err(no)));
             }
             let key = Sequencer::of(&v);
             if let Some((c, n)) = &key
@@ -355,19 +381,19 @@ pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
             {
                 return Some(events::skipped(id));
             }
-            let done = e.run_for(&who, &cmd, &body);
-            if let Err(no) = &done {
-                if no.denies() {
-                    denied
-                        .borrow_mut()
-                        .push(super::problems::denied(&cmd, &no.why));
-                }
+            let done = e.run_for(&who, &cmd, &body).map_err(|no| {
                 // Refused: its number isn't used up.
                 if let Some((c, _)) = &key {
                     seq.revert(c);
                 }
-            }
-            Some(events::reply(id, done.map_err(|no| no.why)))
+                let denies = no.denies();
+                let no = no.code.why(no.why);
+                if denies {
+                    denied.borrow_mut().push(super::problems::denied(&cmd, &no));
+                }
+                no
+            });
+            Some(events::reply(id, done))
         },
     );
 }
@@ -381,9 +407,16 @@ mod tests {
         assert_eq!(merged(json!({"id": "e1"})), json!({"ok": true, "id": "e1"}));
         assert_eq!(merged(Value::Null), json!({"ok": true}));
         let r: Refusal = "no such channel".to_owned().into();
-        assert_eq!(r.status, "400 Bad Request");
+        assert_eq!((r.status, r.code), ("400 Bad Request", Code::BadRequest));
         assert!(!r.denies());
         assert!(Refusal::new("423 Locked", "the desk is locked").denies());
         assert!(Refusal::new("403 Forbidden", "read-only").denies());
+        assert_eq!(
+            Refusal::new("409 Conflict", "in use").code,
+            Code::Conflict,
+            "its status's"
+        );
+        let r = Refusal::coded("400 Bad Request", Code::NotFound.why("no preset"));
+        assert_eq!((r.status, r.code), ("400 Bad Request", Code::NotFound));
     }
 }

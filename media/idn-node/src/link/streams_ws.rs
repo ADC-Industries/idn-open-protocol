@@ -27,7 +27,7 @@ pub async fn websocket(
                 io::ErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
                 _ => StatusCode::BAD_GATEWAY,
             };
-            return crate::link::local_api::err(code, e);
+            return crate::refused::axum(code, e);
         }
     };
     ws.on_upgrade(move |socket| async move {

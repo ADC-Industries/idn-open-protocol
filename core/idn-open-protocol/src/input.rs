@@ -46,6 +46,7 @@ use crate::frame::{Frame, FrameError, Limits, kind, read_frame};
 use crate::hx;
 use crate::quic::server::{Event as QEvent, MediaKind, Server};
 use crate::shq;
+use crate::transport::CONTROL_USER_TIMEOUT;
 use crate::transport::receiver::{self as trx, Endpoint, Sink};
 use idn_common::sync::LockOk as _;
 use std::collections::{BTreeMap, VecDeque};
@@ -118,6 +119,8 @@ struct Queue {
     hx_broken: AtomicBool,
     /// Encrypted multicast datagrams and messages refused (§E.17).
     mc_rejected: Arc<AtomicUsize>,
+    /// Media messages lost on the way (UDP, multicast), as the receiving threads count them.
+    media_lost: Arc<trx::MediaLost>,
     /// RGBA buffers handed back with [`Input::recycle_rgba`], for the next pictures.
     spare_rgba: Mutex<Vec<Vec<u8>>>,
     /// The source's latest request that this input identify itself (§E.29), until taken,
@@ -147,6 +150,14 @@ const OTHER_KEPT: usize = 256;
 const OTHER_BYTES_KEPT: usize = 4 << 20;
 
 impl Queue {
+    /// The counters now, those kept outside [`Queue::stats`] with them.
+    fn stats_now(&self) -> InputStats {
+        let mut st = self.stats.lock_ok().clone();
+        st.mc_rejected = self.mc_rejected.load(Ordering::Relaxed);
+        (st.video_lost, st.audio_lost) = self.media_lost.get();
+        st
+    }
+
     fn push(&self, mut e: InputEvent) {
         if let InputEvent::State(s) = &e {
             let mut i = self.identify.lock_ok();
@@ -331,12 +342,6 @@ const REFUSAL_WINDOW: Duration = Duration::from_secs(3);
 /// sends its media there only), how long the next sessions ask for unicast instead.
 const MULTICAST_FAILED_PAUSE: Duration = Duration::from_secs(60);
 
-/// A control connection whose sent data (the input's reports and pings) stays
-/// unacknowledged this long is given up (Linux `TCP_USER_TIMEOUT`): keepalive sends no
-/// probes while data is in flight, so a source that vanished was noticed only when the
-/// send buffer filled. About the 6 s keepalive gives an idle connection.
-const CONTROL_USER_TIMEOUT: Duration = Duration::from_secs(6);
-
 /// One way of connecting to a sender, in the race of `connect_control`.
 enum Attempt {
     Link(io::Result<crate::link::LinkClient>),
@@ -505,7 +510,7 @@ struct Worker {
     lost_at: Option<Instant>,
     last_report: Instant,
     /// Counters at the start of the current connection: x_idn_stats is per connection (§E.5).
-    report_base: [u64; 5],
+    report_base: [u64; 7],
     next_ping: Instant,
     ping_id: u64,
     started: Instant,
@@ -521,6 +526,8 @@ struct Worker {
     /// Pictures from shared memory on their way to the GPU (for an input given one).
     #[cfg(feature = "gpu")]
     uploads: Option<crate::gpu::Uploads>,
+    /// How decoding the source's compressed video went, over the decoders opened for it.
+    decoding: video::Decoding,
     /// Headers of access units given to the decoder, until their pictures come out.
     codec_meta: VecDeque<(i64, VideoHeader, &'static str, Instant)>,
     /// SpeedHQ pictures decoding on the side ([`InputConfig::parallel_decode`]).

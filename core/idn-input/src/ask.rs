@@ -110,8 +110,8 @@ mod imp {
     use idn_common::sync::LockOk as _;
     use idn_common::win::wide;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND,
-        MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW, PostMessageW, WM_COMMAND,
+        FindWindowW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_SYSTEMMODAL,
+        MB_TOPMOST, MB_YESNO, MessageBoxW, PostMessageW, WM_COMMAND,
     };
 
     pub(super) fn ask(
@@ -172,7 +172,9 @@ mod imp {
                             | MB_SYSTEMMODAL,
                     )
                 };
-                if r == IDYES && !timed_out.load(Ordering::SeqCst) && !closing.load(Ordering::SeqCst)
+                if r == IDYES
+                    && !timed_out.load(Ordering::SeqCst)
+                    && !closing.load(Ordering::SeqCst)
                 {
                     answer(true, String::new());
                 } else if timed_out.load(Ordering::SeqCst) || closing.load(Ordering::SeqCst) {

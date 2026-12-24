@@ -3,6 +3,7 @@
 mod off_site;
 
 use super::*;
+use idn_common::net::Link;
 use idn_open_protocol::discovery::{self, BrowseOptions, Source};
 use idn_open_protocol::frame::{Limits, read_frame};
 use idn_open_protocol::input::{
@@ -26,6 +27,36 @@ const CONSUMER: &[(&str, &str)] = &[
     ("_hap._tcp", "HomeKit devices"),
 ];
 
+/// What to do when the discovery server doesn't answer.
+const FIX_SERVER: &str = "Check its address, that it runs, and that TCP to it isn't blocked.";
+/// What to do when mDNS can't be sent.
+const FIX_INTERFACE: &str =
+    "Choose the interface by this machine's address (the interface option).";
+/// The machine has no network ([`off_network`]).
+const NO_NETWORK: &str =
+    "this machine is not on a network: no interface other than loopback has an IPv4 address";
+/// What to do then.
+const FIX_NO_NETWORK: &str =
+    "Connect it to the AV network (a cable to the switch) and check it gets an address.";
+
+/// Whether `links` (the machine's, loopback aside) leave it without a network: none is up
+/// and carrying. Queries sent then reach nobody, though the system takes them without an
+/// error (on loopback, or on a card with no cable).
+pub(crate) fn off_network(links: &[Link]) -> bool {
+    !links.iter().any(|l| l.up && !l.addr.is_loopback())
+}
+
+/// What an mDNS search gave: a machine without a network (`off`) that heard nothing had
+/// nobody to ask, which is said as that. What it did find (its own sources) counts.
+pub(crate) fn heard<T>(found: std::io::Result<Vec<T>>, off: bool) -> Result<Vec<T>, String> {
+    match found {
+        Ok(v) if v.is_empty() && off => Err(format!("could not send mDNS queries: {NO_NETWORK}")),
+        Err(_) if off => Err(format!("could not send mDNS queries: {NO_NETWORK}")),
+        Ok(v) => Ok(v),
+        Err(e) => Err(format!("could not send mDNS queries: {e}")),
+    }
+}
+
 /// Runs the checks [`Options`] asks for.
 pub fn run(opts: &Options) -> Report {
     run_with(opts, |_| {})
@@ -35,6 +66,15 @@ pub fn run(opts: &Options) -> Report {
 /// thread). Takes a few seconds per group that listens on the network
 /// ([`Options::discovery_time`], [`Options::service_types_time`]) and each media test.
 pub fn run_with(opts: &Options, progress: impl FnMut(Progress<'_>)) -> Report {
+    run_on(opts, progress, idn_common::net::links())
+}
+
+/// [`run_with`] on a machine with these `links`.
+pub(crate) fn run_on(
+    opts: &Options,
+    progress: impl FnMut(Progress<'_>),
+    links: Vec<Link>,
+) -> Report {
     let started = Instant::now();
     let started_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -58,6 +98,7 @@ pub fn run_with(opts: &Options, progress: impl FnMut(Progress<'_>)) -> Report {
         index: 0,
         node: None,
         server: opts.discovery_server.clone(),
+        links,
         mdns_deaf: false,
         fastest_mbps: 0,
         sources: None,
@@ -126,6 +167,8 @@ struct Run<'a, F> {
     /// Kept for the run: the clock comes from it.
     node: Option<Arc<idn_open_protocol::node::Node>>,
     server: Option<String>,
+    /// The machine's links as the run began.
+    links: Vec<Link>,
     /// No mDNS answers at all (the shared-network check).
     mdns_deaf: bool,
     fastest_mbps: u64,
@@ -153,12 +196,23 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
         }
     }
 
+    /// What to do when mDNS gave nothing to go on.
+    fn fix_mdns(&self) -> &'static str {
+        if off_network(&self.links) {
+            FIX_NO_NETWORK
+        } else {
+            FIX_INTERFACE
+        }
+    }
+
     fn network(&mut self) {
         use ids::*;
         let g = Group::Network;
-        let links: Vec<_> = idn_common::net::links()
-            .into_iter()
+        let links: Vec<_> = self
+            .links
+            .iter()
             .filter(|l| !l.addr.is_loopback())
+            .cloned()
             .collect();
         self.report.facts.interfaces = links
             .iter()
@@ -172,16 +226,16 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
             })
             .collect();
         let up: Vec<_> = links.iter().filter(|l| l.up).collect();
-        if up.is_empty() {
+        if off_network(&links) {
             self.add(
                 Check::new(
                     g,
                     NETWORK_UP,
                     "Network connection",
                     Status::Failed,
-                    "this machine is not on a network: no interface other than loopback has an IPv4 address",
+                    NO_NETWORK,
                 )
-                .fix("Connect it to the AV network (a cable to the switch) and check it gets an address."),
+                .fix(FIX_NO_NETWORK),
             );
         }
         let physical: Vec<_> = up.iter().filter(|l| l.physical).collect();
@@ -466,7 +520,8 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
         let g = Group::SharedNetwork;
         let title = "Phones and TVs on the AV network";
         let id = ids::SHARED_NETWORK_DEVICES;
-        let c = match discovery::service_types(self.opts.service_types_time, &self.browse_opts()) {
+        let types = discovery::service_types(self.opts.service_types_time, &self.browse_opts());
+        let c = match heard(types, off_network(&self.links)) {
             Ok(types) => {
                 self.mdns_deaf = types.is_empty();
                 self.report.facts.mdns_service_types = Some(types.len());
@@ -514,14 +569,7 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
                     .fix("Put AV equipment on its own network or VLAN.")
                 }
             }
-            Err(e) => Check::new(
-                g,
-                id,
-                title,
-                Status::Failed,
-                format!("could not send mDNS queries: {e}"),
-            )
-            .fix("Choose the interface by this machine's address (the interface option)."),
+            Err(e) => Check::new(g, id, title, Status::Failed, e).fix(self.fix_mdns()),
         };
         self.add(c);
     }
@@ -535,9 +583,9 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
             Some(sv) => discovery::ds::server_addr(sv)
                 .and_then(|a| discovery::ds::query_sources(a, self.opts.discovery_time))
                 .map_err(|e| e.to_string()),
-            None => Ok(
-                discovery::browse(self.opts.discovery_time, &self.browse_opts())
-                    .unwrap_or_default(),
+            None => heard(
+                discovery::browse(self.opts.discovery_time, &self.browse_opts()),
+                off_network(&self.links),
             ),
         };
         if let Ok(s) = &found {
@@ -550,6 +598,7 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
         let g = Group::Discovery;
         let found = self.find_sources();
         let server = self.server.clone();
+        let title = "Sources found";
         let sources = match (found, &server) {
             (Ok(v), Some(sv)) => {
                 self.add(Check::new(
@@ -561,22 +610,34 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
                 ));
                 v
             }
-            (Err(e), sv) => {
+            (Err(e), Some(sv)) => {
                 self.add(
                     Check::new(
                         g,
                         ids::DISCOVERY_SERVER,
                         "Discovery Server",
                         Status::Failed,
-                        format!("discovery server {}: {e}", sv.as_deref().unwrap_or("")),
+                        format!("discovery server {sv}: {e}"),
                     )
-                    .fix("Check its address, that it runs, and that TCP to it isn't blocked."),
+                    .fix(FIX_SERVER),
                 );
                 Vec::new()
             }
+            // Nothing could be asked: said as that, not as "no sources found" (whose
+            // advice is about the cameras).
+            (Err(e), None) => {
+                self.add(
+                    Check::new(g, ids::DISCOVERY_SOURCES, title, Status::Failed, e)
+                        .fix(self.fix_mdns()),
+                );
+                self.report.facts.discovery = Some(DiscoveryFact {
+                    server: None,
+                    sources: Vec::new(),
+                });
+                return;
+            }
             (Ok(v), None) => v,
         };
-        let title = "Sources found";
         let c = if !sources.is_empty() {
             Check::new(
                 g,
@@ -701,16 +762,19 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
                 // Said, not taken for "none found": the discovery group (which says it
                 // too) may not run.
                 Err(e) => {
-                    let sv = self.server.clone().unwrap_or_default();
+                    let (why, fix) = match &self.server {
+                        Some(sv) => (format!("discovery server {sv}: {e}"), FIX_SERVER),
+                        None => (e, self.fix_mdns()),
+                    };
                     self.add(
                         Check::new(
                             g,
                             ids::MEDIA_RECEIVE,
                             "Receiving",
                             Status::Failed,
-                            format!("could not list the sources: discovery server {sv}: {e}"),
+                            format!("could not list the sources: {why}"),
                         )
-                        .fix("Check its address, that it runs, and that TCP to it isn't blocked."),
+                        .fix(fix),
                     );
                     return;
                 }

@@ -3,6 +3,7 @@
 //! the Site Manager's offers for its sources.
 
 use crate::link::handle::LinkHandle;
+use crate::refused::{Code, link_payload};
 pub use idn_link::direct::*;
 use std::io;
 use std::net::SocketAddr;
@@ -26,9 +27,7 @@ pub fn get() -> Option<Arc<Direct>> {
 /// A port on this machine for the source at `to` on another machine of the site (the
 /// same one again for the same `to`): `(address, worked, error)`.
 pub fn open(to: SocketAddr) -> io::Result<SocketAddr> {
-    let d = get().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotConnected, "this machine has no site link")
-    })?;
+    let d = get().ok_or_else(|| Code::NoLink.io("this machine has no site link"))?;
     d.open(to)
 }
 
@@ -43,7 +42,7 @@ pub async fn offered(payload: &[u8]) -> (u8, Vec<u8>) {
     let Some(d) = get() else {
         return (
             idn_link::wire::ST_REFUSED,
-            b"this machine's Node takes no direct links".to_vec(),
+            link_payload(Code::Unsupported.why("this machine's Node takes no direct links")),
         );
     };
     d.offered(payload).await

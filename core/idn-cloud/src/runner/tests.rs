@@ -32,6 +32,7 @@ struct Stand {
     asked: Mutex<usize>,
     restored: Mutex<Vec<Value>>,
     checked: Mutex<Vec<(bool, Only)>>,
+    left_out: Mutex<Vec<String>>,
 }
 
 impl Program for Stand {
@@ -41,6 +42,12 @@ impl Program for Stand {
     }
     fn folders(&self) -> Vec<Folder> {
         self.folders.lock_ok().clone()
+    }
+    fn leave_out(&self, job: &str) -> Vec<String> {
+        match job {
+            "recordings-desk" => self.left_out.lock_ok().clone(),
+            _ => Vec::new(),
+        }
     }
     fn restored(&self, last: &Value) {
         self.restored.lock_ok().push(last.clone());
@@ -85,6 +92,7 @@ impl Here {
             asked: Mutex::default(),
             restored: Mutex::default(),
             checked: Mutex::default(),
+            left_out: Mutex::default(),
         });
         let runner = Runner::with_timing(&d.join("state"), program.clone(), timing);
         Here { d, program, runner }
@@ -227,6 +235,27 @@ fn nothing_starts_after_a_stop() {
     ));
 }
 
+/// A plan that can't be used, with no copy running, is not followed: no copy isn't "none
+/// wanted" until a plan that can be used was followed.
+#[test]
+fn a_plan_that_cant_be_used_is_not_followed_yet() {
+    let h = Here::new("idn-cloud-runner-unusable");
+    put(&h.d.join("rec"), "a.txt", b"one", JAN2);
+    let broken = || Wanted::Broken("no storage location".into());
+    *h.program.wanted.lock_ok() = broken();
+    h.runner.follow();
+    assert!(!h.runner.followed());
+    h.want(h.plan(""));
+    assert!(!h.runner.followed());
+    h.runner.follow();
+    assert!(h.runner.followed());
+    assert!(h.job().is_object());
+    // One that runs goes on, and is known.
+    *h.program.wanted.lock_ok() = broken();
+    h.runner.follow();
+    assert!(h.runner.followed());
+}
+
 /// The plan that can't be used now leaves the copy running; a new limit of its location is
 /// taken by it, another place starts it again there: at once, with no word from the program.
 #[test]
@@ -292,9 +321,11 @@ fn an_outage_of_the_location_is_told_once() {
     let l = Location::new("Dest", folder(&dest), scope, "").unwrap();
     let storage = h.runner.storage().clone();
     storage.locations().add(l.clone()).unwrap();
-    let told: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let told: Arc<Mutex<Vec<(&'static str, bool)>>> = Arc::default();
     let tell = told.clone();
-    storage.set_sink(move |e| tell.lock_ok().push(e.name));
+    storage.set_sink(move |e| {
+        tell.lock_ok().push((e.name, e.fields["over"] == true));
+    });
     h.want(Plan {
         location: l.clone(),
         ..h.plan("")
@@ -319,7 +350,10 @@ fn an_outage_of_the_location_is_told_once() {
     let events = told.lock_ok().clone();
     assert_eq!(
         events,
-        [idn_storage::health::FAILED, idn_storage::health::WORKING]
+        [
+            (idn_storage::health::FAILED, false),
+            (idn_storage::health::FAILED, true)
+        ]
     );
 }
 
@@ -527,6 +561,23 @@ fn only_the_kinds_wanted_are_copied() {
     assert_eq!(names(), ["recordings-desk", "settings-desk"]);
 }
 
+/// What the program leaves out of a run isn't in its copy; the rest is.
+#[test]
+fn a_program_leaves_files_out_of_a_run() {
+    let h = Here::new("idn-cloud-runner-left-out");
+    put(&h.d.join("rec"), "1.wav", b"one", JAN2);
+    put(&h.d.join("rec"), "2.wav", b"two", JAN2);
+    h.program.left_out.lock_ok().push("/1.wav".into());
+    h.want(h.plan(""));
+    h.runner.follow();
+    wait_for("the run", WAIT, || {
+        h.job()["last_ok"].as_u64().is_some_and(|t| t > 0)
+    });
+    let copy = h.d.join("dest/IDN/recordings-desk/box/current");
+    assert_eq!(read(&copy, "2.wav").as_deref(), Some("two"));
+    assert_eq!(read(&copy, "1.wav"), None);
+}
+
 /// A site's backups replaced: what the restore put aside is no part of the copy after.
 #[test]
 fn what_a_restore_put_aside_is_left_out() {
@@ -557,6 +608,58 @@ fn what_a_restore_put_aside_is_left_out() {
     let last = ask(json!({"do": "look", "job": "site"}));
     assert_eq!(last["preview"]["only_here"], 0, "{last}");
     assert_eq!(last["preview"]["same"], 2, "{last}");
+}
+
+/// A recording a program is making in its own folder is left out of the copy until it is
+/// whole, and a restore meanwhile leaves it where it is.
+#[test]
+fn a_recording_being_made_waits_until_it_is_whole() {
+    let h = Here::new("idn-cloud-runner-growing");
+    let rec = h.d.join("rec");
+    let (live, whole) = (rec.join("Live [1]"), rec.join("Whole"));
+    put(&rec, "Live [1]/01 Vox.wav", b"so far", JAN2);
+    put(&rec, "Whole/01 Vox.wav", b"sound", JAN2);
+    idn_library::recording::mark_growing(&live).unwrap();
+    h.want(h.plan(""));
+    h.runner.follow();
+    let copy = h.d.join("dest/IDN/recordings-desk/box/current");
+    wait_for("the whole one's copy", WAIT, || {
+        read(&copy, "Whole/01 Vox.wav").is_some() && h.job()["last_ok"].as_u64() > Some(0)
+    });
+    assert!(!copy.join("Live [1]").exists());
+    // A restore in place of what is here: the one being made isn't put aside as one the copy
+    // doesn't have.
+    std::fs::remove_dir_all(&whole).unwrap();
+    let replace = json!({"do": "start", "job": "recordings-desk", "mode": "replace"});
+    h.restore(replace, "").unwrap();
+    let last = h.restored();
+    assert_eq!(last["error"], "", "{last}");
+    assert_eq!(last["done"]["aside"], 0, "{last}");
+    assert!(whole.join("01 Vox.wav").is_file());
+    assert!(live.join("01 Vox.wav").is_file());
+    // Whole: its turn.
+    idn_library::recording::clear_growing(&live).unwrap();
+    h.runner.run_now();
+    wait_for("the other's copy", WAIT, || {
+        read(&copy, "Live [1]/01 Vox.wav").is_some()
+    });
+}
+
+/// What a restore did is forgotten with the site it was for, over a restart too.
+#[test]
+fn the_last_restore_can_be_forgotten() {
+    let h = Here::new("idn-cloud-runner-forget");
+    h.a_copy();
+    h.restore(look(), "").unwrap();
+    assert_eq!(h.restored()["do"], "look");
+    let state = h.d.join("state");
+    assert!(state.join(RESTORE_FILE).is_file());
+    h.runner.forget_restore();
+    assert_eq!(h.restored(), Value::Null);
+    let again = Runner::new(&state, h.program.clone());
+    assert_eq!(again.restore_state()["last"], Value::Null);
+    // None there: nothing to do.
+    h.runner.forget_restore();
 }
 
 /// An open library restored: a file missing here comes in as an item of it, its own folder
@@ -693,6 +796,17 @@ fn what_comes_first_is_said_of_a_librarys_restore() {
     wait_for("the items listed", WAIT, || {
         h.runner.restore_state()["running"]["items"]["coming"] == 2
     });
+    // The file on its way, and what is here of it, before it is whole.
+    let size = 256u64 << 10;
+    wait_for("its bytes", WAIT, || {
+        h.runner.restore_state()["running"]["now"]["bytes"] == size
+    });
+    let running = h.runner.restore_state()["running"].clone();
+    assert_eq!(
+        running["now"],
+        json!({"item": "1111111111111111", "file": "a.wav", "bytes": size, "of": size})
+    );
+    assert_eq!(running["items"]["owed_bytes"], size);
     assert_eq!(h.runner.restore_first(&ids(&["2222222222222222"])), Ok(1));
     let e = h
         .runner
@@ -706,5 +820,7 @@ fn what_comes_first_is_said_of_a_librarys_restore() {
     let last = h.runner.restore_state()["last"].clone();
     assert_eq!(last["stopped"], true);
     assert_eq!(last["items"]["here"], 0);
+    // (Of a file cut short nothing is here.)
+    assert_eq!(last["items"]["owed_bytes"], 2 * size);
     assert!(library.catalog().items.is_empty(), "listed no more");
 }

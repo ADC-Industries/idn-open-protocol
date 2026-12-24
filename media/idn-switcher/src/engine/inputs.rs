@@ -54,9 +54,15 @@ pub(super) fn connection(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
                 continue;
             }
         }
-        // The compositor's GPU as it is now (it may have failed since the input was added).
-        #[allow(unused_mut)]
+        slot.link.reopen.store(false, Ordering::Relaxed);
         let mut cfg = base.clone();
+        // The site's encryption, from a Node reached since it was added.
+        if takes_site(&cfg)
+            && let Some(sh) = shared.upgrade()
+        {
+            (cfg.secure, cfg.discovery_server) = sh.site();
+        }
+        // The compositor's GPU as it is now (it may have failed since the input was added).
         #[cfg(feature = "gpu")]
         {
             cfg.gpu = shared.upgrade().and_then(|sh| {
@@ -112,6 +118,25 @@ pub(super) fn connection(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
         }
     }
     refused.flush();
+}
+
+/// Whether a connection made with `cfg` takes the site's encryption once it is known: added
+/// without any, and not one of the switcher's own players (an address on this machine),
+/// whose output was made without it too.
+fn takes_site(cfg: &InputConfig) -> bool {
+    cfg.secure.is_none() && !cfg.source.starts_with("127.0.0.1:")
+}
+
+/// The site's encryption is known now: inputs in use without it and not connected
+/// (a site's source refuses them) are opened again with it. One connected goes on as it is.
+pub(super) fn reopen_waiting(sh: &Shared) {
+    for slot in sh.inputs.lock_ok().values() {
+        if slot.link.input_cfg.as_ref().is_some_and(takes_site)
+            && !slot.status.connected.load(Ordering::Relaxed)
+        {
+            slot.link.reopen.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Whether inputs' pictures are picked by the site's grid (§S.2, picked by the grid): unless
@@ -462,7 +487,10 @@ fn receive(
     let grid_pick = grid_pick_asked();
     let mut grid_last: Option<i128> = None;
     sync_off(slot, "a new connection");
-    while !slot.link.stop.load(Ordering::Relaxed) && wanted_now(slot, idle_after) {
+    while !slot.link.stop.load(Ordering::Relaxed)
+        && !slot.link.reopen.load(Ordering::Relaxed)
+        && wanted_now(slot, idle_after)
+    {
         match input.recv(Duration::from_millis(100)) {
             Some(InputEvent::Video(v)) => {
                 // More pictures than the program's frames, both on the site's time: the
@@ -513,7 +541,7 @@ fn receive(
                         continue;
                     };
                     slot.status.decode_path.store(2, Ordering::Relaxed);
-                    let mut f = Frame::on_gpu(g, hand);
+                    let mut f = Frame::on_gpu(g, hand, slot.pics.reads.clone());
                     // (In the HDR program's transfer: copied up, not lifted as SDR.)
                     f.hdr16 = hdr_marker(&v, shared);
                     store(slot, Arc::new(f), Some(v.header.timestamp));
@@ -552,7 +580,7 @@ fn receive(
                     }
                     if let Some(g) = done {
                         slot.status.decode_path.store(3, Ordering::Relaxed);
-                        let mut f = Frame::on_gpu(g, hand);
+                        let mut f = Frame::on_gpu(g, hand, slot.pics.reads.clone());
                         f.hdr16 = hdr_marker(&v, shared);
                         store(slot, Arc::new(f), Some(v.header.timestamp));
                         continue;

@@ -600,8 +600,13 @@ pub(super) fn open_media(
         ..
     } = *cx;
     let started = Instant::now();
-    // Frames refused while connecting are expected, not "skipped" (§E.5).
+    // Frames refused while connecting are expected, not "skipped" (§E.5), nor sound lost.
     let skipped = client.skipped.load(Ordering::Relaxed);
+    let audio_dropped = client.audio_dropped.load(Ordering::Relaxed);
+    let forget_refused = || {
+        client.skipped.store(skipped, Ordering::Relaxed);
+        client.audio_dropped.store(audio_dropped, Ordering::Relaxed);
+    };
     if let Some(lc) = link_conn {
         // The link's media streams, or multicast if the receiver asked for it and
         // this output sends it (§E.11.5).
@@ -648,7 +653,7 @@ pub(super) fn open_media(
                     .as_ref()
                     .expect("an encrypted session has credentials");
                 let r = crate::squic::connect(key, peer.ip(), offer, crate::squic::CONNECT_TIMEOUT);
-                client.skipped.store(skipped, Ordering::Relaxed);
+                forget_refused();
                 match r {
                     Ok(s) => {
                         crate::log::log(&format!(
@@ -689,7 +694,7 @@ pub(super) fn open_media(
             _ => {
                 set_mc(None);
                 let p = open_path(peer.ip(), wn, client)?;
-                client.skipped.store(skipped, Ordering::Relaxed);
+                forget_refused();
                 p
             }
         });

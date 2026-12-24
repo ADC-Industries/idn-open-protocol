@@ -17,9 +17,51 @@ const MANIFEST: &str = "snapshot.json";
 const VOICE_DIR: &str = "voice";
 const VOICE_STORE: &str = "voice.redb";
 
+/// The site authority's own files (in the state folder, or in `authority/`): a snapshot
+/// without one it had is worth nothing.
+const CA_FILES: &[&str] = &[
+    "ca.key",
+    "server.key",
+    "options.xml",
+    "devices.tsv",
+    "denied.txt",
+    "relays.txt",
+    "crl.number",
+];
+
+/// The site's scheduled backups' folder: in no snapshot, so left where it is by a restore.
+const BACKUPS_DIR: &str = "backups";
+
+/// What a snapshot holds beside the state ([`SiteManager::snapshot_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotOptions {
+    /// Voice's recordings that are on this machine's disk (`voice/rec`), which can be large:
+    /// `true` unless they are kept safe some other way.
+    pub voice_recordings: bool,
+}
+
+impl Default for SnapshotOptions {
+    fn default() -> SnapshotOptions {
+        SnapshotOptions {
+            voice_recordings: true,
+        }
+    }
+}
+
+/// Whether `rel` is one of the site authority's files ([`CA_FILES`]).
+fn of_the_ca(rel: &str) -> bool {
+    CA_FILES.contains(&rel.strip_prefix("authority/").unwrap_or(rel))
+}
+
+/// Whether `rel` is Voice's recordings' folder, or lies in it.
+fn voice_recording(rel: &str) -> bool {
+    rel.strip_prefix(VOICE_REC_FOLDER)
+        .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+}
+
 /// What is never copied as a file, by its path in the state folder: the database and,
 /// when `voice_open`, Voice's (each copied by its tables); files being written or set
-/// aside, and this machine's own keys and work folders
+/// aside, the site's backups, logs, and this machine's own keys and work folders
 /// ([`idn_open_protocol::state_table::not_in_snapshot`]).
 fn skipped(rel: &str, voice_open: bool) -> bool {
     rel == "site.redb"
@@ -39,6 +81,15 @@ impl SiteManager {
     /// error of its own kind (`Other`), whatever the system said, so a folder the Site
     /// Manager can't write isn't taken for a path the caller may not use.
     pub fn snapshot(&self, path: &Path) -> io::Result<serde_json::Value> {
+        self.snapshot_with(path, SnapshotOptions::default())
+    }
+
+    /// [`snapshot`](Self::snapshot), holding what `with` says.
+    pub fn snapshot_with(
+        &self,
+        path: &Path,
+        with: SnapshotOptions,
+    ) -> io::Result<serde_json::Value> {
         // The audit's lines written before it in the table it copies (they are committed
         // by the audit's own thread).
         self.audit_settled();
@@ -91,7 +142,7 @@ impl SiteManager {
         // A folder of its own while written: two snapshots asked for the same path at
         // once each write their own, and the second finds the path taken.
         let mut s = snap::write_new_dir(&dir, name, "the snapshot", |partial| {
-            self.snapshot_into(&data, partial)
+            self.snapshot_into(&data, partial, with)
         })?;
         self.log(&format!(
             "site manager: snapshot written to {}",
@@ -101,7 +152,12 @@ impl SiteManager {
         Ok(s)
     }
 
-    fn snapshot_into(&self, data: &Path, out: &Path) -> io::Result<serde_json::Value> {
+    fn snapshot_into(
+        &self,
+        data: &Path,
+        out: &Path,
+        with: SnapshotOptions,
+    ) -> io::Result<serde_json::Value> {
         // The database first, then the CA's folder: a machine revoked meanwhile is revoked
         // in the copy's CA list at least; one enrolled meanwhile is recovered (§SC.6).
         // Whichever store the Site Manager keeps (redb or an application's Postgres), the
@@ -125,10 +181,13 @@ impl SiteManager {
         let voice = crate::backups::voice_store_copy(&self.data_dir().join(VOICE_DIR))?;
         let voice_open = voice.is_some();
         let log_name = self.log_name();
-        let (mut files, mut bytes) = snap::copy_dir(
+        let (mut files, mut bytes) = snap::copy_dir_in_use(
             data,
             out,
-            &|rel: &str| skipped(rel, voice_open),
+            &|rel: &str| {
+                skipped(rel, voice_open) || (!with.voice_recordings && voice_recording(rel))
+            },
+            &of_the_ca,
             log_name.as_deref(),
         )?;
         if let Some(v) = voice {
@@ -153,6 +212,7 @@ impl SiteManager {
             "rows": rows,
             "files": files + 1,
             "bytes": bytes,
+            "voice_recordings": with.voice_recordings,
         });
         idn_common::fsutil::write(
             out.join(MANIFEST),
@@ -232,8 +292,9 @@ pub fn move_redb_into(store: &Store, data: &Path) -> io::Result<Option<u64>> {
 }
 
 /// Puts a snapshot back into a stopped Site Manager's state folder `data` (empty, or
-/// emptied first with `replace`): every file of it, the manifest checked first. Returns
-/// how many files were copied. The Site Manager then starts as usual (§SC.4.2).
+/// emptied first with `replace`, but for the site's backups there, which no snapshot
+/// holds): every file of it, the manifest checked first. Returns how many files were
+/// copied. The Site Manager then starts as usual (§SC.4.2).
 ///
 /// Refused, the folder left as it is: while a Site Manager runs on it (in this process
 /// or another), and when its database was moved into Postgres (`site.redb.moved`), whose
@@ -253,13 +314,18 @@ pub fn restore_snapshot(from: &Path, data: &Path, replace: bool) -> io::Result<u
     // sidecar's broker is always the file), so a running Site Manager on Postgres, with
     // no `site.redb`, is refused too.
     if crate::files::runs_in(data) {
-        return Err(err(
+        return Err(idn_common::code::Code::InUse.io_as(
+            io::ErrorKind::Other,
             "stop the Site Manager first (it runs on this folder in this process)",
         ));
     }
     for file in ["site.redb", "mqtt.redb"] {
-        snap::ensure_closed(&data.join(file))
-            .map_err(|e| err(format!("stop the Site Manager first ({file}: {e})")))?;
+        snap::ensure_closed(&data.join(file)).map_err(|e| {
+            idn_common::code::Code::InUse.io_as(
+                io::ErrorKind::Other,
+                format_args!("stop the Site Manager first ({file}: {e})"),
+            )
+        })?;
     }
     // A folder whose database was moved into Postgres isn't the state: the snapshot's
     // database would never reach the store, and the folder's files come back from the
@@ -275,7 +341,7 @@ pub fn restore_snapshot(from: &Path, data: &Path, replace: bool) -> io::Result<u
                 ),
             ));
         }
-        snap::empty_dir(data)?;
+        snap::empty_dir(data, &[BACKUPS_DIR])?;
     }
     // The database too (the snapshot's own copy), not the manifest, nor what a snapshot
     // never copies.
@@ -349,8 +415,8 @@ pub fn renew_after_restore_store(
         w.create_table(STREAM_META)?;
         let voided = w.retain(TOKENS, |_, v| {
             // A record that can't be read is left as it is (it can't enrol anything).
-            let unused =
-                serde_json::from_slice::<TokenRecord>(v).is_ok_and(|r| r.used_by.is_none());
+            let unused = serde_json::from_slice::<TokenRecord>(v)
+                .is_ok_and(|r| r.used_by.is_none() && !r.withdrawn);
             !unused
         })?;
         let stream = idn_open_protocol::random::token_hex(16);
@@ -389,6 +455,76 @@ mod tests {
         // What lies in this machine's work folders.
         assert!(skipped("cloud/done.json"));
         assert!(skipped("voice/rec-store/rclone.conf"));
+        // Copies of the state itself, and logs.
+        assert!(skipped("backups/site-backup-a.idnsite"));
+        assert!(skipped("authority/node-logs/ab/1/idn.log"));
+    }
+
+    #[test]
+    fn the_authoritys_files_and_voices_recordings_are_known() {
+        assert!(of_the_ca("ca.key") && of_the_ca("authority/devices.tsv"));
+        assert!(!of_the_ca("files/ca.key") && !of_the_ca("voice/rec/1.vfr"));
+        assert!(voice_recording("voice/rec") && voice_recording("voice/rec/1.vfr"));
+        assert!(!voice_recording("voice/recent") && !voice_recording("voice/waiting.jsonl"));
+    }
+
+    /// A snapshot holds no backups and no logs, and Voice's recordings only as asked; put
+    /// back over a folder, the backups lying there stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshot_holds_what_it_is_asked_to() {
+        let d = idn_common::testing::TempDir::new("idn-sm-snapshot-holds");
+        let (data, snaps) = (d.join("site"), d.join("snaps"));
+        std::fs::create_dir_all(&snaps).unwrap();
+        let put = |rel: &str| {
+            let p = data.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        };
+        for f in ["backups/a.idnsite", "node-logs/ab/1.log", "voice/rec/1.vfr"] {
+            put(f);
+        }
+        let sm = SiteManager::start(Config {
+            data_dir: data.clone(),
+            snapshot_dirs: vec![snaps.clone()],
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let me = sm.clone();
+        let (all, few) = (snaps.join("all"), snaps.join("few"));
+        let (to_all, to_few) = (all.clone(), few.clone());
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(me.snapshot(&to_all).unwrap()["voice_recordings"], true);
+            let with = SnapshotOptions {
+                voice_recordings: false,
+            };
+            let made = me.snapshot_with(&to_few, with).unwrap();
+            assert_eq!(made["voice_recordings"], false);
+        })
+        .await
+        .unwrap();
+        sm.shutdown().await;
+        assert!(all.join("voice/rec/1.vfr").is_file());
+        assert!(!few.join("voice/rec").exists());
+        for s in [&all, &few] {
+            assert!(!s.join("backups").exists() && !s.join("node-logs").exists());
+        }
+        // (Another folder: this one's store may still be closing.)
+        let other = d.join("other");
+        std::fs::create_dir_all(other.join("backups")).unwrap();
+        std::fs::write(other.join("backups/b.idnsite"), b"kept").unwrap();
+        std::fs::write(other.join("old.json"), b"{}").unwrap();
+        restore_snapshot(&all, &other, true).unwrap();
+        assert_eq!(
+            std::fs::read(other.join("backups/b.idnsite")).unwrap(),
+            b"kept"
+        );
+        assert!(!other.join("old.json").exists());
+        assert!(other.join("voice/rec/1.vfr").is_file());
     }
 
     /// Voice's open database is left to its consistent copy; closed, its file is copied.

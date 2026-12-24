@@ -1397,6 +1397,28 @@ fn a_setting_change_ends_the_restart_wait() {
     assert_eq!(shared.lock_ok().started.get("DP-1"), Some(&3));
 }
 
+/// The TVs are asked 2 s after a `tv` command, however long before it they were last
+/// asked; a command in between has an ask of its own.
+#[test]
+fn a_tv_is_asked_two_seconds_after_its_command() {
+    let (mut soon, t) = (tv::TvSoon::default(), Instant::now());
+    let at = |ms: u64| t + Duration::from_millis(ms);
+    assert!(!soon.due(at(0)), "no command");
+    soon.command(at(0));
+    assert!(!soon.due(at(250)), "the TV still says what it was");
+    assert!(!soon.due(at(1_999)));
+    assert!(soon.due(at(2_000)));
+    assert!(!soon.due(at(2_250)), "once");
+    // The volume pressed again and again: asked meanwhile, and after the last.
+    for ms in [10_000, 11_000, 12_000] {
+        soon.command(at(ms));
+    }
+    assert!(soon.due(at(12_000)));
+    assert!(!soon.due(at(13_999)));
+    assert!(soon.due(at(14_000)));
+    assert!(!soon.due(at(20_000)));
+}
+
 #[test]
 fn tvs_over_hdmi_cec() {
     let d = dir("tv");

@@ -200,6 +200,23 @@ unsafe extern "C" fn on_event(event: ffi::obs_frontend_event, _: *mut c_void) {
     }
 }
 
+/// Why `out` didn't start, as it told OBS; `general` when it said nothing.
+///
+/// # Safety
+/// `out` is an output we hold.
+unsafe fn why_not(out: *mut ffi::obs_output_t, general: &str) -> String {
+    // SAFETY: the caller holds `out`; its error text is copied while it lives.
+    let why = unsafe {
+        let e = ffi::obs_output_get_last_error(out);
+        if e.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(e).to_string_lossy().into_owned()
+        }
+    };
+    if why.is_empty() { general.into() } else { why }
+}
+
 /// Starts the output with the saved settings (on OBS's UI thread).
 fn start_output() {
     let mut st = STATE.lock_ok();
@@ -235,17 +252,7 @@ fn start_output() {
         if ok {
             s.output = Some(Obj(out));
         } else {
-            let e = ffi::obs_output_get_last_error(out);
-            let why = if e.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr(e).to_string_lossy().into_owned()
-            };
-            s.error = Some(if why.is_empty() {
-                "the output didn't start (see OBS's log)".into()
-            } else {
-                why
-            });
+            s.error = Some(why_not(out, "the output didn't start (see OBS's log)"));
             ffi::obs_output_release(out);
         }
     }
@@ -328,17 +335,10 @@ fn start_preview() {
         if ok {
             s.preview = Some(PreviewObj { out, view });
         } else {
-            let e = ffi::obs_output_get_last_error(out);
-            let why = if e.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr(e).to_string_lossy().into_owned()
-            };
-            s.preview_error = Some(if why.is_empty() {
-                "the preview's output didn't start (see OBS's log)".into()
-            } else {
-                why
-            });
+            s.preview_error = Some(why_not(
+                out,
+                "the preview's output didn't start (see OBS's log)",
+            ));
             ffi::obs_output_release(out);
             ffi::obs_view_remove(view);
             ffi::obs_view_destroy(view);

@@ -2201,3 +2201,40 @@ fn a_copy_s_sets_are_merged_or_put_in_place() {
     );
     assert!(ix.sets.contains_key(&local));
 }
+
+/// A set changed while a restore brings its items back keeps those still coming, in their
+/// places: they are listed once their files are here.
+#[test]
+fn a_set_changed_during_a_restore_keeps_the_items_still_coming() {
+    let base = idn_common::testing::TempDir::new("lib-sets-coming");
+    let (lib, ids, _) = library(&base);
+    let op = who("operator", "ann");
+    let coming = "00112233445566aa";
+    let set = "e0e0e0e0e0e0e0e0";
+    let copy = json!({
+        "items": [{"id": coming, "path": "back.mp4", "size": 4, "mtime": 1_000_000}],
+        "sets": [{"id": set, "name": "Easter", "items": [ids[0], coming, ids[1]], "rev": 1}],
+        "top_sets": [set]});
+    let back = lib.expect_back(&copy, &[("back.mp4".into(), "back.mp4".into())]);
+    assert_eq!(back.expected, 1);
+    assert_eq!(lib.take_sets(&copy, false), 1);
+    let kept = || lib.index.lock_ok().sets[set].items.clone();
+    let of = |l: &[&str]| l.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    for (how, id, then) in [
+        ("add", &ids[2], of(&[&ids[0], coming, &ids[1], &ids[2]])),
+        ("remove", &ids[0], of(&[coming, &ids[1], &ids[2]])),
+    ] {
+        ask(
+            &lib,
+            &op,
+            kinds::SET_ITEMS,
+            json!({"id": set, "how": how, "ids": [id]}),
+        )
+        .unwrap();
+        assert_eq!(kept(), then, "{how}");
+    }
+    assert_eq!(
+        strs(&one(&lib, &op, set)["items"]),
+        vec![ids[1].clone(), ids[2].clone()]
+    );
+}

@@ -64,7 +64,7 @@ fn sign(n: &Node) -> String {
     ) {
         Ok(r) => r.name.clone(),
         // Error replies come back as errors ending in their code.
-        Err(e) if e.to_string().ends_with("(approval)") => "error:approval".into(),
+        Err(e) if e.to_string().ends_with("(needs_approval)") => "error:needs_approval".into(),
         Err(e) => format!("error: {e}"),
     }
 }
@@ -95,7 +95,7 @@ fn new_programs_wait_for_approval_and_can_be_allowed_or_blocked() {
 
     // On: this program, connected already, is held back; the Node's own command is not.
     cli_set(&endpoint, "approve-programs=on");
-    assert_eq!(sign(&n), "error:approval");
+    assert_eq!(sign(&n), "error:needs_approval");
     assert_eq!(me_in(&n).attr("approval"), Some("pending"));
     let again = Node::connect_to(&endpoint, "approval test").unwrap();
     assert!(again.awaiting_approval());
@@ -120,7 +120,7 @@ fn new_programs_wait_for_approval_and_can_be_allowed_or_blocked() {
     cli_set(&endpoint, &format!("program-block={me}"));
     let e = Node::connect_to(&endpoint, "approval test").unwrap_err();
     assert!(e.to_string().contains("blocked"), "{e}");
-    assert_eq!(sign(&n), "error:approval");
+    assert_eq!(sign(&n), "error:needs_approval");
 
     // Forgotten: asked about again; approval off: as before.
     cli_set(&endpoint, &format!("program-forget={me}"));

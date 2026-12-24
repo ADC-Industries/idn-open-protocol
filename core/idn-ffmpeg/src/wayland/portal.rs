@@ -440,6 +440,7 @@ pub fn ask_with_control(restore: Option<&str>, pointer: bool) -> io::Result<(Gra
                         }
                         idn_input::Event::Key { code, down } => {
                             let Some(k) = idn_input::linux_keycode(&code) else {
+                                idn_input::unknown_key(&code);
                                 continue;
                             };
                             rd.notify_keyboard_keycode(

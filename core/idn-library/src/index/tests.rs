@@ -157,11 +157,15 @@ fn a_file_back_after_a_look_found_it_gone_keeps_its_id() {
     back();
     assert!(ix.rescan());
     assert_eq!(ix.by_path("a.mp4").unwrap().id, id);
-    // Back at another name, same size and time: that item too.
-    std::fs::rename(d.join("a.mp4"), d.join("a.txt-away")).unwrap();
-    assert!(ix.rescan() || ix.get(&id).is_none());
-    std::fs::rename(d.join("a.txt-away"), d.join("b.mp4")).unwrap();
-    ix.rescan();
+    // Back at another name: a new item, and that one again once its bytes are read.
+    hash_all(&mut ix);
+    away();
+    assert!(ix.rescan());
+    assert!(ix.get(&id).is_none());
+    std::fs::rename(out.join("a.mp4"), d.join("b.mp4")).unwrap();
+    assert!(ix.rescan());
+    assert_ne!(ix.by_path("b.mp4").unwrap().id, id);
+    hash_all(&mut ix);
     assert_eq!(ix.by_path("b.mp4").unwrap().id, id);
     // Kept no longer: a new item.
     ix.set_gone_kept_s(1);
@@ -217,6 +221,441 @@ fn a_file_back_with_another_time_is_its_item_by_sha() {
     let k = ix.by_path("keep.mp4").unwrap().clone();
     ix.set_sha(&k.id, (k.size, k.mtime), sha);
     assert_eq!(ix.by_path("keep.mp4").unwrap().id, keep);
+}
+
+/// The SHA-256 of every item that waits for it worked out, as the library's background
+/// does.
+fn hash_all(ix: &mut Index) {
+    while let Some((id, path)) = ix.unhashed().into_iter().next() {
+        let f = ix.full(&path).unwrap();
+        let m = std::fs::metadata(&f).unwrap();
+        ix.set_sha(&id, (m.len(), mtime_of(&m)), sha256_of(&f, 0).unwrap());
+    }
+}
+
+/// `bytes` in the file at `path` (its folder made), last changed at `mtime`.
+fn put_at(path: &Path, bytes: &[u8], mtime: u64) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(mtime))
+        .unwrap();
+}
+
+/// Eight files of one size and time, each with its own bytes, `FOLDER/N.mp4` titled `clip
+/// N`, hashed; their ids by number.
+fn eight_alike(d: &Path, folder: &str) -> (Index, Vec<String>) {
+    for n in 0..8 {
+        let f = d.join(folder).join(format!("{n}.mp4"));
+        put_at(&f, format!("bytes {n}").as_bytes(), 1_000_000);
+    }
+    let mut ix = Index::open(d);
+    assert!(ix.rescan());
+    let ids: Vec<String> = (0..8)
+        .map(|n| {
+            let p = format!("{folder}/{n}.mp4");
+            ix.by_path(&p).unwrap().id.clone()
+        })
+        .collect();
+    for (n, id) in ids.iter().enumerate() {
+        ix.set_info(id, &format!("clip {n}"), &[]).unwrap();
+    }
+    hash_all(&mut ix);
+    (ix, ids)
+}
+
+/// Item `id` is here with the bytes and the title of clip `n`, its SHA-256 theirs.
+fn is_clip(ix: &Index, id: &str, n: usize) {
+    let e = ix.get(id).unwrap();
+    let f = ix.full(&e.path).unwrap();
+    assert_eq!(std::fs::read(&f).unwrap(), format!("bytes {n}").as_bytes());
+    assert_eq!(e.title, format!("clip {n}"));
+    assert_eq!(e.sha256, Some(sha256_of(&f, 0).unwrap()));
+    assert!(!e.unsettled);
+}
+
+/// A folder of files of one size and time renamed: each keeps its id at once, by its
+/// name, and has its own bytes. (Seven of eight had another's id and SHA-256.)
+#[test]
+fn a_renamed_folder_of_files_alike_keeps_each_id() {
+    let d = dir("alike-folder");
+    let (mut ix, ids) = eight_alike(&d, "Loops");
+    std::fs::rename(d.join("Loops"), d.join("Sunday")).unwrap();
+    assert!(ix.rescan());
+    for (n, id) in ids.iter().enumerate() {
+        assert_eq!(ix.get(id).unwrap().path, format!("Sunday/{n}.mp4"));
+    }
+    hash_all(&mut ix);
+    assert_eq!(ix.items.len(), 8);
+    assert!(ix.gone.is_empty());
+    for (n, id) in ids.iter().enumerate() {
+        is_clip(&ix, id, n);
+    }
+}
+
+/// Files of one size and time renamed in their folder: new ids for a moment, none
+/// another's, then each its own again by its bytes, also when the index was closed and
+/// opened between, and still in its set though the set was changed meanwhile.
+#[test]
+fn renamed_files_alike_get_their_ids_back_by_their_bytes() {
+    let d = dir("alike-names");
+    let (mut ix, ids) = eight_alike(&d, "Loops");
+    for n in 0..8 {
+        let to = d.join(format!("Loops/{}.mp4", (b'a' + 7 - n) as char));
+        std::fs::rename(d.join(format!("Loops/{n}.mp4")), to).unwrap();
+    }
+    assert!(ix.rescan());
+    assert!(ids.iter().all(|id| ix.get(id).is_none()));
+    assert_eq!((ix.items.len(), ix.gone.len()), (8, 8));
+    assert_eq!(ix.set_items_kept(&ids), ids, "kept in their sets");
+    ix.save().unwrap();
+    let mut ix = Index::open(&d);
+    ix.rescan();
+    hash_all(&mut ix);
+    assert_eq!(ix.items.len(), 8);
+    assert!(ix.gone.is_empty());
+    for (n, id) in ids.iter().enumerate() {
+        is_clip(&ix, id, n);
+    }
+}
+
+/// Files renamed, and the library closed for longer than items are kept aside before they
+/// were read: each is still its item once it is. Then the one with no file is let go of.
+#[test]
+fn an_item_a_file_to_be_read_may_be_is_not_let_go_of() {
+    let d = dir("alike-late");
+    let (mut ix, ids) = eight_alike(&d, "Loops");
+    std::fs::remove_file(d.join("Loops/0.mp4")).unwrap();
+    for n in 1..8 {
+        let to = d.join(format!("Loops/x{n}.mp4"));
+        std::fs::rename(d.join(format!("Loops/{n}.mp4")), to).unwrap();
+    }
+    assert!(ix.rescan());
+    assert_eq!(ix.gone.len(), 8);
+    ix.gone.iter_mut().for_each(|(_, at, _)| *at = 0);
+    // (One of another size: no file may be it.)
+    let other = Entry {
+        sha256: Some("ab".repeat(32)),
+        ..Entry::new("00112233445566aa".into(), "other.mp4".into(), 99, 1)
+    };
+    ix.gone.push_back((other, 0, false));
+    ix.save().unwrap();
+    let mut ix = Index::open(&d);
+    ix.rescan();
+    assert_eq!(ix.gone.len(), 8);
+    hash_all(&mut ix);
+    for (n, id) in ids.iter().enumerate().skip(1) {
+        is_clip(&ix, id, n);
+    }
+    assert_eq!(ix.gone.len(), 1);
+    ix.rescan();
+    assert!(ix.gone.is_empty());
+}
+
+/// An item kept aside a file still to be read may be is not among the oldest let go of
+/// when there are too many; once the file is read, it is.
+#[test]
+fn an_item_waited_for_is_kept_beside_the_most_kept_aside() {
+    let d = dir("gone-max-late");
+    put_at(&d.join("new.mp4"), b"n", 1_000_000);
+    let mut ix = Index::open(&d);
+    ix.rescan();
+    let now = idn_common::epoch::secs();
+    let e = |n: usize, size: u64| Entry {
+        sha256: Some("ab".repeat(32)),
+        ..Entry::new(format!("{n:016x}"), format!("f{n}.mp4"), size, 1)
+    };
+    ix.gone.push_back((e(0, 1), now, false));
+    for n in 1..=GONE_KEPT_MAX + 5 {
+        ix.gone.push_back((e(n, 2), now, false));
+    }
+    ix.rescan();
+    assert_eq!(ix.gone.len(), GONE_KEPT_MAX + 1);
+    assert_eq!(ix.gone[0].0.id, format!("{:016x}", 0));
+    assert_eq!(ix.gone[1].0.id, format!("{:016x}", 6));
+    hash_all(&mut ix);
+    ix.rescan();
+    assert_eq!(ix.gone.len(), GONE_KEPT_MAX);
+    assert_eq!(ix.gone[0].0.id, format!("{:016x}", 6));
+}
+
+/// A holder that gives all its marks again while an item is kept aside still holds it when
+/// it is back.
+#[test]
+fn a_mark_on_an_item_kept_aside_stays() {
+    let d = dir("alike-marks");
+    let (mut ix, ids) = eight_alike(&d, "Loops");
+    std::fs::rename(d.join("Loops/2.mp4"), d.join("Loops/x.mp4")).unwrap();
+    std::fs::rename(d.join("Loops/3.mp4"), d.join("Loops/y.mp4")).unwrap();
+    ix.rescan();
+    assert!(ix.get(&ids[2]).is_none());
+    let mut all = ids[..4].to_vec();
+    all.push("made-up".into());
+    assert_eq!(ix.mark("show-app", "set", &all).unwrap(), 4);
+    hash_all(&mut ix);
+    assert_eq!(ix.holders(&ids[2]), ["show-app"]);
+    assert!(ix.delete(&ids[2], "x").is_err());
+}
+
+/// One file deleted and another of the same size and time renamed between two looks: the
+/// renamed one is itself, never the deleted one.
+#[test]
+fn one_deleted_and_one_renamed_are_told_apart() {
+    let d = dir("alike-deleted");
+    let (mut ix, ids) = eight_alike(&d, "Loops");
+    std::fs::remove_file(d.join("Loops/0.mp4")).unwrap();
+    std::fs::rename(d.join("Loops/1.mp4"), d.join("Loops/x.mp4")).unwrap();
+    assert!(ix.rescan());
+    let now = &ix.by_path("Loops/x.mp4").unwrap().id;
+    assert!(!ids.contains(now));
+    hash_all(&mut ix);
+    assert_eq!(ix.by_path("Loops/x.mp4").unwrap().id, ids[1]);
+    is_clip(&ix, &ids[1], 1);
+    assert!(ix.get(&ids[0]).is_none());
+}
+
+/// A new file of the size and time of one gone before is a new item with its own SHA-256;
+/// under that one's name in another folder it is taken for it, until its bytes are read.
+#[test]
+fn a_new_file_like_one_gone_is_a_new_item() {
+    let d = dir("alike-new");
+    let (mut ix, ids) = eight_alike(&d, "Loops");
+    std::fs::remove_file(d.join("Loops/0.mp4")).unwrap();
+    assert!(ix.rescan());
+    put_at(&d.join("Loops/new.mp4"), b"other 0", 1_000_000);
+    assert!(ix.rescan());
+    hash_all(&mut ix);
+    let e = ix.by_path("Loops/new.mp4").unwrap();
+    assert!(!ids.contains(&e.id));
+    assert_eq!(
+        e.sha256,
+        Some(sha256_of(&d.join("Loops/new.mp4"), 0).unwrap())
+    );
+    put_at(&d.join("Else/0.mp4"), b"other 1", 1_000_000);
+    assert!(ix.rescan());
+    hash_all(&mut ix);
+    let e = ix.by_path("Else/0.mp4").unwrap();
+    assert!(!ids.contains(&e.id));
+    assert!(e.title.is_empty());
+    assert!(ix.gone.iter().any(|(g, ..)| g.id == ids[0]));
+}
+
+/// The only file gone and the only one new have the same size and time, but other bytes:
+/// taken for a move, then put right once the bytes are read; the item gone is itself again
+/// when its file comes back.
+#[test]
+fn a_move_that_was_none_is_put_right() {
+    let d = dir("not-moved");
+    put_at(&d.join("a.mp4"), b"aaaa", 1_000_000);
+    let mut ix = Index::open(&d);
+    ix.rescan();
+    hash_all(&mut ix);
+    let a = ix.by_path("a.mp4").unwrap().id.clone();
+    ix.set_info(&a, "A", &[]).unwrap();
+    std::fs::remove_file(d.join("a.mp4")).unwrap();
+    put_at(&d.join("b.mp4"), b"bbbb", 1_000_000);
+    ix.rescan();
+    assert_eq!(ix.by_path("b.mp4").unwrap().id, a);
+    let (_, at, _) = ix.changes(0);
+    hash_all(&mut ix);
+    let b = ix.by_path("b.mp4").unwrap().clone();
+    assert_ne!(b.id, a);
+    assert!(b.title.is_empty());
+    assert_eq!(b.sha256, Some(sha256_of(&d.join("b.mp4"), 0).unwrap()));
+    let told: Vec<_> = ix
+        .changes(at)
+        .0
+        .into_iter()
+        .map(|c| (c.kind, c.id))
+        .collect();
+    assert_eq!(told, [("removed", a.clone()), ("added", b.id.clone())]);
+    put_at(&d.join("c.mp4"), b"aaaa", 2_000_000);
+    ix.rescan();
+    hash_all(&mut ix);
+    let c = ix.by_path("c.mp4").unwrap();
+    assert_eq!((c.id.as_str(), c.title.as_str()), (a.as_str(), "A"));
+    assert_eq!(ix.by_path("b.mp4").unwrap().id, b.id);
+}
+
+/// Files whose sizes tell them apart keep their ids at once when their folder is renamed
+/// and they are too, with the SHA-256 they had, which is checked afterwards.
+#[test]
+fn a_renamed_folder_keeps_its_ids_at_once() {
+    let d = dir("folder-sizes");
+    for n in 1..5usize {
+        put_at(
+            &d.join(format!("A/{n}.mp4")),
+            "x".repeat(n).as_bytes(),
+            1_000_000,
+        );
+    }
+    let mut ix = Index::open(&d);
+    ix.rescan();
+    hash_all(&mut ix);
+    let was: Vec<Entry> = ix.items().cloned().collect();
+    std::fs::rename(d.join("A"), d.join("B")).unwrap();
+    for n in 1..5 {
+        std::fs::rename(d.join(format!("B/{n}.mp4")), d.join(format!("B/n{n}.mp4"))).unwrap();
+    }
+    ix.rescan();
+    for e in &was {
+        let now = ix.get(&e.id).unwrap();
+        assert_eq!(now.path, format!("B/n{}.mp4", e.size));
+        assert_eq!(now.sha256, e.sha256);
+    }
+    assert_eq!(ix.unhashed().len(), 4);
+    hash_all(&mut ix);
+    assert!(ix.unhashed().is_empty() && ix.gone.is_empty());
+    assert!(was.iter().all(|e| ix.get(&e.id).is_some()));
+}
+
+/// A new id marked in use and titled before its bytes were read answers as the item it
+/// turns out to be, which has the mark and the title.
+#[test]
+fn a_new_id_in_use_answers_as_the_item_it_is() {
+    let d = dir("alike-held");
+    let (mut ix, ids) = eight_alike(&d, "Loops");
+    std::fs::rename(d.join("Loops/2.mp4"), d.join("Loops/x.mp4")).unwrap();
+    std::fs::rename(d.join("Loops/3.mp4"), d.join("Loops/y.mp4")).unwrap();
+    ix.rescan();
+    let x = ix.by_path("Loops/x.mp4").unwrap().id.clone();
+    ix.mark("show-app", "add", std::slice::from_ref(&x))
+        .unwrap();
+    ix.set_info(&x, "Named now", &[]).unwrap();
+    hash_all(&mut ix);
+    assert_eq!(ix.resolve(&x), ids[2]);
+    assert_eq!(ix.holders(&ids[2]), ["show-app"]);
+    assert_eq!(ix.get(&x).unwrap().title, "Named now");
+    is_clip(&ix, &ids[3], 3);
+}
+
+/// The items whose file has another SHA-256, every file read as a check of the library
+/// does.
+fn read_for_check(ix: &Index) -> Vec<Checked> {
+    let mut all = ix.to_check();
+    for x in &mut all {
+        x.sha = sha256_of(&ix.full(&x.path).unwrap(), 0).unwrap();
+    }
+    all.retain(|x| x.sha != x.was);
+    all
+}
+
+/// The items of [`eight_alike`] with their files swapped round: each carries the id, title
+/// and SHA-256 of the next one's file.
+fn swapped(d: &Path) -> (Index, Vec<String>) {
+    let (mut ix, ids) = eight_alike(d, "Loops");
+    let mut all: Vec<Entry> = ids.iter().map(|id| ix.take(id).unwrap()).collect();
+    for (n, e) in all.iter_mut().enumerate() {
+        e.path = format!("Loops/{}.mp4", (n + 1) % 8);
+    }
+    all.into_iter().for_each(|e| ix.put(e));
+    (ix, ids)
+}
+
+/// Eight items that each carry another file's id are put right in one step, those marked
+/// in use too; a library that is right has nothing to put right.
+#[test]
+fn items_with_another_files_id_are_put_right_at_once() {
+    let d = dir("right-swapped");
+    let (mut ix, ids) = swapped(&d);
+    ix.mark("show-app", "add", &ids[..1]).unwrap();
+    let wrong = read_for_check(&ix);
+    assert_eq!(wrong.len(), 8);
+    let (_, at, _) = ix.changes(0);
+    let r = ix.put_right(&wrong);
+    assert_eq!(
+        (r.put_right, r.new_ids, r.kept_aside, r.skipped),
+        (8, 0, 0, 0)
+    );
+    assert!(ix.gone.is_empty());
+    for (n, id) in ids.iter().enumerate() {
+        is_clip(&ix, id, n);
+        assert_eq!(ix.get(id).unwrap().path, format!("Loops/{n}.mp4"));
+    }
+    assert_eq!(ix.holders(&ids[0]), ["show-app"]);
+    assert!(ix.changes(at).0.iter().all(|c| c.kind == "changed"));
+    assert!(read_for_check(&ix).is_empty());
+    let (seq, was) = (ix.seq(), ix.items.clone());
+    let r = ix.put_right(&[]);
+    assert!(r.given.is_empty());
+    assert_eq!((ix.seq(), &ix.items), (seq, &was));
+}
+
+/// A file whose item is gone for good gets a new id, and the item it carried, whose own
+/// file is not here, is kept aside, then itself again when that file comes back.
+#[test]
+fn a_file_whose_item_is_gone_gets_a_new_id() {
+    let d = dir("right-gone");
+    let (mut ix, ids) = swapped(&d);
+    // (Clip 0's file away with the item it carries, clip 7's.)
+    std::fs::remove_file(d.join("Loops/0.mp4")).unwrap();
+    ix.rescan();
+    ix.gone.clear();
+    let wrong = read_for_check(&ix);
+    let r = ix.put_right(&wrong);
+    assert_eq!((r.put_right, r.new_ids, r.kept_aside), (6, 1, 1));
+    for (n, id) in ids.iter().enumerate().take(7).skip(1) {
+        is_clip(&ix, id, n);
+    }
+    let new = ix.by_path("Loops/7.mp4").unwrap();
+    assert!(!ids.contains(&new.id) && new.title.is_empty());
+    assert!(ix.get(&ids[0]).is_none());
+    put_at(&d.join("back.mp4"), b"bytes 0", 2_000_000);
+    ix.rescan();
+    hash_all(&mut ix);
+    is_clip(&ix, &ids[0], 0);
+}
+
+/// An item that carries the only file left of another item, neither one's own bytes or
+/// item here any more: the file is not taken for that item edited in place, which looks the
+/// same. It gets a new id, without the other's title.
+#[test]
+fn a_file_with_a_deleted_items_id_does_not_keep_it() {
+    let d = dir("right-deleted");
+    put_at(&d.join("a.mp4"), b"aaaa", 1_000_000);
+    put_at(&d.join("b.mp4"), b"bbbb", 1_000_000);
+    let mut ix = Index::open(&d);
+    ix.rescan();
+    hash_all(&mut ix);
+    let mut a = ix.by_path("a.mp4").unwrap().clone();
+    let b = ix.by_path("b.mp4").unwrap().id.clone();
+    ix.set_info(&a.id, "A", &[]).unwrap();
+    // (File a deleted, file b renamed and once taken for item a; item b let go of.)
+    std::fs::remove_file(d.join("a.mp4")).unwrap();
+    std::fs::rename(d.join("b.mp4"), d.join("c.mp4")).unwrap();
+    ix.take(&b);
+    a.title = "A".into();
+    a.path = "c.mp4".into();
+    let id = a.id.clone();
+    ix.put(a);
+    let r = ix.put_right(&read_for_check(&ix));
+    assert_eq!((r.put_right, r.new_ids, r.kept_aside), (0, 1, 1));
+    let c = ix.by_path("c.mp4").unwrap();
+    assert!(c.id != id && c.title.is_empty());
+}
+
+/// A file changed after it was read for the check is passed over; the others are put
+/// right.
+#[test]
+fn a_file_changed_during_the_check_is_passed_over() {
+    let d = dir("right-changed");
+    let (mut ix, ids) = swapped(&d);
+    let wrong = read_for_check(&ix);
+    // (Not seen by a look yet.)
+    put_at(&d.join("Loops/3.mp4"), b"newer bytes", 3_000_000);
+    let carried = ix.by_path("Loops/3.mp4").unwrap().id.clone();
+    let r = ix.put_right(&wrong);
+    assert_eq!(r.skipped, 1);
+    assert_eq!(ix.by_path("Loops/3.mp4").unwrap().id, carried);
+    // Clip 2's id is still at the file passed over: clip 2's file has a new one.
+    assert_eq!(carried, ids[2]);
+    assert_eq!((r.put_right, r.new_ids, r.kept_aside), (6, 1, 1));
+    for n in [0, 1, 4, 5, 6, 7] {
+        is_clip(&ix, &ids[n], n);
+    }
 }
 
 /// A NAS share indexed in place: its files get ids (`@NAME/…`), read-only; a share
@@ -777,6 +1216,66 @@ fn an_item_expected_back_comes_back_only_at_its_place() {
         (e.id.as_str(), e.title.as_str(), e.tags.clone()),
         (id, "A", vec!["x".to_owned()])
     );
+}
+
+/// A deleted archived recording that a copy brings back: while its small files are still
+/// coming, its sound in the bucket is not the trash's to delete.
+#[test]
+fn an_archived_recording_expected_back_holds_its_objects() {
+    let d = dir("expect-objects");
+    let id = "00112233445566aa";
+    let v = json!({"id": id, "path": "Recordings/Sunday", "size": 4, "mtime": 1,
+        "kind": crate::recording::KIND, "archived": {"at": 5, "key": "k/Sunday",
+        "files": [{"file": "01 Vox.wav", "size": 4, "mtime": 1, "sha256": "ab".repeat(32)}]}});
+    let entry = Entry::from_json(&v).unwrap();
+    let a = entry.archived.clone().unwrap();
+    let mut ix = Index::open(&d);
+    ix.trash.insert(
+        id.to_owned(),
+        Trashed {
+            entry,
+            at: 0,
+            by: "x".into(),
+            merged: None,
+        },
+    );
+    assert!(ix.may_delete_object(&a, id));
+    let file = "Recordings/Sunday/session.json".to_owned();
+    let r = ix.expect_back(
+        &json!({"items": [v]}),
+        &[(file.clone(), file)],
+        idn_common::epoch::secs(),
+    );
+    assert_eq!(r.expected, 1);
+    let deleted = ix.trash.keys().next().unwrap().clone();
+    assert_ne!(deleted, id);
+    assert!(!ix.may_delete_object(&a, &deleted));
+}
+
+/// An archived item of a copy that was deleted here stays in the trash, and is named.
+#[test]
+fn a_copys_archived_item_in_the_trash_here_is_named() {
+    let d = dir("expect-trashed");
+    let id = "00112233445566aa";
+    let v = json!({"id": id, "path": "Sunday/a.mp4", "size": 4, "mtime": 1,
+        "archived": {"at": 5, "key": "k/a.mp4"}});
+    let copy = json!({"items": [v, {"id": "10112233445566aa", "path": "b.mp4", "size": 4,
+        "mtime": 1, "archived": {"at": 5, "key": "k/b.mp4"}}]});
+    let mut ix = Index::open(&d);
+    ix.trash.insert(
+        id.to_owned(),
+        Trashed {
+            entry: Entry::from_json(&v).unwrap(),
+            at: 0,
+            by: "x".into(),
+            merged: None,
+        },
+    );
+    let (n, left) = ix.put_right_recordings(&copy, &|_, _| None);
+    assert_eq!((n, left.len()), (0, 1));
+    assert!(left[0].starts_with("Sunday/a.mp4: "), "{left:?}");
+    assert_eq!(ix.expect_back(&copy, &[], 1).archived, 1);
+    assert!(ix.trash.contains_key(id) && ix.get(id).is_none());
 }
 
 /// Items expected back from a copy are not counted in [`GONE_KEPT_MAX`] nor let go of

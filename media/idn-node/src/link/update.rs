@@ -15,6 +15,7 @@
 //! the Site Manager offers this machine its carrier's releases only.
 
 use crate::link::client::{LinkClient, Value};
+use crate::refused::{Code, Refusal};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::release;
 use idn_open_protocol::update as up;
@@ -29,13 +30,15 @@ use std::time::Duration;
 /// A package's pieces over the link.
 pub const PIECE: usize = 1 << 20;
 
-fn bad(m: impl std::fmt::Display) -> String {
-    format!("update: {m}")
-}
-
 /// Where each Node's update is, as last said (so a change is said once), by the Node's
 /// state folder: one Node's progress never keeps another's from being said.
 static SAID: Mutex<BTreeMap<PathBuf, up::Progress>> = Mutex::new(BTreeMap::new());
+
+/// Forgets what was last said for the Node at `state`: another site is the active one, and
+/// its Site Manager was told nothing yet.
+pub fn forget_said(state: &Path) {
+    SAID.lock_ok().remove(state);
+}
 
 /// Says where the update of the Node at `state` is (`node/update`), if it changed.
 pub fn report(node: &LinkClient, state: &Path, p: &up::Progress) {
@@ -72,12 +75,12 @@ fn progress(state: &str, version: &str, error: &str, pc: u8) -> up::Progress {
 /// checked here, then fetched over the link and handed over as an offer over the trust
 /// connection is ([`crate::update::run_offer`]). The answer says it was taken (or why
 /// not); how it goes follows as `node/update`.
-pub fn offer(node: &LinkClient, state: &Path, body: &Json, service: bool) -> Result<Json, String> {
+pub fn offer(node: &LinkClient, state: &Path, body: &Json, service: bool) -> Result<Json, Refusal> {
     // Refused here: said as `node/update` too, not only in the command's answer.
-    let refuse = |why: String| -> Result<Json, String> {
+    let refuse = |why: Refusal| -> Result<Json, Refusal> {
         let v = body["version"].as_str().unwrap_or("");
         idn_open_protocol::log::log(&format!("update {v} offered over the link refused: {why}"));
-        report(node, state, &progress("failed", v, &why, 0));
+        report(node, state, &progress("failed", v, &why.text, 0));
         Err(why)
     };
     // The same checks as an offer over the trust connection: a carrier here, the
@@ -91,7 +94,7 @@ pub fn offer(node: &LinkClient, state: &Path, body: &Json, service: bool) -> Res
     // doesn't have.)
     let (m, p) = match crate::update::check_new(state, &proof, None) {
         Ok(v) => v,
-        Err(e) => return refuse(e.to_string()),
+        Err(e) => return refuse(e.into()),
     };
     let version = m.version.clone();
     let piece = {
@@ -109,10 +112,10 @@ pub fn offer(node: &LinkClient, state: &Path, body: &Json, service: bool) -> Res
                 Duration::from_secs(60),
             )? {
                 (true, b) => Ok(b),
-                (false, b) => Err(idn_common::err::other(format_args!(
-                    "the Site Manager: {}",
-                    String::from_utf8_lossy(&b)
-                ))),
+                (false, b) => Err(io::Error::other(
+                    Refusal::read(&b, Code::MachineRefused)
+                        .said(|why| format!("the Site Manager: {why}")),
+                )),
             }
         }
     };
@@ -137,8 +140,7 @@ pub fn offer(node: &LinkClient, state: &Path, body: &Json, service: bool) -> Res
             tell: Box::new(tell),
             log: Box::new(|l: &str| idn_open_protocol::log::log(l)),
         },
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
     Ok(json!({ "accepted": version, "platform": release::platform() }))
 }
 
@@ -156,12 +158,14 @@ fn fetch_options() -> up::FetchOptions {
 
 /// The command `idn.update.rollback`: the release installed before the current one, handed
 /// to the carrier again (`service`: the Node runs as the system's service).
-pub fn rollback(state: &Path, service: bool) -> Result<Json, String> {
+pub fn rollback(state: &Path, service: bool) -> Result<Json, Refusal> {
     // Not while one downloads or installs, on either path.
-    let _busy = up::take_busy(state)
-        .map_err(|e| bad(format!("roll back once the update under way is done ({e})")))?;
+    let _busy = crate::update::take_busy(state).map_err(|e| {
+        Refusal::from(e)
+            .said(|e| format!("update: roll back once the update under way is done ({e})"))
+    })?;
     crate::update::forget_fetching(state);
-    crate::update::rollback(state, service).map_err(|e| e.to_string())?;
+    crate::update::rollback(state, service)?;
     Ok(json!({ "rolling_back": true }))
 }
 
@@ -196,7 +200,7 @@ pub fn watch(node: LinkClient, state: PathBuf, stop: Arc<AtomicBool>) {
         .spawn(move || {
             while !stop.load(Ordering::Relaxed) && !node.stopped() {
                 report_carrier(&node, &state);
-                if let Some(p) = up::from_files(&state) {
+                if let Some(p) = crate::update::progress_now(&state) {
                     report(&node, &state, &p);
                 }
                 if crate::link::modules::wait_or_stop(&stop, Duration::from_secs(5)) {

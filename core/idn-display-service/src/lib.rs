@@ -323,8 +323,8 @@ pub struct Service {
     next_id: AtomicU64,
     seq: Mutex<idn_web::events::Sequencer>,
     stop: AtomicBool,
-    /// The TVs asked again soon (a `tv` command ran).
-    tv_soon: AtomicBool,
+    /// The TVs asked again a little after each `tv` command.
+    tv_soon: Mutex<tv::TvSoon>,
     /// The failure events to the Site Manager's log through the Node (idn-node.md §N.41),
     /// rate-limited; its sink set by whoever runs the service.
     pub log: idn_web::problems::LogForward,
@@ -383,7 +383,7 @@ impl Service {
             next_id: AtomicU64::new(1),
             seq: Mutex::default(),
             stop: AtomicBool::new(false),
-            tv_soon: AtomicBool::new(false),
+            tv_soon: Mutex::default(),
             log: Default::default(),
         })
     }

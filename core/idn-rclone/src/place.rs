@@ -145,9 +145,10 @@ pub trait Place: Send + Sync {
 
     /// What programs that ended in the middle of a write left under `dir`, a file half
     /// written or an upload not ended, removed when nothing came to it since `before` (Unix
-    /// seconds): how many. A younger one may still be on its way. `stop`, asked between
-    /// them, ends it (the error is [`stopped`]'s). A place that leaves nothing behind, or
-    /// whose own program sees to it, has none.
+    /// seconds): how many. A younger one may still be on its way. One that was to take the
+    /// place of a file ([`replaced_by`]) that isn't there stays: it may be the only copy.
+    /// `stop`, asked between them, ends it (the error is [`stopped`]'s). A place that leaves
+    /// nothing behind has none.
     fn clear_unfinished(
         &self,
         dir: &str,
@@ -503,6 +504,25 @@ fn swap<P: Place + ?Sized>(place: &P, new: &str, path: &str, keep: &str) -> io::
         }
     }
     done
+}
+
+/// The file at `from` given the name `to`, which differs from its own only in its letters'
+/// case, in a place that takes the two for one ([`Place::ignores_case`]): by way of a third
+/// name, as such a place may take a move between the two for none at all, or for one onto
+/// itself. The file is whole under one of the three names throughout. When the second move
+/// fails it is moved back; where the place is gone by then, the third name says whose it is
+/// ([`replaced_by`]). `stop` is asked before the first move only.
+pub fn rename_case(
+    place: &dyn Place,
+    from: &str,
+    to: &str,
+    stop: &mut dyn FnMut() -> bool,
+) -> io::Result<()> {
+    let between = temp_path(to, REPLACING);
+    place.rename_unless(from, &between, stop)?;
+    place.rename(&between, to).inspect_err(|_| {
+        let _ = place.rename(&between, from);
+    })
 }
 
 /// Whether `path` is one [`temp_for`] gives with `ending`: a file by any other name is

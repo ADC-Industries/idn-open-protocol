@@ -17,6 +17,7 @@
 //! ```
 
 use crate::link::client::{LinkClient, Value};
+use crate::link::modules::Outage;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -57,15 +58,10 @@ pub fn start(
         .spawn(move || run(node, p, secrets, stop));
 }
 
-fn run(
-    node: LinkClient,
-    p: Poll,
-    secrets: Arc<BTreeMap<String, String>>,
-    stop: Arc<AtomicBool>,
-) {
+fn run(node: LinkClient, p: Poll, secrets: Arc<BTreeMap<String, String>>, stop: Arc<AtomicBool>) {
     let every = Duration::from_secs(p.every_s.clamp(1, 86_400));
     let mut last: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-    let mut failing = false;
+    let mut outage = Outage::default();
     // A message not taken (the outbox full, the link stopping): said, at most once a
     // minute.
     let mut not_sent = idn_open_protocol::log::Throttle::new(Duration::from_secs(60));
@@ -87,7 +83,7 @@ fn run(
         });
         match r {
             Ok((status, body)) if (200..300).contains(&status) => {
-                failing = false;
+                outage.answered();
                 if let Some(kind) = &p.message
                     && let Err(e) = node.send(kind, body.clone())
                 {
@@ -127,12 +123,16 @@ fn run(
                 }
             }
             r => {
-                if !failing {
+                if outage.failed() {
                     let why = match r {
                         Ok((st, _)) => format!("answered {st}"),
                         Err(e) => e.to_string(),
                     };
                     idn_open_protocol::log::log(&format!("http {}: {why}", p.name));
+                    last.clear();
+                }
+                // (Not taken: told again at the next try.)
+                if outage.untold() {
                     let bad: Vec<Value> = p
                         .values
                         .iter()
@@ -143,11 +143,7 @@ fn run(
                             quality: "bad".into(),
                         })
                         .collect();
-                    if !bad.is_empty() {
-                        let _ = node.send_values(&bad);
-                    }
-                    last.clear();
-                    failing = true;
+                    outage.told(bad.is_empty() || node.send_values(&bad).is_ok());
                 }
             }
         }

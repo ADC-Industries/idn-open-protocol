@@ -261,23 +261,23 @@ pub enum SiteCommand {
     },
     /// The site password (every session ends).
     Password { password: Secret },
-    /// A release sent to machines: `product`'s `version`, to which (`to`: fingerprints;
-    /// none: all),
-    /// `when` "now" or "restart", `staged` (a rollout in steps). Only the machines the
+    /// A release sent to machines: `product`'s `version`, to which (`to`: all, one, those
+    /// with a tag, or a list), `when` "now" or "restart" (now when left out), `staged` (one
+    /// machine first, the others once it is well; left out: yes). Only the machines the
     /// release's application carries take it (their reported `managed_by`,
     /// idn-site-manager.md §SM.9); the others are each refused in the job's `sent` with the
     /// reason.
     Update {
         product: String,
         version: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        to: Vec<String>,
+        to: crate::updates::To,
         #[serde(skip_serializing_if = "Option::is_none")]
         when: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         staged: Option<bool>,
     },
-    /// Stops a staged rollout.
+    /// Stops the staged rollout under way: the machines not sent it yet aren't. 409: none
+    /// is under way.
     #[serde(rename = "update/stop")]
     UpdateStop {},
     /// A release deleted: `product`'s `version`.
@@ -367,7 +367,7 @@ pub enum SiteCommand {
     /// when more than this share of a copy's files are gone here at once, or all of them, the
     /// copy having 10 or more; 0, or a smaller copy: only when the folder here has no files at
     /// all); `leftover_hours` (1–8760, 24 by default: a half-sent file nothing came to for so
-    /// long is removed from a folder or an S3 store); `overdue_days` (0: not looked at); what
+    /// long is removed from the location); `overdue_days` (0: not looked at); what
     /// is copied (`site`, `library`, `recordings`: on by default; `settings`, the daily copies
     /// the machines' programs keep of their settings, off by default: they may hold sign-ins
     /// of their own); `on` (needs a location first). How fast it goes is the location's
@@ -782,6 +782,17 @@ mod tests {
             ),
             (SiteCommand::Close {}, json!({})),
             (SiteCommand::Approve { id: 3, name: None }, json!({"id": 3})),
+            (
+                SiteCommand::Update {
+                    product: "idn-media-node".into(),
+                    version: "1.2.3".into(),
+                    to: crate::updates::To::Tag("room".into(), "Booth".into()),
+                    when: None,
+                    staged: Some(false),
+                },
+                json!({"product": "idn-media-node", "version": "1.2.3",
+                    "to": "tag:room=Booth", "staged": false}),
+            ),
             (SiteCommand::JoinCode { cancel: None }, json!({})),
             (
                 SiteCommand::JoinCode { cancel: Some(2) },

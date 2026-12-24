@@ -425,6 +425,45 @@ test('live follow: new clips are appended and played at the live edge; scrubbing
   assert.equal(h.tl.following, false);
 });
 
+test('live follow: a long talk that ends after later, shorter ones is added when it is listed', async () => {
+  let now = 1_000_000;
+  const entries = [entry(5, 990_000, 992_000)];
+  const h = timeline({ entries: () => entries, now: () => now, options: { followPollMs: 5, followLookBackEveryMs: 1000 } });
+  await h.tl.load({ sinceMs: 500_000, untilMs: now });
+  let polls = 0;
+  h.tl.on('loaded', (i) => i.reason === 'follow' && polls++);
+  const ids = () => h.tl.clips.map((c) => c.id);
+  h.tl.follow(true);
+  await until(() => polls >= 1, 1000, 'the first poll');
+  // Began within the last minute before the newest seen: at the next poll.
+  entries.push(entry(4, 940_000, 1_000_000));
+  await until(() => ids().includes(4), 1000, 'the overlap');
+  // Began minutes before it: once it is time to look back as far as a talk may last.
+  entries.push(entry(3, 510_000, 1_000_000), entry(2, 400_000, 1_000_000));
+  const seen = polls;
+  await until(() => polls >= seen + 3, 1000, 'polls with a short look back');
+  assert.deepEqual(ids(), [4, 5]);
+  now += 1000;
+  await until(() => ids().includes(3), 1000, 'the long look back');
+  assert.deepEqual(ids(), [3, 4, 5], 'each once; none from before the window');
+  assert.ok(h.calls.list.every((q) => q.sinceMs >= 500_000));
+  h.tl.follow(false);
+});
+
+test('live follow: an entry whose bytes change as it moves to the bucket is not fetched again', async () => {
+  const entries = [entry(1, 1000, 3000, { bytes: 900 })];
+  const h = timeline({ entries: () => entries, now: () => 10_000, options: { followPollMs: 5, aheadMs: 60_000 } });
+  await h.tl.load({ sinceMs: 0, untilMs: 10_000 });
+  await until(() => h.tl.clips[0].state === 'ready', 1000, 'sound');
+  h.tl.follow(true);
+  entries[0] = { ...entries[0], bytes: 700 };
+  await until(() => h.tl.clips[0].bytes === 700, 1000, 'the poll');
+  await tick(20);
+  assert.equal(h.tl.clips[0].state, 'ready');
+  assert.deepEqual(h.calls.sound, [1]);
+  h.tl.follow(false);
+});
+
 test('listened: reported once per clip per load, after listenedAfterMs or a short clip whole', async () => {
   const heard = [];
   const h = timeline({

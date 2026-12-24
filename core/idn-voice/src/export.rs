@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Samples a ms.
 const PER_MS: u64 = RATE as u64 / 1000;
@@ -295,7 +296,8 @@ impl Sink {
 
 /// The talks `plan` places, decoded, mixed and limited into a new file at `path` as
 /// `format` (at most `most` samples). A talk whose sound can't be read is silence (and
-/// counted). On a thread that may wait.
+/// counted). Once `stop` is set it ends with an `Interrupted` error, the file unfinished.
+/// On a thread that may wait.
 pub fn write(
     hub: &Hub,
     plan: &Plan,
@@ -303,7 +305,15 @@ pub fn write(
     levels: &Levels,
     most: u64,
     path: &Path,
+    stop: &AtomicBool,
 ) -> io::Result<Done> {
+    let going = || {
+        if stop.load(Ordering::Relaxed) {
+            let why = "the export was stopped";
+            return Err(io::Error::new(io::ErrorKind::Interrupted, why));
+        }
+        Ok(())
+    };
     let mut sink = Sink::open(path, format, plan)?;
     let mut limiter = Limiter::new(levels.ceiling_db, RATE, 1);
     let (mut mix, mut tmp) = (vec![0f32; BLOCK], vec![0f32; BLOCK]);
@@ -312,8 +322,11 @@ pub fn write(
     let (mut next, mut pos, mut missing) = (0usize, 0u64, 0usize);
     let clips = &plan.clips;
     while (next < clips.len() || !active.is_empty()) && pos < most {
+        going()?;
         let end = pos + BLOCK as u64;
         while next < clips.len() && clips[next].at < end {
+            // (Opening one may wait for the bucket.)
+            going()?;
             match Decoded::open(hub, &clips[next].t) {
                 Ok(d) => active.push((next, d)),
                 Err(e) => {

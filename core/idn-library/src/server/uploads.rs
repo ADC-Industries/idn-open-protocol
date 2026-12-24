@@ -187,7 +187,7 @@ impl LibraryServer {
         // file over the other. (An indexed folder's write switch turned off since the
         // offer: refused.)
         let mut ix = self.index.lock_ok();
-        if let Some(e) = ix.by_sha(&sha).cloned() {
+        if let Some(e) = ix.holding_sha(&sha).cloned() {
             let _ = std::fs::remove_file(&file);
             return Ok((e.id, true, None));
         }

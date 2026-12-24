@@ -70,7 +70,7 @@ impl Machine {
         p
     }
 
-    fn send(&self, v: Value) -> Result<Value, String> {
+    fn send(&self, v: Value) -> Result<Value, Refusal> {
         self.cloud.handle(v.to_string().as_bytes(), Some("site"))
     }
 
@@ -254,7 +254,7 @@ fn a_plan_waits_for_its_location() {
     let e = m
         .send(json!({"restore": {"do": "look", "job": "library"}}))
         .unwrap_err();
-    assert!(e.contains("the plan kept here"), "{e}");
+    assert!(e.text.contains("the plan kept here"), "{e}");
     let used = || m.cloud.here.storage.used_by(DEST);
     assert_eq!(used(), [USE]);
     m.cloud.begin(false);
@@ -278,7 +278,7 @@ fn a_new_machine_restores_with_the_plan_it_is_handed() {
         "plan": m.whole_plan()}});
     // Nobody said where the desk's recordings go here: not guessed.
     let e = m.send(look.clone()).unwrap_err();
-    assert!(e.contains("start the program"), "{e}");
+    assert!(e.text.contains("start the program"), "{e}");
     m.tell_desk(&rec);
     m.send(look).unwrap();
     let last = m.restored();
@@ -303,6 +303,8 @@ fn a_new_machine_restores_with_the_plan_it_is_handed() {
         }
     }
     assert!(!last.to_string().contains(&place), "{last}");
+    m.cloud.forget_plan();
+    assert!(m.restored().is_null());
 }
 
 /// The Site Manager tells a machine that holds nothing yet, again and again, that there is
@@ -342,17 +344,17 @@ fn a_restore_that_cant_be_done_is_refused() {
     let m = Machine::new("idn-node-cloud-refused");
     let refused = |r: Value| m.send(json!({ "restore": r })).unwrap_err();
     let e = refused(json!({"do": "look", "job": "library"}));
-    assert!(e.contains("no backup plan"), "{e}");
+    assert!(e.text.contains("no backup plan"), "{e}");
     let plan = m.plan("");
     let e = refused(json!({"do": "look", "job": "elsewhere", "plan": plan}));
-    assert!(e.contains("elsewhere"), "{e}");
+    assert!(e.text.contains("elsewhere"), "{e}");
     let e = refused(json!({"do": "look", "job": "library", "plan": {"machine": ""}}));
-    assert!(e.contains("the plan"), "{e}");
+    assert!(e.text.contains("the plan"), "{e}");
     let e = refused(json!({"do": "start", "job": "library", "plan": plan}));
-    assert!(e.contains("mode"), "{e}");
+    assert!(e.text.contains("mode"), "{e}");
     // A library that isn't open here.
     let e = refused(json!({"do": "look", "job": "library", "plan": plan}));
-    assert!(e.contains("library"), "{e}");
+    assert!(e.text.contains("library"), "{e}");
     // None of it began anything; a stop with none running is no error.
     let a = m.send(json!({"restore": {"do": "stop"}})).unwrap();
     assert_eq!(a["restore"], json!({"running": null, "last": null}));
@@ -407,7 +409,7 @@ fn a_machine_with_no_site_restores_from_a_destination_it_is_given() {
         ask(v)
     };
     let e = start(json!({})).unwrap_err();
-    assert!(e.contains("(to)"), "{e}");
+    assert!(e.text.contains("(to)"), "{e}");
     assert!(start(json!({"to": m.state().join("x")})).is_err());
     assert!(start(json!({"to": to, "from": ""})).is_err());
     start(json!({ "to": to })).unwrap();
@@ -421,7 +423,7 @@ fn a_machine_with_no_site_restores_from_a_destination_it_is_given() {
             "plan": m.plan("")}}),
         )
         .unwrap_err();
-    assert!(e.contains("to:"), "{e}");
+    assert!(e.text.contains("to:"), "{e}");
     assert!(m.send(json!({"restore_first": {"items": ["a"]}})).is_err());
     assert!(m.cloud.here_asked(&json!({"op": "go"}), false).is_err());
 }
@@ -435,7 +437,10 @@ fn a_program_names_no_raw_remote_and_keeps_nothing_in_a_site() {
         let v = json!({"op": op, "job": "settings-desk", "mode": "merge", "from": "x",
             "remote": {"kind": "rclone", "fs": ":sftp,host=h,user=u,pass=raw-pass-1:x"}});
         let e = m.cloud.here_asked(&v, false).unwrap_err();
-        assert!(e.contains("raw rclone") && !e.contains("raw-pass-1"), "{e}");
+        assert!(
+            e.text.contains("raw rclone") && !e.text.contains("raw-pass-1"),
+            "{e}"
+        );
     }
     let old = Storage::at(&m.d.join("old"));
     let l = Location::from_json(&m.location("")).unwrap();
@@ -444,7 +449,7 @@ fn a_program_names_no_raw_remote_and_keeps_nothing_in_a_site() {
     let v = json!({"op": "sources", "recovery": idn_common::text::base64(&file),
         "passphrase": "a long passphrase", "keep": true});
     let e = m.cloud.here_asked(&v, true).unwrap_err();
-    assert!(e.starts_with("keep:"), "{e}");
+    assert!(e.text.starts_with("keep:"), "{e}");
     assert!(m.cloud.here.storage.locations().is_empty());
     m.cloud.here_asked(&v, false).unwrap();
     wait_for("the list", WAIT, || {

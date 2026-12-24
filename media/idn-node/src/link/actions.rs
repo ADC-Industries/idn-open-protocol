@@ -21,6 +21,7 @@
 //! reboot = true
 //! ```
 
+use crate::refused::Code;
 use idn_common::sync::LockOk as _;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -148,18 +149,25 @@ pub use idn_link::config::Action;
 
 const MAX_OUTPUT: usize = 64 << 10;
 
+/// The caller's: a name or a parameter that doesn't fit.
 fn refuse(m: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, m.into())
+    refused(Code::BadRequest, m)
+}
+
+fn refused(code: Code, m: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, code.why(m.into()))
 }
 
 /// Runs the named action; its exit code, output (64 KiB of each at most) and whether it
 /// ran out of time.
 pub fn run(actions: &[Action], body: &serde_json::Value) -> io::Result<serde_json::Value> {
     let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    let a = actions
-        .iter()
-        .find(|a| a.name == name)
-        .ok_or_else(|| refuse(format!("no action \"{name}\" on this machine")))?;
+    let a = actions.iter().find(|a| a.name == name).ok_or_else(|| {
+        refused(
+            Code::NotFound,
+            format!("no action \"{name}\" on this machine"),
+        )
+    })?;
     let given = body
         .get("params")
         .and_then(|p| p.as_object())
@@ -176,8 +184,12 @@ pub fn run(actions: &[Action], body: &serde_json::Value) -> io::Result<serde_jso
             .get(k)
             .and_then(|v| v.as_str())
             .ok_or_else(|| refuse(format!("{name} needs \"{k}\" (text)")))?;
-        let re = regex::Regex::new(&format!("^(?:{pattern})$"))
-            .map_err(|e| refuse(format!("{name}: the pattern for {k} is broken: {e}")))?;
+        let re = regex::Regex::new(&format!("^(?:{pattern})$")).map_err(|e| {
+            refused(
+                Code::Internal,
+                format!("{name}: the pattern for {k} is broken: {e}"),
+            )
+        })?;
         if !re.is_match(v) {
             return Err(refuse(format!("{k}: \"{v}\" isn't allowed")));
         }
@@ -202,7 +214,7 @@ pub fn run(actions: &[Action], body: &serde_json::Value) -> io::Result<serde_jso
     };
     let (prog, args) = argv
         .split_first()
-        .ok_or_else(|| refuse(format!("{name} runs nothing")))?;
+        .ok_or_else(|| refused(Code::Internal, format!("{name} runs nothing")))?;
     let mut cmd = std::process::Command::new(prog);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
@@ -221,7 +233,7 @@ pub fn run(actions: &[Action], body: &serde_json::Value) -> io::Result<serde_jso
     idn_common::cmd::own_group(&mut cmd);
     let mut child = cmd
         .spawn()
-        .map_err(|e| io::Error::other(format!("{name}: {prog}: {e}")))?;
+        .map_err(|e| io::Error::other(Code::OutsideFailed.why(format!("{name}: {prog}: {e}"))))?;
     // Read into buffers that can be taken while a pipe is still held open.
     let read = |r: Option<Box<dyn Read + Send>>| {
         let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

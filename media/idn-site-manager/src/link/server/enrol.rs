@@ -2,6 +2,7 @@
 //! them, machines listed and revoked.
 
 use super::*;
+use idn_common::code::Code;
 
 /// What a join's token check found.
 enum Redeem {
@@ -71,7 +72,7 @@ impl SiteManager {
             let rec: Option<TokenRecord> = w
                 .get(TOKENS, id)?
                 .and_then(|v| serde_json::from_slice(&v).ok());
-            let Some(mut rec) = rec else {
+            let Some(mut rec) = rec.filter(|r| !r.withdrawn) else {
                 return Ok(None);
             };
             match rec.asked.as_mut().filter(|a| a.decision.is_none()) {
@@ -100,7 +101,7 @@ impl SiteManager {
                 "{name} waiting to join the site was {}",
                 if admit { "admitted" } else { "refused" }
             ),
-            "fingerprint": rec.used_by.as_deref().unwrap_or(""), "machine": name,
+            "fingerprint": rec.used_by.as_deref().unwrap_or(""), "machine": name, "name": name,
             "token": id, "admitted": admit,
         }));
         Ok(true)
@@ -134,6 +135,7 @@ impl SiteManager {
             used_by: None,
             waiting,
             asked: None,
+            withdrawn: false,
         };
         let bytes = serde_json::to_vec(&rec).map_err(err)?;
         self.0
@@ -142,12 +144,14 @@ impl SiteManager {
         Ok((t.encode(), rec))
     }
 
-    /// Every token, newest first.
+    /// Every token not withdrawn, newest first.
     pub fn tokens(&self) -> io::Result<Vec<TokenRecord>> {
         let mut v: Vec<TokenRecord> = Vec::new();
         self.0.store.read(|r| {
             r.scan(TOKENS, .., false, |_, b| {
-                if let Ok(t) = serde_json::from_slice(&b) {
+                if let Ok(t) = serde_json::from_slice::<TokenRecord>(&b)
+                    && !t.withdrawn
+                {
                     v.push(t);
                 }
                 Ok(true)
@@ -157,19 +161,41 @@ impl SiteManager {
         Ok(v)
     }
 
-    /// Withdraws an unused token.
+    /// Withdraws a token: gone from the list, and remembered until it would have run out, so
+    /// that a machine asking with it is told it was taken back ([`Code::CodeRevoked`]) and
+    /// not that there is none. Whether there was one.
     pub fn revoke_token(&self, id: &str) -> io::Result<bool> {
-        let gone = self.0.store.write(|w| w.remove(TOKENS, id))?.is_some();
-        Ok(gone)
+        let now = wire::now_ms();
+        self.0.store.write(|w| {
+            let Some(v) = w.get(TOKENS, id)? else {
+                return Ok(false);
+            };
+            match serde_json::from_slice::<TokenRecord>(&v) {
+                Ok(t) if t.withdrawn => return Ok(false),
+                Ok(mut t) if t.expires_ms >= now => {
+                    t.withdrawn = true;
+                    w.insert(TOKENS, id, serde_json::to_vec(&t).map_err(err)?.as_slice())?;
+                }
+                // (Past its time, or not to be read: nothing to remember.)
+                _ => {
+                    w.remove(TOKENS, id)?;
+                }
+            }
+            Ok(true)
+        })
     }
 
     /// Drops the tokens that ran out longer than [`InboxLimits::tokens_kept`] ago, used or not
-    /// (they were kept for ever, and listed). The number dropped.
+    /// (they were kept for ever, and listed), and those withdrawn as soon as they run out.
+    /// The number dropped.
     pub(super) fn prune_tokens(&self) -> io::Result<u64> {
-        let before = wire::now_ms() - self.0.cfg.inbox.tokens_kept.as_millis() as i64;
+        let now = wire::now_ms();
+        let before = now - self.0.cfg.inbox.tokens_kept.as_millis() as i64;
         self.0.store.write(|w| {
             w.retain(TOKENS, |_, b| {
-                serde_json::from_slice::<TokenRecord>(b).map_or(true, |t| t.expires_ms >= before)
+                serde_json::from_slice::<TokenRecord>(b).map_or(true, |t| {
+                    t.expires_ms >= if t.withdrawn { now } else { before }
+                })
             })
         })
     }
@@ -177,13 +203,15 @@ impl SiteManager {
     /// Checks a join against its token and enrols the machine (idn-site-manager.md §SM.4.4).
     pub(super) async fn redeem(&self, it: &Item) -> io::Result<Vec<u8>> {
         if it.op != wire::OP_JOIN {
-            return Err(err("not a join"));
+            return Err(Code::BadRequest.io_as(io::ErrorKind::Other, "not a join"));
         }
-        let j: serde_json::Value =
-            serde_json::from_slice(&it.payload).map_err(|_| err("bad join"))?;
+        let j: serde_json::Value = serde_json::from_slice(&it.payload)
+            .map_err(|_| Code::BadRequest.io_as(io::ErrorKind::Other, "bad join"))?;
         let field = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_owned();
-        let spki = unb64(&field("key")).ok_or_else(|| err("bad key"))?;
-        let mac = unb64(&field("mac")).ok_or_else(|| err("bad proof"))?;
+        let spki = unb64(&field("key"))
+            .ok_or_else(|| Code::BadRequest.io_as(io::ErrorKind::Other, "bad key"))?;
+        let mac = unb64(&field("mac"))
+            .ok_or_else(|| Code::BadRequest.io_as(io::ErrorKind::Other, "bad proof"))?;
         let id = field("token");
         let ca_spki =
             idn_open_protocol::trust::pki::Anchor::new(self.0.authority.ca_der())?.ca_der_spki()?;
@@ -203,35 +231,40 @@ impl SiteManager {
             let mut rec: TokenRecord = w
                 .get(TOKENS, id.as_str())?
                 .and_then(|v| serde_json::from_slice(&v).ok())
-                .ok_or_else(|| err("unknown token (withdrawn?)"))?;
+                // (Withdrawn, and past its time: as one never made.)
+                .filter(|r: &TokenRecord| !r.withdrawn || r.expires_ms >= wire::now_ms())
+                .ok_or_else(|| Code::NotFound.io_as(io::ErrorKind::Other, UNKNOWN_TOKEN))?;
+            if rec.withdrawn {
+                return Err(Code::CodeRevoked.io_as(io::ErrorKind::Other, UNKNOWN_TOKEN));
+            }
             // A waiting token's own machine asks again and again until it is decided:
             // not "used" for it, and not held to the token's life once it has asked.
             let asking_again = rec.waiting && rec.used_by.as_deref() == Some(fp.as_str());
             if rec.used_by.is_some() && !asking_again {
-                return Err(err("token already used"));
+                return Err(Code::CodeUsed.io_as(io::ErrorKind::Other, "token already used"));
             }
             if wire::now_ms() > rec.expires_ms && !asking_again {
-                return Err(err("token expired"));
+                return Err(Code::CodeExpired.io_as(io::ErrorKind::Other, "token expired"));
             }
             let secret: [u8; 32] = unb64(&rec.secret)
                 .and_then(|s| s.try_into().ok())
                 .ok_or_else(|| err("token damaged"))?;
             if !token::same(&mac, &token::mac(&secret, "device", &spki, &ca_spki)) {
-                return Err(err("the token's proof didn't match"));
+                return Err(
+                    Code::CodeWrong.io_as(io::ErrorKind::Other, "the token's proof didn't match")
+                );
             }
             if rec.waiting {
                 match rec.asked.as_ref().and_then(|a| a.decision) {
                     // Admitted: enrolled below as with any token.
                     Some(true) => {}
                     Some(false) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "an administrator refused this machine",
-                        ));
+                        return Err(Code::CodeRevoked.io("an administrator refused this machine"));
                     }
                     None => {
                         if keep_revoked && w.get(sidecar::REVOKED, fp.as_str())?.is_some() {
-                            return Err(err("this machine was revoked"));
+                            return Err(Code::CodeRevoked
+                                .io_as(io::ErrorKind::Other, "this machine was revoked"));
                         }
                         // Its request kept (once): nothing else is made for it.
                         let new = rec.asked.is_none();
@@ -256,7 +289,9 @@ impl SiteManager {
             // enrolled and then refused at every link. Refused here instead, the token
             // left unused (nothing of this write is kept).
             if keep_revoked && w.get(sidecar::REVOKED, fp.as_str())?.is_some() {
-                return Err(err("this machine was revoked"));
+                return Err(
+                    Code::CodeRevoked.io_as(io::ErrorKind::Other, "this machine was revoked")
+                );
             }
             rec.used_by = Some(fp.clone());
             w.insert(
@@ -291,7 +326,7 @@ impl SiteManager {
                     self.journal(serde_json::json!({
                         "event": "join_waiting", "level": "warning",
                         "text": format!("{asked} asks to join the site and waits to be admitted"),
-                        "fingerprint": fp, "machine": asked, "token": rec.id,
+                        "fingerprint": fp, "machine": asked, "name": asked, "token": rec.id,
                         "tags": rec.tags,
                     }));
                     self.log(&format!(
@@ -440,18 +475,19 @@ impl SiteManager {
     pub(super) async fn join(&self, link: &Link) -> io::Result<()> {
         let (mut s, mut r) = tokio::time::timeout(Duration::from_secs(10), link.accept())
             .await
-            .map_err(|_| err("no join in time"))??;
+            .map_err(|_| Code::Timeout.io_as(io::ErrorKind::Other, "no join in time"))??;
         // Read through a cap: the link is not authenticated yet, and a join (a token, a
         // name, a key and its proof) is small.
         let mut capped = tokio::io::AsyncReadExt::take(&mut r, MAX_JOIN_ITEM);
         let it = tokio::time::timeout(Duration::from_secs(10), wire::read_item(&mut capped))
             .await
-            .map_err(|_| err("no join in time"))??;
+            .map_err(|_| Code::Timeout.io_as(io::ErrorKind::Other, "no join in time"))??;
         match self.redeem(&it).await {
             Ok(answer) => wire::write_answer(&mut s, wire::ST_OK, &answer).await,
             Err(e) => {
                 self.log(&format!("site manager: join refused: {e}"));
-                wire::write_answer(&mut s, wire::ST_REFUSED, e.to_string().as_bytes()).await
+                let said = idn_common::code::Refusal::from(&e).wire();
+                wire::write_answer(&mut s, wire::ST_REFUSED, &said).await
             }
         }
     }
@@ -463,7 +499,8 @@ impl SiteManager {
     /// `link` in the machine list). Nothing when it is enrolling by token now (that makes
     /// its own) or has a record already; one marked revoked or left (the machine cleared
     /// and joined again) is taken back, and off the revoked list: the site CA let it in
-    /// again (§SM.4.5).
+    /// again (§SM.4.5). One approved again while its record is active is told as joined too,
+    /// but not the approval a token's join (told by itself) made a moment ago.
     pub(crate) fn machine_joined(&self, fp: &str, name: &str, method: &'static str) {
         if !sidecar::fingerprint_ok(fp) || self.0.enrolling.lock_ok().contains(fp) {
             return;
@@ -480,7 +517,13 @@ impl SiteManager {
                 w.remove(sidecar::REVOKED, fp)?;
             }
             let m = match there {
-                Some(m) if !m.revoked && !m.left => return Ok(Rejoined::Already),
+                Some(m) if !m.revoked && !m.left => {
+                    return Ok(if now - m.enrolled_ms < TOKEN_JOIN_TOLD_MS {
+                        Rejoined::Told
+                    } else {
+                        Rejoined::Already
+                    });
+                }
                 // Back after a revoke cleared, or after leaving: its topic and tags kept.
                 Some(mut m) => {
                     m.revoked = false;
@@ -500,14 +543,15 @@ impl SiteManager {
         });
         let m = match made {
             Ok(Rejoined::TakenBack(m)) => *m,
-            Ok(Rejoined::Already) => return,
+            Ok(Rejoined::Told) => return,
+            Ok(Rejoined::Already) => {
+                self.journal_joined(fp, name, self.topic_of(fp), method);
+                return;
+            }
             Ok(Rejoined::NoRecord) => {
                 // Told as a join with a record would be, its topic the one the site's
                 // broker gives a machine by its name.
-                self.journal(serde_json::json!({
-                    "event": "joined", "fingerprint": fp, "name": name, "method": method,
-                    "machine": idn_mqtt::topic::machine_level(name),
-                }));
+                self.journal_joined(fp, name, idn_mqtt::topic::machine_level(name), method);
                 self.audit(
                     "machine",
                     idn_mqtt::topic::machine_level(name)
@@ -533,6 +577,24 @@ impl SiteManager {
             serde_json::json!({ "fingerprint": m.fingerprint, "name": m.name,
                 "method": method }),
         );
+    }
+
+    /// `joined` of the machine `fp`, whose record says nothing new, into the journal.
+    fn journal_joined(&self, fp: &str, name: &str, topic: Option<String>, method: &str) {
+        let mut ev = crate::journal::machine_event("joined", fp, name, topic.as_deref());
+        ev["method"] = method.into();
+        ev["kind"] = self.device_kind(fp).into();
+        self.journal(ev);
+    }
+
+    /// The machine `fp`'s kind (`output`, `input` or `app`), as the site CA enrolled it.
+    pub(super) fn device_kind(&self, fp: &str) -> Option<String> {
+        self.0
+            .authority
+            .devices()
+            .into_iter()
+            .find(|d| d.fingerprint == fp)
+            .map(|d| d.kind)
     }
 
     /// The record of machine `fp` when it has none: made at its first link if the site
@@ -681,6 +743,7 @@ impl SiteManager {
         if let Some((l, _, _)) = self.0.online.lock_ok().remove(fp) {
             l.close("revoked");
         }
+        self.0.journal.gone(fp);
         match marked {
             Ok(true) => self.emit(Event::Revoked(fp.to_owned())),
             Ok(false) => {}
@@ -714,6 +777,7 @@ impl SiteManager {
                 l.close("left the site");
             }
         }
+        self.0.journal.gone(fp);
         if let Some(m) = marked {
             self.publish_status(fp);
             self.audit(
@@ -1070,10 +1134,16 @@ impl Drop for Enrolling<'_> {
     }
 }
 
+/// How long after a machine's record was made an approval of it counts as the join by token
+/// that made it.
+const TOKEN_JOIN_TOLD_MS: i64 = 60_000;
+
 /// What a LAN join found at the link.
 enum Rejoined {
-    /// A record there, in use: nothing to do.
+    /// A record there, in use: approved again.
     Already,
+    /// A record there that a join by token made a moment ago: that join is told.
+    Told,
     /// A record revoked or left before, taken back.
     TakenBack(Box<Machine>),
     /// None: the machine is on the LAN only (until it connects over the link).
@@ -1107,6 +1177,9 @@ pub(super) fn tag_ok(x: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
+/// What a join with a token this site doesn't have is told, one it withdrew included.
+const UNKNOWN_TOKEN: &str = "unknown token (withdrawn?)";
+
 /// The longest name a token gives its machine (as a machine's own name, `hello_name`).
 pub const TOKEN_NAME_CHARS: usize = 64;
 
@@ -1126,3 +1199,75 @@ fn check_tags(tags: &BTreeMap<String, String>) -> io::Result<()> {
 const MAX_JOIN_ITEM: u64 = 64 << 10;
 /// How long after a machine left the site its link is closed (its answer sent first).
 const LEFT_CLOSE_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use idn_common::code::code_of;
+
+    /// A join as a machine with the key `mk` sends it, holding the token `t`.
+    fn join(sm: &SiteManager, t: &Token, mk: &idn_open_protocol::trust::pki::KeyFile) -> Item {
+        let ca = idn_open_protocol::trust::pki::Anchor::new(sm.0.authority.ca_der())
+            .and_then(|a| a.ca_der_spki())
+            .unwrap();
+        let body = serde_json::json!({
+            "token": t.id_hex(), "name": "booth", "key": b64(mk.spki()),
+            "mac": b64(t.mac("device", &mk.spki(), &ca)),
+        });
+        Item::new(wire::OP_JOIN, "idn.join", body.to_string().into_bytes())
+    }
+
+    /// Why a join is refused has its code: a token taken back is remembered as such until
+    /// it would have run out, and is gone from every list at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_join_says_why() {
+        let d = idn_common::testing::TempDir::new("idn-sm-join-codes");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            listen: Listen {
+                public_urls: vec!["wss://site.example.com/idn/link".into()],
+                ..Default::default()
+            },
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mint = |ttl| {
+            let (text, _) = sm.mint_token(None, BTreeMap::new(), ttl).unwrap();
+            Token::decode(&text).unwrap()
+        };
+        let hour = Duration::from_secs(3600);
+        let mk = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+        let other = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+        let why = async |it: Item| code_of(&sm.redeem(&it).await.unwrap_err());
+
+        let gone = mint(hour);
+        assert!(sm.revoke_token(&gone.id_hex()).unwrap());
+        assert!(!sm.revoke_token(&gone.id_hex()).unwrap(), "once");
+        assert!(sm.tokens().unwrap().is_empty());
+        assert_eq!(why(join(&sm, &gone, &mk)).await, Code::CodeRevoked);
+
+        let mut never = mint(hour);
+        never.id = [7; 8];
+        assert_eq!(why(join(&sm, &never, &mk)).await, Code::NotFound);
+
+        let late = mint(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(why(join(&sm, &late, &mk)).await, Code::CodeExpired);
+        // (One past its time has nothing to remember.)
+        assert!(sm.revoke_token(&late.id_hex()).unwrap());
+        assert_eq!(why(join(&sm, &late, &mk)).await, Code::NotFound);
+
+        let once = mint(hour);
+        let mut forged = mint(hour);
+        forged.id = once.id;
+        assert_eq!(why(join(&sm, &forged, &mk)).await, Code::CodeWrong);
+        sm.redeem(&join(&sm, &once, &mk)).await.unwrap();
+        assert_eq!(why(join(&sm, &once, &other)).await, Code::CodeUsed);
+        sm.shutdown().await;
+    }
+}

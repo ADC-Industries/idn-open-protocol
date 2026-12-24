@@ -40,8 +40,7 @@ export class VoiceError extends Error {
 
 function sameTo(a, b) {
   if (!a || !b) return false;
-  if (b.channel !== undefined && b.channel !== null) return a.channel === b.channel;
-  return a.user === b.user;
+  return (a.channel ?? null) === (b.channel ?? null) && (a.user ?? null) === (b.user ?? null);
 }
 
 export class VoiceClient extends Emitter {
@@ -99,6 +98,8 @@ export class VoiceClient extends Emitter {
     this.talkers = new Map();
     /** @type {Map<number, string[]>} */
     this.members = new Map();
+    /** Each dispatch line's driver who talked last (lastDriver()). */
+    this._lastDriver = new Map();
     this.capabilities = { talk: false, listen: false };
     this._audioState = this.audio ? 'locked' : 'unavailable';
 
@@ -284,6 +285,7 @@ export class VoiceClient extends Emitter {
     this._pingAt = [];
     this.talkers.clear();
     this.members.clear();
+    this._lastDriver.clear();
     if (this._talk) this._talkLinkLost();
     if (this._closed) return;
     if (this._first) {
@@ -503,6 +505,7 @@ export class VoiceClient extends Emitter {
         this._remembered.delete(m.channel);
         this.talkers.delete(m.channel);
         this.members.delete(m.channel);
+        this._lastDriver.delete(m.channel);
         break;
       case 'rejoined':
         for (const id of m.channels || []) if (!this.joined.has(id)) this.joined.set(id, { may_talk: true });
@@ -511,6 +514,7 @@ export class VoiceClient extends Emitter {
         this.members.set(m.channel, m.members || []);
         break;
       case 'talkers':
+        this._noteDriver(m.channel, this.talkers.get(m.channel) || [], m.talkers || []);
         this.talkers.set(m.channel, m.talkers || []);
         break;
       case 'presence':
@@ -669,13 +673,19 @@ export class VoiceClient extends Emitter {
     return this._command({ t: 'hangup', call }, (m) => m.t === 'call' && m.call === call && m.state === 'ended');
   }
 
-  /** A text message to a channel or a person (`{channel}` or `{user}`); resolves once the server has it. */
+  /**
+   * A text message to a channel, a person or one driver of a dispatch line (`{channel}`,
+   * `{user}` or `{channel, user}`); resolves once the server has it.
+   */
   sendMessage(to, text) {
     const msg = { t: 'message', ...this._to(to), text: String(text) };
     return this._command(msg);
   }
 
-  /** The newest 100 messages of a channel or a conversation; resolves with the `history` message. */
+  /**
+   * The newest 100 messages of a channel, with a person, or (dispatch) with one driver of a
+   * dispatch line; resolves with the `history` message.
+   */
   history(to) {
     const t = this._to(to);
     return this._command({ t: 'history', ...t }, (m) => m.t === 'history' && sameTo(m.to, t));
@@ -715,10 +725,11 @@ export class VoiceClient extends Emitter {
   }
 
   _to(to) {
-    if (!to || typeof to !== 'object') throw new TypeError('to is { channel } or { user }');
+    if (!to || typeof to !== 'object') throw new TypeError('to is { channel }, { user } or { channel, user }');
     const hasC = to.channel !== undefined && to.channel !== null;
     const hasU = to.user !== undefined && to.user !== null;
-    if (hasC === hasU) throw new TypeError('to is exactly one of { channel } or { user }');
+    if (!hasC && !hasU) throw new TypeError('to is { channel }, { user } or { channel, user } (a dispatch line)');
+    if (hasC && hasU) return talkTarget({ channel: to.channel, user: to.user });
     return hasC ? { channel: to.channel } : { user: to.user };
   }
 
@@ -756,6 +767,25 @@ export class VoiceClient extends Emitter {
     return t ? { n: t.n, target: { ...t.target }, on: t.state === 'on', held: t.held } : null;
   }
 
+  /**
+   * The driver who talked last in a dispatch line, as this client heard it: `{key, name}`,
+   * or null. For an answer button: `startTalk({channel, user: lastDriver(channel).key})`.
+   * (Kept here from `talkers`; the server keeps no such thing.)
+   */
+  lastDriver(channel) {
+    const d = this._lastDriver.get(channel);
+    return d ? { ...d } : null;
+  }
+
+  /** A driver who started talking in their own conversation is the line's last one. */
+  _noteDriver(channel, before, now) {
+    for (const t of now) {
+      if (!t.conversation || t.key !== t.conversation) continue;
+      if (before.some((b) => b.sid === t.sid && b.conversation === t.conversation)) continue;
+      this._lastDriver.set(channel, { key: t.conversation, name: t.conversation_name ?? t.name });
+    }
+  }
+
   _frameMsFor(target) {
     if (target.channel !== undefined) {
       const c = this.channels.find((x) => x.id === target.channel);
@@ -766,7 +796,8 @@ export class VoiceClient extends Emitter {
 
   /**
    * Starts talking (the push-to-talk button down): to `{channel}`, `{user}` (a key),
-   * `{all: true}` (dispatch) or `{call}`; with no target, the session's `talk_default`.
+   * `{all: true}` (dispatch), `{call}` or `{channel, user}` (one driver of a dispatch
+   * line, dispatch); with no target, the session's `talk_default`.
    * Resolves once the server's `talking` on has come ({n, latency, frame_ms}); sound
    * goes only from then. Rejects if the microphone is refused, the floor is busy, or the
    * server refuses.

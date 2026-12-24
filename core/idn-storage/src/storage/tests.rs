@@ -1,5 +1,5 @@
 use super::*;
-use crate::health::{FAILED, WORKING};
+use crate::health::FAILED;
 use crate::live::{LIFT_AFTER, LiveMode};
 use crate::open::Program;
 use crate::speed::Limited;
@@ -124,7 +124,8 @@ fn a_test_says_whether_a_folder_works_and_leaves_nothing() {
     s.test(&l.id).unwrap();
     let told = told.lock_ok().clone();
     let names: Vec<_> = told.iter().map(|e| e.name).collect();
-    assert_eq!(names, [FAILED, WORKING]);
+    assert_eq!(names, [FAILED, FAILED]);
+    assert!(told[0].fields.get("over").is_none());
     assert_eq!(told[0].fields["used_by"], json!(["media library"]));
     assert_eq!(told[0].fields["state"], "not_there");
     assert_eq!(told[1].fields["over"], true);
@@ -241,7 +242,7 @@ fn reports_of_use_make_one_event_at_each_end() {
     assert_eq!(s.health(&l.id).next_retry, Some(5));
     assert_eq!(s.worst(), State::Failing);
     let over = s.report_ok(&l.id).unwrap();
-    assert_eq!((over.name, over.level), (WORKING, "ok"));
+    assert_eq!((over.name, over.level), (FAILED, "ok"));
     assert_eq!(s.report_ok(&l.id), None);
     // Not in the list: no health, no event.
     assert_eq!(s.report_failed("loc-x", &e), None);
@@ -285,7 +286,7 @@ fn another_sign_in_or_address_forgets_the_failure() {
     assert_eq!(state(&disk.id), State::NeverUsed);
     // The outage is over when it works, not when it was changed.
     let over = s.report_ok(&store.id).unwrap();
-    assert_eq!(over.name, WORKING);
+    assert_eq!((over.name, &over.fields["over"]), (FAILED, &json!(true)));
     assert_eq!(state(&store.id), State::Ok);
 }
 

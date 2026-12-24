@@ -74,14 +74,17 @@ pub fn problem(name: &str, level: &str, text: &str, fields: Value) -> Value {
     v
 }
 
-/// What makes two events the same one for the log: the name and its subject's value.
+/// What makes two events the same one for the log: the name, its subject's value, and
+/// whether it says the thing is over (an end soon after its start is not held back with
+/// the start's repeats: the log would show the outage for good).
 pub fn key_of(ev: &Value) -> String {
     let name = ev["event"].as_str().unwrap_or("");
     let subject = SUBJECTS
         .iter()
         .find_map(|k| ev.get(*k).filter(|v| !v.is_null()).map(Value::to_string))
         .unwrap_or_default();
-    format!("{name}\u{1f}{subject}")
+    let over = if ev["over"] == true { "\u{1f}over" } else { "" };
+    format!("{name}\u{1f}{subject}{over}")
 }
 
 /// One line for the Site Manager's log.
@@ -322,12 +325,12 @@ impl Events {
 /// The `denied` event for a push channel whose command was refused (403: a read-only
 /// token, a scope that doesn't cover it): sent to that caller's channel only, beside the
 /// reply. The audit has the refusal already.
-pub fn denied(cmd: &str, error: &str) -> String {
+pub fn denied(cmd: &str, no: &super::Refusal) -> String {
     event(
         "denied",
         "warning",
-        &format!("{cmd}: {error}"),
-        json!({"cmd": cmd, "error": error}),
+        &format!("{cmd}: {no}"),
+        json!({"cmd": cmd, "error": no.text, "code": no.code}),
     )
     .to_string()
 }
@@ -413,6 +416,19 @@ mod tests {
         let mut seen = 6;
         assert_eq!(e.pushed(&mut seen).len(), 1);
         assert_eq!(seen, 7);
+        // The end of an outage goes at once, however soon after its start.
+        let f = LogForward::default();
+        let ev = |over: bool| {
+            let fields = if over {
+                json!({"id": "a", "over": true})
+            } else {
+                json!({"id": "a"})
+            };
+            event("failed", "warning", "t", fields)
+        };
+        assert!(f.offer(&ev(false)).is_some());
+        assert!(f.offer(&ev(true)).is_some());
+        assert!(f.offer(&ev(false)).is_none() && f.offer(&ev(true)).is_none());
         // Held back ones are counted on the next that goes.
         let f = LogForward::default();
         let ev = event("lost", "warning", "t", json!({"screen": "HDMI-1"}));
@@ -435,10 +451,15 @@ mod tests {
         assert_eq!(loss_cause("source not found"), "not_found");
         assert_eq!(loss_cause("connect: timed out"), "unreachable");
         assert_eq!(loss_cause("something odd"), "other");
-        let d: Value = serde_json::from_str(&denied("cut", "read-only")).unwrap();
+        let no = crate::Code::NotAllowed.why("read-only");
+        let d: Value = serde_json::from_str(&denied("cut", &no)).unwrap();
         assert_eq!(
             (d["event"].as_str(), d["cmd"].as_str()),
             (Some("denied"), Some("cut"))
+        );
+        assert_eq!(
+            (&d["error"], &d["code"]),
+            (&json!("read-only"), &json!("not_allowed"))
         );
     }
 }

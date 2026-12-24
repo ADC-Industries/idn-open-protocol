@@ -44,7 +44,7 @@ fn cf_call(
             format!("Cloudflare refused the token: {msg}"),
         ));
     }
-    Err(io::Error::other(format!("Cloudflare: {msg}")))
+    Err(idn_common::code::Code::OutsideFailed.io(format_args!("Cloudflare: {msg}")))
 }
 
 /// The suffixes of `host` a zone may be, longest first (two labels at least).

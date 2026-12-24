@@ -6,6 +6,7 @@ use crate::locations::{Listed, Locations};
 use crate::machine::Machine;
 use crate::open::{Opened, Programs, Starter};
 use crate::{Location, Space, Speed, WORK_DIR};
+use idn_common::code::Code;
 use idn_common::sync::LockOk as _;
 use idn_rclone::Remote;
 use idn_rclone::place::{PutAs, Trouble, told};
@@ -383,10 +384,7 @@ impl Storage {
             return Ok(self.health(id));
         };
         if !self.testing.lock_ok().insert(id.to_owned()) {
-            return Err(idn_common::err::other(format!(
-                "{}: a test is under way",
-                l.name
-            )));
+            return Err(Code::Busy.io(format_args!("{}: a test is under way", l.name)));
         }
         let under_way = Testing(self.clone(), id.to_owned());
         let stop = Arc::new(AtomicBool::new(false));
@@ -414,10 +412,7 @@ impl Storage {
             })
         });
         if self.locations.get(id).ok().map(|l| l.remote) != Some(location.remote) {
-            return Err(idn_common::err::other(format!(
-                "{}: changed while it was tested",
-                l.name
-            )));
+            return Err(Code::Conflict.io(format_args!("{}: changed while it was tested", l.name)));
         }
         match result {
             Ok(space) => {
@@ -557,9 +552,7 @@ fn probe(work: &Path, place: &Opened) -> io::Result<Option<Space>> {
             if got == text.as_bytes() {
                 Ok(())
             } else {
-                Err(idn_common::err::other(
-                    "a file written there didn't read back the same",
-                ))
+                Err(Code::OutsideFailed.io("a file written there didn't read back the same"))
             }
         });
     let _ = std::fs::remove_file(&from);

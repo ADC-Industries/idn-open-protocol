@@ -68,13 +68,42 @@ fn id_in(head: &[u8]) -> String {
     "0".to_owned()
 }
 
-/// The error answering request `id` that can't be answered as asked.
-fn too_large(id: &str, code: &str, text: &str) -> String {
-    Element::new("error")
-        .with_attr("id", id)
-        .with_attr("code", code)
-        .with_attr("text", text)
-        .to_xml()
+/// The error answering request `id` when it, or its answer, is over a message's size.
+fn too_large(id: &str, text: &str) -> String {
+    super::requests::error(id, Code::TooLarge, text).to_xml()
+}
+
+/// Passes the Node's events on to one program until its outbox is over or the Node ends. A
+/// program that fell behind by more than the Node keeps is told everything as it is now
+/// ([`NodeCore::told_now`]) in place of what it missed.
+async fn forward(
+    core: Arc<NodeCore>,
+    mut events: tokio::sync::broadcast::Receiver<String>,
+    out: super::Outbox,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        match events.recv().await {
+            Ok(m) => {
+                if !out.send(m) {
+                    return;
+                }
+            }
+            Err(RecvError::Lagged(_)) => {
+                // (From here on, then what is so now: none of the older ones still kept,
+                // which would say what isn't so any more after it.)
+                events = events.resubscribe();
+                let of = core.clone();
+                let Ok(now) = tokio::task::spawn_blocking(move || of.told_now()).await else {
+                    return;
+                };
+                if !now.into_iter().all(|m| out.send(m)) {
+                    return;
+                }
+            }
+            Err(RecvError::Closed) => return,
+        }
+    }
 }
 
 impl NodeCore {
@@ -189,15 +218,7 @@ impl NodeCore {
             "program connected: {app} (pid {pid}, {})",
             peer.user
         ));
-        let mut events = self.events.subscribe();
-        let etx = tx.clone();
-        let forward = tokio::spawn(async move {
-            while let Ok(m) = events.recv().await {
-                if !etx.send(m) {
-                    break;
-                }
-            }
-        });
+        let forward = tokio::spawn(forward(self.clone(), self.events.subscribe(), tx.clone()));
         let wtx = tx.clone();
         let (wcore, wapp) = (self.clone(), app.clone());
         let writer = tokio::spawn(async move {
@@ -237,7 +258,7 @@ impl NodeCore {
                     self.log(&format!(
                         "program {app}: a request of {bytes} bytes, over 1 MiB: answered with an error"
                     ));
-                    tx.send(too_large(&id, "bad", "request over 1 MiB"));
+                    tx.send(too_large(&id, "request over 1 MiB"));
                     continue;
                 }
                 Ok(None) => break Ok(()),
@@ -261,7 +282,7 @@ impl NodeCore {
                         m.name,
                         reply.len()
                     ));
-                    reply = too_large(id, "failed", "answer over 1 MiB");
+                    reply = too_large(id, "answer over 1 MiB");
                 }
                 tx.send(reply);
             });
@@ -323,6 +344,46 @@ mod tests {
         assert!(next(&mut r).await.is_err());
     }
 
+    /// A program that fell further behind than the Node keeps is told everything as it is
+    /// now, not the old events still kept, and goes on being told.
+    #[tokio::test]
+    async fn a_program_that_fell_behind_is_told_all_again_and_goes_on() {
+        let dir = idn_common::testing::TempDir::new("idn-node-serve-lagged");
+        let mut s = Settings::defaults();
+        s.auto_site = false;
+        s.save(&dir.join(SETTINGS_FILE)).unwrap();
+        let core = NodeCore::start(dir.path()).unwrap();
+        let events = core.events.subscribe();
+        for i in 0..1000 {
+            let _ = core.events.send(format!("<old n=\"{i}\"/>"));
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let task = tokio::spawn(forward(core.clone(), events, super::super::Outbox::new(tx)));
+        let mut said = Vec::new();
+        for _ in 0..3 {
+            let m = tokio::time::timeout(Duration::from_secs(20), rx.recv());
+            said.push(m.await.expect("told in time").expect("still told"));
+        }
+        let names: Vec<String> = said
+            .iter()
+            .map(|m| idn_open_protocol::xml::parse(m).unwrap().name)
+            .collect();
+        assert_eq!(names[0], core.identity().name);
+        assert_eq!(names[1], core.clock_element().name);
+        assert_eq!(names[2], "idn_directory_result");
+        let _ = core.events.send("<new/>".into());
+        loop {
+            let m = tokio::time::timeout(Duration::from_secs(20), rx.recv());
+            let m = m.await.expect("told in time").expect("still told");
+            assert!(!m.starts_with("<old"), "{m}");
+            if m == "<new/>" {
+                break;
+            }
+        }
+        task.abort();
+        core.shutdown();
+    }
+
     /// The request's id from a message's start: either quote, any space before it; none
     /// there (or past the first tag) is "0".
     #[test]
@@ -333,7 +394,7 @@ mod tests {
         assert_eq!(id_in(b"<ping/><x id=\"1\"/>"), "0");
         assert_eq!(id_in(b"<ping x=\"1\""), "0");
         let e: Element =
-            idn_open_protocol::xml::parse(&too_large("7", "bad", "request over 1 MiB")).unwrap();
+            idn_open_protocol::xml::parse(&too_large("7", "request over 1 MiB")).unwrap();
         assert_eq!(
             (
                 e.name.as_str(),
@@ -341,7 +402,12 @@ mod tests {
                 e.attr("code"),
                 e.attr("text")
             ),
-            ("error", Some("7"), Some("bad"), Some("request over 1 MiB"))
+            (
+                "error",
+                Some("7"),
+                Some("too_large"),
+                Some("request over 1 MiB")
+            )
         );
     }
 }

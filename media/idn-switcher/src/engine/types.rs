@@ -151,6 +151,28 @@ pub type PictureLoader = Arc<dyn Fn(&str) -> Result<Frame, String> + Send + Sync
 pub type TitlePictureLoader =
     Arc<dyn Fn(&str) -> Result<crate::title::Picture, String> + Send + Sync>;
 
+/// What tells that a file changed: when it was last written, and its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub modified: Option<std::time::SystemTime>,
+    pub bytes: u64,
+}
+
+impl FileStamp {
+    /// The stamp of the file `path` as it is now (`None`: it can't be looked at).
+    pub fn of(path: &std::path::Path) -> Option<FileStamp> {
+        let m = std::fs::metadata(path).ok()?;
+        Some(FileStamp {
+            modified: m.modified().ok(),
+            bytes: m.len(),
+        })
+    }
+}
+
+/// The stamp of a title picture's file now, by the picture's name (`None`: the file can't
+/// be looked at now, or isn't one that changes).
+pub type TitlePictureStamp = Arc<dyn Fn(&str) -> Option<FileStamp> + Send + Sync>;
+
 /// The stream's sound (§S.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioSource {
@@ -224,8 +246,8 @@ pub enum TriggerAction {
 }
 
 /// An action run automatically when an event fires (vMix-style triggers). Set the list with
-/// [`Switcher::set_triggers`]. Actions are internal only; a trigger whose action creates its
-/// own event can chain, so avoid cycles.
+/// [`Switcher::set_triggers`]. Actions are internal only; a trigger whose action puts another
+/// scene on air can set off that scene's on-air triggers in turn, up to 8 deep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trigger {
     pub on: TriggerEvent,

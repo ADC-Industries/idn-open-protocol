@@ -21,6 +21,10 @@ pub enum Target {
     /// A person, by key (`driver:…`, `handset:…`, or a site user's name): instant talk, a
     /// direct message.
     User(String),
+    /// One driver of a dispatch line, by key (dispatch): that driver and the line's other
+    /// dispatchers. (A line's `Channel` is all its members from a dispatcher, dispatch
+    /// alone from a driver.)
+    Driver { channel: u32, key: String },
     /// Every channel this session may talk in (dispatch).
     All,
     /// A call, by id.
@@ -44,6 +48,10 @@ impl Target {
         match self {
             Target::Channel(c) => v["channel"] = json!(c),
             Target::User(u) => v["user"] = json!(u),
+            Target::Driver { channel, key } => {
+                v["channel"] = json!(channel);
+                v["user"] = json!(key);
+            }
             Target::All => v["all"] = json!(true),
             Target::Call(c) => v["call"] = json!(c),
         }
@@ -305,7 +313,7 @@ impl Client {
         match (t, v["on"].as_bool()) {
             ("talk", Some(true)) if !targeted => {
                 return Err(bad(
-                    "a talk needs channel (a number), user (text), all (true) or call (a number)",
+                    "a talk needs channel (a number; with user, one driver of a dispatch line), user (text), all (true) or call (a number)",
                 ));
             }
             ("talk", Some(true)) => self.talk(v),
@@ -497,14 +505,14 @@ impl Drop for Client {
     }
 }
 
-/// A talk's target as the server reads it: an integer channel, a text user, `all` true or
-/// an integer call. (One it can't read is never answered: its talk would stay awaited and
+/// A talk's target as the server reads it: an integer channel (alone, or with a text user:
+/// one driver of a dispatch line), a text user, `all` true or an integer call. (One it can't read is never answered: its talk would stay awaited and
 /// every later answer go to the talk before.)
 fn talk_target_ok(v: &Value) -> bool {
-    v["channel"].as_u64().is_some()
-        || v["user"].is_string()
-        || v["all"].as_bool() == Some(true)
-        || v["call"].as_u64().is_some()
+    if v["channel"].as_u64().is_some() {
+        return v["user"].is_null() || v["user"].is_string();
+    }
+    v["user"].is_string() || v["all"].as_bool() == Some(true) || v["call"].as_u64().is_some()
 }
 
 #[cfg(test)]
@@ -519,17 +527,30 @@ mod tests {
         assert!(ok(&json!({"user": "driver:7"})));
         assert!(ok(&json!({"all": true})));
         assert!(ok(&json!({"call": 9})));
+        assert!(ok(&json!({"channel": 3, "user": "driver:7"})));
+        assert!(ok(&json!({"channel": 3, "user": null})));
         for bad in [
             json!({"channel": "3"}),
             json!({"channel": 3.0}),
             json!({"channel": -1}),
             json!({"all": false}),
             json!({"user": 7}),
+            json!({"channel": 3, "user": 7}),
             json!({"call": "9"}),
             json!({}),
         ] {
             assert!(!ok(&bad), "{bad}");
         }
+    }
+
+    /// One driver of a dispatch line goes as `channel` and `user` together.
+    #[test]
+    fn a_driver_of_a_line_is_a_channel_and_a_user() {
+        let mut v = json!({"t": "talk"});
+        let key = "driver:7".to_owned();
+        super::Target::Driver { channel: 3, key }.put(&mut v);
+        assert_eq!(v, json!({"t": "talk", "channel": 3, "user": "driver:7"}));
+        assert!(super::talk_target_ok(&v));
     }
 
     /// [`Client::message`](super::Client::message)'s "1–2,000 characters" is the server's

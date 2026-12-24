@@ -2,6 +2,7 @@
 //! join-code entries, who is online.
 
 use super::*;
+use crate::journal::{Way, machine_event};
 
 /// A join code's use, wrong try or burn (extensions §E.10.10) in the audit, as the site's
 /// (its issue is the API request's own entry).
@@ -38,20 +39,20 @@ pub(super) fn code_audit(p: &crate::SiteManagerPanel, e: &AuthorityEvent) {
     p.state.users.audit("", &peer, action, &detail, error);
 }
 
-/// A machine's `joined` event for every way of joining (§SM.4.1, §SM.4.5): a join by
-/// code or approval (the trust connection's) is told to the link component, which makes
-/// its record only when it first connects over the link (one it had before, revoked or
-/// left, is taken back); a token's join made its own as it enrolled. Without the link component the event goes
-/// onto the site's broker. A device revoked here (the API, the console) is marked revoked
-/// in its record and its link closed; one that left is marked left and its link closed,
-/// as is one whose join was withdrawn after its approval took its record back.
-/// `by_code`: the machines that typed a join code
-/// (`CodeUsed`), until their join is told.
+/// What an authority event changes on the link component's side, and a machine's `joined`
+/// for the ways of joining on the trust connection (§SM.4.1, §SM.4.5): a join by code or
+/// approval is told to the link component, which journals it and makes its record only when
+/// it first connects over the link (one it had before, revoked or left, is taken back); a
+/// token's join made its own as it enrolled. Without the link component it is journalled
+/// here. A device revoked here (the API, the console) is marked revoked in its record and
+/// its link closed; one that left is marked left and its link closed, as is one whose join
+/// was withdrawn after its approval took its record back.
+/// `by_code`: the machines that typed a join code (`CodeUsed`), until their join is told.
 pub(super) fn machine_record(
     a: &Authority,
     e: &AuthorityEvent,
     link: Option<&crate::link::server::SiteManager>,
-    p: Option<&crate::SiteManagerPanel>,
+    ev: &crate::journal::Journal,
     by_code: &mut std::collections::BTreeSet<String>,
 ) {
     match e {
@@ -70,13 +71,12 @@ pub(super) fn machine_record(
                     send_link_urls(a, &d.fingerprint, sm.public_urls().join(" "));
                 }
                 None => {
-                    if let Some(m) = p.and_then(|p| p.state.mqtt.as_ref()) {
-                        m.event(serde_json::json!({
-                            "event": "joined", "fingerprint": d.fingerprint,
-                            "name": d.name, "method": method,
-                            "machine": idn_mqtt::topic::machine_level(&d.name),
-                        }));
-                    }
+                    let topic = idn_mqtt::topic::machine_level(&d.name);
+                    let mut joined =
+                        machine_event("joined", &d.fingerprint, &d.name, topic.as_deref());
+                    joined["method"] = method.into();
+                    joined["kind"] = serde_json::json!(d.kind);
+                    ev.put(joined);
                 }
             }
         }
@@ -154,63 +154,85 @@ fn send_link_urls(a: &Authority, fp: &str, urls: String) {
         });
 }
 
-/// Each device's name and whether it is connected now (not removed), by fingerprint.
-pub(super) fn online_now(a: &Authority) -> std::collections::BTreeMap<String, (String, bool)> {
-    a.devices()
-        .into_iter()
-        .filter(|d| !d.revoked)
-        .map(|d| (d.fingerprint, (d.name, d.online)))
-        .collect()
+/// Where the events about machines get their names and topics: the site authority, and the
+/// link component's records and the site's broker where they run.
+#[derive(Clone, Copy)]
+pub(super) struct Names<'a> {
+    pub(super) a: &'a Authority,
+    pub(super) link: Option<&'a crate::link::server::SiteManager>,
+    pub(super) p: Option<&'a crate::SiteManagerPanel>,
 }
 
-/// A device that connected or lost its connection since `was`: `device_online` /
-/// `device_offline` on the push channel (not the log: the link and the trust connection's
-/// `online` / `offline` say it there). Each named as the machine list names it
-/// (`crate::machines::name_now`: its Node's report, else `record_name`, its link record's,
-/// else as enrolled), not by the name it was enrolled by.
-pub(super) fn online_events(
-    a: &Authority,
-    ev: &crate::journal::Journal,
-    was: &mut std::collections::BTreeMap<String, (String, bool)>,
-    record_name: impl Fn(&str) -> Option<String>,
-) {
-    use idn_web::problems::event;
-    let now = online_now(a);
-    for (fp, (enrolled, on)) in &now {
-        let before = was.get(fp).map(|(_, o)| *o);
-        // (A device that just joined is told by `device_joined`; it comes online after.)
-        if before.is_some_and(|b| b != *on) || (before.is_none() && *on) {
-            let reported = a
-                .node_reports()
-                .into_iter()
-                .find(|r| &r.fingerprint == fp)
-                .and_then(|r| r.report.attr("name").map(str::to_owned));
-            let record = record_name(fp);
-            let name = crate::machines::name_now(reported.as_deref(), record.as_deref(), enrolled);
-            let (name_ev, text) = if *on {
-                ("device_online", format!("{name} is connected"))
-            } else {
-                ("device_offline", format!("{name} lost its connection"))
-            };
-            ev.put(event(
-                name_ev,
-                if *on { "ok" } else { "warning" },
-                &text,
-                serde_json::json!({"machine": name, "fingerprint": fp}),
-            ));
+impl Names<'_> {
+    /// The machine `fp`'s name as the machine list gives it (`crate::machines::name_now`);
+    /// `else_name` for one the site no longer knows.
+    fn name(&self, fp: &str, else_name: &str) -> String {
+        let record = self.link.and_then(|sm| sm.machine_now(fp)).map(|m| m.name);
+        let name = crate::machines::name_on_site(self.a, fp, record.as_deref());
+        if name.is_empty() {
+            else_name.to_owned()
+        } else {
+            name
         }
     }
-    *was = now;
+
+    /// The event `what` ([`machine_event`]) of the machine `fp`, with its name and topic.
+    fn event(&self, what: &str, fp: &str, else_name: &str) -> serde_json::Value {
+        let name = self.name(fp, else_name);
+        let topic = self
+            .link
+            .and_then(|sm| sm.topic_of(fp))
+            .or_else(|| self.p?.state.mqtt.as_ref()?.level_of(fp))
+            .or_else(|| idn_mqtt::topic::machine_level(&name));
+        machine_event(what, fp, &name, topic.as_deref())
+    }
 }
 
-/// An authority event that is a typed one (idn-node.md §N.41): to the push channel (and the
-/// log, for a join denied or refused, a device revoked, a join code burned or tried wrong;
-/// join requests, joins and codes used are the log's lines already).
-pub(super) fn typed_event(
-    ev: &crate::journal::Journal,
-    p: Option<&crate::SiteManagerPanel>,
-    e: &AuthorityEvent,
-) {
+/// The machines on the trust connection as they are now, told where that changes something:
+/// `online` with a machine's first connection, `offline` when its last is gone
+/// ([`Journal::connected`](crate::journal::Journal::connected): one on the link as well is
+/// told once), each with a line in the log (after `log_name` when there is one); and
+/// `offline` for those connected before the start that haven't come back
+/// ([`Journal::not_back`](crate::journal::Journal::not_back)).
+pub(super) fn trust_events(names: Names<'_>, ev: &crate::journal::Journal, log_name: Option<&str>) {
+    let mut now = std::collections::BTreeMap::<String, bool>::new();
+    for d in names.a.devices().into_iter().filter(|d| !d.revoked) {
+        *now.entry(d.fingerprint).or_default() |= d.online;
+    }
+    // One gone from the site: its `left` or `revoked` says so.
+    ev.only_members(|fp| now.contains_key(fp));
+    let on_site = |fp: &str| names.a.has_active_certificate(fp);
+    for (fp, on) in now {
+        let what = if on { "online" } else { "offline" };
+        let mut who = String::new();
+        let event = || {
+            let mut e = names.event(what, &fp, "");
+            e["transport"] = "trust".into();
+            who = e["name"].as_str().unwrap_or(&fp).to_owned();
+            e
+        };
+        let told = ev.connected(&fp, Way::Trust, on, || on_site(&fp), event);
+        if told {
+            crate::link::server::log_as(
+                log_name,
+                &format!("site manager: {who} is {what} on the LAN"),
+            );
+        }
+    }
+    for fp in ev.not_back(on_site, |fp| names.event("offline", fp, "")) {
+        crate::link::server::log_as(
+            log_name,
+            &format!(
+                "site manager: {} hasn't come back since the start: offline",
+                names.name(&fp, &fp)
+            ),
+        );
+    }
+}
+
+/// An authority event as the journal keeps it (idn-node.md §N.41). A join is
+/// [`machine_record`]'s to tell, and with the link component a revoke is the link's.
+pub(super) fn typed_event(ev: &crate::journal::Journal, names: Names<'_>, e: &AuthorityEvent) {
     use idn_web::problems::event;
     use serde_json::json;
     match e {
@@ -218,9 +240,9 @@ pub(super) fn typed_event(
             "join_requested",
             "info",
             &format!("{} asks to join the site (code {})", r.name, r.code),
-            json!({"id": r.id, "machine": r.name, "kind": r.kind, "fingerprint": r.fingerprint,
-                "code": r.code, "address": r.address.map(|x| x.to_string()),
-                "by_code": r.by_code}),
+            json!({"id": r.id, "machine": r.name, "name": r.name, "kind": r.kind,
+                "fingerprint": r.fingerprint, "code": r.code,
+                "address": r.address.map(|x| x.to_string()), "by_code": r.by_code}),
         )),
         AuthorityEvent::JoinCancelled(id) => ev.put(event(
             "join_cancelled",
@@ -228,17 +250,11 @@ pub(super) fn typed_event(
             &format!("join request {id} withdrawn"),
             json!({"id": id}),
         )),
-        AuthorityEvent::Approved(d) => ev.put(event(
-            "device_joined",
-            "ok",
-            &format!("{} joined the site", d.name),
-            json!({"machine": d.name, "fingerprint": d.fingerprint, "kind": d.kind}),
-        )),
         AuthorityEvent::Withdrawn { name, fingerprint } => ev.put(event(
             "join_withdrawn",
             "warning",
             &format!("{name} withdrew: its code wasn't confirmed on it"),
-            json!({"machine": name, "fingerprint": fingerprint}),
+            json!({"machine": name, "name": name, "fingerprint": fingerprint}),
         )),
         AuthorityEvent::KeyRequested {
             id,
@@ -251,8 +267,8 @@ pub(super) fn typed_event(
             "key_requested",
             "info",
             &format!("{client} asks to pair, through {via}"),
-            json!({"id": id, "client": client, "machine": via, "fingerprint": via_fingerprint,
-                "pin": pin, "code_ok": code_ok}),
+            json!({"id": id, "client": client, "machine": via, "name": via,
+                "fingerprint": via_fingerprint, "pin": pin, "code_ok": code_ok}),
         )),
         AuthorityEvent::KeyRequestCancelled(id) => ev.put(event(
             "key_request_cancelled",
@@ -260,32 +276,34 @@ pub(super) fn typed_event(
             &format!("pairing {id} ended unanswered"),
             json!({"id": id}),
         )),
-        AuthorityEvent::Left { name, fingerprint } => ev.put(event(
-            "device_left",
-            "info",
-            &format!("{name} left the site"),
-            json!({"machine": name, "fingerprint": fingerprint}),
-        )),
+        AuthorityEvent::Left { name, fingerprint } => {
+            ev.gone(fingerprint);
+            ev.put(names.event("left", fingerprint, name));
+        }
+        AuthorityEvent::Revoked(d) if names.link.is_none() => {
+            ev.gone(&d.fingerprint);
+            ev.put(names.event("revoked", &d.fingerprint, &d.name));
+        }
         AuthorityEvent::CodeUsed {
             id,
             name,
             fingerprint,
         } => {
-            if let Some(p) = p {
+            if let Some(p) = names.p {
                 p.state.watch.code_ended(*id);
             }
             ev.put(event(
                 "join_code_used",
                 "info",
                 &format!("join code {id} used by {name}"),
-                json!({"id": id, "machine": name, "fingerprint": fingerprint}),
+                json!({"id": id, "machine": name, "name": name, "fingerprint": fingerprint}),
             ));
         }
-        _ => typed_problem(ev, p, e),
+        _ => typed_problem(ev, names.p, e),
     }
 }
 
-/// The typed events that go to the log too.
+/// The refusals and the join codes gone wrong, as the journal keeps them.
 pub(super) fn typed_problem(
     ev: &crate::journal::Journal,
     p: Option<&crate::SiteManagerPanel>,
@@ -298,24 +316,17 @@ pub(super) fn typed_problem(
                 "join_denied",
                 "warning",
                 &format!("{name} was denied joining the site"),
-                json!({"machine": name, "fingerprint": fingerprint}),
+                json!({"machine": name, "name": name, "fingerprint": fingerprint}),
             );
         }
         AuthorityEvent::Refused { name, fingerprint } => {
-            ev.emit(
-                "join_refused",
+            // (Once, not at each try of a machine that stays switched on.)
+            ev.refused(idn_web::problems::event(
+                crate::journal::JOIN_REFUSED,
                 "warning",
                 &format!("{name} was refused: denied or revoked before"),
-                json!({"machine": name, "fingerprint": fingerprint}),
-            );
-        }
-        AuthorityEvent::Revoked(d) => {
-            ev.emit(
-                "device_revoked",
-                "warning",
-                &format!("{} was removed from the site", d.name),
-                json!({"machine": d.name, "fingerprint": d.fingerprint}),
-            );
+                json!({"machine": name, "name": name, "fingerprint": fingerprint}),
+            ));
         }
         AuthorityEvent::CodeBurned { id, replaced } => {
             if let Some(p) = p {
@@ -344,7 +355,8 @@ pub(super) fn typed_problem(
                 "join_code_wrong",
                 "warning",
                 &format!("a wrong join code from {name} ({left} tries left)"),
-                json!({"machine": name, "address": address.map(|a| a.to_string()), "tries_left": left}),
+                json!({"machine": name, "name": name, "tries_left": left,
+                    "address": address.map(|a| a.to_string())}),
             );
         }
         _ => {}
@@ -413,7 +425,8 @@ pub(super) fn event_line(e: AuthorityEvent) -> String {
 }
 
 /// The events thread's parts: the authority's events, as they happen (looked at each
-/// second for the stop); and the devices' comings and goings, and their reports kept.
+/// second for the stop); and the machines' comings and goings on the LAN, and their
+/// reports kept.
 pub(super) struct EventsThread {
     pub(super) a: Authority,
     pub(super) stop: Arc<AtomicBool>,
@@ -461,9 +474,8 @@ impl EventsThread {
         // Without the panel (`--no-panel`, or it didn't start), what the command line
         // leaves while it runs is followed here, every 5 s (the panel's own look does it
         // otherwise).
-        let mut follow = super::CommandLineFollow::new(log_name);
+        let mut follow = super::CommandLineFollow::new(log_name.clone());
         let mut followed = std::time::Instant::now();
-        let mut online = online_now(&a);
         // Machines that typed a join code, until their join is told (its method).
         let mut by_code = std::collections::BTreeSet::new();
         // The site's options' version as last sent: on a change (from the API, the
@@ -528,7 +540,7 @@ impl EventsThread {
                         "",
                         "key_request/unclaimed",
                         &serde_json::json!({"key": key}),
-                        r.as_ref().err().map(String::as_str),
+                        r.as_ref().err().map(|e| e.text.as_str()),
                     );
                     say(format!(
                         "API key {key} revoked: its pairing was taken back as it was approved"
@@ -536,11 +548,11 @@ impl EventsThread {
                 }
             }
             let link = link_sm.as_ref().and_then(|w| w.upgrade());
-            online_events(&a, &ev, &mut online, |fp| {
-                link.as_ref()
-                    .and_then(|sm| sm.machine_now(fp))
-                    .map(|m| m.name)
-            });
+            let names = Names {
+                a: &a,
+                link: link.as_ref(),
+                p: api.as_deref(),
+            };
             if let Some(e) = e {
                 // A machine asking for its newest release: answered (§N.42).
                 if let AuthorityEvent::UpdateCheck {
@@ -566,13 +578,7 @@ impl EventsThread {
                 }
                 // Every join gives the machine its record (§SM.4.5), so it may
                 // also open the link; a revoke here marks it (the CRL is shared).
-                machine_record(
-                    &a,
-                    &e,
-                    link_sm.as_ref().and_then(|w| w.upgrade()).as_ref(),
-                    api.as_deref(),
-                    &mut by_code,
-                );
+                machine_record(&a, &e, link.as_ref(), &ev, &mut by_code);
                 // The site CA's lists changed (a join, a revoke, a leave from any
                 // side): sent to the store's copy of the folder at once.
                 if matches!(
@@ -583,9 +589,13 @@ impl EventsThread {
                 ) {
                     crate::files::changed(&dir);
                 }
-                typed_event(&ev, api.as_deref(), &e);
+                typed_event(&ev, names, &e);
                 say(event_line(e));
             }
+            // (A denial taken back, from any side: a refusal after it is told again.)
+            ev.let_in(|fp| a.is_denied(fp));
+            // (After the event: a machine that joined is `joined`, then `online`.)
+            trust_events(names, &ev, log_name.as_deref());
         }
     }
 }

@@ -1,4 +1,5 @@
-//! What the authority keeps for the Site Manager: alerts, crash reports, log snapshots.
+//! What the machines' Nodes send for the Site Manager: alerts (passed on as they come),
+//! crash reports and log snapshots (kept).
 
 use super::*;
 
@@ -16,24 +17,17 @@ pub(super) fn safe_name(n: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
-/// Keeps a Node's crash report under `reports/<device>/` once (the newest 500 a device).
-/// The alerts' file in the Site Manager's state (a line each, tab-separated).
-pub const ALERTS: &str = "alerts.tsv";
+/// Alerts held for an application that doesn't take them yet ([`Authority::set_alerts`]):
+/// the newest this many; as many of one machine's while an earlier one is handed over.
+const HELD: usize = 1000;
 
-/// The alerts kept in `dir`, newest first (the last 1000).
-pub(super) fn read_alerts(dir: &std::path::Path) -> Vec<(u64, String, String, String, String)> {
-    read_alert_entries(dir)
-        .into_iter()
-        .map(|a| (a.at, a.fingerprint, a.app, a.level, a.text))
-        .collect()
-}
-
-/// One alert kept (idn-site-manager.md §SM.7.1), with the typed event it carries (§N.41).
+/// A machine's alert as its Node passed it on (idn-site-manager.md §SM.7.1), with the typed
+/// event it carries (idn-node.md §N.41).
 #[derive(Debug, Clone, PartialEq)]
-pub struct AlertEntry {
-    /// When (Unix seconds).
+pub struct MachineAlert {
+    /// When (Unix seconds; 0: not said).
     pub at: u64,
-    /// The machine's fingerprint ("" for the site).
+    /// The machine's fingerprint.
     pub fingerprint: String,
     /// The program that raised it.
     pub app: String,
@@ -43,98 +37,125 @@ pub struct AlertEntry {
     pub text: String,
     /// The typed event's name (§N.41), "" for a plain alert.
     pub event: String,
-    /// The event's fields, as JSON text ("" for none).
-    pub detail: String,
+    /// The event's fields: a JSON object.
+    pub detail: serde_json::Value,
 }
 
-/// The alerts kept in `dir`, newest first (the last 1000). A line has five fields, or
-/// seven with an event (its name and fields, after the text).
-pub(super) fn read_alert_entries(dir: &std::path::Path) -> Vec<AlertEntry> {
-    let text = std::fs::read_to_string(dir.join(ALERTS)).unwrap_or_default();
-    let mut v: Vec<_> = text
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.splitn(7, '\t');
-            Some(AlertEntry {
-                at: f.next()?.parse().ok()?,
-                fingerprint: f.next()?.to_owned(),
-                app: f.next()?.to_owned(),
-                level: f.next()?.to_owned(),
-                text: f.next()?.to_owned(),
-                event: f.next().unwrap_or("").to_owned(),
-                detail: f.next().unwrap_or("").to_owned(),
-            })
-        })
-        .collect();
-    v.reverse();
-    v.truncate(1000);
-    v
-}
-
-/// Keeps an alert (idn-site-manager.md §SM.7.1): appended; past 2000 lines, the newest 1000 kept.
-pub(super) fn keep_alert(dir: &std::path::Path, fingerprint: &str, m: &Element) -> io::Result<()> {
-    use std::io::Write;
-    let clean = |s: &str, n: usize| -> String {
-        s.chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .take(n)
-            .collect()
-    };
-    let at = m
-        .attr("at")
-        .and_then(|a| a.parse::<u64>().ok())
-        .unwrap_or(0);
-    // A typed event (§N.41): its name and fields after the text (a reader of five fields
-    // sees them as part of the text).
-    let event = clean(m.attr("event").unwrap_or(""), 64);
-    let extra = if event.is_empty() {
-        String::new()
-    } else {
-        let detail = m
-            .attr("detail")
-            .filter(|d| d.len() <= 2048 && serde_json::from_str::<serde_json::Value>(d).is_ok())
-            .unwrap_or("{}");
-        format!("\t{event}\t{}", clean(detail, 2048))
-    };
-    let line = format!(
-        "{at}\t{}\t{}\t{}\t{}{extra}\n",
-        clean(fingerprint, 128),
-        clean(m.attr("app").unwrap_or(""), 64),
-        clean(m.attr("level").unwrap_or(""), 16),
-        clean(&m.text, 1000)
-    );
-    let path = dir.join(ALERTS);
-    // One writer at a time (the devices' sessions are threads of their own: two trims at
-    // once lost lines), the file's line count kept here, so the file is read back only
-    // to trim it, not for every alert.
-    static LINES: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
-    let mut lines = LINES.lock_ok();
-    let n = match lines.get(&path) {
-        Some(n) => *n,
-        None => match std::fs::read_to_string(&path) {
-            Ok(t) => t.lines().count(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(e),
-        },
-    };
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?
-        .write_all(line.as_bytes())?;
-    let mut n = n + 1;
-    if n > 2000 {
-        let text = std::fs::read_to_string(&path)?;
-        let all = text.lines().count();
-        let keep: Vec<&str> = text.lines().skip(all.saturating_sub(1000)).collect();
-        // (Whole or not at all: a stop half-way through a plain write lost the alerts.)
-        idn_common::fsutil::write(&path, keep.join("\n") + "\n")?;
-        n = keep.len();
+impl MachineAlert {
+    /// From the Node's `idn_node_alert` `m`, over the connection of the machine
+    /// `fingerprint`: control characters as spaces, each part cut at its length, fields
+    /// that aren't a JSON object of at most 2048 bytes left out.
+    pub(super) fn read(fingerprint: &str, m: &Element) -> MachineAlert {
+        let clean = |s: &str, n: usize| -> String {
+            s.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(n)
+                .collect()
+        };
+        let attr = |k: &str, n: usize| clean(m.attr(k).unwrap_or(""), n);
+        MachineAlert {
+            at: m.attr("at").and_then(|a| a.parse().ok()).unwrap_or(0),
+            fingerprint: fingerprint.to_owned(),
+            app: attr("app", 64),
+            level: attr("level", 16),
+            text: clean(&m.text, 1000),
+            event: attr("event", 64),
+            detail: m
+                .attr("detail")
+                .filter(|d| d.len() <= 2048)
+                .and_then(|d| serde_json::from_str(d).ok())
+                .filter(serde_json::Value::is_object)
+                .unwrap_or_else(|| serde_json::json!({})),
+        }
     }
-    lines.insert(path, n);
-    Ok(())
 }
 
+/// Who takes the machines' alerts.
+pub(super) type Taker = Arc<dyn Fn(MachineAlert) + Send + Sync>;
+
+/// Where the machines' alerts go ([`Authority::set_alerts`]). The taker is called with
+/// nothing locked: one alert that takes long (a store that answers slowly) holds up its own
+/// machine's, not every machine's session.
+#[derive(Default)]
+pub(super) struct Alerts(Mutex<Handing>);
+
+#[derive(Default)]
+struct Handing {
+    taker: Option<Taker>,
+    /// Those that came before there was one, oldest first.
+    held: VecDeque<MachineAlert>,
+    /// The machines with an alert being handed over now, each with those that came
+    /// meanwhile: whoever hands that one over goes on with them, so they stay in order.
+    behind: BTreeMap<String, VecDeque<MachineAlert>>,
+}
+
+/// `a` put last in `q`, which keeps the newest [`HELD`].
+fn keep_newest(q: &mut VecDeque<MachineAlert>, a: MachineAlert) {
+    if q.len() >= HELD {
+        q.pop_front();
+    }
+    q.push_back(a);
+}
+
+impl Alerts {
+    pub(super) fn tell(&self, a: MachineAlert) {
+        let taker = {
+            let mut guard = self.0.lock_ok();
+            let st = &mut *guard;
+            let Some(taker) = st.taker.clone() else {
+                return keep_newest(&mut st.held, a);
+            };
+            if let Some(q) = st.behind.get_mut(&a.fingerprint) {
+                return keep_newest(q, a);
+            }
+            st.behind.insert(a.fingerprint.clone(), VecDeque::new());
+            taker
+        };
+        let fingerprint = a.fingerprint.clone();
+        taker(a);
+        self.hand_over_behind(&taker, &fingerprint);
+    }
+
+    pub(super) fn set(&self, taker: Taker) {
+        let held = {
+            let mut st = self.0.lock_ok();
+            let held = std::mem::take(&mut st.held);
+            // What these machines send from now on waits until theirs are given.
+            for a in &held {
+                st.behind.entry(a.fingerprint.clone()).or_default();
+            }
+            st.taker = Some(taker.clone());
+            held
+        };
+        let machines: BTreeSet<String> = held.iter().map(|a| a.fingerprint.clone()).collect();
+        for a in held {
+            taker(a);
+        }
+        for fingerprint in &machines {
+            self.hand_over_behind(&taker, fingerprint);
+        }
+    }
+
+    /// What came of the machine meanwhile given to `taker`, until there is no more.
+    fn hand_over_behind(&self, taker: &Taker, fingerprint: &str) {
+        while let Some(a) = self.next_behind(fingerprint) {
+            taker(a);
+        }
+    }
+
+    /// The machine's next alert waiting; with none, its next one is handed over by who
+    /// brings it.
+    fn next_behind(&self, fingerprint: &str) -> Option<MachineAlert> {
+        let mut st = self.0.lock_ok();
+        let next = st.behind.get_mut(fingerprint)?.pop_front();
+        if next.is_none() {
+            st.behind.remove(fingerprint);
+        }
+        next
+    }
+}
+
+/// Keeps a Node's crash report under `reports/<device>/` once (the newest 500 a device).
 pub(super) fn keep_report(dir: &std::path::Path, fingerprint: &str, m: &Element) -> io::Result<()> {
     let name = m.attr("name").unwrap_or("");
     if !safe_name(fingerprint) || !safe_name(name) || !name.starts_with("crash-") {

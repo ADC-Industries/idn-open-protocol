@@ -5,7 +5,7 @@
 use super::GpuHandIn;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 /// How long the GPU may take before it counts as stuck.
@@ -250,7 +250,25 @@ impl Buffers {
 /// a 1080×1920 picture).
 pub struct Staging {
     label: &'static str,
-    list: Vec<(wgpu::Buffer, Arc<AtomicBool>)>,
+    list: Vec<(wgpu::Buffer, Arc<AtomicU8>)>,
+}
+
+/// A [`Staging`] buffer is mapped: free to be written.
+const MAPPED: u8 = 0;
+/// Its copy is under way: mapped again after it.
+const IN_FLIGHT: u8 = 1;
+/// Mapping it again failed: it never comes back by itself.
+const BROKEN: u8 = 2;
+
+/// Whether a [`Staging`] buffer in `state` stays in the list, `large` enough for the next
+/// upload or not: one in flight always, a broken one never. A broken one kept its place, and
+/// with three of them every later upload failed.
+fn kept(state: &AtomicU8, large: bool) -> bool {
+    match state.load(Ordering::Acquire) {
+        IN_FLIGHT => true,
+        MAPPED => large,
+        _ => false,
+    }
 }
 
 impl Staging {
@@ -276,13 +294,12 @@ impl Staging {
         let d = &hand.device;
         // Buffers too small for this size are let go once free (sizes vary: a frame's
         // coefficients; a new buffer each frame was a zeroed allocation each frame).
-        self.list
-            .retain(|(b, ready)| b.size() >= size || !ready.load(Ordering::Acquire));
         // (The mappings' callbacks run as the device is polled.)
         let _ = d.poll(wgpu::PollType::Poll);
-        let free = |list: &[(wgpu::Buffer, Arc<AtomicBool>)]| {
+        self.list.retain(|(b, state)| kept(state, b.size() >= size));
+        let free = |list: &[(wgpu::Buffer, Arc<AtomicU8>)]| {
             list.iter()
-                .position(|s| s.0.size() >= size && s.1.load(Ordering::Acquire))
+                .position(|s| s.0.size() >= size && s.1.load(Ordering::Acquire) == MAPPED)
         };
         let mut k = free(&self.list);
         if k.is_none() && self.list.len() >= 3 {
@@ -293,8 +310,7 @@ impl Staging {
                 timeout: Some(WAIT),
             })
             .map_err(|e| io::Error::other(format!("GPU: {e}")))?;
-            self.list
-                .retain(|(b, ready)| b.size() >= size || !ready.load(Ordering::Acquire));
+            self.list.retain(|(b, state)| kept(state, b.size() >= size));
             k = free(&self.list);
         }
         let k = match k {
@@ -308,32 +324,31 @@ impl Staging {
                         usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
                         mapped_at_creation: true,
                     }),
-                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(AtomicU8::new(MAPPED)),
                 ));
                 self.list.len() - 1
             }
             None => return Err(io::Error::other("GPU: no staging buffer came back")),
         };
-        let (up, ready) = &self.list[k];
+        let (up, state) = &self.list[k];
         {
-            let mut view = up
-                .slice(..size)
-                .get_mapped_range_mut()
-                .map_err(|e| io::Error::other(format!("GPU: {e}")))?;
+            let mut view = up.slice(..size).get_mapped_range_mut().map_err(|e| {
+                state.store(BROKEN, Ordering::Release);
+                io::Error::other(format!("GPU: {e}"))
+            })?;
             if !fill(&mut view.slice(..)) {
                 return Ok(false);
             }
         }
         up.unmap();
-        ready.store(false, Ordering::Release);
+        state.store(IN_FLIGHT, Ordering::Release);
         let mut enc = d.create_command_encoder(&Default::default());
         encode(&mut enc, up);
         hand.queue.submit([enc.finish()]);
-        let again = ready.clone();
+        let again = state.clone();
         up.slice(..).map_async(wgpu::MapMode::Write, move |r| {
-            if r.is_ok() {
-                again.store(true, Ordering::Release);
-            }
+            let state = if r.is_ok() { MAPPED } else { BROKEN };
+            again.store(state, Ordering::Release);
         });
         Ok(true)
     }
@@ -342,6 +357,35 @@ impl Staging {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A staging buffer whose mapping failed goes, whatever its size; one in flight stays.
+    #[test]
+    fn a_staging_buffer_that_failed_to_map_is_let_go() {
+        let kept = |state, large| kept(&AtomicU8::new(state), large);
+        assert!(kept(MAPPED, true) && !kept(MAPPED, false));
+        assert!(kept(IN_FLIGHT, true) && kept(IN_FLIGHT, false));
+        assert!(!kept(BROKEN, true) && !kept(BROKEN, false));
+        let Some(hand) = open_device("test", true) else {
+            idn_common::testing::skip("gpu", "no GPU here");
+            return;
+        };
+        let mut s = Staging::new("test");
+        for _ in 0..3 {
+            // Every buffer there is failed: a new one is made.
+            for (_, state) in &s.list {
+                state.store(BROKEN, Ordering::Release);
+            }
+            assert!(s.upload(&hand, 256, |_| true, |_, _| {}).unwrap());
+            assert_eq!(s.list.len(), 1);
+            // (Its own mapping's answer in before the next round marks it.)
+            hand.device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(WAIT),
+                })
+                .unwrap();
+        }
+    }
 
     #[test]
     fn buffers_of_two_sizes_asked_in_turn_are_kept() {

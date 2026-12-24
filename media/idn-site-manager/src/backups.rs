@@ -17,6 +17,7 @@
 //! machine is given it again.
 
 use super::*;
+use idn_common::code::said_as;
 use std::sync::Weak;
 
 /// The schedule's file.
@@ -51,10 +52,13 @@ pub(crate) fn on_postgres(dir: &Path) -> bool {
 /// restored (idn-store.md §ST.10.3), as the command line's `backup` and `restore` say.
 pub(crate) fn only_on_redb(dir: &Path, what: &str) -> io::Result<()> {
     if on_postgres(dir) {
-        return Err(idn_common::err::invalid_input(format!(
-            "{what}: the state is in Postgres (IDN_STORE): back up and restore the database \
-             instead, then mark it restored (idn-store.md §ST.10.3)"
-        )));
+        return Err(Code::Conflict.io_as(
+            io::ErrorKind::InvalidInput,
+            format_args!(
+                "{what}: the state is in Postgres (IDN_STORE): back up and restore the database \
+                 instead, then mark it restored (idn-store.md §ST.10.3)"
+            ),
+        ));
     }
     Ok(())
 }
@@ -105,11 +109,17 @@ pub(crate) fn note_this_machine(dir: &Path, fingerprint: Option<&str>) -> io::Re
 }
 
 /// A service of this machine joined by its host ([`OWN_SERVICES`]); already noted: kept.
+/// An error when the list there can't be read: written anew it would lose the others, which
+/// then count as machines that joined ([`machines_joined`]).
 pub(crate) fn note_own_service(dir: &Path, fingerprint: &str) -> io::Result<()> {
     use idn_common::sync::LockOk as _;
     let _one = OWN_SERVICES_LOCK.lock_ok();
     let f = dir.join(OWN_SERVICES);
-    let mut s = std::fs::read_to_string(&f).unwrap_or_default();
+    let mut s = match std::fs::read_to_string(&f) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", f.display()))),
+    };
     if s.lines().any(|l| l.trim() == fingerprint) {
         return Ok(());
     }
@@ -778,7 +788,7 @@ impl State {
     /// (admins): the fields given; a passphrase is needed (at least 8 characters) to turn it
     /// on. `location`: a storage location's id ("" none: the backups stay here), `folder` a
     /// path in it ("" its top).
-    pub(super) fn backup_schedule(&self, v: &serde_json::Value) -> Result<(), String> {
+    pub(super) fn backup_schedule(&self, v: &serde_json::Value) -> Result<(), SiteError> {
         let (s, moved) = {
             let _one = self.backups.schedule.lock_ok();
             let mut s = load(&self.dir, self.log_name.as_deref());
@@ -792,9 +802,9 @@ impl State {
             }
             if v["passphrase"].is_string() {
                 store_passphrase(&self.dir, &s.passphrase)
-                    .map_err(|e| format!("{PASSPHRASE_FILE}: {e}"))?;
+                    .map_err(|e| said_as(&e, format_args!("{PASSPHRASE_FILE}: {e}")))?;
             }
-            store(&self.dir, &s).map_err(|e| e.to_string())?;
+            store(&self.dir, &s)?;
             self.backups_use(&s);
             (s, moved)
         };
@@ -816,7 +826,7 @@ impl State {
     }
 
     /// The fields of `v` changed in `s`, checked ([`State::backup_schedule`]).
-    fn schedule_change(&self, s: &mut Schedule, v: &serde_json::Value) -> Result<(), String> {
+    fn schedule_change(&self, s: &mut Schedule, v: &serde_json::Value) -> Result<(), SiteError> {
         if let Some(h) = v["every_hours"].as_u64() {
             if !(1..=168).contains(&h) {
                 return Err("every_hours: 1 to 168".into());
@@ -832,12 +842,12 @@ impl State {
         if let Some(id) = v["location"].as_str().map(str::trim) {
             if !id.is_empty() {
                 let l = self.storage.here.locations().get(id);
-                let l = l.map_err(|e| format!("location: {e}"))?;
+                let l = l.map_err(|e| storage::place_error(&e, "location: "))?;
                 if !l.is_for(idn_storage::SITE_MANAGER) {
-                    return Err(format!(
+                    return Err(Code::Conflict.why(format!(
                         "location: {} is on another machine: the backups are made here",
                         l.name
-                    ));
+                    )));
                 }
             } else if v["folder"].is_null() {
                 s.folder.clear();
@@ -861,16 +871,19 @@ impl State {
                 return Err(format!(
                     "passphrase: at least {} characters",
                     idn_open_protocol::backup::MIN_PASSPHRASE
-                ));
+                )
+                .into());
             }
             s.passphrase = Passphrase(p.to_owned());
         }
         if let Some(on) = field_bool(v.to_string().as_bytes(), "on") {
             if on {
-                only_on_redb(&self.dir, "scheduled backups").map_err(|e| e.to_string())?;
+                only_on_redb(&self.dir, "scheduled backups")?;
             }
             if on && s.passphrase.is_empty() {
-                return Err("a passphrase first: the backups are encrypted with it".into());
+                return Err(
+                    Code::Conflict.why("a passphrase first: the backups are encrypted with it")
+                );
             }
             s.on = on;
         }
@@ -886,19 +899,19 @@ impl State {
     /// Makes a backup now into the backups' folder (with the schedule's passphrase), the
     /// oldest beyond `keep` removed: the file's name. It is sent to the location soon after
     /// ([`begin_every`]).
-    pub(super) fn backup_now(&self) -> Result<String, String> {
+    pub(super) fn backup_now(&self) -> Result<String, SiteError> {
         let _one = self.backups.making.lock_ok();
         let s = load(&self.dir, self.log_name.as_deref());
         // (Asked for by a person before any was given: said to them, no failed run.)
         if s.passphrase.is_empty() && !s.on {
-            return Err(NO_PASSPHRASE.into());
+            return Err(Code::Conflict.why(NO_PASSPHRASE));
         }
         let folder = self.backups_folder();
         let made = (|| -> io::Result<String> {
             // (Scheduled, and the passphrase stayed on the machine the site came from: a
             // failed run, said once and in the status.)
             if s.passphrase.is_empty() {
-                return Err(io::Error::other(NO_PASSPHRASE));
+                return Err(Code::Conflict.io(NO_PASSPHRASE));
             }
             std::fs::create_dir_all(&folder)?;
             let b = make(&self.dir, &backup_skip(), &s.passphrase)?;
@@ -924,7 +937,7 @@ impl State {
             prune(&folder, &site, s.keep as usize);
             Ok(name)
         })()
-        .map_err(|e| e.to_string());
+        .map_err(SiteError::from);
         match &made {
             Ok(name) => self.log(&format!("backups: {name} made")),
             Err(e) => self.log(&format!("backups: failed: {e}")),
@@ -936,7 +949,7 @@ impl State {
             let mut s = load(&self.dir, self.log_name.as_deref());
             let said = ended(
                 &mut s,
-                made.as_deref().map_err(String::as_str),
+                made.as_deref().map_err(|e| e.text.as_str()),
                 idn_common::epoch::secs(),
             );
             s.unsent |= made.is_ok() && !s.location.is_empty();
@@ -1110,6 +1123,23 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// This machine's own services are noted one a line, each once; a list that can't be
+    /// read is left as it is.
+    #[test]
+    fn a_list_of_own_services_that_cant_be_read_is_kept() {
+        let d = idn_common::testing::TempDir::new("idn-sm-own-services");
+        for fp in ["aa", "bb", "aa"] {
+            note_own_service(&d, fp).unwrap();
+        }
+        let f = d.join(OWN_SERVICES);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "aa\nbb\n");
+        // (Not text: read_to_string fails, with the file there.)
+        std::fs::write(&f, b"aa\n\xff\n").unwrap();
+        let e = note_own_service(&d, "cc").unwrap_err();
+        assert!(e.to_string().contains(OWN_SERVICES), "{e}");
+        assert_eq!(std::fs::read(&f).unwrap(), b"aa\n\xff\n");
+    }
 
     /// Oldest first by when they were made, the name only breaking a tie: named against
     /// their age here (the test passed on name order alone).

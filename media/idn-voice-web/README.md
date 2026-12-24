@@ -163,7 +163,8 @@ State to read at any time: `state`, `me`, `sid`, `channels`, `joined`, `users`,
 ## Talking
 
 `startTalk(target?)` with `{channel}`, `{user}` (a key: talk straight to someone),
-`{all: true}` (dispatch) or `{call}`; with none, `talkDefault` (the assignment's default
+`{all: true}` (dispatch), `{call}` or `{channel, user}` (one driver of a dispatch line, see
+below); with none, `talkDefault` (the assignment's default
 talk channel, from `hello.me.talk_default` and `channels`). It starts the microphone,
 sends `talk` with a new number `n`, and resolves once the server's `talking` on has come:
 no sound goes before it (what was said meanwhile is held, then sent). The frame length
@@ -178,6 +179,46 @@ the other codes don't name, most often a browser with no WebCodecs Opus encoder
 drops while the button is held, the microphone keeps recording (up to `holdMicS`, 30 s),
 and on the new session the talk starts again and the held sound goes at up to 4× real
 time.
+
+## A dispatch line
+
+A channel with `dispatch_line` true (docs/VOICE-CLIENT.md §4.4): drivers and the dispatchers
+who cover them. What a driver says there only the dispatchers hear; a dispatcher answers
+one driver, heard by them and the other dispatchers, or talks to the whole line. No driver
+hears, or is told of, another's conversation. The site's program gives each driver the line
+of their site, and each dispatcher the lines they cover.
+
+A driver's page is one button; the line is the assignment's default talk channel:
+
+```js
+const line = voice.channels.find((c) => c.dispatch_line);
+button.onpointerdown = () => voice.startTalk({ channel: line.id }).catch(showWhy); // `busy`: dispatch talks to you
+button.onpointerup = () => voice.stopTalk();
+```
+
+A dispatcher's page groups what it is told by `conversation` (the driver's key; null: an
+announcement) and answers by it:
+
+```js
+voice.on('talkers', ({ channel, talkers }) => {
+  for (const t of talkers) showTalker(channel, t.conversation, t.conversation_name, t.name);
+});
+answer.onpointerdown = () => {
+  const d = voice.lastDriver(line.id); // who talked last there, or the driver picked in the page
+  if (d) voice.startTalk({ channel: line.id, user: d.key }).catch(showWhy);
+};
+answer.onpointerup = () => voice.stopTalk();
+announce.onpointerdown = () => voice.startTalk({ channel: line.id }).catch(showWhy); // every driver hears
+announce.onpointerup = () => voice.stopTalk();
+voice.sendMessage({ channel: line.id, user: 'driver:D1042' }, 'gate 2');
+const { messages } = await voice.history({ channel: line.id, user: 'driver:D1042' });
+```
+
+`lastDriver(channel)` is this client's own note, from `talkers`: `{key, name}` of the driver
+who started talking last while it was in the line, or null. Take it when the button goes
+down: another driver may talk while you answer. A dispatcher's talk to a driver who leaves
+the line ends with `why` `driver left`. `talkers`, `talking`, `busy`, `taken`, messages and
+transmissions carry `conversation` and `conversation_name` in a line.
 
 ## Hearing
 
@@ -286,7 +327,10 @@ liveButton.onclick = () => tl.goLive();
 - **Markers** come with the window (`markersIn({sinceMs, untilMs})`); a `marker` event
   fires when the playhead crosses one while playing (not when a seek jumps over it).
 - **Live** `follow(true)`: every `followPollMs` new entries (and markers) are asked for
-  and added, the window's end kept at now. Within `liveEdgeMs` of the newest sound's end
+  and added, the window's end kept at now. A talk is listed once it has ended: each poll
+  looks a minute back past the newest entry seen, and every `followLookBackEveryMs` as far
+  as a talk may last (`followLookBackMs`), so a long talk that later, shorter ones overlap
+  comes too. Within `liveEdgeMs` of the newest sound's end
   the playhead is live: it waits at the end, plays each new clip as it comes and skips
   silence; `goLive()` jumps there; seeking back leaves live and loses nothing.
 - **Listened** `onListened(entry, {ms})`: once per clip per load, when `listenedAfterMs`
@@ -303,7 +347,8 @@ Settings (`options`; defaults in `TIMELINE_DEFAULTS`): `aheadMs` 30000, `keepDec
 120000, `fetchConcurrency` 3, `maxDecodedMb` 64, `packedGapMs` 250,
 `packedSkipsInaudible` true, `rampMs` 8, `scrubPreviewMs` 0, `levelMatch` true,
 `levelTargetDb` −20, `levelMaxGainDb` 12, `levelCeilingDb` −1, `levelGateDb` −50,
-`levelRelativeGateDb` −15, `followPollMs` 2000, `liveEdgeMs` 1500, `positionEveryMs` 100,
+`levelRelativeGateDb` −15, `followPollMs` 2000, `followLookBackMs` 660000,
+`followLookBackEveryMs` 10000, `liveEdgeMs` 1500, `positionEveryMs` 100,
 `listenedAfterMs` 1000, `previousGraceMs` 1000, `pageLimit` 500, `maxEntries` 50000,
 `waveformPerS` 100, `reportEveryMs` 20, `stretchFrameMs` 20, `stretchSearchMs` 7,
 `unlockTimeoutMs` 3000, `mode` `real`, `speed` 1.

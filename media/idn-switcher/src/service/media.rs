@@ -26,7 +26,7 @@ impl Media {
     /// The folders local files and folders may be in (§S.17a): the switcher's own, the
     /// machine's media folder (the Node's, asked now), the recordings folder.
     pub(super) fn roots(&self) -> Vec<std::path::PathBuf> {
-        allowed_roots(&self.roots, self.node.as_deref())
+        allowed_roots(&self.roots, self.node.get().map(|n| &**n))
     }
 
     /// Where a file input's name points (§S.18): an address (`https://…`, `rtsp://…`: a
@@ -43,9 +43,36 @@ impl Media {
         if name.contains("://") {
             return network_address(name).map(|()| name.to_owned());
         }
+        let (item, local) = self.local_path(name)?;
+        // (Checked before a library item is fetched there: a link in the media folder
+        // can't send the download elsewhere.)
+        let at = self.confined(name, &local)?;
+        if let (Some(id), Some(node)) = (item, self.node.get()) {
+            let (lib, cat) = self
+                .library(node)
+                .map_err(|e| format!("{name}: the site's library: {e}"))?;
+            let it = cat
+                .item(id)
+                .ok_or_else(|| format!("{name}: not in the site's library"))?;
+            if std::fs::metadata(&local).map(|m| m.len()).ok() != Some(it.size) {
+                lib.fetch(id, &local, &mut |_, _| {})
+                    .map_err(|e| format!("{name}: fetching it from the library: {e}"))?;
+            }
+            return self.confined(name, &local);
+        }
+        Ok(at)
+    }
+
+    /// The file on this machine that `name` (not an address) stands for, not checked
+    /// against the allowed folders yet, and the site's library item it is a copy of, if it
+    /// is one.
+    fn local_path<'a>(
+        &self,
+        name: &'a str,
+    ) -> Result<(Option<&'a str>, std::path::PathBuf), String> {
         let p = std::path::Path::new(name);
         if p.is_absolute() {
-            return self.confined(name, p);
+            return Ok((None, p.to_path_buf()));
         }
         let (item, rel) = match name.strip_prefix("library:") {
             Some(i) => (Some(i.trim_start_matches('/')), i.trim_start_matches('/')),
@@ -60,31 +87,46 @@ impl Media {
                 "{name}: a name inside the media folder (no \"..\")"
             ));
         }
-        let dir = match &self.node {
-            Some(n) => n.media_dir().map_err(|e| format!("{name}: {e}"))?,
+        let own = || super::files_dir_in(&state_dir());
+        let dir = match self.node.get() {
+            Some(n) => {
+                let media = n.media_dir().map_err(|e| format!("{name}: {e}"))?;
+                // (With a Node reached after the start, what was found in the switcher's own
+                // folder before it goes on from there.)
+                if item.is_none()
+                    && self.late.load(std::sync::atomic::Ordering::Relaxed)
+                    && !media.join(rel).exists()
+                    && own().join(rel).exists()
+                {
+                    own()
+                } else {
+                    media
+                }
+            }
             None if item.is_some() => {
                 return Err(format!("{name}: the site's library needs the IDN Node"));
             }
-            None => super::files_dir_in(&state_dir()),
+            None => own(),
         };
-        let local = dir.join(rel);
-        // (Checked before a library item is fetched there: a link in the media folder
-        // can't send the download elsewhere.)
-        let at = self.confined(name, &local)?;
-        if let (Some(id), Some(node)) = (item, &self.node) {
-            let (lib, cat) = self
-                .library(node)
-                .map_err(|e| format!("{name}: the site's library: {e}"))?;
-            let it = cat
-                .item(id)
-                .ok_or_else(|| format!("{name}: not in the site's library"))?;
-            if std::fs::metadata(&local).map(|m| m.len()).ok() != Some(it.size) {
-                lib.fetch(id, &local, &mut |_, _| {})
-                    .map_err(|e| format!("{name}: fetching it from the library: {e}"))?;
-            }
-            return self.confined(name, &local);
+        Ok((item, dir.join(rel)))
+    }
+
+    /// When the file `name` is read from was last changed: a library item's copy on this
+    /// machine (nothing is fetched). `None`: an address, or a file not there or not allowed.
+    pub(super) fn stamp(&self, name: &str) -> Option<crate::FileStamp> {
+        if name.contains("://") {
+            return None;
         }
-        Ok(at)
+        let (_, local) = self.local_path(name).ok()?;
+        let at = self.confined(name, &local).ok()?;
+        crate::FileStamp::of(std::path::Path::new(&at))
+    }
+
+    /// The outputs' maker for a file or list opened now.
+    #[cfg(feature = "ffmpeg")]
+    fn publisher(&self) -> Arc<idn_open_protocol::api::Publisher> {
+        let all = self.publishers.lock_ok();
+        all.last().expect("one from the start").clone()
     }
 
     /// `path` (absolute) as [`within`] the allowed folders, or the refusal naming `name`.
@@ -134,7 +176,7 @@ impl Media {
         // switcher's input (connecting just after) gets it.
         let still = is_picture(path);
         let p = FilePlayer::open(
-            &self.publisher,
+            &self.publisher(),
             idn_open_protocol::api::OutputConfig::new(&format!(
                 "switcher media {}",
                 N.fetch_add(1, Ordering::Relaxed)
@@ -197,18 +239,20 @@ impl Media {
         Ok((i.address(), i))
     }
 
-    /// Starts a list (§S.18) playing: the address the switcher takes it from.
+    /// Starts a list (§S.18) playing: the address the switcher takes it from, and the list
+    /// as kept (its items with their ids).
     #[cfg(feature = "ffmpeg")]
     pub(super) fn open_list(
         &self,
         v: &Value,
-    ) -> Result<(String, idn_ffmpeg::player::ListPlayer), String> {
+    ) -> Result<(String, Value, idn_ffmpeg::player::ListPlayer), String> {
         use idn_ffmpeg::player::{ListConfig, ListPlayer};
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(1);
-        let items = list_items(v, self)?;
+        let mut made = list_made(v, self)?;
+        let items = list_items(&made, self)?;
         let p = ListPlayer::open(
-            &self.publisher,
+            &self.publisher(),
             idn_open_protocol::api::OutputConfig::new(&format!(
                 "switcher list {}",
                 N.fetch_add(1, Ordering::Relaxed)
@@ -223,7 +267,8 @@ impl Media {
             },
         )
         .map_err(|e| e.to_string())?;
-        Ok((format!("127.0.0.1:{}", p.output().port()), p))
+        number_items(&mut made, &p.items());
+        Ok((format!("127.0.0.1:{}", p.output().port()), made, p))
     }
 
     /// What plays into input `id`, as [`state`](Self::state) lays it out but only its
@@ -298,6 +343,9 @@ impl Media {
                         "items": made["items"], "loop": made["loop"], "shuffle": made["shuffle"],
                         "index": st.index, "count": st.count, "item": st.item,
                         "paused": st.paused, "ended": st.ended, "error": st.error,
+                        "skipped": st.skipped.map(|s| json!({
+                            "id": s.id, "path": s.path, "error": s.error,
+                        })),
                     }, "path": st.item.clone().unwrap_or_default(), "state": state,
                        "error": st.error.clone().unwrap_or_default(),
                        "position": item.map(|i| i.position.as_secs_f64()),

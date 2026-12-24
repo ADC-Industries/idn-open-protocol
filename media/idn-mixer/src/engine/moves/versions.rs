@@ -26,7 +26,7 @@ pub(super) fn versions_root(sh: &Shared) -> PathBuf {
 pub(super) fn store_dir(sh: &Shared, dir: &Path, store: Store) -> PathBuf {
     match store {
         Store::Library => dir.to_owned(),
-        Store::Local => mv::local_dir(&versions_root(sh), &name_of(dir)),
+        Store::Local => mv::local_dir(&versions_root(sh), dir),
     }
 }
 

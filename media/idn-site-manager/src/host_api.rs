@@ -39,44 +39,30 @@ pub enum SiteEvent {
         by_code: bool,
     },
     /// A request withdrawn (the device went away, the window closed) or answered.
-    JoinCancelled {
-        id: u64,
-    },
-    /// A device joined the site (approved, or by code).
+    JoinCancelled { id: u64 },
+    /// A device joined the site (approved, by code or by token).
+    #[serde(rename = "joined")]
     DeviceJoined {
         fingerprint: String,
         name: String,
         kind: String,
     },
     /// A request denied.
-    JoinDenied {
-        fingerprint: String,
-        name: String,
-    },
+    JoinDenied { fingerprint: String, name: String },
     /// A denied or removed device asked again and was refused.
-    JoinRefused {
-        fingerprint: String,
-        name: String,
-    },
+    JoinRefused { fingerprint: String, name: String },
     /// A device approved by code withdrew (its person didn't confirm the code on it).
-    JoinWithdrawn {
-        fingerprint: String,
-        name: String,
-    },
+    JoinWithdrawn { fingerprint: String, name: String },
     /// A device removed from the site.
-    DeviceRemoved {
-        fingerprint: String,
-        name: String,
-    },
-    /// A device connected to the site, or lost its connection.
-    DeviceOnline {
-        fingerprint: String,
-        name: String,
-    },
-    DeviceOffline {
-        fingerprint: String,
-        name: String,
-    },
+    #[serde(rename = "revoked")]
+    DeviceRemoved { fingerprint: String, name: String },
+    /// A device connected to the site: its first connection, on the LAN or the link (one
+    /// connected both ways is told once).
+    #[serde(rename = "online")]
+    DeviceOnline { fingerprint: String, name: String },
+    /// A device lost its last connection.
+    #[serde(rename = "offline")]
+    DeviceOffline { fingerprint: String, name: String },
     /// A join code typed on a device: used up.
     CodeUsed {
         id: u64,
@@ -84,15 +70,10 @@ pub enum SiteEvent {
         name: String,
     },
     /// A join code that ran out of time unused.
-    CodeExpired {
-        id: u64,
-    },
+    CodeExpired { id: u64 },
     /// A join code that can't be used any more: its tries used up, or a newer one took its
     /// place (`replaced`).
-    CodeBurned {
-        id: u64,
-        replaced: bool,
-    },
+    CodeBurned { id: u64, replaced: bool },
     /// A wrong join code typed.
     CodeWrong {
         name: String,
@@ -114,9 +95,7 @@ pub enum SiteEvent {
         pin: bool,
     },
     /// A relayed pairing gone unanswered: its machine disconnected, or 10 minutes passed.
-    KeyRequestCancelled {
-        id: u64,
-    },
+    KeyRequestCancelled { id: u64 },
     /// A machine joined with a token of the kind that waits (§SM.4.4) and asks to be
     /// admitted: show it, offer admit and refuse
     /// (`SiteManager::admit_waiting`, `refuse_waiting`, by `token`). Told
@@ -137,17 +116,13 @@ pub enum SiteEvent {
         admitted: bool,
     },
     /// A machine left the site by itself (it may join again).
-    DeviceLeft {
-        fingerprint: String,
-        name: String,
-    },
+    #[serde(rename = "left")]
+    DeviceLeft { fingerprint: String, name: String },
     /// Any other typed event: a machine needing attention (and `ok` when that's over), a
-    /// version mismatch, a machine's own events passed on by its Node (§N.41). Its name and
-    /// fields as the push channel sends them.
-    Other {
-        name: String,
-        fields: Value,
-    },
+    /// version that doesn't work with this Site Manager (`compat_changed`), a machine's own
+    /// events passed on by its Node (§N.41; `app` says which program's, one without a name is
+    /// a `note`). Its name and fields as the push channel sends them.
+    Other { name: String, fields: Value },
 }
 
 /// One event: its place (ask from here next), when (seconds since 1970), its level
@@ -187,8 +162,15 @@ pub(crate) fn entry(seq: u64, v: &Value) -> SiteEventEntry {
     let s = |k: &str| v[k].as_str().unwrap_or("").to_owned();
     let n = |k: &str| v[k].as_u64().unwrap_or(0);
     let opt = |k: &str| v[k].as_str().filter(|x| !x.is_empty()).map(str::to_owned);
-    let (fp, name) = (s("fingerprint"), s("machine"));
-    let event = match v["event"].as_str().unwrap_or("") {
+    // (A machine's `machine` is its MQTT topic where it has one.)
+    let name = opt("name").unwrap_or_else(|| s("machine"));
+    let fp = s("fingerprint");
+    // A machine's own word (`app`: the program there that raised it) is never the site's.
+    let what = match v["event"].as_str().unwrap_or("") {
+        own if v["app"].is_null() => own,
+        _ => "",
+    };
+    let event = match what {
         "join_requested" => SiteEvent::JoinRequested {
             id: n("ref"),
             name,
@@ -199,7 +181,7 @@ pub(crate) fn entry(seq: u64, v: &Value) -> SiteEventEntry {
             by_code: v["by_code"] == true,
         },
         "join_cancelled" => SiteEvent::JoinCancelled { id: n("ref") },
-        "device_joined" => SiteEvent::DeviceJoined {
+        "joined" => SiteEvent::DeviceJoined {
             fingerprint: fp,
             name,
             kind: s("kind"),
@@ -216,15 +198,15 @@ pub(crate) fn entry(seq: u64, v: &Value) -> SiteEventEntry {
             fingerprint: fp,
             name,
         },
-        "device_revoked" => SiteEvent::DeviceRemoved {
+        "revoked" => SiteEvent::DeviceRemoved {
             fingerprint: fp,
             name,
         },
-        "device_online" => SiteEvent::DeviceOnline {
+        "online" => SiteEvent::DeviceOnline {
             fingerprint: fp,
             name,
         },
-        "device_offline" => SiteEvent::DeviceOffline {
+        "offline" => SiteEvent::DeviceOffline {
             fingerprint: fp,
             name,
         },
@@ -259,7 +241,7 @@ pub(crate) fn entry(seq: u64, v: &Value) -> SiteEventEntry {
             name,
             admitted: v["admitted"] == true,
         },
-        "device_left" => SiteEvent::DeviceLeft {
+        "left" => SiteEvent::DeviceLeft {
             fingerprint: fp,
             name,
         },
@@ -268,7 +250,7 @@ pub(crate) fn entry(seq: u64, v: &Value) -> SiteEventEntry {
             address: opt("address"),
             tries_left: n("tries_left") as u32,
         },
-        other => {
+        _ => {
             let mut fields = v.clone();
             if let Some(o) = fields.as_object_mut() {
                 // (The journal's own: `seq` and `at` say them.)
@@ -279,7 +261,7 @@ pub(crate) fn entry(seq: u64, v: &Value) -> SiteEventEntry {
                 }
             }
             SiteEvent::Other {
-                name: other.to_owned(),
+                name: s("event"),
                 fields,
             }
         }
@@ -757,6 +739,41 @@ mod tests {
                 name: "clock_unlocked".into(),
                 fields: json!({"fingerprint": "cd"})
             }
+        );
+    }
+
+    /// What happens to a machine reaches a host under its type, by the machine's name (not
+    /// its topic), and is written under the event's one name.
+    #[test]
+    fn a_machines_events_are_typed() {
+        let (fingerprint, name) = ("ab".to_owned(), "Stage PC".to_owned());
+        for what in ["online", "offline", "joined", "left", "revoked"] {
+            let mut v = crate::journal::machine_event(what, "ab", "Stage PC", Some("stage-pc"));
+            v["kind"] = json!("app");
+            let e = entry(1, &crate::journal::complete(v)).event;
+            let (fingerprint, name) = (fingerprint.clone(), name.clone());
+            let expected = match what {
+                "online" => SiteEvent::DeviceOnline { fingerprint, name },
+                "offline" => SiteEvent::DeviceOffline { fingerprint, name },
+                "joined" => SiteEvent::DeviceJoined {
+                    fingerprint,
+                    name,
+                    kind: "app".into(),
+                },
+                "left" => SiteEvent::DeviceLeft { fingerprint, name },
+                _ => SiteEvent::DeviceRemoved { fingerprint, name },
+            };
+            assert_eq!(e, expected);
+            assert_eq!(serde_json::to_value(&e).unwrap()["event"], what);
+        }
+        // A program's own word under such a name is not the site's.
+        let e = entry(
+            2,
+            &crate::journal::complete(json!({"event": "left", "fingerprint": "ab", "app": "x"})),
+        );
+        assert!(
+            matches!(&e.event, SiteEvent::Other { name, .. } if name == "left"),
+            "{e:?}"
         );
     }
 }

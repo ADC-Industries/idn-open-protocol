@@ -252,7 +252,8 @@ impl Index {
         if !index::is_sha(&sha) {
             return Err("not a SHA-256".into());
         }
-        if e.sha256.as_deref() == Some(sha.as_str()) {
+        // (One just moved: the SHA-256 it had may not be its file's.)
+        if e.sha256.as_deref() == Some(sha.as_str()) && !e.unsettled {
             let _ = std::fs::remove_file(new);
             return Ok(None);
         }
@@ -298,6 +299,7 @@ impl Index {
         };
         let mut n = e;
         (n.size, n.mtime, n.sha256) = (m.len(), index::mtime_of(&m), Some(sha));
+        n.unsettled = false;
         if n.kind == "font" {
             n.font = crate::filekinds::names_if_font(&n.kind, &to);
         }
@@ -315,7 +317,11 @@ impl Index {
         if name.is_empty() || !file.is_file() {
             return Err("the version's bytes are no longer kept".into());
         }
-        let sha = match r.was["sha256"].as_str().filter(|s| index::is_sha(s)) {
+        let checked = r.was["unsettled"] != true;
+        let sha = match r.was["sha256"]
+            .as_str()
+            .filter(|s| checked && index::is_sha(s))
+        {
             Some(s) => s.to_owned(),
             None => index::sha256_of(&file, 0).map_err(|e| e.to_string())?,
         };
@@ -632,7 +638,7 @@ impl LibraryServer {
         if let Some(item) = target {
             let e = &ix.items[&item];
             ix.may_replace(e)?;
-            let content = e.sha256.as_deref() != Some(sha);
+            let content = e.unsettled || e.sha256.as_deref() != Some(sha);
             trial(ix, who, false, v, None, content)?;
             let kept = ix.keep_entry_overwritten(v, &by);
             if let Err(e) = ix.replace_file(&item, file, sha, &by) {

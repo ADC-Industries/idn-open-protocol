@@ -282,6 +282,17 @@ pub(crate) struct Running {
     pub store: Option<idn_store::Probe>,
 }
 
+impl Drop for Running {
+    /// Its recordings finished first, whoever else still holds its hub (its routes in an
+    /// HTTP server that stops later): the state folder's files are sent to the store a last
+    /// time once this is dropped.
+    fn drop(&mut self) {
+        if let Some(v) = &self.voice {
+            v.hub.finish_recordings();
+        }
+    }
+}
+
 impl Running {
     /// Its routes (the API and the WebSocket), to mount at `/voice` on the HTTP port.
     pub(crate) fn router(&self) -> Option<axum::Router> {
@@ -316,6 +327,51 @@ impl Found {
     /// stopped.
     pub(crate) fn recordings(&self) -> Option<idn_voice::ClipStatus> {
         self.hub.upgrade().map(|h| h.recordings_status())
+    }
+
+    /// Voice's hub, when it sends its recordings to a storage location; `None`: it keeps
+    /// them, or is stopped.
+    fn sending(&self) -> Option<Arc<idn_voice::hub::Hub>> {
+        let hub = self.hub.upgrade()?;
+        (!matches!(hub.recordings_status().store, "database" | "folder")).then_some(hub)
+    }
+
+    /// The files in its recordings' folder that wait to be sent to a storage location, by
+    /// their recordings' numbers.
+    pub(crate) fn waiting_to_be_sent(&self) -> Vec<u64> {
+        self.sending()
+            .and_then(|hub| hub.store.clip_uploads().ok())
+            .unwrap_or_default()
+    }
+
+    /// Whether its recordings' folder holds, or will, recordings that stay there: all, when
+    /// it sends them nowhere; else those from before it did, and files with no entry set
+    /// aside. `true` too when that can't be told.
+    pub(crate) fn keeps_recordings(&self) -> bool {
+        let Some(hub) = self.sending() else {
+            return true;
+        };
+        if hub.set_aside().files > 0 {
+            return true;
+        }
+        let files = idn_voice::record::files(&hub.dir);
+        let Ok(waiting) = hub.store.clip_uploads() else {
+            return true;
+        };
+        let waiting: std::collections::HashSet<u64> = waiting.into_iter().collect();
+        files
+            .into_iter()
+            .filter(|(id, _)| !waiting.contains(id))
+            .any(|(id, _)| match hub.store.transmission(id) {
+                // (Ended since the marks were read, it is marked now: its entry and its
+                // mark are written together.)
+                Ok(Some(t)) => {
+                    t.object.is_none() && !hub.store.clip_uploads().is_ok_and(|w| w.contains(&id))
+                }
+                // Being recorded, or removed since.
+                Ok(None) => false,
+                Err(_) => true,
+            })
     }
 
     /// How it keeps its messages, entries and settings; `None`: Voice stopped.
@@ -576,6 +632,12 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
     }
     #[cfg(not(feature = "transcripts"))]
     let _ = (&transcripts, &state_dir);
+    // The files set aside sent as they lie now, at once: the store's copy of the folder had
+    // them where they were, and a start wrote them back there from it as long as no later
+    // sync had gone through.
+    if v.hub.set_aside().moved > 0 {
+        crate::files::changed(&state_dir);
+    }
     v.serve_local(local, rt.handle())?;
     let mut port = None;
     let tls_certs = tls.as_ref().map(|t| t.cert_resolver.clone());

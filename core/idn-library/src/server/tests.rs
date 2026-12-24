@@ -1545,11 +1545,12 @@ fn a_copy_s_side_files_come_back_with_their_items() {
     assert!(!kept.contains_key(&b));
 }
 
-/// A copy's archived items (no file in the copy) and a recording's folder named as a file
-/// are not expected back, nor one whose place here is another item's or not a library
-/// path; the same item named again once it is.
+/// A file at the place of an item archived in the copy and a recording's folder named as a
+/// file are not expected back, nor one whose place here is another item's or not a library
+/// path; the same item named again once it is. The archived item is here all the same,
+/// beside the file coming to its place.
 #[test]
-fn a_copy_s_archived_items_are_not_expected_back() {
+fn what_a_copy_s_index_can_t_expect_back_is_skipped() {
     let base = idn_common::testing::TempDir::new("lib-copy-skipped");
     let dir = base.join("library");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1577,6 +1578,126 @@ fn a_copy_s_archived_items_are_not_expected_back() {
     );
     assert_eq!((r.expected, r.in_use, r.unknown, r.skipped), (1, 0, 1, 5));
     assert_eq!(r.times, vec![("new.mp4".to_owned(), 1000, 4)]);
+    assert_eq!(r.archived, 1);
+    assert_eq!(
+        s.id_of("old (2).mp4").as_deref(),
+        Some("0123456789abcdef"),
+        "old.mp4 is taken by the file coming"
+    );
+}
+
+/// A copy's archived items are items here at once, archived as they were, with their ids,
+/// titles, tags, programs' data and places in their sets, beside one that has their place;
+/// a look and a reopen keep them. One that is here is left as it is, and so is one whose
+/// object something here or in the trash has. With no archive set, their bytes are refused
+/// saying so.
+#[test]
+fn a_copy_s_archived_items_come_back_archived() {
+    let base = idn_common::testing::TempDir::new("lib-copy-archived");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("here.mp4"), b"here").unwrap();
+    std::fs::write(dir.join("deleted.mp4"), b"deleted").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let here = s.id_of("here.mp4").unwrap();
+    let deleted = s.id_of("deleted.mp4").unwrap();
+    s.index.lock_ok().items.get_mut(&deleted).unwrap().archived = Some(index::Archived {
+        at: 1,
+        key: "k/deleted.mp4".into(),
+        ..Default::default()
+    });
+    std::fs::remove_file(dir.join("deleted.mp4")).unwrap();
+    s.delete(&deleted, "ann", None).unwrap();
+    let (old, beside) = ("0123456789abcdef", "1123456789abcdef");
+    let set = "2123456789abcdef";
+    let sha = "ab".repeat(32);
+    let copy = json!({
+        "items": [
+            {"id": old, "path": "Sunday/old.mp4", "size": 4, "mtime": 1000, "sha256": sha,
+                "title": "The old one", "tags": ["easter"], "kind": "video",
+                "data": {"show": {"cue": 7}}, "archived": {"at": 5, "key": "k/old.mp4"}},
+            {"id": beside, "path": "here.mp4", "size": 9, "mtime": 1000,
+                "archived": {"at": 5, "key": "k/here.mp4"}},
+            {"id": here, "path": "elsewhere.mp4", "size": 4, "mtime": 1000,
+                "archived": {"at": 5, "key": "k/own.mp4"}},
+            {"id": deleted, "path": "deleted.mp4", "size": 7, "mtime": 1000,
+                "archived": {"at": 1, "key": "k/deleted.mp4"}},
+            {"id": "3123456789abcdef", "path": "deleted too.mp4", "size": 7, "mtime": 1000,
+                "archived": {"at": 1, "key": "k/deleted.mp4"}},
+            {"id": "4123456789abcdef", "path": "@nas/a.mp4", "size": 7, "mtime": 1000,
+                "archived": {"at": 1, "key": "k/nas.mp4"}},
+            {"id": "5123456789abcdef", "path": "../a.mp4", "size": 7, "mtime": 1000,
+                "archived": {"at": 1, "key": "k/out.mp4"}},
+        ],
+        "sets": [{"id": set, "name": "Sunday", "rev": 1, "items": [old]}],
+        "top_sets": [set],
+    });
+    let r = s.expect_back(&copy, &[]);
+    assert_eq!((r.archived, r.expected, r.skipped), (2, 0, 0));
+    assert_eq!(s.take_sets(&copy, false), 1);
+    // Asked again: nothing doubled.
+    assert_eq!(s.expect_back(&copy, &[]).archived, 0);
+    s.rescan();
+    s.close().unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    s.rescan();
+    {
+        let ix = s.index.lock_ok();
+        assert_eq!(ix.items.len(), 3);
+        assert_eq!(ix.trash.len(), 1);
+        assert!(ix.trash.contains_key(&deleted));
+        let e = &ix.items[old];
+        assert_eq!(
+            (e.path.as_str(), e.title.as_str(), e.tags.clone()),
+            ("Sunday/old.mp4", "The old one", vec!["easter".to_owned()])
+        );
+        assert_eq!((e.size, e.mtime, e.sha256.as_ref()), (4, 1000, Some(&sha)));
+        assert_eq!(e.data_of("show").unwrap()["cue"], 7);
+        let a = e.archived.as_ref().unwrap();
+        assert_eq!((a.at, a.key.as_str(), a.from_copy), (5, "k/old.mp4", true));
+        assert_eq!(ix.items[beside].path, "here (2).mp4");
+        assert!(ix.items[&here].archived.is_none());
+    }
+    assert!(s.item(old).unwrap().archived);
+    let op = Caller {
+        machine: String::new(),
+        user: "ann".into(),
+        role: "operator".into(),
+    };
+    let sets = crate::sets::request(&s, &op, kinds::SETS, &json!({ "id": set }))
+        .unwrap()
+        .unwrap();
+    assert_eq!(sets["items"], json!([old]));
+    let e = s.archived_source(old).unwrap_err();
+    assert!(
+        e.starts_with(crate::BUCKET_UNREACHABLE) && e.contains("no bucket set"),
+        "{e}"
+    );
+    let e = s.archive_restore(Some(old), None).unwrap_err();
+    assert!(e.contains("no bucket set"), "{e}");
+}
+
+/// An item of the copy that is archived in it and lies deleted here with its file: back as
+/// itself, archived; the trash's entry keeps its file under another id.
+#[test]
+fn a_copy_s_archived_item_deleted_here_with_its_file_comes_back_archived() {
+    let base = idn_common::testing::TempDir::new("lib-copy-archived-trash");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.mp4"), b"aaaa").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let a = s.id_of("a.mp4").unwrap();
+    s.delete(&a, "ann", None).unwrap();
+    let copy = json!({"items": [{"id": a, "path": "a.mp4", "size": 4, "mtime": 1000,
+        "archived": {"at": 5, "key": "k/a.mp4"}}]});
+    assert_eq!(s.expect_back(&copy, &[]).archived, 1);
+    assert!(s.is_archived(&a));
+    let trash: Vec<index::Trashed> = s.index.lock_ok().trash();
+    assert_eq!(trash.len(), 1);
+    assert_ne!(trash[0].entry.id, a);
+    let back = s.restore(&trash[0].entry.id).unwrap();
+    assert_eq!(back.path, "a (2).mp4");
+    assert_eq!(std::fs::read(dir.join("a (2).mp4")).unwrap(), b"aaaa");
 }
 
 /// A free place beside a path: never an archived item's (its file is in the bucket), nor
@@ -1781,6 +1902,27 @@ fn a_restore_s_items_are_listed_as_coming_until_their_files_are_here() {
         .unwrap_err();
     assert_eq!(e, "no such item: 3333333333333333");
     assert_eq!(s.coming_said(), 2);
+    // The first one's file on its way: less is owed, and nothing is told on the feed.
+    let (_, before, _) = s.changes(at, Duration::ZERO);
+    s.coming_arriving("Sunday/a.wav", Some(3));
+    let state = |id: &str| s.item(id).unwrap().coming.unwrap();
+    let one = state("1111111111111111");
+    assert_eq!((one.owed_files, one.owed_bytes, one.fetching), (1, 2, true));
+    assert_eq!(one.to_json()["owed_bytes"], 2);
+    assert!(!state("2222222222222222").fetching);
+    assert_eq!(s.coming_counts().owed_bytes, 9);
+    assert_eq!(
+        s.coming_item_at("Sunday/a.wav").as_deref(),
+        Some("1111111111111111")
+    );
+    // One that was left is owed whole again.
+    s.coming_arriving("Sunday/a.wav", None);
+    let one = state("1111111111111111");
+    assert_eq!((one.owed_bytes, one.fetching), (5, false));
+    // (Never more than its size.)
+    s.coming_arriving("Sunday/a.wav", Some(50));
+    assert_eq!(s.coming_counts().owed_bytes, 7);
+    assert_eq!(s.changes(at, Duration::ZERO).1, before);
     // The first one's file comes in.
     put_with_time(&dir, "Sunday/a.wav", b"sound", 700_000);
     s.coming_fetched("Sunday/a.wav");
@@ -1799,11 +1941,60 @@ fn a_restore_s_items_are_listed_as_coming_until_their_files_are_here() {
         c.iter().any(|(_, id)| id == "1111111111111111")
             && !c.iter().any(|(_, id)| id == "2222222222222222")
     );
-    // The restore ends without the other.
+    // The restore ends without the other, part of it here.
+    s.coming_arriving("Sunday/b.wav", Some(6));
     s.coming_end();
     let c = s.catalog();
     assert!(c.item("1111111111111111").is_some() && c.item("2222222222222222").is_none());
     assert!(told(at).0.contains(&("removed", "2222222222222222".into())));
-    assert_eq!(s.coming_counts().here, 1, "still told after the end");
+    let n = s.coming_counts();
+    assert_eq!((n.here, n.owed_bytes), (1, 7), "still told after the end");
     assert!(rescan().get("coming").is_none(), "none comes any more");
+}
+
+/// The check asked for: read in the background, the items put right at its end, its state
+/// told; a second changes nothing; refused to a viewer.
+#[test]
+fn the_check_puts_items_right_in_the_background() {
+    let base = idn_common::testing::TempDir::new("lib-check");
+    let dir = base.join("library");
+    put_with_time(&dir, "a.mp4", b"aaaa", 1_000_000);
+    put_with_time(&dir, "b.mp4", b"bbbb", 1_000_000);
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let hashed = || s.index.lock_ok().unhashed().is_empty();
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(10),
+        hashed
+    ));
+    let (a, b) = (s.id_of("a.mp4").unwrap(), s.id_of("b.mp4").unwrap());
+    s.set_info(&a, "A", &[]).unwrap();
+    {
+        let mut ix = s.index.lock_ok();
+        let (mut x, mut y) = (ix.take(&a).unwrap(), ix.take(&b).unwrap());
+        std::mem::swap(&mut x.path, &mut y.path);
+        ix.put(x);
+        ix.put(y);
+    }
+    let ask = |v: Value| s.local(&v);
+    assert_eq!(ask(json!({"op": "check"})).unwrap()["state"], "none");
+    let viewer = json!({"op": "check", "how": "start", "as": {"role": "viewer"}});
+    assert!(ask(viewer).is_err());
+    assert!(ask(json!({"op": "check", "how": "now"})).is_err());
+    let run = || {
+        let v = ask(json!({"op": "check", "how": "start"})).unwrap();
+        assert_eq!((&v["state"], &v["files"]), (&json!("running"), &json!(2)));
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(10),
+            || s.check_status()["state"] == "done"
+        ));
+        s.check_status()
+    };
+    let v = run();
+    assert_eq!((&v["put_right"], &v["hashed"]), (&json!(2), &json!(2)));
+    assert_eq!((&v["new_ids"], &v["kept_aside"]), (&json!(0), &json!(0)));
+    assert_eq!((s.id_of("a.mp4"), s.id_of("b.mp4")), (Some(a), Some(b)));
+    let v = run();
+    assert_eq!((&v["put_right"], &v["skipped"]), (&json!(0), &json!(0)));
+    // Stopped when none runs: as it was.
+    assert_eq!(s.check_stop()["state"], "done");
 }

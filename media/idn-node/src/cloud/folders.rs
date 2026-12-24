@@ -12,6 +12,7 @@
 //! status for good, saying the folder isn't there. It is still known by its name, which no
 //! other folder gets: told again, or there again, it goes on where it was.
 
+use crate::refused::{Code, Refusal};
 use idn_cloud::{Folder, Job};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::node::folders::OwnFolder;
@@ -181,7 +182,7 @@ impl Told {
         name: &str,
         to: &Path,
         library: &Path,
-    ) -> Result<Job, String> {
+    ) -> Result<Job, Refusal> {
         let one = OwnFolder {
             name: name.to_owned(),
             path: to.to_owned(),
@@ -194,7 +195,8 @@ impl Told {
         let real = followed(to);
         let state = followed(&self.state);
         if real.starts_with(&state) || state.starts_with(&real) {
-            return Err("the Node's own folder, or one in or around it, is never restored".into());
+            return Err(Code::NotAllowed
+                .why("the Node's own folder, or one in or around it, is never restored"));
         }
         if of_the_system(to) || of_the_system(&real) {
             return Err("a folder of the system: name the program's own folder in it".into());
@@ -212,7 +214,7 @@ impl Told {
             .iter()
             .any(|o| around(&o.folder.path) && here(o).is_there())
         {
-            return Err("another program's folder is there: name another folder".into());
+            return Err(Code::InUse.why("another program's folder is there: name another folder"));
         }
         if real.exists() && !real.is_dir() {
             return Err("a file is there, not a folder".into());
@@ -280,15 +282,15 @@ impl Told {
 
     /// `folders` taken in and kept: whether what is kept changed. An error (none of them is
     /// taken then) says why.
-    pub(super) fn take(&self, folders: Vec<OwnFolder>) -> Result<bool, String> {
+    pub(super) fn take(&self, folders: Vec<OwnFolder>) -> Result<bool, Refusal> {
         self.take_at(folders, idn_common::epoch::secs())
     }
 
     /// [`Told::take`] at `now`.
-    fn take_at(&self, folders: Vec<OwnFolder>, now: u64) -> Result<bool, String> {
+    fn take_at(&self, folders: Vec<OwnFolder>, now: u64) -> Result<bool, Refusal> {
         for f in &folders {
             if let Some(why) = refused(f, &self.state) {
-                return Err(format!("{}: {why}", f.name));
+                return Err(format!("{}: {why}", f.name).into());
             }
         }
         let mut kept = self.list.lock_ok();
@@ -307,7 +309,9 @@ impl Told {
             }
             if list.len() >= FOLDERS_MOST {
                 let gone = list.iter().position(|o| !here(o).is_there());
-                list.remove(gone.ok_or("too many folders told already")?);
+                list.remove(
+                    gone.ok_or_else(|| Code::TooMany.why("too many folders told already"))?,
+                );
             }
             let taken = |n: &str| list.iter().any(|o| o.name == n);
             let mut name = f.name.clone();
@@ -501,7 +505,7 @@ mod tests {
                 .unwrap();
         }
         let more = || vec![OwnFolder::recordings("more", d.join("more"))];
-        assert!(t.take(more()).unwrap_err().contains("too many"));
+        assert!(t.take(more()).unwrap_err().text.contains("too many"));
         std::fs::remove_dir(d.join("rec3")).unwrap();
         t.take(more()).unwrap();
         let names: Vec<String> = names(&t).into_iter().map(|n| n.0).collect();

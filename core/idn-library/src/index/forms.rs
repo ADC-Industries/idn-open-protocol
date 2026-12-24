@@ -65,12 +65,18 @@ impl Entry {
                     .collect();
                 v["archived"]["facts"] = a.facts.clone();
             }
+            if a.from_copy {
+                v["archived"]["from_copy"] = json!(true);
+            }
         }
         if self.pinned {
             v["pinned"] = json!(true);
         }
         if let Some(p) = &self.protected {
             v["protected"] = json!({"by": p.by, "at": p.at});
+        }
+        if self.unsettled {
+            v["unsettled"] = json!(true);
         }
         v
     }
@@ -123,12 +129,14 @@ impl Entry {
                     key: key.to_owned(),
                     files: archived_files(&v["archived"]["files"]),
                     facts: v["archived"]["facts"].clone(),
+                    from_copy: v["archived"]["from_copy"] == true,
                 }),
             pinned: v["pinned"] == true,
             protected: v["protected"].as_object().map(|p| Protected {
                 by: p.get("by").and_then(Value::as_str).unwrap_or("").to_owned(),
                 at: p.get("at").and_then(Value::as_u64).unwrap_or(0),
             }),
+            unsettled: v["unsettled"] == true,
             path,
         })
     }

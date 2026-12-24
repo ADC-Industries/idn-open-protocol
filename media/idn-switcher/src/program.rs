@@ -50,7 +50,8 @@ fn node_refusal_to_say(e: &std::io::Error, said: &mut Option<String>) -> Option<
 
 /// Looks for the machine's Node every [`NODE_RETRY`] on a thread of its own until it is
 /// reached, then hands it to the service ([`Service::attach_node`]): the site clock, the
-/// routable receiver and the desks' feeds from then on, as with a Node at the start.
+/// routable receiver, the desks' feeds, the site's tokens, and its encryption for what is
+/// opened from then on.
 fn look_for_node_later(svc: Arc<Service>) {
     let spawned = std::thread::Builder::new()
         .name("idn-switcher-node".into())
@@ -363,6 +364,8 @@ fn run(args: Vec<String>) {
     } else {
         None
     };
+    // (A token check for one still to come too: the network port opens once it is there.)
+    let with_node = node.is_some();
     let look_for_node = use_node && node.is_none() && !node_off;
     // The format set from the API (`format`), unless given here.
     if !format_given
@@ -387,7 +390,7 @@ fn run(args: Vec<String>) {
     // Its settings copied once a day, 14 days kept (idn-node.md §N.42).
     idn_common::fsutil::keep_daily_settings_copies(svc.folder());
     // The network's front: the password's logins, and the site's tokens (with a Node).
-    let tokens = svc.token_check().filter(|_| !no_lan);
+    let tokens = ((with_node || look_for_node) && !no_lan).then(|| svc.token_check_to_come());
     // A password under the minimum is refused, but the program runs on (a service that
     // stopped would be restarted again and again): the network then
     // takes only site tokens.

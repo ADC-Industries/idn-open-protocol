@@ -106,6 +106,28 @@ pub(crate) struct Need {
     pub must_have: bool,
 }
 
+/// The CPU's encoder for `codec`, where one may be used for `need`; not the backend `gpu`
+/// itself.
+fn cpu_encoder(ff: &Ffmpeg, codec: Codec, gpu: Option<Backend>, need: Need) -> Option<Backend> {
+    ff.cpu_encoders
+        .iter()
+        .find(|e| e.0 == codec && Some(e.1) != gpu)
+        .map(|e| e.1)
+        .filter(|_| ff.cpu_fallback || need.must_have)
+}
+
+/// Whether the machine is set to encode on the CPU (§N.13).
+fn set_to_cpu() -> bool {
+    idn_open_protocol::node::video::machine().processor
+        == Some(idn_open_protocol::node::video::Processor::Cpu)
+}
+
+/// Whether the CPU's encoder (`cpu`, where there is one) comes before any GPU's, the
+/// application's own included: on a machine set to the CPU.
+fn cpu_comes_first(set_to_cpu: bool, cpu: Option<Backend>) -> bool {
+    set_to_cpu && cpu.is_some()
+}
+
 /// The one way every video encoder is opened (files and streams, site links, browser
 /// viewing, remote support, conversions): the machine's for the codec (the GPU's), else,
 /// where it has none or it won't open, the CPU's (OpenH264 or libx264, Kvazaar,
@@ -121,15 +143,8 @@ pub(crate) fn open_video_encoder(
     need: Need,
 ) -> io::Result<(FfEncoder, Backend, bool)> {
     let gpu = ff.encoders.iter().find(|e| e.0 == cfg.codec).map(|e| e.1);
-    let cpu = ff
-        .cpu_encoders
-        .iter()
-        .find(|e| e.0 == cfg.codec && Some(e.1) != gpu)
-        .map(|e| e.1)
-        .filter(|_| ff.cpu_fallback || need.must_have);
-    let set_to_cpu = idn_open_protocol::node::video::machine().processor
-        == Some(idn_open_protocol::node::video::Processor::Cpu);
-    let cpu_first = side == Side::Cpu || (side == Side::Any && set_to_cpu && cpu.is_some());
+    let cpu = cpu_encoder(ff, cfg.codec, gpu, need);
+    let cpu_first = side == Side::Cpu || (side == Side::Any && cpu_comes_first(set_to_cpu(), cpu));
     let mut failed = None;
     if !cpu_first && let Some(b) = gpu {
         match open_ff_encoder(&ff.device_for(b), b, cfg, need.global_header) {
@@ -208,6 +223,12 @@ pub(crate) fn open_video_encoder(
     }
 }
 
+/// What a file or stream output needs of its encoder.
+const FOR_FILES: Need = Need {
+    global_header: true,
+    must_have: false,
+};
+
 /// A file or stream output's encoder ([`open_video_encoder`] for a muxer): the encoder
 /// and whether it is the CPU's.
 pub(crate) fn open_encoder_for_files_on(
@@ -215,11 +236,7 @@ pub(crate) fn open_encoder_for_files_on(
     cfg: &EncoderConfig,
     side: Side,
 ) -> io::Result<(MuxEncoder, bool)> {
-    let need = Need {
-        global_header: true,
-        must_have: false,
-    };
-    let (e, _, cpu) = open_video_encoder(ff, cfg, side, need)?;
+    let (e, _, cpu) = open_video_encoder(ff, cfg, side, FOR_FILES)?;
     Ok((mux_encoder(e)?, cpu))
 }
 
@@ -233,9 +250,11 @@ fn mux_encoder(e: FfEncoder) -> io::Result<MuxEncoder> {
 
 /// An encoder for a muxer taking pictures on the application's GPU `hand` (§E.27):
 /// Windows, FFmpeg's Direct3D 12 encoder on that very device. `None` where there is
-/// none (Linux: VA-API's encoder takes them already; another backend, or it fails).
+/// none (Linux: VA-API's encoder takes them already; another backend, or it fails), and on
+/// a machine set to the CPU that has a CPU encoder for the codec ([`open_video_encoder`]).
 #[cfg(feature = "gpu")]
 pub(crate) fn open_encoder_for_files_on_gpu(
+    ff: &Ffmpeg,
     cfg: &EncoderConfig,
     hand: &idn_open_protocol::gpu::GpuHandIn,
 ) -> Option<MuxEncoder> {
@@ -248,6 +267,11 @@ pub(crate) fn open_encoder_for_files_on_gpu(
             #[allow(unreachable_patterns)]
             _ => return None,
         };
+        let gpu = ff.encoders.iter().find(|e| e.0 == cfg.codec).map(|e| e.1);
+        let cpu = cpu_encoder(ff, cfg.codec, gpu, FOR_FILES);
+        if cpu_comes_first(set_to_cpu(), cpu) {
+            return None;
+        }
         let hw = d3d12_gpu::device_of(hand).and_then(|d| ffi::HwDecode::d3d12_on(d).ok())?;
         let opened = ffi::Encoder::open(&ffi::EncoderParams {
             name,
@@ -287,7 +311,7 @@ pub(crate) fn open_encoder_for_files_on_gpu(
     }
     #[cfg(not(windows))]
     {
-        let _ = (cfg, hand);
+        let _ = (ff, cfg, hand);
         None
     }
 }
@@ -1120,5 +1144,21 @@ mod fallback_tests {
             ff.file_codecs().contains(&Codec::H264),
             "taken for streams and recordings"
         );
+    }
+
+    /// A machine set to the CPU takes the CPU's encoder before any GPU's, the one on the
+    /// application's own GPU too; the GPU's stays where the CPU has none for the codec or
+    /// may not be used.
+    #[test]
+    fn a_machine_set_to_the_cpu_encodes_there_first() {
+        let mut ff = Ffmpeg::probe();
+        ff.cpu_encoders = vec![(Codec::H264, Backend::OpenH264)];
+        ff.cpu_fallback = true;
+        let cpu = |ff: &Ffmpeg, codec| cpu_encoder(ff, codec, Some(Backend::Amf), FOR_FILES);
+        assert!(cpu_comes_first(true, cpu(&ff, Codec::H264)));
+        assert!(!cpu_comes_first(false, cpu(&ff, Codec::H264)));
+        assert!(!cpu_comes_first(true, cpu(&ff, Codec::Hevc)));
+        ff.cpu_fallback = false;
+        assert!(!cpu_comes_first(true, cpu(&ff, Codec::H264)));
     }
 }

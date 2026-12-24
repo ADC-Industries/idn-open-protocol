@@ -53,8 +53,9 @@ pub struct ConvertConfig {
     /// On the GPU where this machine has an encoder for the codec (the default), else
     /// (or `false`) on the CPU.
     pub gpu: bool,
-    /// The converting thread (and on Linux the decoder's threads it starts) at a low
-    /// priority, put back after (the default): live work on the machine comes first.
+    /// Converted at a low priority (the default), on a thread of its own (and on Linux the
+    /// decoder's threads it starts): live work on the machine comes first. The caller's
+    /// thread keeps its priority.
     pub low_priority: bool,
 }
 
@@ -117,8 +118,9 @@ pub struct ConvertResult {
 
 /// Converts `input` into the MP4 `output` (replaced if it exists, once the new one is
 /// complete). `progress` is called about four times a second; setting `cancel` stops it
-/// (an `Interrupted` error, nothing left behind). Runs on the caller's thread: call it on
-/// a thread of its own. `ffmpeg`: this machine's encoders ([`crate::Ffmpeg::probe`]).
+/// (an `Interrupted` error, nothing left behind). It returns once done, and calls
+/// `progress` on the caller's thread: call it on a thread of its own. `ffmpeg`: this
+/// machine's encoders ([`crate::Ffmpeg::probe`]).
 ///
 /// ```no_run
 /// # fn run() -> std::io::Result<()> {
@@ -140,17 +142,19 @@ pub fn convert(
     mut progress: impl FnMut(&ConvertProgress),
     cancel: &AtomicBool,
 ) -> io::Result<ConvertResult> {
-    let _priority = cfg.low_priority.then(Priority::lower);
-    let output = output.as_ref();
+    let (input, output) = (input.as_ref(), output.as_ref());
     let mut part = output.as_os_str().to_owned();
     part.push(".part");
     let part = std::path::PathBuf::from(part);
-    let r = Job::run(input.as_ref(), &part, cfg, ffmpeg, &mut progress, cancel);
+    let r = if cfg.low_priority {
+        at_low_priority(&mut progress, |told| {
+            Job::run(input, &part, cfg, ffmpeg, told, cancel)
+        })
+    } else {
+        Job::run(input, &part, cfg, ffmpeg, &mut progress, cancel)
+    };
     match r {
-        Ok(r) => {
-            std::fs::rename(&part, output)?;
-            Ok(r)
-        }
+        Ok(r) => put_in_place(&part, output).map(|()| r),
         Err(e) => {
             let _ = std::fs::remove_file(&part);
             Err(e)
@@ -897,63 +901,102 @@ fn deinterlace_plane(data: &mut [u8], prev: Option<&[u8]>, w: usize, h: usize, t
     }
 }
 
-/// The converting thread at a low priority while it lives (Linux: threads it starts too),
-/// then as it was.
-struct Priority {
-    #[cfg(unix)]
-    was: libc::c_int,
-    #[cfg(windows)]
-    was: i32,
+/// Runs `job` on a thread of its own at a low priority, which ends with it: the caller's
+/// thread keeps its own (without the right to, a program can't raise a lowered one
+/// again). What the job tells reaches `progress` on the caller's thread, the job waiting
+/// until it returns.
+fn at_low_priority<R: Send>(
+    progress: &mut dyn FnMut(&ConvertProgress),
+    job: impl FnOnce(&mut dyn FnMut(&ConvertProgress)) -> io::Result<R> + Send,
+) -> io::Result<R> {
+    let (tell, told) = std::sync::mpsc::channel::<ConvertProgress>();
+    let (heard, hear) = std::sync::mpsc::channel::<()>();
+    // (`move`: the channels' ends here go with a panic of `progress`, which ends the job.)
+    std::thread::scope(move |s| {
+        let t = std::thread::Builder::new()
+            .name("idn-convert".into())
+            .spawn_scoped(s, move || {
+                idn_common::rt::background_this_thread();
+                job(&mut |p: &ConvertProgress| {
+                    if tell.send(p.clone()).is_err() || hear.recv().is_err() {
+                        std::panic::resume_unwind(Box::new("the progress callback panicked"));
+                    }
+                })
+            })?;
+        for p in told {
+            progress(&p);
+            let _ = heard.send(());
+        }
+        t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
 }
 
-impl Priority {
-    fn lower() -> Priority {
-        #[cfg(target_os = "linux")]
-        // SAFETY: this thread's own nice value (Linux: per thread), read then set.
-        unsafe {
-            let tid = libc::gettid() as libc::id_t;
-            let was = libc::getpriority(libc::PRIO_PROCESS, tid);
-            libc::setpriority(libc::PRIO_PROCESS, tid, 10);
-            Priority { was }
-        }
-        #[cfg(all(unix, not(target_os = "linux")))]
-        {
-            Priority { was: 0 }
-        }
-        #[cfg(windows)]
-        // SAFETY: the current thread's pseudo-handle.
-        unsafe {
-            use windows_sys::Win32::System::Threading::{
-                GetCurrentThread, GetThreadPriority, SetThreadPriority,
-                THREAD_PRIORITY_BELOW_NORMAL,
-            };
-            let was = GetThreadPriority(GetCurrentThread());
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            Priority { was }
-        }
-    }
-}
-
-impl Drop for Priority {
-    fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
-        // SAFETY: this thread's own nice value. (Lowering it back needs no privilege only
-        // when it was not lower before: a failure leaves it at 10.)
-        unsafe {
-            libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, self.was);
-        }
-        #[cfg(windows)]
-        // SAFETY: the current thread's pseudo-handle.
-        unsafe {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-            SetThreadPriority(GetCurrentThread(), self.was);
-        }
-    }
+/// The finished `part` renamed to `output`; removed when it can't be.
+fn put_in_place(part: &Path, output: &Path) -> io::Result<()> {
+    std::fs::rename(part, output).inspect_err(|_| {
+        let _ = std::fs::remove_file(part);
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The job runs on a thread of its own, its progress is told on the caller's, and the
+    /// caller's priority is as it was.
+    #[test]
+    fn a_conversion_leaves_the_callers_priority_alone() {
+        #[cfg(target_os = "linux")]
+        // SAFETY: a plain question about this thread.
+        let nice =
+            || unsafe { libc::getpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t) };
+        #[cfg(not(target_os = "linux"))]
+        let nice = || 0;
+        let (me, before) = (std::thread::current().id(), nice());
+        let mut told = Vec::new();
+        let r = at_low_priority(
+            &mut |p| told.push((p.frames, std::thread::current().id())),
+            |tell| {
+                for frames in 1..=2 {
+                    tell(&ConvertProgress {
+                        done: Duration::ZERO,
+                        total: None,
+                        fraction: None,
+                        frames,
+                        speed: 1.0,
+                    });
+                }
+                Ok((std::thread::current().id(), nice()))
+            },
+        );
+        let (job, low) = r.unwrap();
+        assert_ne!(job, me);
+        assert!(low >= before);
+        assert_eq!(told, [(1, me), (2, me)]);
+        assert_eq!(nice(), before);
+        let e = at_low_priority(&mut |_| {}, |_| Err::<(), _>(io::Error::other("no")));
+        assert_eq!(e.unwrap_err().to_string(), "no");
+    }
+
+    /// A finished file that can't take its place leaves no part behind.
+    #[test]
+    fn a_part_that_cant_be_put_in_place_is_removed() {
+        let d = std::env::temp_dir().join(format!("idn-convert-place-{}", std::process::id()));
+        // A folder where the output should go: no file can replace it.
+        let output = d.join("ready.mp4");
+        std::fs::create_dir_all(&output).unwrap();
+        let part = d.join("ready.mp4.part");
+        std::fs::write(&part, b"whole").unwrap();
+        assert!(put_in_place(&part, &output).is_err());
+        assert!(!part.exists() && output.is_dir());
+        // Where it can: there, under its name.
+        std::fs::write(&part, b"whole").unwrap();
+        let free = d.join("free.mp4");
+        put_in_place(&part, &free).unwrap();
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(&free).unwrap(), b"whole");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn sizes_fit_and_stay_even() {

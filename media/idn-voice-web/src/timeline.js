@@ -38,6 +38,8 @@ export const TIMELINE_DEFAULTS = Object.freeze({
   levelGateDb: -50,
   levelRelativeGateDb: -15,
   followPollMs: 2000,
+  followLookBackMs: 660_000,
+  followLookBackEveryMs: 10_000,
   liveEdgeMs: 1500,
   positionEveryMs: 100,
   listenedAfterMs: 1000,
@@ -53,8 +55,8 @@ export const TIMELINE_DEFAULTS = Object.freeze({
   speed: 1,
 });
 
-/** Markers already seen are asked for again this far back while following (late ones). */
-const MARKER_OVERLAP_MS = 60_000;
+/** Entries and markers already seen are asked for again this far back at every poll while following (late ones). */
+const OVERLAP_MS = 60_000;
 
 /** An AudioBuffer as one plane (its channels averaged), a copy the page may give away. */
 function mono(audio) {
@@ -189,6 +191,7 @@ export class RecordingTimeline extends Emitter {
     this._polling = false;
     this._live = false;
     this._newestStartSeen = 0;
+    this._lookedBackAt = null;
     this._markersUntil = 0;
     this._markerTold = false;
     this._lastPosClock = -Infinity;
@@ -683,7 +686,10 @@ export class RecordingTimeline extends Emitter {
     if (t[0] > this._newestStartSeen) this._newestStartSeen = t[0];
     const had = this._byId.get(e.id);
     if (had) {
-      const grew = had.endMs !== t[1] || had.entry.bytes !== e.bytes || had.entry.frames !== e.frames;
+      // (Its `bytes` alone say nothing where `frames` is given: they change as its sound
+      // moves to the site's bucket, the same sound.)
+      const resized = e.frames === undefined && had.entry.bytes !== e.bytes;
+      const grew = had.endMs !== t[1] || had.entry.frames !== e.frames || resized;
       const old = had.entry;
       had.entry = e;
       had.startMs = t[0];
@@ -1015,6 +1021,7 @@ export class RecordingTimeline extends Emitter {
         this._rebuildMaps();
         this._postTable();
       }
+      this._lookedBackAt = null;
       this._followTimer = setInterval(() => this._poll(), this.options.followPollMs);
       this._checkLive();
       this._poll();
@@ -1035,6 +1042,23 @@ export class RecordingTimeline extends Emitter {
     this._setLive(true);
   }
 
+  /**
+   * From when on a poll at `now` asks for entries. A talk is listed once it has ended, by
+   * its start: one that began before others already seen comes late, and is only found by
+   * looking back past them. A short way at every poll; every `followLookBackEveryMs` as far
+   * as the longest talk reaches (`followLookBackMs`). Never before the window.
+   */
+  _pollFrom(now) {
+    const o = this.options;
+    let from = this._newestStartSeen - OVERLAP_MS;
+    const since = this._lookedBackAt === null ? Infinity : Math.abs(now - this._lookedBackAt);
+    if (since >= o.followLookBackEveryMs) {
+      this._lookedBackAt = now;
+      from = Math.min(from, this._newestStartSeen, now) - o.followLookBackMs;
+    }
+    return Math.max(this._window.sinceMs, from);
+  }
+
   async _poll() {
     if (this._polling || !this._follow || this._closed || !this._window) return;
     this._polling = true;
@@ -1043,14 +1067,15 @@ export class RecordingTimeline extends Emitter {
       const now = this._now();
       let entries;
       try {
-        entries = await this._listAll(this._newestStartSeen, now + 1);
+        entries = await this._listAll(this._pollFrom(now), now + 1);
       } catch (e) {
+        this._lookedBackAt = null; // (Looked back again at the next poll.)
         this.emit('error', new VoiceError(`the recordings could not be listed: ${errText(e)}`, 'list-failed', { cause: e }));
         return;
       }
       let markers = [];
       try {
-        markers = await this._listMarkers(this._markersUntil - MARKER_OVERLAP_MS, now + 1);
+        markers = await this._listMarkers(this._markersUntil - OVERLAP_MS, now + 1);
       } catch (e) {
         this.emit('error', new VoiceError(`the markers could not be listed: ${errText(e)}`, 'markers-failed', { cause: e }));
       }

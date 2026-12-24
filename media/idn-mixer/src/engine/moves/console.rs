@@ -3,9 +3,9 @@
 use super::*;
 
 impl Console {
-    /// The folder of this desk's local mix versions of the recording whose folder is
-    /// named `recording` (§M.36).
-    pub(in crate::engine) fn local_versions(&self, recording: &str) -> PathBuf {
+    /// The folder of this desk's local mix versions of the recording in the folder
+    /// `recording` (§M.36, [`mv::local_dir`]).
+    pub(in crate::engine) fn local_versions(&self, recording: impl AsRef<Path>) -> PathBuf {
         mv::local_dir(&versions_root(&self.shared), recording)
     }
 

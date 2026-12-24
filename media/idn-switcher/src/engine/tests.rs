@@ -512,6 +512,65 @@ fn a_moving_title_that_cannot_be_drawn_is_tried_again_later() {
     assert!(n <= 2, "{n} reads");
 }
 
+/// A title picture's file replaced under its name is read again and shown; one not changed
+/// isn't read again.
+#[test]
+fn a_title_picture_replaced_under_its_name_is_read_again() {
+    use crate::title::{Layer, LayerKind, Text, Title};
+    use std::sync::atomic::{AtomicU32, AtomicU64};
+    let sw = Switcher::start(SwitcherConfig {
+        name: "TitleFiles".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        title_pictures_check: Duration::from_millis(50),
+        ..Default::default()
+    })
+    .unwrap();
+    let (reads, bytes) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU64::new(1)));
+    let r = reads.clone();
+    sw.set_picture_loader(Arc::new(move |_: &str| {
+        // (Another size each time: which one is shown can be told.)
+        let n = r.fetch_add(1, Ordering::Relaxed) as usize;
+        Ok(Frame::solid(8 + 8 * n, 8, Ycc::WHITE))
+    }));
+    let b = bytes.clone();
+    sw.set_title_picture_stamp(Arc::new(move |_: &str| {
+        Some(FileStamp {
+            modified: None,
+            bytes: b.load(Ordering::Relaxed),
+        })
+    }));
+    let id = sw.add_input("Logo", Source::Title).unwrap();
+    let mut title = Title::text(Text::default(), (0.0, 0.75, 1.0, 0.25), None);
+    title.layers.push(Layer {
+        rect: (0.0, 0.0, 0.2, 0.2),
+        kind: LayerKind::Picture {
+            file: "logo.png".into(),
+            opacity: 1.0,
+        },
+        visible: true,
+    });
+    sw.set_title(id, title).unwrap();
+    let shown = || {
+        sw.shared.titling.title_pictures.lock_ok()["logo.png"]
+            .picture
+            .width
+    };
+    assert_eq!(shown(), 8);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "not changed");
+    bytes.store(2, Ordering::Relaxed);
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(10),
+        || shown() == 16
+    ));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(reads.load(Ordering::Relaxed), 2, "read once more only");
+}
+
 /// A restarted frame clock drops the Preview output's lanes an earlier run made, as it
 /// does the program's and the monitor's (an input's sound stayed mixed
 /// into the Preview output under every later preview).

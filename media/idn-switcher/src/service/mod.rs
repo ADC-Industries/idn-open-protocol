@@ -16,8 +16,7 @@ use crate::{
 };
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod commands;
@@ -45,6 +44,10 @@ mod report;
 use files::*;
 pub use parsing::parse_format;
 use parsing::*;
+
+/// The machine's Node, once there: at the start, or reached after it
+/// ([`Service::attach_node`]). Shared by the service, its media and its streams.
+type NodeCell = Arc<OnceLock<Arc<idn_open_protocol::node::Node>>>;
 
 /// The mixes as `mixes.json` keeps them, from the state to keep: buses by their inputs'
 /// uids.
@@ -96,6 +99,8 @@ struct Streams {
     /// Streams' addresses as given, their keys in them, by id: for `address_whole` only
     /// (the gateway's status has them masked).
     urls: Mutex<std::collections::BTreeMap<u64, String>>,
+    /// The streams started from a saved destination (`go_live`), by id: the destination's.
+    saved: Mutex<std::collections::BTreeMap<u64, String>>,
     /// The health watch (§S.30): each stream's and recording's last health.
     watch: Mutex<std::collections::BTreeMap<u64, Watched>>,
     /// The last alerts (§S.30), newest last: the state lists them.
@@ -104,7 +109,7 @@ struct Streams {
     /// minutes, sampled by the health watch, by id.
     history: Mutex<std::collections::BTreeMap<u64, std::collections::VecDeque<(u64, u32)>>>,
     /// The machine's Node: alerts go on to the Site Manager.
-    node: Option<Arc<idn_open_protocol::node::Node>>,
+    node: NodeCell,
     /// Where recordings may be written besides the Node's media folder as it is now
     /// (§S.17a): as [`Media`]'s.
     roots: Vec<std::path::PathBuf>,
@@ -114,13 +119,13 @@ struct Streams {
     /// The switcher's typed events (§S.37), shared with the service.
     events: Arc<idn_web::problems::Events>,
     /// Each destination's counters and typed reason at the last look (§S.37): dropped
-    /// packets, skipped pictures, the reason said, failed.
+    /// packets, skipped pictures, the reason said, the state.
     seen: Mutex<std::collections::BTreeMap<u64, StreamSeen>>,
 }
 
 /// A destination at the last look (§S.37): dropped packets, skipped pictures, the typed
-/// reason said, failed.
-type StreamSeen = (u64, u64, Option<&'static str>, bool);
+/// reason said, the state as the API says it.
+type StreamSeen = (u64, u64, Option<&'static str>, &'static str);
 
 /// What the health watch knows of one destination (§S.30).
 #[derive(Debug, Clone, Default)]
@@ -183,10 +188,11 @@ pub struct Service {
     /// when that input appears, kept in `sources.json` meanwhile.
     pending_shots: Mutex<Vec<Value>>,
     /// Saved inputs that couldn't be made at the start (a video on a drive not there yet):
-    /// kept in the saved list, not dropped by the next save.
-    unrestored: Mutex<Vec<Value>>,
+    /// kept in the saved list, not dropped by the next save, and tried again once a Node is
+    /// there. Each a problem meanwhile.
+    unrestored: Mutex<Vec<Unmade>>,
     /// Saved scene items whose input isn't here, by the scene's uid: kept the same way.
-    unplaced_items: Mutex<std::collections::BTreeMap<String, Vec<Value>>>,
+    unplaced_items: Mutex<std::collections::BTreeMap<String, Vec<saved::Unplaced>>>,
     /// Saved global layers whose input isn't here, by id, as saved (§S.5).
     unplaced_globals: Mutex<std::collections::BTreeMap<u64, Value>>,
     /// Inputs' saved settings that couldn't be given back (a LUT file not there), by the
@@ -221,7 +227,6 @@ pub struct Service {
     )>,
     /// Undo and redo of the setup's edits (§S.28).
     undo: Mutex<UndoLog>,
-    replaying: AtomicBool,
     /// Counts setups loaded (§S.28): what is kept for each input is read again.
     setup_gen: std::sync::atomic::AtomicU64,
     /// The last change applied per client and control over HTTP (per-control sequence
@@ -230,13 +235,22 @@ pub struct Service {
     /// Every change, who made it and from where (`audit.jsonl` in its folder; §S.35).
     audit: Arc<idn_web::audit::Audit>,
     /// Site-signed tokens for the switcher on this machine, checked with its Node's site
-    /// membership (idn-site-manager.md §SM.3.5); none without a Node.
-    tokens: Option<Arc<idn_web::TokenCheck>>,
+    /// membership (idn-site-manager.md §SM.3.5); all refused while there is no Node.
+    tokens: Arc<idn_web::TokenCheck>,
+    /// The machine's Node, once there.
+    node: NodeCell,
     /// Typed failure events (§S.37): the push channel's, the Site Manager's log through
     /// the Node (rate-limited).
     events: Arc<idn_web::problems::Events>,
     /// The failure watch's memory between rounds (§S.37).
     watcher: Mutex<problems::Watcher>,
+}
+
+/// A saved input that couldn't be made: as it is kept, and why (none of its secrets).
+#[derive(Clone)]
+struct Unmade {
+    saved: Value,
+    error: String,
 }
 
 /// A saved setting not given back: why, and when it was last tried.
@@ -403,9 +417,10 @@ struct Media {
     /// inputs take 8 bits, so they aren't made for one.
     #[cfg(feature = "ffmpeg")]
     ten_bit: bool,
-    /// The outputs files and lists play into: unlisted, in a group of their own.
+    /// The outputs files and lists play into: unlisted, in a group of their own. The last
+    /// is for those opened now; one from before a Node was there stays for what plays.
     #[cfg(feature = "ffmpeg")]
-    publisher: idn_open_protocol::api::Publisher,
+    publishers: Mutex<Vec<Arc<idn_open_protocol::api::Publisher>>>,
     #[cfg(feature = "ffmpeg")]
     players: Mutex<std::collections::BTreeMap<u32, (String, idn_ffmpeg::player::FilePlayer)>>,
     /// The compositor's GPU: files' pictures decoded there stay there (§E.27).
@@ -420,7 +435,10 @@ struct Media {
     #[cfg(feature = "ffmpeg")]
     looping: Mutex<std::collections::BTreeSet<u32>>,
     /// The machine's Node: its media folder (relative names) and the site's library.
-    node: Option<Arc<idn_open_protocol::node::Node>>,
+    node: NodeCell,
+    /// The Node was reached after the start: files found in the switcher's own folder until
+    /// then are still.
+    late: std::sync::atomic::AtomicBool,
     /// The folders local files may be in besides the Node's media folder as it is now
     /// (§S.17a): the titles' data folders (the switcher's own, the media folder at start)
     /// and the recordings folder.

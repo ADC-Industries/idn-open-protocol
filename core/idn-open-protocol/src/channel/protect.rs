@@ -3,16 +3,17 @@
 
 use super::*;
 
-/// When live media sessions last reported trouble (losses, skipped frames), in
-/// milliseconds since the Unix epoch: any session, and by the peer device's fingerprint
-/// where it is known (link sessions with enrolled devices).
+/// When live media sessions last reported trouble (losses, skipped frames): any session,
+/// and by the peer device's fingerprint where it is known (link sessions with enrolled
+/// devices). (Not the time of day: a clock set back held every transfer slowed until it
+/// had caught up.)
 pub(super) struct Trouble {
-    pub(super) any: u64,
-    pub(super) by_device: BTreeMap<String, u64>,
+    pub(super) any: Option<Instant>,
+    pub(super) by_device: BTreeMap<String, Instant>,
 }
 
 pub(super) static TROUBLE: Mutex<Trouble> = Mutex::new(Trouble {
-    any: 0,
+    any: None,
     by_device: BTreeMap::new(),
 });
 
@@ -22,14 +23,13 @@ pub(super) const TROUBLE_HOLD: Duration = Duration::from_secs(5);
 /// A live media session lost or skipped frames, with the device `peer` (its
 /// fingerprint) if known: transfers slow down, as [`TroubleResponse`] says (§E.12.5).
 pub(crate) fn video_trouble(peer: Option<&str>) {
-    let now = idn_common::epoch::millis();
+    let now = Instant::now();
     let mut t = TROUBLE.lock_ok();
-    t.any = now;
+    t.any = Some(now);
     if let Some(fp) = peer {
         t.by_device.insert(fp.to_owned(), now);
     }
-    let hold = TROUBLE_HOLD.as_millis() as u64;
-    t.by_device.retain(|_, at| now.saturating_sub(*at) < hold);
+    t.by_device.retain(|_, at| at.elapsed() < TROUBLE_HOLD);
 }
 
 /// Whether trouble was reported within [`TROUBLE_HOLD`]: with device `peer`, or with
@@ -38,9 +38,9 @@ pub(super) fn trouble_with(peer: Option<&str>) -> bool {
     let t = TROUBLE.lock_ok();
     let at = match peer {
         None => t.any,
-        Some(fp) => t.by_device.get(fp).copied().unwrap_or(0),
+        Some(fp) => t.by_device.get(fp).copied(),
     };
-    idn_common::epoch::millis().saturating_sub(at) < TROUBLE_HOLD.as_millis() as u64
+    at.is_some_and(|at| at.elapsed() < TROUBLE_HOLD)
 }
 
 /// A token bucket shared by all transfers: the application's cap.

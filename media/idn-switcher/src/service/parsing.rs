@@ -36,6 +36,32 @@ pub(super) const STREAM_ADD_FIELDS: &[&str] = &[
     "floor_mbps",
 ];
 
+/// The sizes a stream or recording may have, each way: smaller ones not every encoder
+/// takes.
+const STREAM_SIDE: std::ops::RangeInclusive<usize> = 64..=8192;
+
+/// A destination's own `size` (`"1280x720"`), if it has one: each side within
+/// [`STREAM_SIDE`] and even (4:2:0 pictures have no odd ones).
+pub(super) fn stream_size(v: &Value) -> Result<Option<(usize, usize)>, String> {
+    let Some(sz) = v["size"].as_str().filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    idn_common::text::parse_size(sz)
+        .filter(|(w, h)| {
+            [w, h]
+                .into_iter()
+                .all(|n| STREAM_SIDE.contains(n) && n.is_multiple_of(2))
+        })
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "size: WxH, as 1280x720, each an even number from {} to {}",
+                STREAM_SIDE.start(),
+                STREAM_SIDE.end()
+            )
+        })
+}
+
 /// Keys people give `stream_add` that it takes under another name, and what to say.
 pub(super) const STREAM_ADD_HINTS: &[(&str, &str)] = &[
     ("width", "give the picture size as \"size\": \"1280x720\""),

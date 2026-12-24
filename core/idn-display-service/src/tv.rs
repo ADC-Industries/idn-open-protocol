@@ -9,6 +9,32 @@ use crate::typed::{TvMuteAsk, TvPowerAsk, TvVolumeAsk};
 pub const TV_EVERY: Duration = Duration::from_secs(10);
 /// How soon after a `tv` command its TV is asked again (one turning on says so).
 const TV_AFTER_COMMAND: Duration = Duration::from_secs(2);
+/// The `tv` commands whose TVs are still to be asked after them: when the first and the
+/// last of them ended. (A poll that comes sooner doesn't count: the TV still says what it
+/// was.)
+#[derive(Debug, Default)]
+pub(super) struct TvSoon(Option<(Instant, Instant)>);
+
+impl TvSoon {
+    /// A command ended at `now`.
+    pub(super) fn command(&mut self, now: Instant) {
+        self.0 = Some((self.0.map_or(now, |(first, _)| first), now));
+    }
+
+    /// Whether the TVs are to be asked at `now`: [`TV_AFTER_COMMAND`] after a command. A
+    /// command later than that first one has its own ask still to come.
+    pub(super) fn due(&mut self, now: Instant) -> bool {
+        let after = |t: Instant| now.saturating_duration_since(t) >= TV_AFTER_COMMAND;
+        match self.0 {
+            Some((first, last)) if after(first) => {
+                self.0 = (!after(last)).then_some((last, last));
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The answer where the machine has no HDMI-CEC.
 pub use idn_cec::NO_CEC;
 /// The most volume steps one `tv` command takes.
@@ -152,7 +178,7 @@ impl Service {
             })
             .and_then(|()| mute.map_or(Ok(()), |m| took(self.driver.tv_mute(&at, m.muted()))));
         // (Asked again soon even after a failure: what went before it may have changed it.)
-        self.tv_soon.store(true, Ordering::Relaxed);
+        self.tv_soon.lock_ok().command(Instant::now());
         done?;
         let mut asked = serde_json::Map::new();
         if let Some(a) = ask {
@@ -256,12 +282,8 @@ impl Service {
             .spawn(move || {
                 let mut last: Option<Instant> = None;
                 while !me.stop.load(Ordering::Relaxed) {
-                    let soon = me.tv_soon.load(Ordering::Relaxed);
-                    let due = last.is_none_or(|t| {
-                        t.elapsed() >= TV_EVERY || (soon && t.elapsed() >= TV_AFTER_COMMAND)
-                    });
-                    if due {
-                        me.tv_soon.store(false, Ordering::Relaxed);
+                    let soon = me.tv_soon.lock_ok().due(Instant::now());
+                    if soon || last.is_none_or(|t| t.elapsed() >= TV_EVERY) {
                         me.poll_tv();
                         last = Some(Instant::now());
                     }

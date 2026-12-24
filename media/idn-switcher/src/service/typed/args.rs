@@ -50,6 +50,11 @@ pub enum ListItem {
         /// Seconds a picture shows (0.1–3600; the list's `seconds` if missing).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seconds: Option<f64>,
+        /// Its id, as the state gave it: which item it is when the list is sent back
+        /// changed (a file may be in it twice). Left out: a new item's, or the id of the
+        /// item with its file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
     },
 }
 

@@ -24,7 +24,7 @@ impl Service {
     /// (a carried token was ignored and the request ran as
     /// `local`.)
     pub fn local_caller(&self, r: &Request) -> Result<Who, Response> {
-        match self.tokens.as_ref().and_then(|t| t.who(r)) {
+        match self.token_check().and_then(|t| t.who(r)) {
             Some(Ok(w)) => Ok(w),
             Some(Err(e)) => Err(idn_web::auth::refused(&e)),
             None => Ok(Who::local(r)),
@@ -153,18 +153,21 @@ impl idn_web::engine::Engine for Service {
     /// change without the engine knowing (a playing file's position): looked at each
     /// second, through one look shared by every client ([`OutsideLook`]).
     fn wait_change(&self, after: u64, timeout: Duration) {
-        let streams_v = *self.streams.version.lock_ok();
+        // What `after` counts besides the engine's changes ([`Self::quick_version`]).
+        let beside = || {
+            self.show_version.load(std::sync::atomic::Ordering::Relaxed)
+                + *self.streams.version.lock_ok()
+        };
         let outside_v = self.outside_version();
         for _ in 0..timeout.as_secs().max(1) {
-            let show_v = self.show_version.load(std::sync::atomic::Ordering::Relaxed);
+            let others = beside();
             // (The engine's version moves on the timers' seconds too.)
             if self
                 .sw
-                .wait_change(after.saturating_sub(show_v), Duration::from_secs(1))
-                + show_v
+                .wait_change(after.saturating_sub(others), Duration::from_secs(1))
+                + others
                 > after
-                || self.show_version.load(std::sync::atomic::Ordering::Relaxed) != show_v
-                || *self.streams.version.lock_ok() != streams_v
+                || beside() != others
                 || self.outside_version() != outside_v
             {
                 break;

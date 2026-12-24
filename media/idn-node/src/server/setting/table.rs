@@ -1102,9 +1102,9 @@ pub(crate) fn change_from_message(m: &Element) -> Change {
 /// token a program asked for while programs need approval: who may use the Node,
 /// its LAN password, site and passphrase are refused. A key that is present changes the
 /// setting; "" clears an optional one.
-pub(crate) fn change_from_panel(v: &Value, limited: bool) -> Result<Change, String> {
+pub(crate) fn change_from_panel(v: &Value, limited: bool) -> Result<Change, Refusal> {
     if limited && refused_to_limited(v) {
-        return Err("this session was opened by a program: approvals, the LAN password, the site and its Site Manager are changed by an administrator's session, or while programs need no approval".into());
+        return Err(Code::NotAllowed.why("this session was opened by a program: approvals, the LAN password, the site and its Site Manager are changed by an administrator's session, or while programs need no approval"));
     }
     let mut c = Change::default();
     for r in ROWS {

@@ -1,7 +1,8 @@
 //! The Site Manager's one store and its state folder's files (idn-store.md §ST.6): on
 //! Postgres the store keeps the folder's files too, so after the Site Manager's own writes
 //! there (users, keys, templates, presets, settings) what changed is sent at once; the
-//! store's sync every 30 seconds catches what libraries write on their own. Nothing on
+//! store's sync every 30 seconds catches what libraries write on their own, and a last one
+//! at the stop ([`last`]) what was finished since. Nothing on
 //! redb, where the folder is the store.
 //!
 //! A folder's store is registered while its Site Manager runs ([`register`], ended by
@@ -119,6 +120,23 @@ pub(crate) fn voice_store_of(dir: &Path) -> Option<idn_store::Store> {
         .iter()
         .find(|(d, _)| d == dir)
         .map(|(_, s)| s.clone())
+}
+
+/// The last of what changed in `dir` sent to its store at a stop, if one is registered,
+/// once everything that writes there has finished
+/// ([`idn_store::Store::files_sync_last`]): no file begun after `until`. A failure is
+/// logged (after the name it was registered with, when it has one).
+pub(crate) fn last(dir: &Path, until: std::time::Instant) {
+    if let Some((s, name)) = registered(dir)
+        && let Err(e) = s.files_sync_last(dir, until)
+    {
+        crate::link::server::log_as(name.as_deref(), &not_sent(&e));
+    }
+}
+
+/// What the log says when a stop's last sync failed.
+pub(crate) fn not_sent(why: &dyn std::fmt::Display) -> String {
+    format!("site manager: stopping: the state folder's last changes not sent to the store: {why}")
 }
 
 /// After a write of the Site Manager's own in `dir`: what changed in the folder sent to

@@ -61,28 +61,26 @@ fn two_machines_are_never_under_one_topic() {
 }
 
 /// With the TCP broker off but the link component beside it, the machines are still
-/// published (the link's clients and journal take them), and their events reach the
-/// site's journal.
+/// published (the link's clients take them); with neither, each still has its topic level.
 #[test]
 fn machines_published_with_the_link_and_no_tcp_broker() {
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-link-only");
     let m = SiteMqtt::new(&dir, None).unwrap();
     assert!(!m.running() && !m.publishes());
     use std::sync::Arc;
-    let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
-    let journal = crate::journal::Journal::open(&store, None).unwrap();
-    m.set_journal(journal.clone());
-    m.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
-    assert!(m.publishes());
     let machine = |online: bool| {
         json!({"machines": [{"name": "Lobby", "fingerprint": "ab12", "kind": "node",
                 "online": online, "revoked": false}]})
     };
     m.publish_machines(&machine(true));
-    assert!(m.said.lock_ok().contains_key(""), "the list published");
+    assert!(m.said.lock_ok().is_empty() && reports(&m).is_empty());
+    assert_eq!(m.level_of("ab12").as_deref(), Some("lobby"));
+    assert!(m.level_of("cd34").is_none());
+    m.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
+    assert!(m.publishes());
     m.publish_machines(&machine(false));
-    let events = journal.after(0, 100).unwrap();
-    assert!(events.iter().any(|e| e["event"] == "offline"), "{events:?}");
+    assert!(m.said.lock_ok().contains_key(""), "the list published");
+    assert_eq!(reports(&m), ["idn/lobby/report"]);
 }
 
 /// The machines' reports retained on `m`'s broker now, by topic.
@@ -120,16 +118,12 @@ fn a_report_kept_from_before_a_start_goes_with_its_machine() {
     assert_eq!(reports(&again), ["idn/lobby/report"]);
 }
 
-/// A machine renamed is not told as having left: only its old topic is cleared (bug
-/// run 2026-12).
+/// A machine renamed, or gone from the site: its old topic is cleared.
 #[test]
-fn a_renamed_machine_has_not_left() {
+fn a_topic_no_machine_has_is_cleared() {
     use std::sync::Arc;
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-rename");
     let m = SiteMqtt::new(&dir, None).unwrap();
-    let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
-    let journal = crate::journal::Journal::open(&store, None).unwrap();
-    m.set_journal(journal.clone());
     m.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
     let booth = |name: &str| {
         json!({"machines": [{"name": name, "fingerprint": "ab12", "kind": "node",
@@ -138,12 +132,10 @@ fn a_renamed_machine_has_not_left() {
     m.publish_machines(&booth("Booth"));
     m.publish_machines(&booth("Booth 2"));
     assert_eq!(reports(&m), ["idn/booth-2/report"]);
-    let events = journal.after(0, 100).unwrap();
-    assert!(!events.iter().any(|e| e["event"] == "left"), "{events:?}");
-    // Gone from the site for real: it has.
+    assert_eq!(m.level_of("ab12").as_deref(), Some("booth-2"));
     m.publish_machines(&json!({ "machines": [] }));
-    let events = journal.after(0, 100).unwrap();
-    assert!(events.iter().any(|e| e["event"] == "left"), "{events:?}");
+    assert!(reports(&m).is_empty());
+    assert!(m.level_of("ab12").is_none());
 }
 
 /// The broker on loopback: a program connects without a login, gets the machines
@@ -212,100 +204,18 @@ fn the_sites_broker_carries_machines_and_programs_topics() {
     assert!(m.settings()["listening"].is_null());
 }
 
-/// The trust connection tells a change once, and only for a machine the link doesn't
-/// tell it for (a Node on both logged "offline" and "online" twice).
+/// The journal's events reach the broker's clients, on `idn/site/events`.
 #[test]
-fn the_trust_connection_tells_only_what_the_link_does_not() {
-    assert_eq!(
-        trust_event(None, true, false),
-        None,
-        "first seen: no change"
-    );
-    assert_eq!(trust_event(Some(true), true, false), None);
-    assert_eq!(trust_event(Some(true), false, false), Some("offline"));
-    assert_eq!(trust_event(Some(false), true, false), Some("online"));
-    assert_eq!(
-        trust_event(Some(true), false, true),
-        None,
-        "the link's to tell"
-    );
-    assert_eq!(
-        trust_event(Some(false), true, true),
-        None,
-        "the link's to tell"
-    );
-}
-
-/// A machine with a record on the link: its online and offline come from the link's
-/// journal only, none from here.
-#[test]
-fn a_linked_machine_gets_no_trust_events() {
-    let dir = idn_common::testing::TempDir::new("idn-site-mqtt-linked");
-    let m = SiteMqtt::new(&dir, None).unwrap();
-    use std::sync::Arc;
-    let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
-    let journal = crate::journal::Journal::open(&store, None).unwrap();
-    m.set_journal(journal.clone());
-    m.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
-    let machine = |online: bool| {
-        json!({"machines": [{"name": "Lobby", "fingerprint": "ab12", "kind": "node",
-                "online": online, "revoked": false, "link": {"topic": "lobby"}}]})
-    };
-    m.publish_machines(&machine(true));
-    m.publish_machines(&machine(false));
-    m.publish_machines(&machine(true));
-    let events = journal.after(0, 100).unwrap();
-    assert!(
-        !events
-            .iter()
-            .any(|e| e["event"] == "offline" || e["event"] == "online"),
-        "{events:?}"
-    );
-}
-
-/// With nothing published (no broker listening, no link component) the trust
-/// connection's `offline` and `online` are still told, once each: a machine on the LAN
-/// only has no others.
-#[test]
-fn trust_events_without_publishing() {
-    let dir = idn_common::testing::TempDir::new("idn-site-mqtt-unpublished");
-    let m = SiteMqtt::new(&dir, None).unwrap();
-    let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
-    let journal = crate::journal::Journal::open(&store, None).unwrap();
-    m.set_journal(journal.clone());
-    assert!(!m.publishes());
-    let machine = |online: bool| {
-        json!({"machines": [{"name": "Lobby", "fingerprint": "ab12", "kind": "node",
-                "online": online, "revoked": false}]})
-    };
-    m.publish_machines(&machine(true));
-    m.publish_machines(&machine(false));
-    m.publish_machines(&machine(true));
-    let events: Vec<String> = journal
-        .after(0, 100)
-        .unwrap()
-        .iter()
-        .map(|e| e["event"].as_str().unwrap_or("").to_owned())
-        .collect();
-    assert_eq!(events, ["offline", "online"]);
-    assert!(reports(&m).is_empty(), "nothing published");
-    assert!(m.said.lock_ok().is_empty());
-}
-
-/// A machine that goes away and comes back: "offline", then "online".
-#[test]
-fn events_for_a_machine_going_and_coming_back() {
+fn the_journals_events_are_published() {
     use rumqttc::v5::mqttbytes::QoS;
     use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-ev");
     let m = SiteMqtt::new(&dir, None).unwrap();
     m.set(true, "127.0.0.1:0").unwrap();
     let addr: SocketAddr = m.settings()["listening"].as_str().unwrap().parse().unwrap();
-    let machine = |online: bool| {
-        json!({"machines": [{"name": "Booth", "fingerprint": "ab", "kind": "app",
-                "online": online, "revoked": false}]})
-    };
-    m.publish_machines(&machine(true));
+    let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+    let journal = crate::journal::Journal::open(&store, None).unwrap();
+    journal.set_broker(m.broker().clone());
     let rt = tokio::runtime::Runtime::new().unwrap();
     let got = rt.block_on(async {
         let (c, mut el) = AsyncClient::new(MqttOptions::new("ev", "127.0.0.1", addr.port()), 20);
@@ -313,20 +223,15 @@ fn events_for_a_machine_going_and_coming_back() {
             .await
             .unwrap();
         let mut got = Vec::new();
-        let mut step = 0;
         let end = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while tokio::time::Instant::now() < end && got.len() < 2 {
             match tokio::time::timeout(std::time::Duration::from_millis(200), el.poll()).await {
                 Ok(Ok(Event::Incoming(Incoming::SubAck(_)))) => {
-                    m.publish_machines(&machine(false));
-                    step = 1;
+                    journal.put(json!({"event": "online", "fingerprint": "ab"}));
+                    journal.put(json!({"event": "offline", "fingerprint": "ab"}));
                 }
                 Ok(Ok(Event::Incoming(Incoming::Publish(p)))) => {
                     got.push(String::from_utf8_lossy(&p.payload).into_owned());
-                    if step == 1 {
-                        m.publish_machines(&machine(true));
-                        step = 2;
-                    }
                 }
                 _ => {}
             }
@@ -334,8 +239,8 @@ fn events_for_a_machine_going_and_coming_back() {
         got
     });
     assert_eq!(got.len(), 2, "{got:?}");
-    assert!(got[0].contains(r#""event":"offline""#), "{got:?}");
-    assert!(got[1].contains(r#""event":"online""#), "{got:?}");
+    assert!(got[0].contains(r#""event":"online""#), "{got:?}");
+    assert!(got[1].contains(r#""event":"offline""#), "{got:?}");
 }
 
 /// Off ends the connected clients too, not only new connections.

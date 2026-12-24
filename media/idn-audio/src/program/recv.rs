@@ -23,6 +23,7 @@ pub(super) fn recv_routable(
     kind: idn_open_protocol::node::routing::ReceiverKind,
     identifier: crate::identify::Identifier,
 ) {
+    use idn_open_protocol::audio::{Follow, RoutedLanes};
     use idn_open_protocol::node::routing::{AudioReceiver, Router, RouterConfig, RouterEvent};
     let fail = |m: String| -> ! {
         eprintln!("idn-audio: {m}");
@@ -53,8 +54,7 @@ pub(super) fn recv_routable(
         rx.routes().len()
     );
     // One lane per transmitter, made as its sound first arrives.
-    let lanes: Arc<std::sync::Mutex<std::collections::BTreeMap<String, crate::Lane>>> =
-        Arc::default();
+    let lanes: Arc<std::sync::Mutex<RoutedLanes>> = Arc::default();
     // The device lanes are made on now (`None` while it is away); taken with `lanes`
     // held (that order), so no lane is made on a device just let go.
     let maker = Arc::new(std::sync::Mutex::new(Some(first.lanes())));
@@ -63,10 +63,7 @@ pub(super) fn recv_routable(
         rx.attach_mixer(&first.lanes().mixer());
     }
     // Each route's lane lock to the Node, for its status and the Site Manager's.
-    {
-        let lanes = lanes.clone();
-        rx.lanes_from(move |tx| lanes.lock_ok().get(tx).map(crate::Lane::stats));
-    }
+    RoutedLanes::report_to(&lanes, &rx);
     // The playback's own latency, unless the site sets the receiver's (§A.12).
     let own_ms = st.target_ms;
     let router = {
@@ -81,42 +78,26 @@ pub(super) fn recv_routable(
             },
             move |ev| match ev {
                 RouterEvent::Block(b) => {
-                    let mut l = lanes.lock_ok();
-                    let lane = match l.entry(b.tx.to_owned()) {
-                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(e) => {
-                            // The device away: the block dropped.
-                            let Some(m) = maker.lock_ok().clone() else {
-                                return;
-                            };
-                            // Adapting (no latency asked for, R.30): from the path's
-                            // start, in line with the other transmitters; the site's
-                            // latency still wins.
-                            e.insert(if adaptive {
-                                m.lane_adaptive(b.path.start_ms())
-                            } else {
-                                m.lane()
-                            })
-                        }
-                    };
-                    if adaptive {
-                        lane.follow_site(b.latency_ms);
+                    let follow = if adaptive {
+                        Follow::Site(b.latency_ms)
                     } else {
-                        lane.follow_latency(b.latency_ms.unwrap_or(own_ms));
-                    }
-                    let at = idn_open_protocol::audio::site_time(
-                        b.audio.header.timestamp,
-                        b.audio.header.metadata.as_deref(),
-                    );
-                    lane.push_timed(
-                        b.audio.header.sample_rate,
-                        &b.audio.channels,
-                        Some(b.map),
-                        at,
-                    );
+                        Follow::Held(b.latency_ms.unwrap_or(own_ms))
+                    };
+                    lanes.lock_ok().play(&b, follow, || {
+                        // The device away: the block dropped.
+                        let m = maker.lock_ok().clone()?;
+                        // Adapting (no latency asked for, R.30): from the path's start,
+                        // in line with the other transmitters; the site's latency still
+                        // wins.
+                        Some(if adaptive {
+                            m.lane_adaptive(b.path.start_ms())
+                        } else {
+                            m.lane()
+                        })
+                    });
                 }
                 RouterEvent::Gone(tx) => {
-                    lanes.lock_ok().remove(tx);
+                    lanes.lock_ok().gone(tx);
                 }
                 // A transmitter asks this receiver to identify itself: it plays sound, so
                 // the tone when asked, on its channels only, on the device as it is now.

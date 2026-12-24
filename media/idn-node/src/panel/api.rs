@@ -9,7 +9,7 @@ impl State {
     pub(super) fn route(&self, r: Request, ok: bool, lan: bool) -> Response {
         match (r.method.as_str(), r.path.as_str()) {
             (_, p) if p.starts_with("/api/") && !ok => {
-                Response::json_err("401 Unauthorized", "not logged in")
+                refused::http("401 Unauthorized", Code::NotSignedIn.why("not logged in"))
             }
             // The panel's audit (idn-site-manager.md §SM.3.6): newest first.
             ("GET", "/api/v1/audit") => web::audit::answer(&self.audit, &r),
@@ -35,11 +35,11 @@ impl State {
                     let n = r.param("lines").and_then(|v| v.parse().ok()).unwrap_or(200);
                     match self.core.program_log_tail(app, n) {
                         Some(l) => Response::json(json!({"app": app, "lines": l}).to_string()),
-                        None => Response::json_err("404 Not Found", "no log for that program"),
+                        None => refused::http("404 Not Found", Code::NotFound.why("no log for that program")),
                     }
                 }
             },
-            _ => Response::json_err("404 Not Found", "not found"),
+            _ => refused::http("404 Not Found", Code::NotFound.why("not found")),
         }
     }
 }

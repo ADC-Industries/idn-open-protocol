@@ -8,6 +8,7 @@
 
 pub mod clap;
 pub mod engine;
+mod host_clock;
 mod vst3;
 
 clack_plugin::clack_export_entry!(clap::IdnEntry);

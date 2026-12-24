@@ -50,6 +50,7 @@ impl NodeCore {
                     last_address: r.last_address,
                     active,
                     revoked: r.revoked,
+                    damaged: r.damaged,
                     last_active: r.last_active,
                     slot,
                 }
@@ -155,10 +156,8 @@ impl NodeCore {
         };
         if let Some(slot) = self.slot_at(&server) {
             if self.record(&slot).revoked {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "that site revoked this machine: forget it first, then join it again",
-                ));
+                return Err(Code::CodeRevoked
+                    .io("that site revoked this machine: forget it first, then join it again"));
             }
             return Ok((self.compose(now, Some(&slot)), None));
         }
@@ -202,31 +201,34 @@ impl NodeCore {
 
     /// Makes `which` (a slot, site id or name) the active site (§N.43.2): by hand, or by
     /// the auto-switch (`auto`).
-    pub fn switch_site(&self, which: &str, auto: bool) -> Result<(), String> {
+    pub fn switch_site(&self, which: &str, auto: bool) -> Result<(), Refusal> {
         let slot = self
             .find_slot(which)
-            .ok_or_else(|| format!("no remembered site {which:?}"))?;
+            .ok_or_else(|| Code::NotFound.why(format!("no remembered site {which:?}")))?;
         let _one_at_a_time = self.changing.lock_ok();
         let now = self.settings();
         if now.site.as_deref() == Some(slot.as_str()) {
             return Ok(());
         }
         if self.site_locked() {
-            return Err("this machine is locked by its site: its Site Manager lets it go".into());
+            return Err(Code::SiteLocked
+                .why("this machine is locked by its site: its Site Manager lets it go"));
         }
         // A hold that came while the network was searched.
         if auto && !self.site_holds.lock_ok().is_empty() {
-            return Err("a program holds the auto-switch back".into());
+            return Err(Code::Conflict.why("a program holds the auto-switch back"));
         }
         if self.runs_own_site_now(&now) {
-            return Err("this machine runs its site's Site Manager: turn that off first".into());
+            return Err(Code::Conflict
+                .why("this machine runs its site's Site Manager: turn that off first"));
         }
         let r = self.record(&slot);
         if r.revoked {
-            return Err("that site revoked this machine: forget it, then join it again".into());
+            return Err(Code::CodeRevoked
+                .why("that site revoked this machine: forget it, then join it again"));
         }
         if !self.slot_joined(&slot) {
-            return Err("that site hasn't approved this machine yet".into());
+            return Err(Code::Conflict.why("that site hasn't approved this machine yet"));
         }
         self.tag_crashes();
         let from = now.site.clone().map(|s| self.record(&s));
@@ -241,7 +243,7 @@ impl NodeCore {
                 ..Default::default()
             },
         )
-        .map_err(|e| format!("saving: {e}"))?;
+        .map_err(|e| Refusal::from(e).said(|e| format!("saving: {e}")))?;
         if !auto {
             // Until the site chosen has been connected and lost again (§N.43.2): not the
             // next turn it isn't connected yet.
@@ -274,13 +276,13 @@ impl NodeCore {
 
     /// Forgets a remembered site that isn't active (§N.43.3): its folder deleted; the site
     /// isn't told.
-    pub fn forget_site(&self, which: &str) -> Result<(), String> {
+    pub fn forget_site(&self, which: &str) -> Result<(), Refusal> {
         let slot = self
             .find_slot(which)
-            .ok_or_else(|| format!("no remembered site {which:?}"))?;
+            .ok_or_else(|| Code::NotFound.why(format!("no remembered site {which:?}")))?;
         let _one_at_a_time = self.changing.lock_ok();
         if self.settings().site.as_deref() == Some(slot.as_str()) {
-            return Err("that site is active: leave it instead".into());
+            return Err(Code::Conflict.why("that site is active: leave it instead"));
         }
         let r = self.record(&slot);
         // A site still being joined: the join ends with it (its membership ran on in the
@@ -322,7 +324,7 @@ impl NodeCore {
         };
         match r {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("bad", &e),
+            Err(e) => rq.refused(e),
         }
     }
 }

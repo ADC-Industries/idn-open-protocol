@@ -9,6 +9,7 @@
 //! renewals apply without a restart.
 
 use super::{Handler, PasswordGate, Request, Response, TokenCheck, Who};
+use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -18,6 +19,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 pub use idn_open_protocol::access::{Membership, process_membership, use_membership};
 
@@ -191,7 +193,7 @@ impl Large {
     }
 }
 
-/// How often [`start_when`] looks whether the port is wanted.
+/// How often [`start_when`] and [`start_while`] look whether the port is wanted.
 const START_LOOK: std::time::Duration = std::time::Duration::from_secs(3);
 /// After a failed start, the wait before the next: from the first, doubled each time up
 /// to the most.
@@ -271,7 +273,8 @@ pub fn start_when_large(
 /// As [`start_when`], but following `want` both ways: the port runs while it says so and
 /// is stopped when it no longer does (a device taken off its site's network stops
 /// listening on the one it is on), started again when it does again; a start that
-/// failed is tried again. Looked at every few seconds, until `stop`.
+/// failed is tried again, less often each time, and `say` hears each new reason once.
+/// Looked at every few seconds, until `stop`.
 pub fn start_while(
     dir: &Path,
     name: &'static str,
@@ -288,9 +291,13 @@ pub fn start_while(
         .spawn(move || {
             // The running port's own stop.
             let mut running: Option<Arc<AtomicBool>> = None;
+            // Failed starts: when the next try is due, and why the last one failed.
+            let mut retry = Backoff::new(START_RETRY_FIRST, START_RETRY_MOST);
+            let mut next = Instant::now();
+            let mut failed: Option<String> = None;
             while !stop.load(Ordering::Relaxed) {
                 match (want(), &running) {
-                    (true, None) => {
+                    (true, None) if Instant::now() >= next => {
                         let mine = Arc::new(AtomicBool::new(false));
                         match start_for_large(
                             &dir,
@@ -306,8 +313,19 @@ pub fn start_while(
                                     "on the network at https://<this machine>:{port}/ (in a site: the site's certificate; else this one, {fp})"
                                 ));
                                 running = Some(mine);
+                                retry.reset();
+                                failed = None;
                             }
-                            Err(e) => say(&format!("not on the network: {e}")),
+                            Err(e) => {
+                                next = Instant::now() + retry.next();
+                                let why = e.to_string();
+                                if failed.as_ref() != Some(&why) {
+                                    say(&format!(
+                                        "not on the network: {why} (trying again until it works)"
+                                    ));
+                                    failed = Some(why);
+                                }
+                            }
                         }
                     }
                     (false, Some(r)) => {
@@ -315,9 +333,15 @@ pub fn start_while(
                         running = None;
                         say("off the network (no longer wanted there)");
                     }
+                    // Not wanted: wanted again, it is tried at once.
+                    (false, None) => {
+                        retry.reset();
+                        next = Instant::now();
+                        failed = None;
+                    }
                     _ => {}
                 }
-                std::thread::sleep(std::time::Duration::from_secs(3));
+                std::thread::sleep(START_LOOK);
             }
             if let Some(r) = running {
                 r.store(true, Ordering::Relaxed);
@@ -469,5 +493,32 @@ mod tests {
         };
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(up, "never on the network: {said:?}");
+    }
+
+    /// A port followed both ways whose start keeps failing says so once, not at every
+    /// try, and comes up once the port is free. (Real time: tries 3 and 6 s apart.)
+    #[test]
+    fn a_followed_port_says_a_failure_once() {
+        let d = idn_common::testing::TempDir::new("lan-follow-again");
+        let held = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handler: Handler = Arc::new(|_r: Request| Response::json_err("404 Not Found", "no"));
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let say = move |s: &str| {
+            let _ = tx.send(s.to_owned());
+        };
+        start_while(&d, "test", port, stop.clone(), handler, || true, say);
+        let first = rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        // Past the second try, which fails the same way.
+        std::thread::sleep(START_LOOK + std::time::Duration::from_secs(2));
+        let again = rx.try_recv();
+        drop(held);
+        let up = rx.recv_timeout(std::time::Duration::from_secs(40));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(first.starts_with("not on the network"), "{first}");
+        assert!(again.is_err(), "said again: {again:?}");
+        let up = up.unwrap();
+        assert!(up.starts_with("on the network"), "{up}");
     }
 }

@@ -5,6 +5,7 @@
 //! after it (the machine's side keeps its own).
 
 use super::*;
+use idn_common::code::Code;
 
 /// Opens the machine's service first (an answer with the reason when it can't be), then
 /// upgrades; an Operator's (it reaches into the machine, as a command does).
@@ -29,7 +30,7 @@ pub(super) async fn machine_stream(
     let user = c.name;
     let mut st = match app.sm.open_stream_by(&fp, &service, &user, class).await {
         Ok(s) => s,
-        Err(e) => return err(stream_refused(&e), e),
+        Err(e) => return stream_refused(&e),
     };
     ws.on_upgrade(move |socket| async move {
         let _ = idn_link::stream::splice_ws(&mut st, socket, &service).await;
@@ -60,8 +61,9 @@ pub(super) async fn machine_display(
     }
     // A WebSocket can't cross this way (one request, one answer).
     if h.contains_key(axum::http::header::UPGRADE) {
-        return err(
+        return idn_web::axum::refused(
             StatusCode::NOT_IMPLEMENTED,
+            Code::Unsupported,
             "a WebSocket can't be forwarded by the Site Manager",
         );
     }
@@ -86,7 +88,7 @@ pub(super) async fn machine_display(
         .await
     {
         Ok(s) => s,
-        Err(e) => return err(stream_refused(&e), e),
+        Err(e) => return stream_refused(&e),
     };
     let got = idn_link::http::ask(&mut st, &head, &body).await;
     if method != axum::http::Method::GET {
@@ -135,18 +137,24 @@ pub(super) async fn machine_display(
             }
             resp
         }
-        Err(e) => err(stream_refused(&e), e),
+        Err(e) => stream_refused(&e),
     }
 }
 
 /// The answer for a stream that couldn't be opened or answered.
-fn stream_refused(e: &std::io::Error) -> StatusCode {
-    match e.kind() {
+fn stream_refused(e: &std::io::Error) -> Response {
+    let status = match e.kind() {
         std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
         std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
         std::io::ErrorKind::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
         std::io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
         std::io::ErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::BAD_GATEWAY,
-    }
+    };
+    let code = match idn_common::code::code_of(e) {
+        // (The service behind the link, not this program.)
+        Code::Internal if status == StatusCode::BAD_GATEWAY => Code::OutsideFailed,
+        c => c,
+    };
+    idn_web::axum::refused(status, code, e)
 }

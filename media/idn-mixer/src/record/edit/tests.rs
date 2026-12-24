@@ -1319,6 +1319,47 @@ fn a_cut_lane_stretch_places_every_lane_through_one_speed() {
     assert!(e.to_string().starts_with("speed:"), "{e}");
 }
 
+/// A step, an undo or a redo whose history can't be written is not done at all: the list
+/// and the place in its history are as they were, open and on the disk, and the next one
+/// goes on from there.
+#[test]
+fn a_step_not_saved_is_not_done() {
+    let dir = idn_common::testing::TempDir::new("mixer-edit-not-saved");
+    let d = dir.path();
+    let g = ground();
+    let mut e = Edit::open(d, "cut", RATE, &g, 500).expect("opens");
+    let marker = |at: u64| [op(json!({"op": "marker_add", "at": at}))];
+    e.apply(&marker(5), None, None, None, &g).expect("done");
+    e.apply(&marker(6), None, None, None, &g).expect("done");
+    let file = d.join(list_file("cut").unwrap());
+    let undo = d.join(undo_file("cut").unwrap());
+    let (list, state) = (e.list.clone(), e.state(&g));
+    let text = std::fs::read_to_string(&file).unwrap();
+    // (A folder in the history's place: it can't be written.)
+    std::fs::remove_file(&undo).unwrap();
+    std::fs::create_dir(&undo).unwrap();
+    std::fs::write(undo.join("x"), b"x").unwrap();
+    for r in [
+        e.apply(&marker(7), None, None, None, &g),
+        e.undo(1),
+        e.undo(2),
+    ] {
+        let e = r.expect_err("not saved").to_string();
+        assert!(e.contains("could not be written"), "{e}");
+    }
+    assert_eq!((&e.list, e.state(&g)), (&list, state));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    std::fs::remove_dir_all(&undo).unwrap();
+    // The step turned back is the last one done, now and after a restart.
+    e.undo(1).expect("undone");
+    assert_eq!(e.list.markers.len(), 1);
+    drop(e);
+    let mut e = Edit::open(d, "cut", RATE, &g, 500).expect("opens");
+    assert_eq!(e.history.json()["position"], 1);
+    e.redo(1).expect("done again");
+    assert_eq!(e.list.markers.len(), 2);
+}
+
 /// A history too long for where it is sent goes as its newest steps, a history of its
 /// own: the place in it counted from the steps left.
 #[test]

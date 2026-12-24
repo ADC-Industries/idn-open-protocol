@@ -223,7 +223,7 @@ fn go(dest: &Path, target: &Path, mode: Mode, as_of: Option<&str>) -> (Done, Vec
         mode,
         as_of,
         &host,
-        &mut |_, _| Ok(()),
+        &mut |_| Ok(()),
         &|| false,
         None,
     )
@@ -274,7 +274,7 @@ fn a_copys_archived_items_are_counted() {
         Mode::Merge,
         None,
         &Plain::new(&target),
-        &mut |_, _| Ok(()),
+        &mut |_| Ok(()),
         &|| false,
         None,
     )
@@ -381,7 +381,7 @@ fn a_replace_puts_aside_what_the_copy_has_otherwise_or_not_at_all() {
         Mode::Replace,
         Some("2029-12-01"),
         &Plain::new(&target),
-        &mut |_, _| Ok(()),
+        &mut |_| Ok(()),
         &|| false,
         None,
     );
@@ -422,7 +422,7 @@ fn a_restore_says_what_it_cant_do_and_ends_at_a_stop() {
         Mode::Merge,
         None,
         &Plain::new(&target),
-        &mut |_, _| Err(io::Error::new(io::ErrorKind::Interrupted, "stopped")),
+        &mut |_| Err(io::Error::new(io::ErrorKind::Interrupted, "stopped")),
         &|| false,
         Some(&d.join("owed.json")),
     )
@@ -572,8 +572,8 @@ fn a_copy_restored_through_rclone() {
         Mode::Merge,
         None,
         &Plain::new(&target),
-        &mut |_, n| {
-            came += n;
+        &mut |s| {
+            came += s.came;
             Ok(())
         },
         &|| false,
@@ -600,7 +600,7 @@ fn a_copy_restored_through_rclone() {
         Mode::Merge,
         Some("2030-01-02"),
         &Plain::new(&other),
-        &mut |_, _| Ok(()),
+        &mut |_| Ok(()),
         &|| false,
         None,
     )
@@ -609,6 +609,36 @@ fn a_copy_restored_through_rclone() {
     assert_eq!(read(&other, "songs/a.wav").as_deref(), Some("old"));
     // Each written where it goes: nothing by way of the temporary folder.
     assert!(!temp.exists());
+}
+
+/// A copy with a file under the name it had before only its letters' case changed here, in
+/// a place that takes both names for one: the file isn't brought back beside itself. Another
+/// file is.
+#[test]
+fn a_file_whose_name_changed_in_case_only_is_not_brought_back_beside_itself() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-case");
+    let (root, target) = (d.join("remote"), d.join("here"));
+    let at = |path: &str| format!("IDN/media/box/current/{path}");
+    put(&root, &at("Solo.bin"), "one", JAN2);
+    put(&root, &at("Songs/a.wav"), "sound", JAN2);
+    put(&target, "sOLO.bin", "one", JAN2);
+    put(&target, "songs/a.wav", "sound", JAN2);
+    let stop = AtomicBool::new(false);
+    let look = |share: bool| {
+        let r = idn_rclone::testing::Stand {
+            info: Some(json!({"Precision": 100, "Features": {"CaseInsensitive": share}})),
+            ..Default::default()
+        };
+        let p = idn_rclone::RclonePlace::new(&r, place(&root).remote(), &d.join("tmp"), &stop);
+        let filter = Filter::new(&[] as &[&str]);
+        let pv = look_through(&p, "IDN/media/box", &target, &filter, None, &|| false).unwrap();
+        (pv.same, pv.missing, pv.only_here)
+    };
+    assert_eq!(look(true), (2, 0, 0));
+    assert_eq!(look(false), (0, 2, 2));
+    // Changed here since: the copy's is another file.
+    put(&target, "sOLO.bin", "newer", JAN2 + 60);
+    assert_eq!(look(true), (1, 1, 1));
 }
 
 /// A place that keeps no file's own time, as a store: each file's time is when it got it.
@@ -701,7 +731,7 @@ fn from_a_store_a_file_of_the_same_size_is_told_apart_by_its_content() {
             Mode::Merge,
             None,
             &Plain::new(&target),
-            &mut |_, _| Ok(()),
+            &mut |_| Ok(()),
             stopped,
             None,
         )
@@ -784,7 +814,7 @@ fn from_a_store_a_file_changed_since_at_the_same_size_is_restored_as_of_the_day(
         Mode::Replace,
         Some("2030-01-02"),
         &Plain::new(&target),
-        &mut |_, _| Ok(()),
+        &mut |_| Ok(()),
         &|| false,
         None,
     )
@@ -910,7 +940,7 @@ fn a_destination_that_goes_away_is_waited_for_and_then_given_up_once() {
             Mode::Replace,
             None,
             &Plain::new(target),
-            &mut |_, _| Ok(()),
+            &mut |_| Ok(()),
             &|| false,
             Some(&owed),
             Patience {
@@ -945,6 +975,169 @@ fn a_destination_that_goes_away_is_waited_for_and_then_given_up_once() {
     // Run again: the rest.
     let done = run(&place(&dest), &target, Duration::ZERO);
     assert_eq!((done.fetched, done.owed), (3, 0), "{:?}", done.failed);
+}
+
+/// A store that stops answering once it was asked for some files' SHA-256, until its folders
+/// were asked for a few times more.
+struct Quiet {
+    store: Store,
+    /// How many SHA-256 it still answers, then how often its folders are asked for in vain.
+    left: std::sync::Mutex<(u32, u32)>,
+}
+
+impl Quiet {
+    /// Whether it answers now: `sum` when asked for one, else for its folders.
+    fn answers(&self, sum: bool) -> io::Result<()> {
+        let mut left = self.left.lock().unwrap();
+        match (*left, sum) {
+            ((0, 0), _) => {
+                left.0 = u32::MAX;
+                Ok(())
+            }
+            ((0, _), true) => Err(Leaves::gone()),
+            ((0, _), false) => {
+                left.1 -= 1;
+                Err(Leaves::gone())
+            }
+            (_, true) => {
+                left.0 -= 1;
+                Ok(())
+            }
+            (_, false) => Ok(()),
+        }
+    }
+}
+
+impl Place for Quiet {
+    fn reach(&self, folder: &str) -> io::Result<()> {
+        self.store.reach(folder)
+    }
+    fn files(&self, dir: &str, each: &mut dyn FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
+        self.store.files(dir, each)
+    }
+    fn folders(&self, dir: &str) -> io::Result<Vec<String>> {
+        self.answers(false)?;
+        self.store.folders(dir)
+    }
+    fn size(&self, path: &str) -> io::Result<Option<u64>> {
+        self.store.size(path)
+    }
+    fn put(
+        &self,
+        path: &str,
+        from: &Path,
+        with: idn_rclone::place::PutAs<'_>,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        self.store.put(path, from, with, moved)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.store.rename(from, to)
+    }
+    fn remove(&self, path: &str) -> io::Result<()> {
+        self.store.remove(path)
+    }
+    fn remove_all(&self, dir: &str) -> io::Result<()> {
+        self.store.remove_all(dir)
+    }
+    fn read(
+        &self,
+        path: &str,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Option<u64>> {
+        self.store.read(path, sink)
+    }
+    fn keeps_times(&self) -> bool {
+        false
+    }
+    fn kept_sha256(&self, path: &str) -> io::Result<Option<String>> {
+        self.answers(true)?;
+        self.store.kept_sha256(path)
+    }
+}
+
+/// A merge run again asks a store about each file that came in beside one here: a store that
+/// goes away then is waited for too, and one that stays away is said once, not for each file.
+#[test]
+fn a_store_that_goes_away_as_a_merge_run_again_compares_is_waited_for() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-away-beside");
+    let (dest, target) = (d.join("dest"), d.join("media"));
+    let mut sums = BTreeMap::new();
+    for n in ["a", "b", "c"] {
+        let at = format!("IDN/media/box/current/{n}.txt");
+        put(&dest, &at, "copy", JAN2);
+        sums.insert(at, idn_open_protocol::hash::sha256_hex(b"copy"));
+        put(&target, &format!("{n}.txt"), "mine", JAN2);
+        put(&target, &format!("{n} (2).txt"), "copy", JAN2);
+    }
+    let run = |asks: u32, total: Duration| {
+        let place = Quiet {
+            store: Store(place(&dest), sums.clone()),
+            // (The three looked at as it begins are answered.)
+            left: std::sync::Mutex::new((3, asks)),
+        };
+        restore_with(
+            &place,
+            "IDN/media/box",
+            &target,
+            &Filter::default(),
+            Mode::Merge,
+            None,
+            &Plain::new(&target),
+            &mut |_| Ok(()),
+            &|| false,
+            None,
+            Patience {
+                first: Duration::from_millis(1),
+                most: Duration::from_millis(5),
+                total,
+            },
+        )
+        .unwrap()
+    };
+    let done = run(2, Duration::from_secs(60));
+    assert!(done.failed.is_empty(), "{:?}", done.failed);
+    assert_eq!((done.preview.differing, done.fetched, done.owed), (3, 0, 0));
+    let done = run(u32::MAX, Duration::from_millis(20));
+    assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
+    assert!(done.failed[0].contains("run the restore again"));
+    assert_eq!((done.fetched, done.owed, done.stopped), (0, 3, false));
+}
+
+/// A file that was cut is told of as begun again: nothing that came before the cut stays
+/// counted, and one that ends is on its way no more.
+#[test]
+fn a_file_that_was_cut_is_told_of_from_its_beginning() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-cut");
+    let (dest, target) = (d.join("dest"), d.join("back"));
+    put(&dest, "IDN/media/box/current/a.txt", "abc", JAN2);
+    let mut told = Vec::new();
+    let done = restore_with(
+        &Leaves::after(&dest, 0, 1),
+        "IDN/media/box",
+        &target,
+        &Filter::default(),
+        Mode::Merge,
+        None,
+        &Plain::new(&target),
+        &mut |s| {
+            told.push(s.now);
+            Ok(())
+        },
+        &|| false,
+        None,
+        Patience {
+            first: Duration::from_millis(1),
+            most: Duration::from_millis(5),
+            total: Duration::from_secs(60),
+        },
+    )
+    .unwrap();
+    assert_eq!(done.fetched, 1, "{:?}", done.failed);
+    assert_eq!(
+        told,
+        [Some((0, 3)), Some((1, 3)), Some((0, 3)), Some((3, 3)), None]
+    );
 }
 
 /// A host whose `film.mp4` takes `film.srt` with it, as a library's item does those
@@ -986,7 +1179,7 @@ fn a_file_that_went_with_one_put_aside_comes_back() {
         Mode::Replace,
         None,
         &Attached(&target),
-        &mut |_, _| Ok(()),
+        &mut |_| Ok(()),
         &|| false,
         None,
     )

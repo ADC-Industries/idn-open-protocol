@@ -531,8 +531,10 @@ impl Broker {
         } else if resent {
             PubAckReason::Success
         } else {
-            let kept = self.hook(&m);
+            // Stored first, then handed to the program: a message not stored is sent again
+            // by the client, and would have been acted on twice.
             let routed = self.route(&m, Some(c.client_id), false).is_ok();
+            let kept = if routed { self.hook(&m) } else { None };
             // A command (or a local message going up) acked once it is kept; not kept (or
             // not in 10 s): an error, and a resend isn't taken as a copy.
             let kept = match kept {
@@ -577,7 +579,8 @@ impl Broker {
     }
 
     /// A SUBSCRIBE: the session's filters set, acknowledged, and the retained messages
-    /// its filters ask for queued.
+    /// its filters ask for queued. For a session to keep, refused when it can't be saved:
+    /// the subscription would be gone with the broker's next start.
     async fn on_subscribe<W: AsyncWrite + Unpin>(
         &self,
         c: &mut Conn<'_>,
@@ -586,6 +589,7 @@ impl Broker {
     ) -> End {
         let mut codes = Vec::new();
         let mut send_retained = Vec::new();
+        let mut before = Vec::new();
         let mut gone = false;
         'mine: {
             let mut st = self.0.state.lock_ok();
@@ -596,6 +600,9 @@ impl Broker {
                 break 'mine;
             }
             let sess = st.sessions.entry(c.client_id.to_owned()).or_default();
+            if c.persistent {
+                before = sess.subs.clone();
+            }
             for f in &s.filters {
                 if !mb::valid_filter(&f.path) {
                     codes.push(SubscribeReasonCode::TopicFilterInvalid);
@@ -636,7 +643,18 @@ impl Broker {
         if gone {
             return taken_over(c.v4, wr).await;
         }
-        let _ = self.save_session(c.client_id, false);
+        let refused = self.save_session(c.client_id, false).is_err() && c.persistent;
+        if refused {
+            // As it was before, so that what the client is told is so.
+            if !self.put_subs_back(c, before) {
+                return taken_over(c.v4, wr).await;
+            }
+            for code in &mut codes {
+                if matches!(code, SubscribeReasonCode::Success(_)) {
+                    *code = SubscribeReasonCode::Unspecified;
+                }
+            }
+        }
         if let Err(e) = write_packet(
             wr,
             c.v4,
@@ -649,6 +667,9 @@ impl Broker {
         .await
         {
             return Some(Err(e));
+        }
+        if refused {
+            return None;
         }
         // Each filter's retained messages once a packet, counted as any delivery is: past
         // MAX_BEHIND the client is too far behind (one SUBSCRIBE naming `#` a thousand
@@ -676,6 +697,19 @@ impl Broker {
         }
         let _ = self.0.hooks.send(Hook::Subscribed);
         None
+    }
+
+    /// The connection's session given `subs` again. `false`: taken over meanwhile, left
+    /// alone.
+    fn put_subs_back(&self, c: &Conn<'_>, subs: Vec<Sub>) -> bool {
+        let mut st = self.0.state.lock_ok();
+        if !st.live.get(c.client_id).is_some_and(|l| l.conn == c.conn) {
+            return false;
+        }
+        if let Some(s) = st.sessions.get_mut(c.client_id) {
+            s.subs = subs;
+        }
+        true
     }
 
     /// An UNSUBSCRIBE: the filters taken off the session, and acknowledged.
@@ -708,6 +742,8 @@ impl Broker {
         if gone {
             return taken_over(c.v4, wr).await;
         }
+        // (Not saved: logged there. The filters are off all the same, and the session's next
+        // save, at the latest as this connection ends, says so.)
         let _ = self.save_session(c.client_id, false);
         if let Err(e) = write_packet(
             wr,

@@ -107,6 +107,8 @@ const KEYS: &[&str] = &[
     "entries_gone",
     "folders_gone",
     "lists_gone",
+    // An item not known yet for the one it is by its bytes.
+    "unsettled",
 ];
 
 /// How deep lists and maps may nest (well above what programs' data may nest, its own

@@ -188,7 +188,7 @@ impl NodeCore {
             &m.text,
         ) {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("bad", &e.to_string()),
+            Err(e) => rq.refused(e),
         }
     }
 }

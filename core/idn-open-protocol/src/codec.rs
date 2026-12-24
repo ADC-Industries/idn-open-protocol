@@ -237,6 +237,13 @@ pub trait VideoDecoder: Send {
         ""
     }
 
+    /// Whether the GPU turned out unable to decode this video, and the decoder went on in
+    /// software by itself: the input then opens the source's next decoder with
+    /// [`DecoderFactory::open_software`]. `false` by default.
+    fn gpu_refused(&self) -> bool {
+        false
+    }
+
     /// The picture just returned by [`decode`](Self::decode) or [`poll`](Self::poll), on
     /// the GPU, from a decoder opened with [`DecoderFactory::open_gpu`] that kept it there
     /// (§E.27): then that [`Decoded`]'s planes have their sizes and no samples. `None`: the
@@ -267,6 +274,13 @@ pub trait DecoderFactory: Send + Sync {
         self.open(codec)
     }
 
+    /// Opens a decoder for `codec` that doesn't use the GPU: the input asks for it once
+    /// three keyframes in a row gave no picture (a video the GPU can't decode). By default,
+    /// [`open`](Self::open).
+    fn open_software(&self, codec: Codec) -> io::Result<Box<dyn VideoDecoder>> {
+        self.open(codec)
+    }
+
     /// Whether [`open_aac`](Self::open_aac) works: then the input takes AAC sound from
     /// outputs that have it (§E.19.2).
     fn decodes_aac(&self) -> bool {
@@ -277,6 +291,30 @@ pub trait DecoderFactory: Send + Sync {
     fn open_aac(&self, config: &[u8]) -> io::Result<Box<dyn AudioDecoder>> {
         let _ = config;
         Err(io::Error::other("no AAC decoder"))
+    }
+}
+
+/// Keyframes in a row a decoder may fail, with no picture out of it between them, before
+/// the GPU is left for software.
+const KEYFRAMES_FAILED: u32 = 3;
+
+/// The keyframes that failed to decode since a picture last came out. One can be damaged
+/// on its way here; a video the GPU can't decode (a profile it lacks) fails at every one.
+/// Kept by whoever outlives the decoder: a new decoder has failed nothing yet.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct KeyframesFailed(u32);
+
+impl KeyframesFailed {
+    /// A keyframe failed. Returns whether the GPU is given up: the third in a row.
+    pub fn failed(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 >= KEYFRAMES_FAILED
+    }
+
+    /// A picture came out: this video can be decoded.
+    pub fn picture_out(&mut self) {
+        self.0 = 0;
     }
 }
 
@@ -619,6 +657,20 @@ pub fn choose_cpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One damaged keyframe leaves the decoder on the GPU; a video the GPU can't decode
+    /// fails at every keyframe, and the third in a row moves it to software.
+    #[test]
+    fn the_gpu_is_given_up_after_three_keyframes_in_a_row() {
+        let mut k = KeyframesFailed::default();
+        assert!(!k.failed());
+        assert!(!k.failed());
+        // A picture between them: the GPU decodes this video.
+        k.picture_out();
+        assert!(!k.failed());
+        assert!(!k.failed());
+        assert!(k.failed());
+    }
 
     #[test]
     fn a_receiver_that_takes_compressed_only_gets_the_cpus_codec_where_the_gpu_has_none() {

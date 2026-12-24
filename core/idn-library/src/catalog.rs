@@ -67,14 +67,17 @@ pub struct Coming {
     pub owed_files: u64,
     /// Their bytes, and those of the files not in yet.
     pub bytes: u64,
+    /// (Of the file on its way, only what isn't here yet: it falls while one is fetched.)
     pub owed_bytes: u64,
+    /// One of its files is on its way now (else it waits for its turn).
+    pub fetching: bool,
 }
 
 impl Coming {
-    /// `{"files", "owed_files", "bytes", "owed_bytes"}`.
+    /// `{"files", "owed_files", "bytes", "owed_bytes", "fetching"}`.
     pub fn to_json(&self) -> Value {
         json!({"files": self.files, "owed_files": self.owed_files,
-            "bytes": self.bytes, "owed_bytes": self.owed_bytes})
+            "bytes": self.bytes, "owed_bytes": self.owed_bytes, "fetching": self.fetching})
     }
 
     fn from_json(v: &Value) -> Option<Coming> {
@@ -84,6 +87,7 @@ impl Coming {
             owed_files: n("owed_files"),
             bytes: n("bytes"),
             owed_bytes: n("owed_bytes"),
+            fetching: v["fetching"] == true,
         })
     }
 }

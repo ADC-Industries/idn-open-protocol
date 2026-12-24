@@ -26,7 +26,7 @@
 
 use crate::asked::{Act, Asked};
 use crate::backup::{self, BeforeRun, Stopping};
-use crate::folders::{self, Folder, Parts};
+use crate::folders::{self, Folder, Part, Parts};
 use crate::gate::Gate;
 use crate::restore::{self as engine, Ask, Host, Mode, Progress};
 use crate::sources::{self, Room, SourceCopy, Where};
@@ -75,6 +75,13 @@ pub trait Program: Send + Sync {
 
     /// The folders it has, wanted or not.
     fn folders(&self) -> Vec<Folder>;
+
+    /// What a run of its job `job` starting now leaves out besides the folder's own rules
+    /// (rclone's filter rules), for what comes and goes: a change of it starts no copy
+    /// again.
+    fn leave_out(&self, _job: &str) -> Vec<String> {
+        Vec::new()
+    }
 
     /// A line for its log.
     fn log(&self, line: &str) {
@@ -135,7 +142,7 @@ pub struct Source {
 struct CopyHere {
     /// The runner stopped: nothing is started again.
     stopped: bool,
-    /// It has followed what is wanted once.
+    /// It has followed what is wanted: not while that can't be used and no copy runs.
     followed: bool,
     /// The copy running, with what it was started from.
     running: Option<(String, Backup)>,
@@ -367,8 +374,8 @@ impl Runner {
         self.0.looks.1.notify_all();
     }
 
-    /// Whether it has followed what is wanted once: a copy that isn't there isn't wanted,
-    /// rather than not started yet.
+    /// Whether it has followed what is wanted: a copy that isn't there isn't wanted, rather
+    /// than not started yet (nor since what is wanted couldn't be used).
     pub fn followed(&self) -> bool {
         self.0.copy.lock_ok().followed
     }
@@ -424,10 +431,13 @@ impl Runner {
         let folder = backup::job_folders(std::slice::from_ref(&job))
             .pop()
             .unwrap_or_else(|| job.name.clone());
+        let growing = growing_recordings(&job);
         let mut exclude = job.exclude;
+        exclude.extend(growing);
+        let owed = engine::owed_file(&self.0.dir, &job.name);
         if let Some(l) = &library {
             // (With the recordings being made, left as they are.)
-            exclude.extend(engine::library_skips(l));
+            exclude.extend(engine::library_skips(l, &owed));
         }
         // (What this machine still owes, and what it sent, stay its own: only the folder
         // read is another's.)
@@ -441,7 +451,7 @@ impl Runner {
             exclude,
             mode: asked.act.mode().unwrap_or(Mode::Merge),
             as_of: asked.as_of.clone(),
-            owed: Some(engine::owed_file(&self.0.dir, &job.name)),
+            owed: Some(owed),
         };
         let asked = asked.clone();
         let what = What::Restore(asked.clone());
@@ -601,6 +611,19 @@ impl Runner {
         self.0.stop_job(most, |r| r.what.is_restore());
     }
 
+    /// What is kept of the last restore, or look at one, forgotten ([`RESTORE_FILE`]
+    /// deleted): it was another site's.
+    pub fn forget_restore(&self) {
+        self.0.slot.lock_ok().last_restore = Value::Null;
+        let file = self.0.dir.join(RESTORE_FILE);
+        if let Err(e) = std::fs::remove_file(&file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            let line = format!("cloud backup: {}: {e}", file.display());
+            self.0.program.log(&line);
+        }
+    }
+
     /// [`Runner::stop_restore`], if it uses the plan the program keeps: one that came with
     /// its own goes on.
     pub fn stop_restore_of_kept_plan(&self, most: Duration) {
@@ -618,10 +641,12 @@ impl Runner {
             .is_some_and(|r| matches!(&r.what, What::Restore(a) if a.act != Act::Look))
     }
 
-    /// `{"running": null | {"do", "job", "mode", "as_of", "started", "bytes", "file"},
+    /// `{"running": null | {"do", "job", "mode", "as_of", "started", "bytes", "file", "now"},
     /// "last": null | {"do", "job", "mode", "as_of", "started", "ended", "stopped", "error",
     /// "preview", "days", "done"}}`; `"from"` and `"to"` too, where the restore was asked
-    /// with them. A library's restore, running or ended, also has `"items"`
+    /// with them. `"now"`: null, or the file on its way, `{"item", "file", "bytes", "of"}`: the
+    /// library's item it is of (null: of none), its bytes here so far and its size. A
+    /// library's restore, running or ended, also has `"items"`
     /// ([`idn_library::ComingCounts::to_json`]); a look ended, `"room"`
     /// ([`Room::to_json`]).
     pub fn restore_state(&self) -> Value {
@@ -634,6 +659,14 @@ impl Runner {
             let mut v = asked_json(a, r.started);
             v["bytes"] = json!(at.restore.bytes);
             v["file"] = json!(at.restore.file);
+            v["now"] = match at.restore.now {
+                Some((bytes, of)) => {
+                    let l = r.library.as_ref();
+                    json!({"item": l.and_then(|l| l.coming_item_at(&at.restore.file)),
+                        "file": at.restore.file, "bytes": bytes, "of": of})
+                }
+                None => Value::Null,
+            };
             if let Some(l) = &r.library {
                 v["items"] = l.coming_counts().to_json();
             }
@@ -699,7 +732,9 @@ impl Inner {
             Wanted::On { plan, parts } => (Some(*plan), parts),
             // (One running goes on with the plan it has.)
             Wanted::Broken(_) => {
-                self.copy.lock_ok().followed = true;
+                // (None running: not followed yet, or no copy would read as none wanted.)
+                let mut c = self.copy.lock_ok();
+                c.followed = c.running.is_some();
                 return;
             }
         };
@@ -738,7 +773,7 @@ impl Inner {
                     before,
                     self.dir.join(COPY_WORK),
                     p,
-                    before_run(&self.dir),
+                    before_run(&self.dir, self.program.clone()),
                     self.storage.clone(),
                     self.gate.clone(),
                 );
@@ -914,17 +949,31 @@ impl Inner {
     }
 }
 
+/// The rules for the recordings being made now in the folder of `job`, when it is one of a
+/// program's recordings: half of one is not copied (it would be sent again and again as it
+/// grows), nor fetched over or put aside by a restore.
+fn growing_recordings(job: &Job) -> Vec<String> {
+    if Part::of(&job.name) == Some(Part::Recordings) {
+        idn_library::recording::growing_in(&job.source)
+    } else {
+        Vec::new()
+    }
+}
+
 /// What is done before each job's run: what a restore here still owes stays as it is in
-/// the copy; a library's index written beside it as JSON, and its recordings being made
-/// left to a later run.
-fn before_run(dir: &Path) -> BeforeRun {
+/// the copy; a library's index written beside it as JSON; the recordings being made, a
+/// library's or a program's own, left to a later run; so is what the program says
+/// ([`Program::leave_out`]).
+fn before_run(dir: &Path, program: Arc<dyn Program>) -> BeforeRun {
     let dir = dir.to_owned();
     Arc::new(move |j: &Job| {
         let mut rules = engine::owed_rules(&engine::owed_file(&dir, &j.name));
+        rules.extend(program.leave_out(&j.name));
         if j.name == backup::LIBRARY_JOB {
             backup::put_readable_index(&j.source, idn_library::index::readable_index(&j.source));
             rules.extend(idn_library::recording::growing_excludes(&j.source));
         }
+        rules.extend(growing_recordings(j));
         rules
     })
 }

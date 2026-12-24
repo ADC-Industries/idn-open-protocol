@@ -4,6 +4,7 @@
 //! registration) and the panel.
 
 use crate::cloud::CloudCopy;
+use crate::refused::{Code, Refusal};
 use crate::storage::NodeStorage;
 use crate::supervisor::BridgeState;
 use idn_common::fsutil::write_private;
@@ -352,7 +353,7 @@ pub struct NodeCore {
     /// idn-node.md §N.42): its version (empty: none) and when the answer came.
     update_available: Mutex<Option<(String, u64)>>,
     /// Runs as the system's service (an update's helper stops and starts it so).
-    service: AtomicBool,
+    service: bool,
     /// Its HTTP API is being served (`host::Config::panel`): without it no session token
     /// is handed out and none is reported (port 0, no LAN API).
     panel_running: AtomicBool,
@@ -406,6 +407,11 @@ pub struct NodeCore {
     /// address its machines reach it on): this machine is that site's own
     /// ([`NodeCore::set_own_site_manager`]).
     own_site_manager: Mutex<Option<(PathBuf, String)>>,
+    /// The slots whose record was said to be damaged.
+    damaged_said: Mutex<std::collections::BTreeSet<String>>,
+    /// The slot joined by a token last, and when: the certificate its site took back before
+    /// isn't taken for a new revocation.
+    joined_again: Mutex<Option<(String, Instant)>>,
     /// Reads the link's state (its slot, connected or not; §N.43.1), once the link started.
     link_state: Mutex<Option<crate::link::sites::LinkState>>,
     /// Reads the link client's whole status (the status's `link`), once the link started.

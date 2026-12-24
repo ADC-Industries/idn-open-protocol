@@ -159,7 +159,8 @@ pub enum TrustState {
         left: u32,
     },
     /// The site has no code waiting: the typed code expired, was used, or burned. Ask
-    /// the Site Manager for a new one.
+    /// the Site Manager for a new one. (A state of this machine's join, `code_expired` as its
+    /// name; not the refusal code of the same word, which is an answer's `code`.)
     CodeExpired,
     /// The authority denied this device.
     Denied,

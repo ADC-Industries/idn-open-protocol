@@ -261,6 +261,31 @@ impl Core {
         }
     }
 
+    /// Waits until the desk takes the session, at most until `end` (`None`: for good). A
+    /// refusal ends the wait, but for a busy desk, which is asked again until `end`; the
+    /// wait then ends with what it said, not as if no answer had come.
+    pub(super) fn answered(&self, end: Option<Instant>) -> Result<(), Error> {
+        let mut busy = None;
+        let mut n = self.net.lock_ok();
+        loop {
+            match &n.session {
+                Session::Ok => return Ok(()),
+                Session::Refused(e @ Error::Busy(_)) => busy = Some(e.clone()),
+                Session::Refused(e) => return Err(e.clone()),
+                Session::Connecting => {}
+            }
+            let left = time_left(end);
+            if left.is_zero() {
+                return Err(busy.unwrap_or(Error::Timeout));
+            }
+            n = self
+                .net_cv
+                .wait_timeout(n, left)
+                .map(|r| r.0)
+                .unwrap_or_else(|e| e.into_inner().0);
+        }
+    }
+
     /// The session's timers: subscribe (and again), keepalives, multicast's fallback.
     pub(super) fn tick(&self) {
         let now = Instant::now();
@@ -332,7 +357,10 @@ impl Core {
                 _ => wire::WANT_UNICAST,
             };
             if n.transport == Transport::Multicast {
+                // (Its audio is waited for afresh: that heard before a gap says nothing of
+                // the group now, and would look as if it had just stopped.)
                 n.subscribed_at = None;
+                n.mcast_audio_at = None;
             }
             let p = Packet::Subscribe(wire::Subscribe {
                 flow: n.flow,
@@ -360,9 +388,26 @@ impl Core {
     pub(super) fn refresh(&self) -> Result<(), Error> {
         let token = self.token.lock_ok().clone();
         let d = fetch_description(&self.endpoint, &token)?;
+        self.described(d);
+        Ok(())
+    }
+
+    /// Description `d` taken over. A desk started again (another flow), or another group,
+    /// is a fresh start for multicast: a phone not asked to stay on unicast goes to the
+    /// group as one that just connected does, whatever came of the group before. (It had
+    /// gone to unicast while the desk was away, and stayed there for good.)
+    pub(super) fn described(&self, d: Description) {
+        // (Against the last description, not `Net::flow`: a REPLY may have set that.)
+        let anew = {
+            let last = self.desc.lock_ok();
+            last.flow != d.flow || last.multicast != d.multicast
+        };
+        let mut back = false;
         {
             let mut n = self.net.lock_ok();
-            if d.flow != n.flow {
+            let now = Instant::now();
+            let other_flow = d.flow != n.flow;
+            if other_flow {
                 n.flow = d.flow;
                 self.jitter.lock_ok().reset();
             }
@@ -382,11 +427,33 @@ impl Core {
                 n.mcast_gap = false;
                 n.session = Session::Connecting;
                 n.subscribe_sent = false;
+            } else if anew && n.group.is_some() && n.asked != Transport::Unicast {
+                back = n.transport != Transport::Multicast;
+                n.transport = Transport::Multicast;
+                n.mcast_gap = false;
+                // Its audio waited for from now: none could come before the group was known.
+                n.mcast_audio_at = None;
+                n.subscribed_at = Some(now);
+                // Subscribed again when the desk has it as a unicast phone, or not at all
+                // (the session is from before the desk started again). A refused session
+                // is asked again at its own pace.
+                if (back || other_flow) && n.session == Session::Ok {
+                    n.session = Session::Connecting;
+                    n.next_subscribe = now;
+                }
+                if back {
+                    n.subscribe_sent = false;
+                }
             }
+        }
+        if back {
+            self.event(Event::TransportChanged {
+                transport: Transport::Multicast,
+                reason: "the desk started again, or has another group".into(),
+            });
         }
         self.set_channels(d.channels.clone());
         *self.desc.lock_ok() = d;
-        Ok(())
     }
 
     pub(super) fn set_channels(&self, list: Vec<Channel>) {

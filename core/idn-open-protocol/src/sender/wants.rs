@@ -72,28 +72,12 @@ impl Sender {
         if self.multicast.is_some() {
             return true;
         }
-        // The taps and what each wants, copied out and asked with no lock held: the
-        // `wanted` closures are a gateway's own (they were called under three
-        // of the output's locks, taken in another order than `gpu_only_why`'s).
+        // (Taps on the GPU take theirs there.)
         #[cfg(feature = "gpu")]
         let gpu = self.gpu_taps.lock_ok().clone();
-        let ids: Vec<_> = self.taps.lock_ok().iter().map(|t| t.0).collect();
-        let wanted: Vec<_> = {
-            let w = self.tap_wanted.lock_ok();
-            ids.iter()
-                .filter(|id| {
-                    #[cfg(feature = "gpu")]
-                    if gpu.contains(id) {
-                        return false;
-                    }
-                    let _ = id;
-                    true
-                })
-                .map(|id| w.get(id).cloned())
-                .collect()
-        };
-        let tap_wants = wanted.iter().any(|w| w.as_ref().is_none_or(|w| w()));
-        if tap_wants {
+        #[cfg(not(feature = "gpu"))]
+        let gpu = std::collections::HashSet::<u64>::new();
+        if self.tap_wants_but(|id| gpu.contains(&id)) {
             return true;
         }
         // (Receivers whose SpeedHQ the GPU encodes take pictures only there, §E.27.)
@@ -102,7 +86,7 @@ impl Sender {
         #[cfg(not(feature = "gpu"))]
         let (gpu_shq, gpu_made) = (false, false);
         #[cfg(feature = "gpu")]
-        let codec_gpu = self.codec_hub.as_ref().is_some_and(|h| h.gpu_ready());
+        let codec_gpu = self.codec_hub.as_ref().is_some_and(|h| h.gpu_there());
         self.clients.lock_ok().iter().any(|c| {
             let sh = &c.shared;
             if !c.takes_video() {
@@ -119,7 +103,10 @@ impl Sender {
             // A receiver of a shared encoder that takes pictures from the GPU wants none
             // here (§E.27).
             #[cfg(feature = "gpu")]
-            if sh.coded.load(Ordering::Relaxed) && codec_gpu {
+            if codec_gpu
+                && sh.coded.load(Ordering::Relaxed)
+                && sh.slot.lock_ok().as_ref().is_some_and(|s| s.gpu.ready())
+            {
                 return false;
             }
             // (One that may take the ring waits for the first picture the GPU encodes:
@@ -129,10 +116,26 @@ impl Sender {
         })
     }
 
-    /// Whether anything needs this output's decoded pictures: a tap (recorder, gateway),
-    /// or a receiver that wants video and isn't on a shared encoder passing compressed
-    /// pictures through (SpeedHQ, an encode, one still being set up). A source of
-    /// compressed pictures (a file) may skip making them while none does.
+    /// Whether a tap wants pictures now, those `skip` names left out: one that doesn't say
+    /// always does. The taps and what each wants are copied out and asked with no lock
+    /// held: the `wanted` closures are a gateway's own (they were called under three of the
+    /// output's locks, taken in another order than `gpu_only_why`'s).
+    fn tap_wants_but(&self, skip: impl Fn(u64) -> bool) -> bool {
+        let ids: Vec<_> = self.taps.lock_ok().iter().map(|t| t.0).collect();
+        let wanted: Vec<_> = {
+            let w = self.tap_wanted.lock_ok();
+            ids.into_iter()
+                .filter(|&id| !skip(id))
+                .map(|id| w.get(&id).cloned())
+                .collect()
+        };
+        wanted.iter().any(|w| w.as_ref().is_none_or(|w| w()))
+    }
+
+    /// Whether anything needs this output's decoded pictures: a tap (recorder, gateway)
+    /// that wants pictures now, or a receiver that wants video and isn't on a shared encoder
+    /// passing compressed pictures through (SpeedHQ, an encode, one still being set up). A
+    /// source of compressed pictures (a file) may skip making them while none does.
     pub fn needs_pictures(&self) -> bool {
         let why = self.needs_why();
         let mut last = self.needs_why.lock_ok();
@@ -149,7 +152,7 @@ impl Sender {
     /// What needs the decoded pictures now ([`needs_pictures`](Self::needs_pictures)), if
     /// anything.
     pub(super) fn needs_why(&self) -> Option<String> {
-        if !self.taps.lock_ok().is_empty() {
+        if self.tap_wants_but(|_| false) {
             return Some("a tap (recording or stream)".into());
         }
         self.clients.lock_ok().iter().find_map(|c| {
@@ -289,12 +292,16 @@ impl Sender {
     /// the GPU (one hasn't failed to lately): the application sends them there too.
     #[cfg(feature = "gpu")]
     pub(super) fn codec_gpu_sessions(&self) -> bool {
-        self.codec_hub.as_ref().is_some_and(|h| h.gpu_try())
-            && self
-                .clients
-                .lock_ok()
-                .iter()
-                .any(|c| c.takes_video() && c.shared.coded.load(Ordering::Relaxed))
+        self.codec_hub.as_ref().is_some_and(|h| h.gpu_there())
+            && self.clients.lock_ok().iter().any(|c| {
+                c.takes_video()
+                    && c.shared.coded.load(Ordering::Relaxed)
+                    && c.shared
+                        .slot
+                        .lock_ok()
+                        .as_ref()
+                        .is_some_and(|s| s.gpu.may_try())
+            })
     }
 
     /// A receiver gets SpeedHQ from this output's own encode (not a shared hardware

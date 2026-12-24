@@ -13,6 +13,36 @@ mod tests;
 /// no recording starts in between (one started then was cut by the exit).
 pub(super) static STARTING: Mutex<()> = Mutex::new(());
 
+/// The desk's settings now as a recording keeps them (`desk.json`, `desk-end.json`): as a
+/// snapshot holds them, with the IEM mixes and marks. `within`: the longest its plugins
+/// are asked for their states (one not asked in time has the state it was last saved with).
+fn desk_file(sh: &Shared, within: Option<Duration>) -> Result<Vec<u8>, String> {
+    let now = snapshots::snapshot_form(sh, within);
+    serde_json::to_vec_pretty(&now).map_err(|e| e.to_string())
+}
+
+/// The recording under way ended, its files finished, with the desk's settings as it
+/// stops: how it went (`None`: none is under way). The one way a desk ends one, stopped by
+/// hand or the desk stopping. `within`: [`desk_file`]'s; `taken` is run once no more sound
+/// goes to it, before its files are finished.
+pub(super) fn end_recording(
+    sh: &Shared,
+    within: Option<Duration>,
+    taken: impl FnOnce(),
+) -> Option<Value> {
+    if sh.recorder.lock_ok().is_none() {
+        return None;
+    }
+    // The desk's settings as it stops (§M.34), taken while it still records.
+    let end = desk_file(sh, within).ok();
+    // Busy until its files are finished (before, taken out first, the desk could end
+    // while its writer still wrote the last seconds and the headers).
+    let _busy = Busy::new(&sh.recording_busy);
+    let r = sh.recorder.lock_ok().take()?;
+    taken();
+    Some(r.stop_with(end.as_deref()))
+}
+
 impl Console {
     /// Starts a multitrack recording (§M.13) of `channels` (from 1; `None`: those on the
     /// desk), each channel's input as it comes, into a new folder (`name`, or the date and
@@ -74,8 +104,9 @@ impl Console {
         let setup = crate::record::Setup {
             format: crate::record::Format::of(&s.record_format).unwrap_or_default(),
             desk: Some(sh.cfg.name.clone()),
-            settings: Some(self.desk_file()?),
+            settings: Some(desk_file(sh, None)?),
             gap_max_s: Some(s.record_gap_max_s),
+            others: self.other_places(&root),
         };
         // Busy from its files' making to the recorder held (a rate restart waits: a bug
         // run).
@@ -96,22 +127,8 @@ impl Console {
 
     /// Stops the recording, its files finished: how it went.
     pub fn record_stop(&self) -> Result<Value, String> {
-        if self.shared.recorder.lock_ok().is_none() {
-            return Err("not recording".into());
-        }
-        // The desk's settings as it stops (§M.34), taken while it still records.
-        let end = self.desk_file().ok();
-        // Busy until its files are finished (before, taken out first, the desk could end
-        // while its writer still wrote the last seconds and the headers).
-        let _busy = Busy::new(&self.shared.recording_busy);
-        let r = self
-            .shared
-            .recorder
-            .lock_ok()
-            .take()
+        let st = end_recording(&self.shared, None, || self.moves_recording(false))
             .ok_or("not recording")?;
-        self.moves_recording(false);
-        let st = r.stop_with(end.as_deref());
         self.bump();
         Ok(st)
     }

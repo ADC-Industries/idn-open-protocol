@@ -524,27 +524,7 @@ impl Receiver {
             _life: life,
         };
         // The session: answered, or refused.
-        let end = Instant::now().checked_add(core.cfg.connect_timeout);
-        {
-            let mut n = core.net.lock_ok();
-            loop {
-                match &n.session {
-                    Session::Ok => break,
-                    Session::Refused(Error::Busy(_)) => {}
-                    Session::Refused(e) => return Err(e.clone()),
-                    Session::Connecting => {}
-                }
-                let left = time_left(end);
-                if left.is_zero() {
-                    return Err(Error::Timeout);
-                }
-                n = core
-                    .net_cv
-                    .wait_timeout(n, left)
-                    .map(|r| r.0)
-                    .unwrap_or_else(|e| e.into_inner().0);
-            }
-        }
+        core.answered(Instant::now().checked_add(core.cfg.connect_timeout))?;
         // The mix, briefly (the push channel's first state).
         let end = Instant::now() + Duration::from_secs(1).min(core.cfg.connect_timeout);
         while Instant::now() < end && core.ctl.lock_ok().mix.is_none() {

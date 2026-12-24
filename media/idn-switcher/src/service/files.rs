@@ -128,13 +128,14 @@ pub(super) fn within(
 /// folder), its folder existing there (any absolute path, and relative ones with `..`,
 /// were written).
 /// A name already taken gets " (2)", " (3)", … before its extension: the muxer opened
-/// it for writing and an earlier recording of the same name was lost.
+/// it for writing and an earlier recording of the same name was lost. The file is made here
+/// (empty): given up again unless it is [kept](NewFile::keep).
 #[cfg(feature = "ffmpeg")]
 pub(super) fn recording_path(
     f: &str,
     recordings: Option<&std::path::Path>,
     roots: &[std::path::PathBuf],
-) -> Result<std::path::PathBuf, String> {
+) -> Result<NewFile, String> {
     let p = std::path::Path::new(f.trim());
     if p.as_os_str().is_empty() {
         return Err("file: a .mp4 or .mkv path".into());
@@ -162,8 +163,52 @@ pub(super) fn recording_path(
         .ok_or_else(|| not_allowed(f))
 }
 
+/// The file of a recording about to start, made empty to take its name: removed again when
+/// this is dropped with nothing written in it (the recording couldn't start), unless
+/// [kept](Self::keep).
 #[cfg(feature = "ffmpeg")]
-pub(super) fn free_name(p: std::path::PathBuf) -> std::path::PathBuf {
+#[derive(Debug)]
+pub(super) struct NewFile {
+    path: std::path::PathBuf,
+    /// Made here, not one that was there.
+    made: bool,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl NewFile {
+    pub(super) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// The recording runs: the file is its own from now on.
+    pub(super) fn keep(mut self) -> std::path::PathBuf {
+        self.made = false;
+        std::mem::take(&mut self.path)
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+impl Drop for NewFile {
+    fn drop(&mut self) {
+        if self.made && std::fs::metadata(&self.path).is_ok_and(|m| m.len() == 0) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The container a recording's file name asks for: Matroska for `.mkv` in any case, else
+/// MP4.
+#[cfg(feature = "ffmpeg")]
+pub(super) fn container_of(name: &str) -> idn_ffmpeg::gateway::Container {
+    use idn_ffmpeg::gateway::Container;
+    let mkv = std::path::Path::new(name.trim())
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
+    if mkv { Container::Mkv } else { Container::Mp4 }
+}
+
+#[cfg(feature = "ffmpeg")]
+fn free_name(p: std::path::PathBuf) -> NewFile {
     // Each name is taken by making its file (empty, the recording writes over it): two
     // recordings started together found the same name free and one overwrote the other.
     let take = |c: &std::path::Path| {
@@ -174,7 +219,10 @@ pub(super) fn free_name(p: std::path::PathBuf) -> std::path::PathBuf {
             .is_ok()
     };
     if take(&p) {
-        return p;
+        return NewFile {
+            path: p,
+            made: true,
+        };
     }
     let stem = p
         .file_stem()
@@ -187,7 +235,11 @@ pub(super) fn free_name(p: std::path::PathBuf) -> std::path::PathBuf {
     (2..10_000)
         .map(|n| p.with_file_name(format!("{stem} ({n}){ext}")))
         .find(|c| take(c))
-        .unwrap_or(p)
+        .map(|path| NewFile { path, made: true })
+        .unwrap_or_else(|| NewFile {
+            path: p.clone(),
+            made: false,
+        })
 }
 
 /// A recording's folder (its disk is watched), or `None` for a stream.
@@ -231,14 +283,12 @@ pub(super) fn load_title_picture(path: &str) -> Result<crate::title::Picture, St
     Ok(crate::title::Picture::from_rgba(w, h, &rgba, false))
 }
 
-/// A list's items from the API's JSON: `items` (paths, or `{"path", "seconds"}`) and
-/// `folder` (its videos, sound files and pictures, by name), a picture's `seconds`.
+/// The items the player plays, of a list as kept ([`list_made`]).
 #[cfg(feature = "ffmpeg")]
 pub(super) fn list_items(
-    v: &Value,
+    made: &Value,
     media: &Media,
 ) -> Result<Vec<idn_ffmpeg::player::ListItem>, String> {
-    let made = list_made(v, media)?;
     made["items"]
         .as_array()
         .into_iter()
@@ -248,13 +298,28 @@ pub(super) fn list_items(
                 // A relative or library name: the file it points to (§S.18).
                 path: media.resolve(i["path"].as_str().unwrap_or_default())?,
                 seconds: i["seconds"].as_f64().unwrap_or(5.0) as f32,
+                id: i["id"].as_u64(),
             })
         })
         .collect()
 }
 
-/// A list as kept: its items each `{"path", "seconds"}` (a folder read now; `from`: files
-/// separated by `|`, or a folder), `loop`, `shuffle`.
+/// The ids the player gave the items (`playing`, in the same order), into a list as kept.
+#[cfg(feature = "ffmpeg")]
+pub(super) fn number_items(made: &mut Value, playing: &[idn_ffmpeg::player::ListItem]) {
+    for (i, p) in made["items"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(playing)
+    {
+        i["id"] = json!(p.id);
+    }
+}
+
+/// A list as kept, from the API's JSON: its items each `{"path", "seconds"}`, with the `id`
+/// it was given with (paths, or such items; a folder's videos, sound files and pictures by
+/// name, read now; `from`: files separated by `|`, or a folder), `loop`, `shuffle`.
 pub(super) fn list_made(v: &Value, media: &Media) -> Result<Value, String> {
     let secs = v["seconds"].as_f64().unwrap_or(5.0).clamp(0.1, 3600.0);
     let mut items: Vec<Value> = v["items"]
@@ -263,10 +328,16 @@ pub(super) fn list_made(v: &Value, media: &Media) -> Result<Value, String> {
         .flatten()
         .filter_map(|i| match i {
             Value::String(p) => Some(json!({"path": p, "seconds": secs})),
-            o if o["path"].is_string() => Some(json!({
-                "path": o["path"],
-                "seconds": o["seconds"].as_f64().unwrap_or(secs).clamp(0.1, 3600.0),
-            })),
+            o if o["path"].is_string() => {
+                let mut i = json!({
+                    "path": o["path"],
+                    "seconds": o["seconds"].as_f64().unwrap_or(secs).clamp(0.1, 3600.0),
+                });
+                if let Some(id) = o["id"].as_u64() {
+                    i["id"] = json!(id);
+                }
+                Some(i)
+            }
             _ => None,
         })
         .collect();

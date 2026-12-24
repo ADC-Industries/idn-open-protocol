@@ -502,6 +502,7 @@ impl Worker {
                 } else if let Some(old) = self.conns.remove(&self.active) {
                     let _ = old.shutdown(std::net::Shutdown::Both);
                 }
+                self.forget_source();
                 let name = e.attr("name").unwrap_or("?").to_owned();
                 match self.open_session(t) {
                     Ok(()) => {

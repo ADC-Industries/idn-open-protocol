@@ -124,9 +124,9 @@ pub(super) fn hook_link_and_api(l: &LinkRunning, p: &Arc<crate::SiteManagerPanel
     // (listed for good, a machine that left the site included).
     let (w, rt) = (l.sm.downgrade(), l.rt.handle().clone());
     *p.state.revoker.lock_ok() = Some(Arc::new(move |fp: &str, by: &str| {
-        let sm = w
-            .upgrade()
-            .ok_or_else(|| io::Error::other("the link isn't running"))?;
+        let sm = w.upgrade().ok_or_else(|| {
+            crate::Code::NoLink.io_as(io::ErrorKind::Other, "the link isn't running")
+        })?;
         let _in = rt.enter();
         sm.revoke_machine(fp, by)
     }));

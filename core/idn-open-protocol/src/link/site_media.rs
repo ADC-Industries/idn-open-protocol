@@ -277,7 +277,9 @@ pub enum Control {
         #[serde(default)]
         xml: String,
     },
-    /// A subscription that can't be served (asked again after [`REFUSED_WAIT`]).
+    /// A subscription that can't be served (asked again after [`REFUSED_WAIT`]); from the
+    /// side that subscribed, with `cant_decode`: what comes can't be decoded there (tried
+    /// again as often).
     Refused {
         /// Its full name.
         #[serde(default)]
@@ -285,6 +287,10 @@ pub enum Control {
         /// Why.
         #[serde(default)]
         why: String,
+        /// It is about the source this side gets, not one it was asked for (both sides may
+        /// have one of the same name).
+        #[serde(default)]
+        cant_decode: bool,
     },
     /// A subscribed source wanted no larger than a size, or with one picture in N; to a
     /// side whose hello said `want`. It holds until the next one, or the subscription's
@@ -772,7 +778,7 @@ impl Inner {
                     self.send(&m);
                 }
             }
-            Control::Refused { source, why } => {
+            Control::Refused { source, why, .. } => {
                 {
                     let mut w = self.wants.lock_ok();
                     if w.subscribed.as_deref() == Some(source.as_str()) {
@@ -791,6 +797,7 @@ impl Inner {
             Control::Subscribe { source } => self.send(&Control::Refused {
                 source,
                 why: "this end sends nothing".into(),
+                cant_decode: false,
             }),
             _ => {}
         }

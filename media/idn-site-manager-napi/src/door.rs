@@ -4,7 +4,8 @@
 //! of its own, made the first time a door is opened: an endpoint's runtime ends with the
 //! endpoint, the door outlives them.
 
-use crate::js_err;
+use crate::{js_err, js_fault};
+use idn_common::code::{Code, said_as};
 use idn_common::sync::LockOk as _;
 use idn_site_manager::link::server::{DoorOptions, OffSite, SharedDoor};
 use napi_derive::napi;
@@ -78,9 +79,9 @@ impl Drop for DoorUse {
 pub(crate) fn take_use() -> napi::Result<DoorUse> {
     let slot = DOOR.lock_ok();
     let Some(open) = slot.as_ref() else {
-        return Err(js_err(
+        return Err(js_err(Code::NotRunning.why(
             "quic: 'shared': no door is open in this process (openDoor() first)",
-        ));
+        )));
     };
     open.users.fetch_add(1, Ordering::AcqRel);
     Ok(DoorUse {
@@ -101,7 +102,7 @@ pub async fn open_door(
     let at: SocketAddr = addr
         .trim()
         .parse()
-        .map_err(|e| js_err(format_args!("openDoor: {addr:?}: {e} (an ip:port)")))?;
+        .map_err(|e| js_err(format!("openDoor: {addr:?}: {e} (an ip:port)")))?;
     let o = options.unwrap_or(DoorOpenOptions {
         quic_public: None,
         stun: None,
@@ -127,11 +128,13 @@ pub async fn open_door(
     // (Opening is quick: the socket bound, its tasks started.)
     let mut slot = DOOR.lock_ok();
     if slot.is_some() {
-        return Err(js_err("openDoor: a door is open already (one per process)"));
+        return Err(js_err(
+            Code::Conflict.why("openDoor: a door is open already (one per process)"),
+        ));
     }
     let _in = rt.enter();
-    let door =
-        SharedDoor::open(at, off_site, opts).map_err(|e| js_err(format_args!("openDoor: {e}")))?;
+    let door = SharedDoor::open(at, off_site, opts)
+        .map_err(|e| js_err(said_as(&e, format_args!("openDoor: {e}"))))?;
     let bound = door.local_addr().map_err(js_err)?;
     *slot = Some(Open {
         door,
@@ -151,9 +154,9 @@ pub async fn close_door() -> napi::Result<()> {
             Some(open) => {
                 let n = open.users.load(Ordering::Acquire);
                 if n > 0 {
-                    return Err(js_err(format_args!(
+                    return Err(js_err(Code::InUse.why(format!(
                         "closeDoor: {n} endpoint(s) use the door: close them first"
-                    )));
+                    ))));
                 }
             }
         }
@@ -161,7 +164,7 @@ pub async fn close_door() -> napi::Result<()> {
     };
     if let Some(door) = door {
         let task = runtime()?.spawn(async move { door.shutdown().await });
-        task.await.map_err(js_err)?;
+        task.await.map_err(js_fault)?;
     }
     Ok(())
 }

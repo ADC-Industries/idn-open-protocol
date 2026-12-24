@@ -501,7 +501,7 @@ test('startTalk with no target uses talk_default; with none it says so', async (
   const v2 = client(server2, { audio: fakeAudio() });
   await online(v2, server2);
   await assert.rejects(v2.startTalk(), (e) => e.code === 'no-target');
-  await assert.rejects(v2.startTalk({ channel: 3, user: 'x' }), (e) => e.code === 'bad-target');
+  await assert.rejects(v2.startTalk({ channel: 3, user: '' }), (e) => e.code === 'bad-target');
   v2.close();
 });
 
@@ -618,4 +618,82 @@ test("the server's error on a talk start refuses the talk", async () => {
   await assert.rejects(t, (e) => e.code === 'refused' && /not allowed/.test(e.message));
   assert.equal(audio.stopped, 1);
   assert.equal(voice.talk, null);
+});
+
+test('a talk into a call ends with the call: the microphone stops', async () => {
+  const server = makeServer();
+  const audio = fakeAudio();
+  const voice = client(server, { audio });
+  const ws = await online(voice, server);
+  const on = voice.startTalk({ call: 9 });
+  await until(() => ws.texts().some((m) => m.t === 'talk'));
+  const { n } = ws.texts().find((m) => m.t === 'talk');
+  ws.recv({ t: 'talking', on: true, n, latency: 'standard', frame_ms: 20 });
+  await on;
+  const ends = [];
+  voice.on('talk', (t) => ends.push(t.why));
+  ws.recv({ t: 'talking', on: false, n, why: 'call ended' });
+  ws.recv({ t: 'call', call: 9, state: 'ended', why: 'hung up', with: 'bob', missed: false });
+  assert.deepEqual(ends, ['call ended']);
+  assert.equal(audio.stopped, 1);
+  assert.equal(voice.talk, null);
+});
+
+test('a dispatch line: one driver answered, talked and written to by channel and key', async () => {
+  const server = makeServer();
+  const audio = fakeAudio();
+  const voice = client(server, { audio });
+  const ws = await online(voice, server);
+  const on = voice.startTalk({ channel: 3, user: 'driver:D1' });
+  await until(() => ws.texts().some((m) => m.t === 'talk'));
+  const start = ws.texts().find((m) => m.t === 'talk');
+  assert.deepEqual(start, { t: 'talk', on: true, channel: 3, user: 'driver:D1', n: start.n });
+  ws.recv({ t: 'talking', on: true, n: start.n, latency: 'standard', frame_ms: 20, conversation: 'driver:D1', conversation_name: 'Dan' });
+  await on;
+  assert.deepEqual(voice.talk.target, { channel: 3, user: 'driver:D1' });
+  const ends = [];
+  voice.on('talk', (t) => ends.push(t.why));
+  ws.recv({ t: 'talking', on: false, n: start.n, why: 'driver left', conversation: 'driver:D1', conversation_name: 'Dan' });
+  assert.deepEqual(ends, ['driver left']);
+  assert.equal(voice.talk, null);
+
+  voice.sendMessage({ channel: 3, user: 'driver:D1' }, 'gate 2').catch(() => {});
+  assert.deepEqual(ws.texts().at(-1), { t: 'message', channel: 3, user: 'driver:D1', text: 'gate 2' });
+  // The history of one conversation is not taken for the whole line's.
+  let whole = null;
+  const one = voice.history({ channel: 3, user: 'driver:D1' });
+  const all = voice.history({ channel: 3 }).then((h) => (whole = h));
+  ws.recv({ t: 'history', to: { channel: 3, user: 'driver:D1' }, messages: [] });
+  assert.equal((await one).to.user, 'driver:D1');
+  assert.equal(whole, null);
+  ws.recv({ t: 'history', to: { channel: 3, user: null }, messages: [] });
+  await all;
+  assert.throws(() => voice.sendMessage({ channel: 3, user: 7 }, 'x'), TypeError);
+});
+
+test('lastDriver: the driver who talked last in a dispatch line, not who answered', async () => {
+  const server = makeServer();
+  const voice = client(server);
+  const ws = await online(voice, server);
+  const talker = (sid, key, conversation) => ({ sid, name: key, key, conversation, conversation_name: conversation && `name of ${conversation}` });
+  const talkers = (...list) => ws.recv({ t: 'talkers', channel: 3, talkers: list });
+  assert.equal(voice.lastDriver(3), null);
+  const [d1, d2] = [talker(5, 'driver:D1', 'driver:D1'), talker(6, 'driver:D2', 'driver:D2')];
+  talkers(d1);
+  assert.deepEqual(voice.lastDriver(3), { key: 'driver:D1', name: 'name of driver:D1' });
+  // Both at once: the one who started last, whatever the order they are listed in.
+  talkers(d2, d1);
+  assert.equal(voice.lastDriver(3).key, 'driver:D2');
+  talkers(d1);
+  assert.equal(voice.lastDriver(3).key, 'driver:D2');
+  // A dispatcher's answer and an announcement change nothing; nor does another channel.
+  talkers(talker(7, 'desk', 'driver:D1'), talker(8, 'desk-2', null));
+  ws.recv({ t: 'talkers', channel: 4, talkers: [{ sid: 9, name: 'x', key: 'x' }] });
+  assert.equal(voice.lastDriver(3).key, 'driver:D2');
+  assert.equal(voice.lastDriver(4), null);
+  talkers();
+  talkers(d1);
+  assert.equal(voice.lastDriver(3).key, 'driver:D1');
+  ws.recv({ t: 'left', channel: 3, why: 'access changed' });
+  assert.equal(voice.lastDriver(3), null);
 });

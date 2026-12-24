@@ -113,17 +113,13 @@ pub(super) fn slideshow_worker(
             continue;
         }
         let r = ctl.run.lock_ok();
-        let wait = if r.playing && show.every > 0.0 {
-            every.saturating_sub(since.elapsed())
-        } else {
-            Duration::from_millis(250)
-        }
-        .min(Duration::from_millis(250));
+        let turns = turns_itself(&r, show);
+        let wait = turn_wait(turns, every, since.elapsed());
         let (mut r, _) = ctl
             .wake
             .wait_timeout(r, wait)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if r.index != place || !r.playing || show.every <= 0.0 || since.elapsed() < every {
+        if r.index != place || !turns_itself(&r, show) || since.elapsed() < every {
             continue;
         }
         if r.index + 1 < r.order.len() {
@@ -144,6 +140,24 @@ pub(super) fn slideshow_worker(
                 run_event(&sh, &TriggerEvent::SlideshowEnd(slot.id));
             }
         }
+    }
+}
+
+/// Whether a slideshow moves on by itself now: playing, and with another picture to go to or
+/// an end to reach (one picture going round stays as it is: its time, once over, would be
+/// over at every look).
+fn turns_itself(r: &SlideRun, show: &Slideshow) -> bool {
+    r.playing && show.every > 0.0 && !(show.looped && r.order.len() < 2)
+}
+
+/// How long to wait before the next look at a slideshow whose picture has shown for `shown`
+/// of its `every`.
+fn turn_wait(turns: bool, every: Duration, shown: Duration) -> Duration {
+    let look = Duration::from_millis(250);
+    if turns {
+        every.saturating_sub(shown).min(look)
+    } else {
+        look
     }
 }
 
@@ -193,4 +207,35 @@ pub(super) fn slide_order(n: usize, shuffle: bool, seed: u64) -> Vec<usize> {
         }
     }
     order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A looped slideshow of one picture has nowhere to go: once its time was over, its
+    /// worker looked again without a wait for as long as it was there.
+    #[test]
+    fn one_picture_going_round_is_not_looked_at_without_a_wait() {
+        let every = Duration::from_secs(1);
+        let wait = |pictures: usize, looped: bool| {
+            let show = Slideshow {
+                pictures: vec!["a.png".into(); pictures],
+                every: 1.0,
+                fade: 0.0,
+                looped,
+                shuffle: false,
+            };
+            let run = SlideRun {
+                order: (0..pictures).collect(),
+                playing: true,
+                ..Default::default()
+            };
+            turn_wait(turns_itself(&run, &show), every, every * 2)
+        };
+        assert_eq!(wait(1, true), Duration::from_millis(250));
+        // Another picture to go to, or an end to reach: at once.
+        assert_eq!(wait(2, true), Duration::ZERO);
+        assert_eq!(wait(1, false), Duration::ZERO);
+    }
 }

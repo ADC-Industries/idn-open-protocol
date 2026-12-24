@@ -14,10 +14,9 @@ use crate::clock::{SiteClock, rate};
 use idn_aoip_device::engine::MediaClock;
 use idn_common::netrings::{Claim, LEN as RING, Rings};
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::audio::{Lane, LaneConfig, Mixer};
+use idn_open_protocol::audio::{Follow, LaneConfig, Mixer, RoutedLanes};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::routing::{AudioReceiver, Route, Router, RouterConfig, RouterEvent};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -121,12 +120,9 @@ pub fn receiver(
         .map_err(|e| format!("receiver {name:?}: {e}"))?,
     );
     rx.attach_mixer(mixer);
-    let lanes: Arc<Mutex<HashMap<String, Lane>>> = Arc::default();
+    let lanes: Arc<Mutex<RoutedLanes>> = Arc::default();
     // Each route's lane lock to the Node, for its status and the Site Manager's.
-    {
-        let lanes = lanes.clone();
-        rx.lanes_from(move |tx| lanes.lock_ok().get(tx).map(Lane::stats));
-    }
+    RoutedLanes::report_to(&lanes, &rx);
     let m = mixer.clone();
     // The floor at the start; it grows if a receiver asks for larger packets (the writer
     // then leads by more), and lanes are then held at it.
@@ -141,38 +137,28 @@ pub fn receiver(
         move |ev| match ev {
             RouterEvent::Block(b) => {
                 let floor_ms = floor.load(Ordering::Relaxed);
-                let mut l = lanes.lock_ok();
-                let lane = l.entry(b.tx.to_owned()).or_insert_with(|| {
-                    m.lane(&LaneConfig {
-                        latency_ms: b
-                            .latency_ms
-                            .unwrap_or(b.path.start_ms().min(LANE_LATENCY_MS))
-                            .max(floor_ms),
-                        max_correction_ppm: 1000.0,
-                        adaptive: true,
-                        min_ms: floor_ms,
-                        ..Default::default()
-                    })
-                });
-                lane.follow_site(if floor_ms > floor_at_start {
+                let follow = Follow::Site(if floor_ms > floor_at_start {
                     Some(b.latency_ms.unwrap_or(0).max(floor_ms))
                 } else {
                     b.latency_ms.map(|l| l.max(floor_ms))
                 });
-                let (at, paced) = idn_open_protocol::audio::site_stamp(
-                    b.audio.header.timestamp,
-                    b.audio.header.metadata.as_deref(),
-                );
-                lane.push_timed_paced(
-                    b.audio.header.sample_rate,
-                    &b.audio.channels,
-                    Some(b.map),
-                    at,
-                    paced,
-                );
+                lanes.lock_ok().play(&b, follow, || {
+                    Some(
+                        m.lane(&LaneConfig {
+                            latency_ms: b
+                                .latency_ms
+                                .unwrap_or(b.path.start_ms().min(LANE_LATENCY_MS))
+                                .max(floor_ms),
+                            max_correction_ppm: 1000.0,
+                            adaptive: true,
+                            min_ms: floor_ms,
+                            ..Default::default()
+                        }),
+                    )
+                });
             }
             RouterEvent::Gone(tx) => {
-                lanes.lock_ok().remove(tx);
+                lanes.lock_ok().gone(tx);
             }
             // Identify (not announced: this router leaves `identify` off) and later events.
             _ => {}

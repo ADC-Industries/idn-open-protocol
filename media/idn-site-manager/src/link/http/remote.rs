@@ -1,6 +1,7 @@
 //! Remote support (idn-site-manager.md §SM.10): users, the audit log, screens and chat.
 
 use super::*;
+use idn_common::code::{Refusal, code_of};
 use idn_common::sync::LockOk as _;
 
 /// How long a screen session's ticket opens its WebSocket.
@@ -66,15 +67,16 @@ pub(super) async fn users(State(app): State<App>, h: HeaderMap) -> Response {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct UserSetBody {
-    username: String,
+    name: String,
     #[serde(default)]
     password: String,
     #[serde(default)]
     role: String,
 }
 
-/// `POST /api/users {username, password?, role?}` (admins): [`crate::site_api::user_set`],
+/// `POST /api/users {name, password?, role?}` (admins): [`crate::site_api::user_set`],
 /// audited as the LAN API's `user` command is, a failure too.
 pub(super) async fn user_set(
     State(app): State<App>,
@@ -85,12 +87,12 @@ pub(super) async fn user_set(
         return e;
     }
     let r = crate::site_api::role_of(Some(&b.role))
-        .and_then(|role| crate::site_api::user_set(&app.sm, &b.username, Some(&b.password), role));
+        .and_then(|role| crate::site_api::user_set(&app.sm, &b.name, Some(&b.password), role));
     app.sm.audit_result(
         &c.name,
         "",
         "user",
-        serde_json::json!({ "action": "set", "name": b.username, "role": b.role,
+        serde_json::json!({ "action": "set", "name": b.name, "role": b.role,
             "password_changed": !b.password.is_empty() }),
         r.as_ref().err().map(ToString::to_string).as_deref(),
     );
@@ -209,7 +211,7 @@ pub(super) async fn screen_start(
         }
         // Refused at the machine: 403 with its reason (it was a 500). (The operation's
         // only Forbidden.)
-        Err(crate::site_api::ApiError::Forbidden(why)) => refused_at_machine(&why),
+        Err(e @ crate::site_api::ApiError::Forbidden(_)) => refused_at_machine(&e.into()),
         Err(e) => api_err(&e),
     }
 }
@@ -221,11 +223,16 @@ fn screen_ws_path(session: &str, ticket: &str) -> String {
 }
 
 /// A session the machine refused (the person there said no, nobody was there to ask,
-/// its remote support is off): 403, `{"ok": false, "refused": true, "error", "reason"}`.
-fn refused_at_machine(why: &str) -> Response {
+/// its remote support is off): 403, `{"ok": false, "refused": true, "error", "reason",
+/// "code"}`.
+fn refused_at_machine(e: &Refusal) -> Response {
+    let (why, code) = (&e.text, e.code);
     (
         StatusCode::FORBIDDEN,
-        Json(serde_json::json!({ "ok": false, "refused": true, "error": why, "reason": why })),
+        Json(
+            serde_json::json!({ "ok": false, "refused": true, "error": why, "reason": why,
+            "code": code }),
+        ),
     )
         .into_response()
 }
@@ -381,7 +388,8 @@ pub(super) async fn screen_socket(
                         Ok(ans) if ans.get("clipboard").is_some() => Some(ans),
                         Ok(_) => None,
                         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                            Some(serde_json::json!({ "error": e.to_string() }))
+                            Some(serde_json::json!({ "error": e.to_string(),
+                                "code": code_of(&e) }))
                         }
                         Err(_) => None,
                     };

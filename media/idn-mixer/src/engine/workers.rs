@@ -114,17 +114,16 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>) {
         if sh.plugins.stopped() {
             let old = sh.desk.lock_ok().set_plugins(None, BTreeMap::new());
             drop(old);
+            let wanted = crate::plugins::any_wanted(&sh.desk.lock_ok().settings_arc());
             // Not more than once in 5 s, then 10, 20 … up to a minute (a plugin that
             // crashes as it loads). The rest of the round runs meanwhile: routing, saving,
             // the failure watch (all waited out the wait).
-            if !last_restart.is_some_and(|t| t.elapsed() < restart_wait) {
-                let idle = !crate::plugins::any_wanted(&sh.desk.lock_ok().settings_arc());
-                idn_open_protocol::log::log(if idle {
-                    "mixer: the plugin host stopped with no plugin in use; it starts again with \
-                     the next one"
-                } else {
-                    "mixer: the plugin host stopped; starting it again"
-                });
+            if !wanted {
+                // (With no plugin in use nothing is started, and the next plugin waits for
+                // nothing: the look at the settings lets the host go and says it, once.)
+                sync_plugins(sh, false);
+            } else if !last_restart.is_some_and(|t| t.elapsed() < restart_wait) {
+                idn_open_protocol::log::log("mixer: the plugin host stopped; starting it again");
                 last_restart = Some(Instant::now());
                 restart_wait = restarts.next();
                 sync_plugins(sh, false);
@@ -137,7 +136,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>) {
         if tick.is_multiple_of(4) {
             // The failure watch (§M.27), each second.
             super::problems::watch(sh);
-            store_states(sh, false);
+            store_states(sh, false, None);
             save_desk(sh, &mut saved);
             rate_moved(sh, &mut saved, &mut rate_said);
             // (A lost output card is opened again in place, as the input is: card.rs.)
@@ -148,7 +147,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>) {
                 if sh.recorder.lock_ok().is_none() && sh.recording_busy.load(Ordering::SeqCst) == 0
                 {
                     idn_open_protocol::log::log("mixer: restart asked for: starting again");
-                    store_states(sh, true);
+                    store_states(sh, true, None);
                     save_desk(sh, &mut saved);
                     std::process::exit(idn_common::supervisor::AGAIN_NOW);
                 }
@@ -164,7 +163,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>) {
         update_routed(sh);
     }
     // Stopping: the last changes kept.
-    store_states(sh, true);
+    store_states(sh, true, None);
     save_desk(sh, &mut saved);
 }
 
@@ -202,7 +201,7 @@ fn rate_moved(sh: &Shared, saved: &mut SavedDesk, said: &mut u32) {
             "mixer: the desk's rate is now {}: starting again",
             idn_open_protocol::node::rate::label(want)
         ));
-        store_states(sh, true);
+        store_states(sh, true, None);
         save_desk(sh, saved);
         std::process::exit(idn_common::supervisor::AGAIN_NOW);
     }
@@ -271,14 +270,14 @@ pub(super) fn save_switchers(sh: &Shared) {
 }
 
 /// Plugins' states read into the settings (those changed, or all), without a new version
-/// (nothing the panel shows changed).
-pub(super) fn store_states(sh: &Shared, all: bool) {
+/// (nothing the panel shows changed). `within`: [`Plugins::refresh`]'s.
+pub(super) fn store_states(sh: &Shared, all: bool, within: Option<Duration>) {
     // (Read once the export running is done: the settings aren't changed meanwhile, and a
     // state read is not read again.)
     if sh.render.running() {
         return;
     }
-    let states = sh.plugins.refresh(all);
+    let states = sh.plugins.refresh(all, within);
     if !states.is_empty() {
         let mut stored = Vec::new();
         let _ = change_settings(sh, false, |s| {

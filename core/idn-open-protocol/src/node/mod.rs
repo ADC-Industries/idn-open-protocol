@@ -26,6 +26,7 @@ use crate::trust::Enrollment;
 use crate::trust::pki::{KeyFile, RemoteSigner};
 use crate::trust::proto::{b64, unb64};
 use crate::xml::Element;
+pub use idn_common::code::Code;
 use idn_common::sync::LockOk as _;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -204,6 +205,62 @@ pub struct Conn {
 
 type RouteWatcher = Box<dyn Fn(&Element) + Send>;
 
+/// The Node answered a request with an error (`<error code text kind?/>`, §N.4.1): what an
+/// `io::Error` from [`Node::request`] carries then, found with [`Refused::of`]. A request
+/// that got no answer (a time-out, a lost connection) carries none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Refused {
+    /// The Node's code. One this library doesn't know (a newer Node's), or none, reads as
+    /// [`Code::Internal`]: go by the text then.
+    pub code: Code,
+    /// Why, for a person.
+    pub text: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "IDN Node: {} ({})", self.text, self.code)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+impl Refused {
+    /// The Node's refusal in `e`; `None` for any other error.
+    pub fn of(e: &io::Error) -> Option<&Refused> {
+        e.get_ref()?.downcast_ref()
+    }
+
+    /// The Node's error answer `m` as an error of the kind the call gives without a Node
+    /// (its `kind`, else by its `code`).
+    pub(crate) fn error(m: &Element) -> io::Error {
+        use io::ErrorKind as K;
+        let code = m
+            .attr("code")
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(Code::Internal);
+        let kind = match m.attr("kind") {
+            Some("PermissionDenied") => K::PermissionDenied,
+            Some("AlreadyExists") => K::AlreadyExists,
+            Some("NotFound") => K::NotFound,
+            Some("NotConnected") => K::NotConnected,
+            Some("TimedOut") => K::TimedOut,
+            Some("InvalidInput") => K::InvalidInput,
+            Some("Unsupported") => K::Unsupported,
+            Some(_) => K::Other,
+            None => code.kind(),
+        };
+        io::Error::new(
+            kind,
+            Refused {
+                code,
+                text: m.attr("text").unwrap_or("error").to_owned(),
+            },
+        )
+    }
+}
+
 impl std::fmt::Debug for Conn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "node::Conn({})", self.endpoint)
@@ -380,11 +437,7 @@ impl Conn {
         let id = m.attr("id").and_then(|i| i.parse::<u64>().ok());
         if let Some(slot) = id.and_then(|i| self.pending.lock_ok().remove(&i)) {
             let v = if m.name == "error" {
-                Err(io::Error::other(format!(
-                    "IDN Node: {} ({})",
-                    m.attr("text").unwrap_or("error"),
-                    m.attr("code").unwrap_or("failed")
-                )))
+                Err(Refused::error(&m))
             } else {
                 Ok(m)
             };
@@ -451,7 +504,8 @@ impl Conn {
         }
     }
 
-    /// Sends `e` with a fresh id and waits for its reply.
+    /// Sends `e` with a fresh id and waits for its reply; the Node's error answer is an
+    /// `Err` carrying [`Refused`].
     pub fn request(&self, e: Element, timeout: Duration) -> io::Result<Element> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let slot = Arc::new(Slot::default());
@@ -708,12 +762,13 @@ impl std::fmt::Debug for Node {
 }
 
 /// The Node's refusal as a person reads it: "wrong PIN", not "IDN Node: wrong PIN
-/// (denied)".
+/// (code_wrong)", with its code still in it ([`idn_common::code::code_of`]). Any other
+/// error as it is.
 fn plain(e: io::Error) -> io::Error {
-    let t = e.to_string();
-    let t = t.strip_prefix("IDN Node: ").unwrap_or(&t);
-    let t = t.rsplit_once(" (").map_or(t, |x| x.0);
-    io::Error::new(e.kind(), t.to_owned())
+    match Refused::of(&e) {
+        Some(r) => io::Error::new(e.kind(), r.code.why(r.text.clone())),
+        None => e,
+    }
 }
 
 /// Tells the Node where this program's log is and hands it the crash reports not yet
@@ -1123,12 +1178,9 @@ mod tests {
         assert_eq!(endpoints()[0], system_endpoint());
     }
 
-    /// A register request the Node doesn't answer in time is taken back: an `unregister`
-    /// for its handle follows it (a ghost registration blocked the name).
-    #[test]
-    fn a_register_not_answered_in_time_is_taken_back() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let conn = Arc::new(Conn {
+    /// A connection whose messages go to `tx`; the test answers them.
+    fn test_conn(tx: tokio::sync::mpsc::UnboundedSender<String>) -> Arc<Conn> {
+        Arc::new(Conn {
             endpoint: "test".into(),
             app: "test".into(),
             tx: Mutex::new(Some(tx)),
@@ -1141,7 +1193,71 @@ mod tests {
             regs: Mutex::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
             route_watch: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The Node's error answers keep their kind, code and text; a request without an answer
+    /// isn't a refusal.
+    #[test]
+    fn a_refusal_keeps_its_kind_and_code() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let conn = test_conn(tx);
+        let c = conn.clone();
+        let node = std::thread::spawn(move || {
+            for (code, kind) in [
+                ("conflict", Some("AlreadyExists")),
+                ("code_wrong", None),
+                ("bad_request", None),
+                ("from_a_newer_node", None),
+            ] {
+                let m = crate::xml::parse(&rx.blocking_recv().expect("a request")).expect("XML");
+                let mut e = Element::new("error")
+                    .with_attr("id", m.attr("id").expect("an id"))
+                    .with_attr("code", code)
+                    .with_attr("text", "not now (or later)");
+                if let Some(k) = kind {
+                    e = e.with_attr("kind", k);
+                }
+                c.dispatch(e);
+            }
+            rx
         });
+        for (kind, code) in [
+            (io::ErrorKind::AlreadyExists, Code::Conflict),
+            (io::ErrorKind::PermissionDenied, Code::CodeWrong),
+            (io::ErrorKind::InvalidInput, Code::BadRequest),
+            (io::ErrorKind::Other, Code::Internal),
+        ] {
+            let e = conn
+                .request(Element::new("key_answer"), Duration::from_secs(10))
+                .unwrap_err();
+            assert_eq!(e.kind(), kind);
+            assert_eq!(Refused::of(&e).expect("a refusal").code, code);
+            assert_eq!(
+                e.to_string(),
+                format!("IDN Node: not now (or later) ({code})")
+            );
+            let p = plain(e);
+            assert_eq!(idn_common::code::code_of(&p), code);
+            assert_eq!(
+                (p.kind(), p.to_string().as_str()),
+                (kind, "not now (or later)")
+            );
+        }
+        let _rx = node.join().unwrap();
+        let e = conn
+            .request(Element::new("key_answer"), Duration::from_millis(10))
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(Refused::of(&e).is_none());
+    }
+
+    /// A register request the Node doesn't answer in time is taken back: an `unregister`
+    /// for its handle follows it (a ghost registration blocked the name).
+    #[test]
+    fn a_register_not_answered_in_time_is_taken_back() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let conn = test_conn(tx);
         // Nothing answers: it times out (2 s).
         let e = register_on(&conn, "audio_rx", "Desk", None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);

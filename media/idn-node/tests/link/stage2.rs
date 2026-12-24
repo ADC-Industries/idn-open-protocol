@@ -734,8 +734,10 @@ fn an_update_reaches_the_machine_and_is_staged() {
         h.sm.machines().unwrap()[0].carrier == "example-player"
     });
     let _g = h.rt.enter();
-    let offer = |product: &str, version: &str, scope: &str| {
-        u.offer(product, version, scope, "restart", "test")
+    let whom = |to: &str| idn_site_manager::updates::To::from_json(&to.into()).unwrap();
+    let offer = |product: &str, version: &str, to: &str| {
+        u.send(product, version, &whom(to), "restart", false, "test")
+            .map(|(offered, _)| offered)
     };
     // Another application's release: not for this machine (named, refused with why).
     let o = offer("other-app", "3.0.0-TestM", "all").unwrap();
@@ -794,13 +796,14 @@ fn an_update_reaches_the_machine_and_is_staged() {
     assert_eq!(o.refused, [("PC-9".to_owned(), busy.to_owned())]);
     // Offered from a thread with no runtime (the panel's rollout): held for the
     // link as from the API.
-    let (u2, fp2) = (u.clone(), fp.clone());
-    let to = std::thread::spawn(move || {
-        u2.offer(
+    let (u2, to) = (u.clone(), whom(&format!("machine:{fp}")));
+    let (to, _) = std::thread::spawn(move || {
+        u2.send(
             "example-player",
             "2.0.0-Test9",
-            &format!("machine:{fp2}"),
+            &to,
             "restart",
+            false,
             "test",
         )
     })

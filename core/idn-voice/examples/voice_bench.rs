@@ -89,6 +89,7 @@ fn server(port: u16, dir: &str) {
                     jitter_max_ms: None,
                     latency: None,
                     talkback: false,
+                    dispatch_line: false,
                 })
                 .unwrap();
         }

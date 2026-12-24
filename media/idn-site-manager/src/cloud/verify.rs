@@ -69,9 +69,9 @@ impl State {
     /// fingerprint), on a thread of its own: `{"ok": true, "started"}`. Refused while a
     /// check or a restore runs here, or with no location set, or one
     /// only another machine reaches.
-    pub(crate) fn cloud_backup_verify(&self, v: &Value) -> Result<Value, String> {
+    pub(crate) fn cloud_backup_verify(&self, v: &Value) -> Result<Value, SiteError> {
         let s = self.cloud_settings();
-        let location = self.location_of(&s)?.ok_or(NO_LOCATION)?;
+        let location = self.location_of(&s)?.ok_or_else(settings::no_location)?;
         self.reached_here(&location)?;
         let text = |k: &str| v[k].as_str().unwrap_or("").trim().to_owned();
         let mut only = Only {
@@ -83,19 +83,19 @@ impl State {
             only.machine.clone_from(f);
         }
         let plan = s.plan(location, self.own_folder(&s));
-        let started = self.cloud.runner.check(&plan, only)?;
+        let started = self.cloud.runner.check(&plan, only).map_err(busy)?;
         self.log("cloud backup: a check of the copies began");
         Ok(json!({"ok": true, "started": started}))
     }
 
     /// An error when `l` is another machine's own (a folder of its disk): it isn't here.
-    pub(super) fn reached_here(&self, l: &Location) -> Result<(), String> {
+    pub(super) fn reached_here(&self, l: &Location) -> Result<(), SiteError> {
         match l.is_for(SITE_MANAGER) {
             true => Ok(()),
-            false => Err(format!(
+            false => Err(Code::Conflict.why(format!(
                 "location: {} is on another machine: it can't be read here",
                 l.name
-            )),
+            ))),
         }
     }
 

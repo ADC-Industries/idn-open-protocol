@@ -10,6 +10,7 @@ mod front;
 mod status_cache;
 mod status_json;
 
+use crate::refused::{self, Code};
 use crate::server::{Change, NodeCore};
 use idn_common::cmd::RunWithin as _;
 use idn_common::sync::LockOk as _;
@@ -165,8 +166,14 @@ impl Panel {
                         }
                         // (Logged in, but from another site's page: not allowed, not "log
                         // in again".)
-                        Some(_) => Response::json_err("403 Forbidden", "another site's page"),
-                        None => Response::json_err("401 Unauthorized", "not logged in"),
+                        Some(_) => refused::http(
+                            "403 Forbidden",
+                            Code::NotAllowed.why("another site's page"),
+                        ),
+                        None => refused::http(
+                            "401 Unauthorized",
+                            Code::NotSignedIn.why("not logged in"),
+                        ),
                     };
                 }
                 s2.loopback(r)
@@ -319,7 +326,10 @@ fn start_lan(st: &Arc<State>) -> io::Result<(Arc<AtomicBool>, std::thread::JoinH
             // the header, `?token=`, or its first message; idn-site-manager.md §SM.3.5); then the shared front.
             if r.method == "GET" && r.path == "/api/v1/events" {
                 if !r.same_origin() {
-                    return Response::json_err("403 Forbidden", "another site's page");
+                    return refused::http(
+                        "403 Forbidden",
+                        Code::NotAllowed.why("another site's page"),
+                    );
                 }
                 let who = match s2.tokens.who(&r) {
                     Some(Ok(w)) => w,
@@ -336,7 +346,12 @@ fn start_lan(st: &Arc<State>) -> io::Result<(Arc<AtomicBool>, std::thread::JoinH
                         return web::engine::handle_as(&s2, r, who).while_allowed(still);
                     }
                     None if s2.tokens.available() => web::Who::pending(&r, s2.tokens.clone()),
-                    None => return Response::json_err("401 Unauthorized", "not logged in"),
+                    None => {
+                        return refused::http(
+                            "401 Unauthorized",
+                            Code::NotSignedIn.why("not logged in"),
+                        );
+                    }
                 };
                 return web::engine::handle_as(&s2, r, who);
             }
@@ -356,15 +371,18 @@ impl State {
         let host = r.header("host").unwrap_or("");
         if host != format!("127.0.0.1:{}", self.port) && host != format!("localhost:{}", self.port)
         {
-            return Response::json_err("421 Misdirected Request", "wrong host");
+            return refused::http(
+                "421 Misdirected Request",
+                Code::NotAllowed.why("wrong host"),
+            );
         }
         // A one-time token (`panel_token`) taken for a session: `{"session"}`, sent as
         // `X-IDN-Session` (or `?session=` on the push channel) from then on.
         if r.method == "GET" && r.path == "/api/v1/session" {
             let Some(full) = r.param("t").and_then(|t| self.core.take_token(t)) else {
-                return Response::json_err(
+                return refused::http(
                     "403 Forbidden",
-                    "no such token, or used, or older than a minute",
+                    Code::NotSignedIn.why("no such token, or used, or older than a minute"),
                 );
             };
             let sid = if full {
@@ -405,7 +423,7 @@ impl State {
         match (r.method.as_str(), r.path.as_str()) {
             ("POST", "/api/v1/login") => {
                 if let Some(why) = r.change_refused(idn_web::guard::NODE.header) {
-                    return Response::json_err("403 Forbidden", &why);
+                    return refused::http("403 Forbidden", Code::NotAllowed.why(why));
                 }
                 let pw = serde_json::from_slice::<Value>(&r.body)
                     .ok()
@@ -422,9 +440,10 @@ impl State {
                         .run_blocking(|| hash.is_some_and(|h| web::verify_password(&h, &pw)))
                 });
                 match right {
-                    Err(web::LoginRefused::TooMany) => {
-                        Response::json_err("429 Too Many Requests", "too many tries; wait a minute")
-                    }
+                    Err(web::LoginRefused::TooMany) => refused::http(
+                        "429 Too Many Requests",
+                        Code::TooMany.why("too many tries; wait a minute"),
+                    ),
                     Ok(()) => {
                         let sid = self.lan.create();
                         self.core.log(&format!("LAN panel: login from {}", r.peer));
@@ -434,7 +453,7 @@ impl State {
                     Err(web::LoginRefused::Wrong) => {
                         self.core
                             .log(&format!("LAN panel: wrong password from {}", r.peer));
-                        Response::json_err("403 Forbidden", "wrong password")
+                        refused::http("403 Forbidden", Code::NotSignedIn.why("wrong password"))
                     }
                 }
             }
@@ -689,7 +708,7 @@ fn vscreens_change(
             "add" => {
                 let m = mode
                     .and_then(idn_common::edid::parse_mode)
-                    .ok_or_else(|| std::io::Error::other("a mode, WxH@HZ"))?;
+                    .ok_or_else(|| std::io::Error::other(Code::BadRequest.why("a mode, WxH@HZ")))?;
                 let (n, reboot) = crate::virtual_screen::windows::add(m)?;
                 Ok(if reboot {
                     format!(
@@ -703,7 +722,7 @@ fn vscreens_change(
                 let n = crate::virtual_screen::windows::remove()?;
                 Ok(format!("{n} virtual screen(s) left"))
             }
-            _ => Err(std::io::Error::other("add or remove")),
+            _ => Err(std::io::Error::other(Code::BadRequest.why("add or remove"))),
         }
     }
     #[cfg(target_os = "linux")]
@@ -718,7 +737,9 @@ fn vscreens_change(
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (action, mode, connector);
-        Err(std::io::Error::other("virtual screens: Linux and Windows"))
+        Err(std::io::Error::other(
+            Code::Unsupported.why("virtual screens: Linux and Windows"),
+        ))
     }
 }
 

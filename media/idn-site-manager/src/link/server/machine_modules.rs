@@ -161,8 +161,9 @@ impl SiteManager {
         let parsed: idn_link::config::Settings =
             toml::from_str(text).map_err(|e| invalid(format!("not valid: {e}")))?;
         if !parsed.action.is_empty() {
-            return Err(invalid(
-                "actions can only be set in a machine's own files".into(),
+            return Err(idn_common::code::Code::NotAllowed.io_as(
+                io::ErrorKind::InvalidInput,
+                "actions can only be set in a machine's own files",
             ));
         }
         let warnings = pushed_warnings(&parsed);
@@ -496,7 +497,10 @@ impl SiteManager {
         });
         match r {
             Ok(Ok((wire::ST_OK, _))) => Tried::Taken(()),
-            Ok(Ok((st, why))) => Tried::Refused(format!("{st}: {}", String::from_utf8_lossy(&why))),
+            Ok(Ok((st, why))) => Tried::Refused(format!(
+                "{st}: {}",
+                crate::machine_ops::machine_refusal(&why)
+            )),
             Ok(Err(e)) => crate::reach::no_answer(&e),
             Err(_) => Tried::NoAnswer {
                 why: format!("the link gave no answer in {} s", PUSH_WAIT.as_secs()),

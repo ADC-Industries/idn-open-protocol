@@ -439,7 +439,7 @@ impl Group {
             .as_ref()
             .filter(|_| st.enc.may_open_on_gpu(hdr.is_some()))
             .and_then(|_| self.gpu.lock_ok().as_ref().and_then(|g| g()))
-            .and_then(|hand| crate::open_encoder_for_files_on_gpu(&cfg, &hand));
+            .and_then(|hand| crate::open_encoder_for_files_on_gpu(ff, &cfg, &hand));
         #[cfg(not(feature = "gpu"))]
         let on_gpu = None;
         let side = st.enc.side(rate_only);

@@ -26,6 +26,34 @@ pub(super) fn made_from(x: &Value) -> Value {
     x
 }
 
+/// A saved layer of a scene whose input isn't here: kept for the next save, and put in the
+/// scene once that input is.
+#[derive(Debug, Clone)]
+pub(super) struct Unplaced {
+    /// The id of the layer it was just over (`None`: the lowest).
+    pub(super) below: Option<u64>,
+    /// The layer as saved, its input by uid.
+    pub(super) item: Value,
+}
+
+/// Puts `unplaced` back among a scene's `items` (the lowest first): each over the layer it
+/// was over, or as the lowest when that one is gone.
+pub(super) fn put_back(items: &mut Vec<Value>, unplaced: &[Unplaced]) {
+    for u in unplaced {
+        let under = items
+            .iter()
+            .position(|i| u.below.is_some() && i["id"].as_u64() == u.below);
+        items.insert(under.map_or(0, |k| k + 1), u.item.clone());
+    }
+}
+
+/// Whether the saved input `x` is among `made` (as [`Service::saved_input`] keeps them): the
+/// same one, or one just like it under the same label.
+fn is_made(x: &Value, made: &[Value]) -> bool {
+    made.iter()
+        .any(|k| (uid_in(x).is_some() && uid_in(k) == uid_in(x)) || made_from(k) == made_from(x))
+}
+
 impl Service {
     /// Keeps the scenes in the state directory (`scenes.json`), each item's input named by
     /// its uid so they come back after a restart (§S.12).
@@ -42,7 +70,7 @@ impl Service {
             .iter()
             .filter(|i| i.scene)
             .map(|i| {
-                let items: Vec<Value> = self
+                let mut items: Vec<Value> = self
                     .sw
                     .scene(i.id)
                     .unwrap_or_default()
@@ -54,15 +82,11 @@ impl Service {
                         }
                         Some(it)
                     })
-                    .chain(
-                        // Items saved for an input that wasn't here at the start.
-                        self.unplaced_items
-                            .lock_ok()
-                            .get(&i.uid)
-                            .cloned()
-                            .unwrap_or_default(),
-                    )
                     .collect();
+                // Items saved for an input that wasn't here at the start.
+                if let Some(waiting) = self.unplaced_items.lock_ok().get(&i.uid) {
+                    put_back(&mut items, waiting);
+                }
                 json!({"uid": i.uid, "label": i.label, "items": items})
             })
             .collect();
@@ -405,28 +429,188 @@ impl Service {
     /// addresses whole.
     pub(super) fn save_sources(&self) {
         let st = self.sw.state_to_keep();
-        let kept: Vec<Value> = st["inputs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|i| self.saved_input(&st, i))
-            .collect();
+        let mut kept = self.inputs_to_save(&st);
         // And the shots still waiting for their camera.
-        let mut kept = kept;
         kept.extend(self.pending_shots.lock_ok().iter().cloned());
-        // And the inputs that couldn't be made at the start (unless made since: the same
-        // one, or one just like it under the same label).
+        // And the inputs that couldn't be made at the start (unless made since).
         let waiting: Vec<Value> = {
             let unrestored = self.unrestored.lock_ok();
-            let made = |x: &Value| {
-                kept.iter().any(|k| {
-                    (uid_in(x).is_some() && uid_in(k) == uid_in(x)) || made_from(k) == made_from(x)
-                })
-            };
-            unrestored.iter().filter(|x| !made(x)).cloned().collect()
+            unrestored
+                .iter()
+                .filter(|u| !is_made(&u.saved, &kept))
+                .map(|u| u.saved.clone())
+                .collect()
         };
         kept.extend(waiting);
         let _ = Self::write_state_file(SOURCES_FILE, &Value::Array(kept));
+    }
+
+    /// The inputs of `st`, the state to keep, as `sources.json` keeps them.
+    fn inputs_to_save(&self, st: &Value) -> Vec<Value> {
+        st["inputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| self.saved_input(st, i))
+            .collect()
+    }
+
+    /// The saved inputs that couldn't be made at the start (one from the site's library,
+    /// with no Node then) tried again; one made goes back in the scenes' and global layers
+    /// that waited for it.
+    pub(super) fn retry_unrestored(&self) {
+        let count = || self.setup_gen.load(std::sync::atomic::Ordering::Relaxed);
+        let loaded = count();
+        let waiting = self.unrestored.lock_ok().clone();
+        let mut made = false;
+        for Unmade { saved: x, error } in waiting {
+            // (Another setup loaded meanwhile has its own.)
+            if count() != loaded {
+                return;
+            }
+            let here = self.inputs_to_save(&self.sw.state_to_keep());
+            if !is_made(&x, &here) {
+                match self.restore_input(&x) {
+                    Ok(id) => {
+                        if count() != loaded {
+                            if let Some(id) = id {
+                                let _ = self.command_inner("remove_input", &json!({"id": id}));
+                            }
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        idn_open_protocol::log::log(&format!(
+                            "switcher: the saved input {} still can't be made ({e})",
+                            x["label"].as_str().unwrap_or("?")
+                        ));
+                        if e != error {
+                            let mut all = self.unrestored.lock_ok();
+                            if let Some(u) = all.iter_mut().find(|u| u.saved == x) {
+                                u.error = e;
+                            }
+                            drop(all);
+                            self.show_changed();
+                        }
+                        continue;
+                    }
+                }
+            }
+            made = true;
+            self.unrestored.lock_ok().retain(|u| u.saved != x);
+        }
+        if !made {
+            return;
+        }
+        self.place_globals();
+        self.place_layers();
+        self.save_sources();
+        self.save_globals();
+        self.save_scenes();
+        self.show_changed();
+    }
+
+    /// The saved inputs that couldn't be made, as problems (§S.37); not one added again
+    /// since.
+    pub(super) fn unrestored_problems(&self) -> Vec<Value> {
+        let waiting = self.unrestored.lock_ok().clone();
+        if waiting.is_empty() {
+            return Vec::new();
+        }
+        let here = self.inputs_to_save(&self.sw.state_to_keep());
+        waiting
+            .iter()
+            .filter(|u| !is_made(&u.saved, &here))
+            .map(|u| {
+                let label = hide_in_text(u.saved["label"].as_str().unwrap_or("?"), &u.saved);
+                idn_web::problems::problem(
+                    "input_not_restored",
+                    "warning",
+                    &format!("the saved input {label} couldn't be made: {}", u.error),
+                    json!({"label": label, "uid": uid_in(&u.saved), "error": u.error}),
+                )
+            })
+            .collect()
+    }
+
+    /// The global layers whose input wasn't here, shown as saved now that it is.
+    fn place_globals(&self) {
+        let waiting = self.unplaced_globals.lock_ok().clone();
+        for (gid, saved) in waiting {
+            let Some(input) = self.input_of_saved(&saved) else {
+                continue;
+            };
+            let mut g = saved;
+            g["source"] = json!(input);
+            match crate::scene::Item::from_json(&g)
+                .and_then(|def| self.sw.set_global_layer(def, false))
+            {
+                Ok(_) => {
+                    self.unplaced_globals.lock_ok().remove(&gid);
+                }
+                Err(e) => {
+                    idn_open_protocol::log::log(&format!("switcher: a saved global layer: {e}"));
+                }
+            }
+        }
+    }
+
+    /// The scenes' layers whose input wasn't here, in their places now that it is.
+    fn place_layers(&self) {
+        let waiting = self.unplaced_items.lock_ok().clone();
+        for (scene, layers) in waiting {
+            let Some(id) = self.sw.input_by_uid(&scene) else {
+                continue;
+            };
+            if !layers
+                .iter()
+                .any(|l| self.input_of_saved(&l.item).is_some())
+            {
+                continue;
+            }
+            let mut items: Vec<Value> = self
+                .sw
+                .scene(id)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|it| serde_json::to_value(state_schema::Layer::from(it)).ok())
+                .collect();
+            put_back(&mut items, &layers);
+            // (Those whose input still isn't here wait on.)
+            items.retain_mut(|it| {
+                if !it["source"]["input"].is_string() {
+                    return true;
+                }
+                match self.input_of_saved(it) {
+                    Some(input) => {
+                        it["source"] = json!(input);
+                        true
+                    }
+                    None => false,
+                }
+            });
+            match crate::scene::items_from_json(&Value::Array(items))
+                .and_then(|items| self.sw.scene_items(id, items))
+            {
+                Ok(()) => {
+                    let mut all = self.unplaced_items.lock_ok();
+                    if let Some(left) = all.get_mut(&scene) {
+                        left.retain(|l| self.input_of_saved(&l.item).is_none());
+                        if left.is_empty() {
+                            all.remove(&scene);
+                        }
+                    }
+                }
+                Err(e) => idn_open_protocol::log::log(&format!("switcher: a saved scene: {e}")),
+            }
+        }
+    }
+
+    /// The input a saved layer shows, if it is here.
+    fn input_of_saved(&self, layer: &Value) -> Option<u32> {
+        layer["source"]["input"]
+            .as_str()
+            .and_then(|u| self.sw.input_by_uid(u))
     }
 
     /// The title templates saved by name (`templates.json`).
@@ -641,7 +825,9 @@ impl Service {
                     x["label"].as_str().unwrap_or("?")
                 );
                 idn_open_protocol::log::log(&msg);
-                self.unrestored.lock_ok().push(x);
+                self.unrestored
+                    .lock_ok()
+                    .push(Unmade { saved: x, error: e });
             }
         }
         true
@@ -654,15 +840,20 @@ impl Service {
     pub(super) fn forget_gone_inputs(&self) {
         let mut here: std::collections::BTreeSet<String> =
             self.sw.input_names().into_iter().map(|i| i.uid).collect();
-        for waiting in [&self.pending_shots, &self.unrestored] {
-            here.extend(
-                waiting
-                    .lock_ok()
-                    .iter()
-                    .filter_map(uid_in)
-                    .map(str::to_owned),
-            );
-        }
+        here.extend(
+            self.pending_shots
+                .lock_ok()
+                .iter()
+                .filter_map(uid_in)
+                .map(str::to_owned),
+        );
+        here.extend(
+            self.unrestored
+                .lock_ok()
+                .iter()
+                .filter_map(|u| uid_in(&u.saved))
+                .map(str::to_owned),
+        );
         for file in SETTING_FILES {
             let Some(Value::Object(mut kept)) = load_saved_value(file) else {
                 continue;
@@ -705,6 +896,8 @@ impl Service {
                 .map(|i| (i.uid.clone(), i.label.clone()))
                 .unwrap_or_default();
             let mut unplaced = Vec::new();
+            // The layer just under the one looked at.
+            let mut under = None;
             let items: Vec<Value> = items
                 .as_array()
                 .into_iter()
@@ -718,12 +911,17 @@ impl Service {
                     {
                         return None;
                     }
+                    let below = under;
+                    under = it["id"].as_u64().or(under);
                     if let Some(l) = it["source"]["input"].as_str() {
                         match by_uid(l) {
                             Some(i) => it["source"] = json!(i),
                             None => {
                                 // (Kept for the save, not dropped for good.)
-                                unplaced.push(it.clone());
+                                unplaced.push(Unplaced {
+                                    below,
+                                    item: it.clone(),
+                                });
                                 return None;
                             }
                         }

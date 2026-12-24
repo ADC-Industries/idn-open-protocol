@@ -28,19 +28,53 @@ pub(crate) fn panel_cert(dir: &Path, name: &str) -> io::Result<(Vec<u8>, Vec<u8>
     // here. The panels have their own key.
     let key_path = dir.join("panel-p256.key");
     let crt_path = dir.join("panel-p256.crt");
-    let key_der = match std::fs::read(&key_path) {
+    // Only a key that isn't there, or is no key, is made anew: one that can't be read now
+    // (the wrong access, a disk error) may be fine later, and a new certificate would make
+    // every client that pinned this one refuse the panel.
+    let read = idn_common::fsutil::load_saved_in_place(&key_path, |b| {
+        rcgen::KeyPair::try_from(b).ok().map(|_| b.to_vec())
+    });
+    let saved = match read {
         Ok(k) => k,
-        Err(_) => {
+        Err(why) if key_path.symlink_metadata().is_ok() => {
+            return Err(idn_common::err::other(format!("the panel's key: {why}")));
+        }
+        // Set aside: it was no key.
+        Err(why) => {
+            idn_open_protocol::log::log(&format!(
+                "the panel's key: {why}; a new key and certificate are made: clients that pinned the old one must trust the new one"
+            ));
+            None
+        }
+    };
+    let key_der = match saved {
+        Some(k) => k,
+        None => {
             let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
                 .map_err(io::Error::other)?;
             let der = kp.serialize_der();
+            // The old key's certificate first: left beside a new key it would be served.
+            match std::fs::remove_file(&crt_path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(idn_common::err::other(format!(
+                        "{}: {e}",
+                        crt_path.display()
+                    )));
+                }
+                _ => {}
+            }
             idn_common::fsutil::write_private(&key_path, &der)?;
-            let _ = std::fs::remove_file(&crt_path);
             der
         }
     };
     let cert = match std::fs::read(&crt_path) {
         Ok(c) => c,
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(idn_common::err::other(format!(
+                "the panel's certificate {}: {e}; left in place",
+                crt_path.display()
+            )));
+        }
         Err(_) => {
             let kp = rcgen::KeyPair::try_from(key_der.as_slice()).map_err(io::Error::other)?;
             let host = idn_open_protocol::discovery::hostname().to_lowercase();
@@ -122,4 +156,41 @@ fn search_domains() -> Vec<String> {
 pub fn loopback_host(host: Option<&str>, port: u16) -> bool {
     host.map(split_host)
         .is_some_and(|(name, p)| p == Some(port) && is_loopback_host(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use idn_common::testing::TempDir;
+
+    /// The panel's certificate is made once. A key that can't be read stops it, nothing
+    /// changed; one that is damaged is set aside and a new one made.
+    #[test]
+    fn a_panel_key_is_only_made_anew_when_it_is_gone_or_damaged() {
+        let d = TempDir::new("panel-key");
+        let (key, crt) = (d.join("panel-p256.key"), d.join("panel-p256.crt"));
+        let first = panel_cert(&d, "test").unwrap();
+        assert_eq!(panel_cert(&d, "test").unwrap(), first, "kept");
+        // Can't be read (a folder in its place: true for root too).
+        let away = d.join("away");
+        std::fs::rename(&key, &away).unwrap();
+        std::fs::create_dir(&key).unwrap();
+        assert!(panel_cert(&d, "test").is_err());
+        assert!(key.is_dir());
+        assert_eq!(std::fs::read(&crt).unwrap(), first.0);
+        std::fs::remove_dir(&key).unwrap();
+        std::fs::rename(&away, &key).unwrap();
+        assert_eq!(panel_cert(&d, "test").unwrap(), first, "the same again");
+        // Damaged.
+        std::fs::write(&key, b"not a key").unwrap();
+        let second = panel_cert(&d, "test").unwrap();
+        assert_ne!(second.2, first.2);
+        let aside = std::fs::read_dir(&*d).unwrap().flatten().any(|f| {
+            f.file_name()
+                .to_string_lossy()
+                .starts_with("panel-p256.key.bad-")
+        });
+        assert!(aside, "the damaged key kept aside");
+        assert_eq!(panel_cert(&d, "test").unwrap(), second);
+    }
 }

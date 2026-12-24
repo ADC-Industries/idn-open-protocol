@@ -26,13 +26,13 @@ use postgres::config::SslMode;
 use postgres::types::ToSql;
 use postgres::{Client, NoTls, Statement};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::ops::Bound;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Reader connections a store keeps. Most reads are short (a few rows by key), but a long
 /// one (a snapshot's copy, a scan) holds its reader until it ends: four leave the rest of
@@ -366,12 +366,46 @@ fn lost() -> io::Error {
 /// A job for a connection's thread.
 type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 
+/// How often a call that waits for the database looks whether the store is being closed.
+const CLOSING_LOOK: Duration = Duration::from_millis(100);
+
+/// While a store is closed, the time a call has beside its own for each megabyte it sends.
+const CLOSING_PER_MB: Duration = Duration::from_secs(1);
+
+/// How long calls may still take once the store is being closed ([`Pg::closing`]).
+#[derive(Clone, Copy)]
+struct Limits {
+    /// When the closing began: a call on its way then has its time from there.
+    from: Instant,
+    /// No call goes on past this.
+    until: Instant,
+    /// The most one call waits for its answer.
+    call: Duration,
+}
+
+/// The limits a store's connections share; none while it is in use.
+type Closing = Arc<Mutex<Option<Limits>>>;
+
+/// A call given up as the store closes.
+fn unanswered() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "database: no answer in time while the store closes",
+    )
+}
+
 /// A connection: its thread takes jobs in order.
 #[derive(Clone)]
-pub(super) struct Conn(mpsc::Sender<Job>);
+pub(super) struct Conn {
+    jobs: mpsc::Sender<Job>,
+    closing: Closing,
+    /// A call was given up as the store closes: its thread may be held by the database
+    /// still, so no other is made.
+    silent: Arc<AtomicBool>,
+}
 
 impl Conn {
-    fn spawn(cfg: Arc<PgConfig>, writer: bool, n: usize) -> io::Result<Conn> {
+    fn spawn(cfg: Arc<PgConfig>, writer: bool, n: usize, closing: &Closing) -> io::Result<Conn> {
         let (tx, rx) = mpsc::channel::<Job>();
         let mut w = Worker {
             cfg,
@@ -401,21 +435,54 @@ impl Conn {
                     }
                 }
             })?;
-        Ok(Conn(tx))
+        Ok(Conn {
+            jobs: tx,
+            closing: closing.clone(),
+            silent: Arc::default(),
+        })
     }
 
-    /// Runs `f` on the connection's thread and waits for it.
+    /// Runs `f` on the connection's thread and waits for it: as long as it takes, or while
+    /// the store closes as long as [`Limits`] say.
     fn call<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Worker) -> io::Result<R> + Send + 'static,
     ) -> io::Result<R> {
+        self.call_sending(0, f)
+    }
+
+    /// [`call`](Self::call) for one that sends `bytes` of data: while the store closes it
+    /// has longer by [`CLOSING_PER_MB`].
+    fn call_sending<R: Send + 'static>(
+        &self,
+        bytes: usize,
+        f: impl FnOnce(&mut Worker) -> io::Result<R> + Send + 'static,
+    ) -> io::Result<R> {
+        let began = Instant::now();
+        let limits = || *self.closing.lock_ok();
+        if self.silent.load(Ordering::SeqCst) || limits().is_some_and(|l| began >= l.until) {
+            return Err(unanswered());
+        }
         let (tx, rx) = mpsc::sync_channel(1);
-        self.0
+        self.jobs
             .send(Box::new(move |w: &mut Worker| {
                 let _ = tx.send(f(w));
             }))
             .map_err(|_| lost())?;
-        rx.recv().map_err(|_| lost())?
+        let more = CLOSING_PER_MB.mul_f64(bytes as f64 / (1 << 20) as f64);
+        loop {
+            match rx.recv_timeout(CLOSING_LOOK) {
+                Ok(r) => return r,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(lost()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if let Some(l) = limits()
+                && Instant::now() >= l.until.min(began.max(l.from) + l.call + more)
+            {
+                self.silent.store(true, Ordering::SeqCst);
+                return Err(unanswered());
+            }
+        }
     }
 }
 
@@ -1057,6 +1124,8 @@ pub(crate) struct Pg {
     in_write: Conn,
     /// The state folder's files as last sent or written (files.rs).
     pub(super) files_seen: Mutex<HashMap<String, FileSeen>>,
+    /// The files the last sync couldn't read, with why (files.rs).
+    pub(super) files_unread: Mutex<BTreeMap<String, String>>,
     /// The largest file the database holds a copy of (files.rs), in bytes.
     pub(super) files_cap: std::sync::atomic::AtomicU64,
     /// The share (percent) of the files kept that may be gone from the folder at once
@@ -1068,25 +1137,30 @@ pub(crate) struct Pg {
     /// Held for the threads that send the files now and then: gone with the store, which
     /// wakes them to end at once and not at their next pass.
     pub(super) files_stop: Mutex<Vec<mpsc::Sender<()>>>,
+    /// The last sync was asked for: those threads send nothing more (files.rs).
+    pub(super) files_over: std::sync::atomic::AtomicBool,
     /// The keys the files are sealed under: the one given and the one before it.
     /// (Boxed: two keys' state would make this by far the larger kind of store.)
     files_keys: Box<(Option<crate::files::Sealer>, Option<crate::files::Sealer>)>,
+    /// How long calls may take, once the store is being closed.
+    closing: Closing,
 }
 
 impl Pg {
     pub(crate) fn open(cfg: &PgConfig) -> io::Result<Pg> {
         let cfg = Arc::new(cfg.clone());
+        let closing = Closing::default();
         // The writer first: its lock and the schema's check fail the start before any
         // reader connects.
-        let writer = Conn::spawn(cfg.clone(), true, 0)?;
+        let writer = Conn::spawn(cfg.clone(), true, 0, &closing)?;
         writer.call(|w| w.ensure())?;
         let mut readers = Vec::with_capacity(READERS);
         for n in 0..READERS {
-            let r = Conn::spawn(cfg.clone(), false, n)?;
+            let r = Conn::spawn(cfg.clone(), false, n, &closing)?;
             r.call(|w| w.ensure())?;
             readers.push(r);
         }
-        let in_write = Conn::spawn(cfg.clone(), false, READERS)?;
+        let in_write = Conn::spawn(cfg.clone(), false, READERS, &closing)?;
         let files_keys = Box::new((
             cfg.files_key.as_ref().map(crate::files::Sealer::new),
             cfg.files_key_old.as_ref().map(crate::files::Sealer::new),
@@ -1100,11 +1174,14 @@ impl Pg {
             reader_free: Condvar::new(),
             in_write,
             files_seen: Mutex::new(HashMap::new()),
+            files_unread: Mutex::new(BTreeMap::new()),
             files_cap: crate::files::MAX_FILE.into(),
             files_hold_back: crate::files::HOLD_BACK_PERCENT.into(),
             files_skip: Mutex::new(Vec::new()),
             files_stop: Mutex::new(Vec::new()),
+            files_over: false.into(),
             files_keys,
+            closing,
         })
     }
 
@@ -1116,7 +1193,8 @@ impl Pg {
     /// (nothing is made here).
     pub(crate) fn open_beside(cfg: &PgConfig) -> io::Result<Pg> {
         let cfg = Arc::new(cfg.clone());
-        let notes = Conn::spawn(cfg.clone(), false, 0)?;
+        let closing = Closing::default();
+        let notes = Conn::spawn(cfg.clone(), false, 0, &closing)?;
         let schema = cfg.schema.clone();
         let have: Option<i64> = notes.call(move |w| {
             w.ensure()?;
@@ -1155,9 +1233,9 @@ impl Pg {
                 cfg.schema, cfg.program
             )));
         }
-        let reader = Conn::spawn(cfg.clone(), false, 1)?;
+        let reader = Conn::spawn(cfg.clone(), false, 1, &closing)?;
         reader.call(|w| w.ensure())?;
-        let in_write = Conn::spawn(cfg.clone(), false, READERS)?;
+        let in_write = Conn::spawn(cfg.clone(), false, READERS, &closing)?;
         let files_keys = Box::new((
             cfg.files_key.as_ref().map(crate::files::Sealer::new),
             cfg.files_key_old.as_ref().map(crate::files::Sealer::new),
@@ -1171,12 +1249,34 @@ impl Pg {
             reader_free: Condvar::new(),
             in_write,
             files_seen: Mutex::new(HashMap::new()),
+            files_unread: Mutex::new(BTreeMap::new()),
             files_cap: crate::files::MAX_FILE.into(),
             files_hold_back: crate::files::HOLD_BACK_PERCENT.into(),
             files_skip: Mutex::new(Vec::new()),
             files_stop: Mutex::new(Vec::new()),
+            files_over: false.into(),
             files_keys,
+            closing,
         })
+    }
+
+    /// The store is being closed: from now on a call waits `call` at most for its answer
+    /// (one on its way too, from now), and none past `until`; a connection that gave none
+    /// in time isn't asked again.
+    pub(super) fn closing(&self, until: Instant, call: Duration) {
+        *self.closing.lock_ok() = Some(Limits {
+            from: Instant::now(),
+            until,
+            call,
+        });
+    }
+
+    /// Whether the writer's connection gave no answer in time since
+    /// [`closing`](Self::closing). (Not asked of the lock's holder: it may be waiting.)
+    pub(super) fn gave_up(&self) -> bool {
+        self.writer
+            .try_lock()
+            .is_ok_and(|c| c.silent.load(Ordering::SeqCst))
     }
 
     /// The key the files are sealed under and the one before it (files.rs).
@@ -1280,22 +1380,64 @@ impl Pg {
         &self,
         f: impl FnOnce(&mut Client) -> Result<R, postgres::Error> + Send + 'static,
     ) -> io::Result<R> {
+        self.on_writer_sending(0, f)
+    }
+
+    /// [`on_writer`](Self::on_writer) for a statement with `bytes` of data.
+    pub(super) fn on_writer_sending<R: Send + 'static>(
+        &self,
+        bytes: usize,
+        f: impl FnOnce(&mut Client) -> Result<R, postgres::Error> + Send + 'static,
+    ) -> io::Result<R> {
         if self.beside {
             return Err(refused_beside());
         }
-        self.on_own(f)
+        self.on_own(bytes, f)
     }
 
     /// [`on_writer`](Self::on_writer), or opened beside the program, on the connection
     /// for the notes: for the notes alone.
     fn on_own<R: Send + 'static>(
         &self,
+        bytes: usize,
         f: impl FnOnce(&mut Client) -> Result<R, postgres::Error> + Send + 'static,
+    ) -> io::Result<R> {
+        let conn = self.writer.lock_ok();
+        conn.call_sending(bytes, move |w| {
+            w.ensure()?;
+            w.run(|c, _| f(c))
+        })
+    }
+
+    /// [`on_writer`](Self::on_writer) for a statement that only reads: a connection that
+    /// went while idle (the server started again) is made anew and asked once more, as a
+    /// transaction's beginning is.
+    pub(super) fn ask_writer<R: Send + 'static>(
+        &self,
+        f: impl Fn(&mut Client) -> Result<R, postgres::Error> + Send + 'static,
+    ) -> io::Result<R> {
+        if self.beside {
+            return Err(refused_beside());
+        }
+        self.ask_own(f)
+    }
+
+    /// [`on_own`](Self::on_own), asked once more as [`ask_writer`](Self::ask_writer).
+    fn ask_own<R: Send + 'static>(
+        &self,
+        f: impl Fn(&mut Client) -> Result<R, postgres::Error> + Send + 'static,
     ) -> io::Result<R> {
         let conn = self.writer.lock_ok();
         conn.call(move |w| {
             w.ensure()?;
-            w.run(|c, _| f(c))
+            match w.run(|c, _| f(c)) {
+                // (`run` lets go of a connection that was lost, and of no other.)
+                Err(_) if w.client.is_none() => {
+                    w.ensure()?;
+                    w.run(|c, _| f(c))
+                }
+                r => r,
+            }
         })
     }
 
@@ -1303,7 +1445,7 @@ impl Pg {
     /// order of their keys.
     pub(super) fn notes(&self, prefix: &str) -> io::Result<Vec<(String, String)>> {
         let p = format!("{NOTE}{prefix}");
-        let rows = self.on_own(move |c| {
+        let rows = self.ask_own(move |c| {
             c.query(
                 "SELECT key, value FROM meta WHERE starts_with(key, $1) ORDER BY key",
                 &[&p],
@@ -1321,7 +1463,7 @@ impl Pg {
     /// Sets the note `key` to `value`.
     pub(super) fn set_note(&self, key: &str, value: &str) -> io::Result<()> {
         let (key, value) = (format!("{NOTE}{key}"), value.to_owned());
-        self.on_own(move |c| {
+        self.on_own(0, move |c| {
             c.execute(
                 "INSERT INTO meta (key, value) VALUES ($1, $2) \
                  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
@@ -1334,7 +1476,7 @@ impl Pg {
     /// Takes the note `key` away if it is still `value`; whether it was.
     pub(super) fn take_note(&self, key: &str, value: &str) -> io::Result<bool> {
         let (key, value) = (format!("{NOTE}{key}"), value.to_owned());
-        self.on_own(move |c| {
+        self.on_own(0, move |c| {
             c.execute(
                 "DELETE FROM meta WHERE key = $1 AND value = $2",
                 &[&key, &value],
@@ -1345,7 +1487,7 @@ impl Pg {
 
     pub(super) fn meta_get(&self, key: &str) -> io::Result<Option<String>> {
         let key = key.to_owned();
-        self.on_writer(move |c| {
+        self.ask_writer(move |c| {
             Ok(
                 c.query_opt("SELECT value FROM meta WHERE key = $1", &[&key])?
                     .map(|r| r.get::<_, String>(0)),
@@ -1366,7 +1508,7 @@ impl Pg {
     }
 
     pub(super) fn restored(&self) -> io::Result<bool> {
-        self.on_writer(|c| {
+        self.ask_writer(|c| {
             Ok(
                 c.query_opt("SELECT 1 FROM meta WHERE key = 'restored'", &[])?
                     .is_some(),
@@ -1509,6 +1651,41 @@ mod tests {
         let e = pg_err(e).to_string();
         assert!(e.starts_with("database: "), "{e}");
         assert!(!e.contains("secret") && !e.contains("://"), "{e}");
+    }
+
+    /// A database that takes the connection and never answers: a call that waits for it
+    /// ends soon after the store is told to close, the next one at once, and none is made
+    /// past the closing's end.
+    #[test]
+    fn a_closing_store_gives_up_on_a_database_that_doesnt_answer() {
+        const LONG: Duration = Duration::from_secs(60);
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let url = format!("postgres://u@127.0.0.1:{port}/x");
+        let cfg = Arc::new(PgConfig::new(&url, "idn").unwrap());
+        let closing = Closing::default();
+        let conn = Conn::spawn(cfg.clone(), true, 0, &closing).unwrap();
+        let waiting = conn.clone();
+        let t = std::thread::spawn(move || waiting.call(|w| w.ensure()));
+        std::thread::sleep(CLOSING_LOOK * 3);
+        assert!(!t.is_finished(), "in use it waits");
+        let began = Instant::now();
+        *closing.lock_ok() = Some(Limits {
+            from: began,
+            until: began + LONG,
+            call: Duration::from_millis(200),
+        });
+        let e = t.join().unwrap().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(began.elapsed() >= Duration::from_millis(200));
+        assert!(began.elapsed() < LONG / 2, "{:?}", began.elapsed());
+        // (Its thread is held still: nothing more is handed to it.)
+        assert!(conn.call(|_| Ok(())).is_err());
+        // One that answers is asked as ever, until the end.
+        let other = Conn::spawn(cfg, false, 0, &closing).unwrap();
+        assert!(other.call(|_| Ok(())).is_ok());
+        closing.lock_ok().as_mut().unwrap().until = began;
+        assert!(other.call(|_| Ok(())).is_err());
     }
 
     #[test]

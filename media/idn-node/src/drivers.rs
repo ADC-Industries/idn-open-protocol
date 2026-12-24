@@ -13,6 +13,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use crate::refused::Code;
 use std::io;
 use std::path::PathBuf;
 
@@ -234,18 +235,18 @@ pub mod win {
     /// Windows wants a restart.
     pub fn install(d: &Driver) -> io::Result<bool> {
         if !supported(d) {
-            return Err(io::Error::other(format!(
+            return Err(io::Error::other(Code::Unsupported.why(format!(
                 "{}: for Windows 11 (build {} and later); this is build {}",
                 d.what,
                 d.min_build,
                 build()
-            )));
+            ))));
         }
         let inf = package(d).ok_or_else(|| {
-            io::Error::other(format!(
+            io::Error::other(Code::OutsideFailed.why(format!(
                 "{}: its package isn't beside the programs (drivers\\{})",
                 d.what, d.folder
-            ))
+            )))
         })?;
         if d.key == DISPLAY.key {
             // Its settings, where it reads them as it starts.
@@ -461,10 +462,14 @@ pub mod win {
         false
     }
     pub fn install(_: &Driver) -> io::Result<bool> {
-        Err(io::Error::other("these drivers are for Windows"))
+        Err(io::Error::other(
+            Code::Unsupported.why("these drivers are for Windows"),
+        ))
     }
     pub fn remove(_: &Driver) -> io::Result<()> {
-        Err(io::Error::other("these drivers are for Windows"))
+        Err(io::Error::other(
+            Code::Unsupported.why("these drivers are for Windows"),
+        ))
     }
 }
 

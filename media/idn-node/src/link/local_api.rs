@@ -54,9 +54,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The one error answer and the layer for the framework's own refusals: the shared ones
-/// (`idn_web::axum`).
-pub(crate) use idn_web::axum::err;
+/// The one refusal (`{"ok": false, "error", "code"}`), and the shared layer for the
+/// framework's own (`idn_web::axum`).
+use crate::refused::{Code, axum as err};
 use idn_web::axum::json_errors;
 
 #[derive(Clone)]
@@ -192,7 +192,7 @@ async fn loopback_peer(req: axum::extract::Request, next: axum::middleware::Next
     if !peer.is_some_and(|p| p.ip().to_canonical().is_loopback()) {
         return err(
             StatusCode::FORBIDDEN,
-            "the local API answers this machine's programs only (loopback)",
+            Code::NotAllowed.why("the local API answers this machine's programs only (loopback)"),
         );
     }
     next.run(req).await
@@ -277,11 +277,14 @@ pub(super) fn local(h: &HeaderMap) -> bool {
 /// token.
 pub(super) fn denied(h: &HeaderMap) -> Response {
     if !local(h) {
-        return err(StatusCode::FORBIDDEN, "Host must be a loopback name");
+        return err(
+            StatusCode::FORBIDDEN,
+            Code::NotAllowed.why("Host must be a loopback name"),
+        );
     }
     err(
         StatusCode::UNAUTHORIZED,
-        "the Node's API token is needed (api.token)",
+        Code::NotSignedIn.why("the Node's API token is needed (api.token)"),
     )
 }
 
@@ -291,6 +294,14 @@ fn payload_bytes(v: serde_json::Value) -> Vec<u8> {
         serde_json::Value::Null => Vec::new(),
         v => serde_json::to_vec(&v).unwrap_or_default(),
     }
+}
+
+/// The work's own thread ended without an answer.
+fn ended(e: tokio::task::JoinError) -> Response {
+    err(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Code::Internal.why(e.to_string()),
+    )
 }
 
 fn io_fail(e: std::io::Error) -> Response {
@@ -318,7 +329,10 @@ async fn message(State(api): State<Api>, Json(b): Json<MessageBody>) -> Response
     if b.kind.starts_with("audit.") {
         return err(
             StatusCode::FORBIDDEN,
-            format!("{}: message types under audit. are the Node's own", b.kind),
+            Code::NotAllowed.why(format!(
+                "{}: message types under audit. are the Node's own",
+                b.kind
+            )),
         );
     }
     let node = api.node.clone();
@@ -326,7 +340,7 @@ async fn message(State(api): State<Api>, Json(b): Json<MessageBody>) -> Response
     match r {
         Ok(Ok(id)) => Json(serde_json::json!({ "id": id })).into_response(),
         Ok(Err(e)) => io_fail(e),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => ended(e),
     }
 }
 
@@ -340,17 +354,17 @@ async fn values(State(api): State<Api>, Json(v): Json<Vec<Value>>) -> Response {
     {
         return err(
             StatusCode::FORBIDDEN,
-            format!(
+            Code::NotAllowed.why(format!(
                 "{}: names under node/ and health/ are the Node's own",
                 n.name
-            ),
+            )),
         );
     }
     let node = api.node.clone();
     match tokio::task::spawn_blocking(move || node.send_values(&v)).await {
         Ok(Ok(id)) => Json(serde_json::json!({ "id": id })).into_response(),
         Ok(Err(e)) => io_fail(e),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => ended(e),
     }
 }
 
@@ -375,7 +389,7 @@ async fn request(State(api): State<Api>, Json(b): Json<RequestBody>) -> Response
         }))
         .into_response(),
         Ok(Err(e)) => io_fail(e),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => ended(e),
     }
 }
 
@@ -424,7 +438,7 @@ async fn answer(
     let Some(c) = api.open.lock_ok().remove(&id) else {
         return err(
             StatusCode::NOT_FOUND,
-            "no such command (answered, or timed out)",
+            Code::NotFound.why("no such command (answered, or timed out)"),
         );
     };
     c.answer(b.ok, payload_bytes(b.payload));
@@ -484,8 +498,8 @@ async fn join(State(api): State<Api>, Json(b): Json<JoinBody>) -> Response {
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             err(StatusCode::FORBIDDEN, e)
         }
-        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e),
+        Err(e) => ended(e),
     }
 }
 
@@ -495,8 +509,8 @@ async fn leave(State(api): State<Api>) -> Response {
     let node = api.node.clone();
     match tokio::task::spawn_blocking(move || node.leave()).await {
         Ok(Ok(())) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e),
+        Err(e) => ended(e),
     }
 }
 
@@ -523,7 +537,7 @@ async fn webhook(
             .into_iter()
             .find(|w| w.name == name && w.enabled)
     }) else {
-        return err(StatusCode::NOT_FOUND, "no such webhook");
+        return err(StatusCode::NOT_FOUND, Code::NotFound.why("no such webhook"));
     };
     let bearer = web::bearer(&h).map(str::to_owned);
     // An empty token is none: the API's (it matched nothing).
@@ -539,7 +553,10 @@ async fn webhook(
         // A webhook with its own token gets a webhook-specific message; one that falls
         // back to the API token gets the api.token message.
         return if own.is_some() {
-            err(StatusCode::UNAUTHORIZED, "a valid webhook token is needed")
+            err(
+                StatusCode::UNAUTHORIZED,
+                Code::NotSignedIn.why("a valid webhook token is needed"),
+            )
         } else {
             denied(&h)
         };
@@ -548,7 +565,7 @@ async fn webhook(
     match tokio::task::spawn_blocking(move || node.send(&hook.kind, body.to_vec())).await {
         Ok(Ok(id)) => Json(serde_json::json!({ "id": id })).into_response(),
         Ok(Err(e)) => io_fail(e),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => ended(e),
     }
 }
 
@@ -590,7 +607,10 @@ async fn remote_worker(
     let given = web::bearer(&h).unwrap_or("").to_owned();
     let Some(sup) = api.sup.clone() else {
         return if authorised(&api, &h) {
-            err(StatusCode::SERVICE_UNAVAILABLE, "no modules supervisor")
+            err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Code::NotRunning.why("no modules supervisor"),
+            )
         } else {
             denied(&h)
         };
@@ -606,7 +626,7 @@ async fn remote_worker(
                 ));
                 return err(
                     StatusCode::FORBIDDEN,
-                    "not the desktop worker the service launched",
+                    Code::NotAllowed.why("not the desktop worker the service launched"),
                 );
             }
             true
@@ -626,7 +646,7 @@ async fn remote_worker(
             if remote.has_worker() {
                 return err(
                     StatusCode::CONFLICT,
-                    "a desktop worker is connected already",
+                    Code::InUse.why("a desktop worker is connected already"),
                 );
             }
             false
@@ -663,16 +683,22 @@ async fn launched_from(_pid: u32, _peer: SocketAddr) -> bool {
 /// its size doesn't matter here.)
 #[allow(clippy::result_large_err)]
 fn settings_sup(api: &Api) -> Result<Arc<crate::link::modules::Supervisor>, Response> {
-    api.sup
-        .clone()
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no modules here"))
+    api.sup.clone().ok_or_else(|| {
+        err(
+            StatusCode::NOT_FOUND,
+            Code::NotRunning.why("no modules here"),
+        )
+    })
 }
 
 /// A settings change refused or failed: bad input 400, a setting the site locked (or
 /// another refusal) 403, a file not there 404, else 500.
 fn bad(e: std::io::Error) -> Response {
     let code = match e.kind() {
-        std::io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+        // (An id in use here already is the caller's too.)
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::AlreadyExists => {
+            StatusCode::BAD_REQUEST
+        }
         std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
         std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
         _ => StatusCode::INTERNAL_SERVER_ERROR,

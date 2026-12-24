@@ -16,6 +16,7 @@
 //!   started as this user when none answers.
 
 use crate::bridges::ReportServices;
+use idn_common::backoff::Backoff;
 use idn_common::cmd::RunWithin as _;
 use idn_common::supervisor::Supervisor;
 use idn_common::sync::LockOk as _;
@@ -445,20 +446,55 @@ fn list_audio_apps(node: Arc<Node>, endpoint: Option<String>) {
     });
 }
 
+/// After a probe of the encoders that failed, the wait before the next: from the first,
+/// doubled each time up to the most.
+const PROBE_RETRY_FIRST: Duration = Duration::from_secs(3);
+const PROBE_RETRY_MOST: Duration = Duration::from_secs(600);
+
+/// When the encoders may be probed again after probes that failed: each one starts a
+/// process that opens every encoder, too much for every [`POLL`] on a machine where it
+/// always fails.
+#[derive(Default)]
+struct ProbePause(Option<(Backoff, Instant)>);
+
+impl ProbePause {
+    /// Whether a probe is due at `now`.
+    fn due(&self, now: Instant) -> bool {
+        self.0.as_ref().is_none_or(|(_, next)| now >= *next)
+    }
+
+    /// A probe failed at `now`.
+    fn failed(&mut self, now: Instant) {
+        let (waits, next) = self
+            .0
+            .get_or_insert_with(|| (Backoff::new(PROBE_RETRY_FIRST, PROBE_RETRY_MOST), now));
+        *next = now + waits.next();
+    }
+}
+
 /// The encoders that work in this session (`idn capture encoders --tsv`), told to the
-/// Node: probed once (each encoder opened), told again whenever the Node hasn't the list.
+/// Node: probed until it works once (each encoder opened; less often after each failure,
+/// [`ProbePause`]), told again whenever the Node hasn't the list.
 fn report_encoders(node: Arc<Node>, endpoint: Option<String>) {
     static LIST: Mutex<Option<Vec<(String, String, String)>>> = Mutex::new(None);
+    static PAUSE: Mutex<ProbePause> = Mutex::new(ProbePause(None));
     static BUSY: AtomicBool = AtomicBool::new(false);
+    if LIST.lock_ok().is_none() && !PAUSE.lock_ok().due(Instant::now()) {
+        return;
+    }
     if BUSY.swap(true, Ordering::Relaxed) {
         return;
     }
     std::thread::spawn(move || {
         let cached = LIST.lock_ok().clone();
         let list = cached.or_else(|| {
-            let out = idn_output(endpoint.as_deref(), &["capture", "encoders", "--tsv"])
+            let Some(out) = idn_output(endpoint.as_deref(), &["capture", "encoders", "--tsv"])
                 .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())?;
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            else {
+                PAUSE.lock_ok().failed(Instant::now());
+                return None;
+            };
             let l: Vec<(String, String, String)> = out
                 .lines()
                 .take(32)
@@ -467,12 +503,12 @@ fn report_encoders(node: Arc<Node>, endpoint: Option<String>) {
                     (f.len() >= 3).then(|| (f[0].to_owned(), f[1].to_owned(), f[2].to_owned()))
                 })
                 .collect();
-            // Kept only from a probe that finished: a failed one is tried again next time.
+            // Kept only from a probe that finished: a failed one is tried again later.
             *LIST.lock_ok() = Some(l.clone());
             Some(l)
         });
-        // A failed probe isn't told as an empty list: the Node, still without one, asks
-        // again next round (it took the empty list as the answer for good).
+        // A failed probe isn't told as an empty list: the Node, still without one, goes
+        // on asking (it took the empty list as the answer for good).
         if let Some(list) = list {
             let mut e = Element::new("encoders");
             for (p, c, by) in &list {
@@ -605,4 +641,23 @@ fn link_notice(by: &str, code: Option<&str>) -> (String, String) {
         ),
     };
     (title, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A probe that keeps failing is tried less and less often, never given up.
+    #[test]
+    fn failing_encoder_probes_are_spaced_out() {
+        let mut p = ProbePause::default();
+        let mut now = Instant::now();
+        assert!(p.due(now), "the first at once");
+        for wait_s in [3, 6, 12, 24, 48, 96, 192, 384, 600, 600] {
+            p.failed(now);
+            assert!(!p.due(now + Duration::from_secs(wait_s - 1)));
+            now += Duration::from_secs(wait_s);
+            assert!(p.due(now), "after {wait_s} s");
+        }
+    }
 }

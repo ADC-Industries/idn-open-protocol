@@ -10,6 +10,7 @@
 
 use crate::endpoint::Inner;
 use crate::js_err;
+use idn_common::code::Code;
 use idn_site_manager::link::server::SiteManager;
 use idn_site_manager::link::server::sidecar::PumpHandle;
 use napi_derive::napi;
@@ -58,10 +59,9 @@ impl NativeStream {
     }
 
     fn items(&self) -> napi::Result<Arc<PumpHandle>> {
-        self.items
-            .get()
-            .cloned()
-            .ok_or_else(|| js_err("the stream hasn't started: no items to answer yet"))
+        self.items.get().cloned().ok_or_else(|| {
+            js_err(Code::NotRunning.why("the stream hasn't started: no items to answer yet"))
+        })
     }
 }
 
@@ -89,7 +89,7 @@ impl NativeStream {
     pub async fn ack(&self, seqs: Vec<i64>) -> napi::Result<()> {
         let seqs: Vec<u64> = seqs
             .into_iter()
-            .map(|s| u64::try_from(s).map_err(|_| js_err(format_args!("{s}: not an item's seq"))))
+            .map(|s| u64::try_from(s).map_err(|_| js_err(format!("{s}: not an item's seq"))))
             .collect::<napi::Result<_>>()?;
         let items = self.items()?;
         self.endpoint
@@ -107,8 +107,7 @@ impl NativeStream {
         code: Option<String>,
         reason: Option<String>,
     ) -> napi::Result<i64> {
-        let seq =
-            u64::try_from(seq).map_err(|_| js_err(format_args!("{seq}: not an item's seq")))?;
+        let seq = u64::try_from(seq).map_err(|_| js_err(format!("{seq}: not an item's seq")))?;
         let items = self.items()?;
         self.endpoint
             .on_runtime(async move {
@@ -151,7 +150,8 @@ async fn run(
     };
     if let Err(e) = pump(&sm, o, &tx, &items, &mut replaced, &mut stopped).await {
         idn_open_protocol::log::log(&format!("site manager: event stream: {e}"));
-        let m = serde_json::json!({ "msg": "error", "error": e.to_string() });
+        let m = serde_json::json!({ "msg": "error", "error": e.to_string(),
+            "code": idn_common::code::code_of(&e).as_str() });
         send(&tx, m, &mut replaced, &mut stopped).await;
     }
     sm.stream_ended();

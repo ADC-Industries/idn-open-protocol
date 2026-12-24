@@ -57,6 +57,10 @@ pub struct TokenRecord {
     /// The request of the machine that used a waiting token.
     #[serde(default)]
     pub asked: Option<Asked>,
+    /// Taken back by an administrator: no longer listed, and kept until it would have run
+    /// out so that a machine asking with it is told so.
+    #[serde(default)]
+    pub(super) withdrawn: bool,
 }
 
 /// A machine's request to join, made with a waiting token.

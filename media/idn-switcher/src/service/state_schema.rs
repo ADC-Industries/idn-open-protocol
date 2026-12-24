@@ -163,6 +163,10 @@ pub struct Input {
     pub decode: String,
     /// The receiver's last error (30 s).
     pub error: Option<String>,
+    /// While its pictures, kept on the GPU, can't be read back from there: why. Where their
+    /// samples are needed the last one read stays. A problem (`gpu_read_failed`) too.
+    #[serde(default)]
+    pub read_back_error: Option<String>,
     /// Lost while in use: why; and the attempts to reach it since.
     pub lost: Option<String>,
     pub attempts: u64,

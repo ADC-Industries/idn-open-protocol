@@ -244,7 +244,7 @@ pub struct Seen {
     pub connected: bool,
     /// Why it isn't, the last time it said.
     pub reason: String,
-    /// The source a routing source sent it to (§1.8).
+    /// The source a routing source sent it to (§1.8), until that connection is lost.
     pub routed_to: Option<String>,
     /// The last picture's arrival, and how many came.
     pub last_picture: Option<std::time::Instant>,
@@ -571,6 +571,29 @@ fn sound_stopped(last_block: Option<Instant>, now: Instant) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_route_is_forgotten_when_the_connection_is_lost() {
+        use idn_open_protocol::input::ConnectionState as C;
+        let link = Link::default();
+        let to = || link.seen.lock_ok().routed_to.clone();
+        let addr = "192.0.2.1:5961".parse().unwrap();
+        on_state(
+            C::Routed {
+                name: "CAM-2 (Camera)".into(),
+                addr,
+            },
+            &link,
+        );
+        // Said right after it, as to any source: the route stays.
+        on_state(C::Connected(addr), &link);
+        assert_eq!(to().as_deref(), Some("CAM-2 (Camera)"));
+        on_state(C::Lost("closed".into()), &link);
+        assert_eq!(to(), None);
+        // Reached again with no routing source between.
+        on_state(C::Connected(addr), &link);
+        assert_eq!(to(), None);
+    }
 
     /// The sound's figures go about 2 s after its last block (they stayed
     /// for the rest of the feed, a lane shown locked and playing that wasn't there).

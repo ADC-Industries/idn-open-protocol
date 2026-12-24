@@ -567,7 +567,10 @@ impl Keyring {
             drop(keys);
             return self.reject();
         };
-        match k.key.open_in_place(nonce(stream, pn), Aad::from(header), &mut body) {
+        match k
+            .key
+            .open_in_place(nonce(stream, pn), Aad::from(header), &mut body)
+        {
             Ok(plain) => {
                 let len = plain.len();
                 body.truncate(len);
@@ -637,6 +640,8 @@ pub struct Sequencer<T> {
     /// Messages more than [`MAX_GAP`] ahead, within [`MAX_GAP`] of each other: the stream
     /// starts again from them once there are [`JUMP_CONFIRM`].
     jump: Vec<(u64, T)>,
+    /// Messages given up on, not yet [taken](Self::take_lost).
+    lost: u64,
 }
 
 impl<T> Default for Sequencer<T> {
@@ -646,11 +651,18 @@ impl<T> Default for Sequencer<T> {
             missing: Default::default(),
             held: Default::default(),
             jump: Vec::new(),
+            lost: 0,
         }
     }
 }
 
 impl<T> Sequencer<T> {
+    /// The messages given up on since the last call. A long outage counts those asked for
+    /// and one more (how many it took isn't known for sure).
+    pub fn take_lost(&mut self) -> u64 {
+        std::mem::take(&mut self.lost)
+    }
+
     /// Takes message `n`: the messages now in order, and the range to ask for again
     /// (first number, count), if a new gap opened.
     pub fn push(&mut self, n: u64, item: T, hold: Duration) -> (Vec<T>, Option<(u64, u64)>) {
@@ -673,7 +685,11 @@ impl<T> Sequencer<T> {
             // Too far ahead to repair (a long outage): start again from there once a few
             // messages agree. One number from a key holder near the end of the range
             // (signatures off) must not leave every genuine message behind.
-            if self.jump.first().is_some_and(|(j, _)| n.abs_diff(*j) > MAX_GAP) {
+            if self
+                .jump
+                .first()
+                .is_some_and(|(j, _)| n.abs_diff(*j) > MAX_GAP)
+            {
                 self.jump.clear();
             }
             if !self.jump.iter().any(|(j, _)| *j == n) {
@@ -688,6 +704,7 @@ impl<T> Sequencer<T> {
                 .into_values()
                 .map(|v| v.0)
                 .collect();
+            self.lost += self.missing.len() as u64 + 1;
             self.missing.clear();
             self.expected = jump.last().map(|j| j.0.saturating_add(1));
             out.extend(jump.into_iter().map(|j| j.1));
@@ -709,6 +726,8 @@ impl<T> Sequencer<T> {
             return Vec::new();
         };
         let first = self.held.keys().next().copied().unwrap_or(first);
+        let gone = self.expected.map_or(0, |e| first.saturating_sub(e));
+        self.lost += gone;
         self.missing.retain(|&k| k > first);
         self.expected = Some(first);
         self.release()
@@ -815,6 +834,7 @@ mod tests {
         assert!(s.next_deadline().is_some());
         assert_eq!(s.push(12, 'c', hold), (vec!['c'], None));
         assert_eq!(s.push(13, 'd', hold), (vec!['d', 'e', 'f'], None));
+        assert_eq!(s.take_lost(), 0, "all came back");
         assert_eq!(s.next_deadline(), None);
         assert_eq!(s.push(13, 'd', hold), (vec![], None), "a duplicate");
         // 17 never comes back: 18 goes once its wait is over.
@@ -822,11 +842,13 @@ mod tests {
         assert_eq!(s.push(18, 'i', hold), (vec![], Some((17, 1))));
         assert_eq!(s.expire(Instant::now()), vec![]);
         assert_eq!(s.expire(Instant::now() + hold), vec!['i']);
+        assert_eq!((s.take_lost(), s.take_lost()), (1, 0));
         assert_eq!(s.push(17, 'h', hold), (vec![], None), "too late");
         // A long outage: no repair, straight on once three messages agree.
         assert_eq!(s.push(500, 'x', hold), (vec![], None));
         assert_eq!(s.push(501, 'y', hold), (vec![], None));
         assert_eq!(s.push(502, 'z', hold), (vec!['x', 'y', 'z'], None));
+        assert_eq!(s.take_lost(), 1, "at least one");
         assert_eq!(s.push(503, 'w', hold), (vec!['w'], None));
         // One number near the end of the range (a key holder with signatures off) leaves
         // the genuine messages flowing.
@@ -836,10 +858,7 @@ mod tests {
         assert_eq!(s.push(u64::MAX, 'm', hold), (vec![], None));
         assert_eq!(s.push(u64::MAX, 'm', hold), (vec![], None), "counted once");
         assert_eq!(s.push(u64::MAX - 1, 'n', hold), (vec![], None));
-        assert_eq!(
-            s.push(u64::MAX - 2, 'o', hold),
-            (vec!['o', 'n', 'm'], None)
-        );
+        assert_eq!(s.push(u64::MAX - 2, 'o', hold), (vec!['o', 'n', 'm'], None));
         s.push(u64::MAX, 'm', hold);
         let g = Group::new(McConfig::default());
         assert!(g.resend(0, u64::MAX, u64::MAX).is_empty());
@@ -896,7 +915,11 @@ mod tests {
         assert!(k.open(0, &g.seal(0, b"stray")).is_some());
         next_packet(&g, 0, 1);
         let second = g.seal(0, b"b");
-        assert_eq!(k.open(0, &second).unwrap(), b"b", "genuine numbers still open");
+        assert_eq!(
+            k.open(0, &second).unwrap(),
+            b"b",
+            "genuine numbers still open"
+        );
         next_packet(&g, 0, 5000);
         for _ in 0..3 {
             assert!(k.open(0, &g.seal(0, b"c")).is_some());

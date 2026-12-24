@@ -2,89 +2,92 @@
 
 use super::*;
 
+/// A machine's alert as its Node sends it: the event's name and fields apart from the
+/// text, control characters gone, fields that are no JSON object left out.
 #[test]
-fn alerts_are_kept_newest_first_and_trimmed() {
-    let dir = idn_common::testing::TempDir::new("auth-alerts");
-    std::fs::create_dir_all(&dir).unwrap();
-    for k in 0..2001u32 {
-        let m = Element::new("idn_node_alert")
-            .with_attr("at", &k.to_string())
-            .with_attr("app", "idn-switcher")
-            .with_attr("level", "warning")
-            .with_text(&format!("YouTube\treconnecting\n{k}"));
-        keep_alert(&dir, "abc", &m).unwrap();
-    }
-    let a = read_alerts(&dir);
-    assert_eq!(a.len(), 1000);
-    assert_eq!(a[0].0, 2000);
-    assert_eq!(a[999].0, 1001);
-    // Tabs and line ends in the text don't break the lines.
-    assert_eq!(a[0].4, "YouTube reconnecting 2000");
-    // A typed event's name and fields (§N.41) come back apart from the text.
+fn an_alert_is_read_with_its_event() {
     let m = Element::new("idn_node_alert")
         .with_attr("at", "3000")
         .with_attr("app", "idn-switcher")
         .with_attr("level", "warning")
         .with_attr("event", "lost")
         .with_attr("detail", r#"{"input":3}"#)
-        .with_text("Cam 3 lost");
-    keep_alert(&dir, "abc", &m).unwrap();
-    let e = &read_alert_entries(&dir)[0];
+        .with_text("Cam 3\tlost\n");
+    let a = MachineAlert::read("abc", &m);
     assert_eq!(
-        (e.text.as_str(), e.event.as_str(), e.detail.as_str()),
-        ("Cam 3 lost", "lost", r#"{"input":3}"#)
+        (a.at, a.fingerprint.as_str(), a.app.as_str()),
+        (3000, "abc", "idn-switcher")
     );
-    assert_eq!(read_alerts(&dir)[0].4, "Cam 3 lost");
     assert_eq!(
-        (a[0].2.as_str(), a[0].3.as_str()),
-        ("idn-switcher", "warning")
+        (a.level.as_str(), a.text.as_str(), a.event.as_str()),
+        ("warning", "Cam 3 lost ", "lost")
     );
+    assert_eq!(a.detail["input"], 3);
+    // A plain one; fields that aren't an object.
+    let plain = Element::new("idn_node_alert")
+        .with_attr("detail", "[1]")
+        .with_text("t");
+    let a = MachineAlert::read("abc", &plain);
+    assert_eq!((a.at, a.event.as_str()), (0, ""));
+    assert_eq!(a.detail, serde_json::json!({}));
 }
 
-/// Several sessions alerting at once (each device's session is a thread of its own):
-/// no line lost or torn, and the trim counts them all.
+/// Alerts that come before anyone takes them are held (the newest 1000), given first and
+/// in order; from then on each as it comes.
 #[test]
-fn alerts_from_sessions_at_once_are_all_kept() {
-    let dir = idn_common::testing::TempDir::new("auth-alerts-at-once");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.path().to_path_buf();
-    let threads: Vec<_> = (0..4u64)
-        .map(|t| {
-            let path = path.clone();
-            std::thread::spawn(move || {
-                for k in 0..600u64 {
-                    let m = Element::new("idn_node_alert")
-                        .with_attr("at", &(t * 10_000 + k).to_string())
-                        .with_attr("app", "idn-desk")
-                        .with_attr("level", "info")
-                        .with_text(&format!("from {t}: {k}"));
-                    keep_alert(&path, &format!("dev{t}"), &m).unwrap();
-                }
-            })
-        })
-        .collect();
-    for t in threads {
-        t.join().unwrap();
+fn alerts_wait_for_who_takes_them() {
+    let alert = |k: u64| {
+        let m = Element::new("idn_node_alert")
+            .with_attr("at", &k.to_string())
+            .with_text("t");
+        MachineAlert::read("abc", &m)
+    };
+    let to = alerts::Alerts::default();
+    for k in 0..1001 {
+        to.tell(alert(k));
     }
-    // 2400 in all, one at a time: trimmed to 1000 at the 2001st, then 399 more.
-    let text = std::fs::read_to_string(path.join(ALERTS)).unwrap();
-    assert_eq!(text.lines().count(), 1399);
-    assert!(
-        text.lines().all(|l| l.split('\t').count() == 5),
-        "a torn line"
-    );
-    // Each thread's own alerts stay in its order.
-    for t in 0..4u64 {
-        let ats: Vec<u64> = read_alert_entries(&path)
-            .into_iter()
-            .filter(|e| e.fingerprint == format!("dev{t}"))
-            .map(|e| e.at)
-            .collect();
-        assert!(
-            ats.windows(2).all(|w| w[0] > w[1]),
-            "thread {t} out of order"
-        );
-    }
+    let got: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let g = got.clone();
+    to.set(Arc::new(move |a: MachineAlert| g.lock_ok().push(a.at)));
+    to.tell(alert(5000));
+    let got = got.lock_ok();
+    assert_eq!(got.len(), 1001);
+    assert_eq!((got[0], got[999], got[1000]), (1, 1000, 5000));
+}
+
+/// One machine's alert that takes long to be taken holds up nobody else: another machine's is
+/// taken meanwhile, and its own next ones wait without holding who brings them, in order.
+#[test]
+fn a_slow_alert_holds_up_its_own_machine_only() {
+    use std::sync::mpsc::channel;
+    let alert = |fingerprint: &str, k: u64| {
+        let m = Element::new("idn_node_alert").with_attr("at", &k.to_string());
+        MachineAlert::read(fingerprint, &m)
+    };
+    let to = Arc::new(alerts::Alerts::default());
+    let (took, taken) = channel();
+    let (go, wait) = channel::<()>();
+    let wait = Mutex::new(wait);
+    to.set(Arc::new(move |a: MachineAlert| {
+        took.send((a.fingerprint, a.at)).unwrap();
+        if a.at == 1 {
+            let _ = wait.lock_ok().recv();
+        }
+    }));
+    let next = || taken.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (slow, first) = (to.clone(), alert("slow", 1));
+    let t = std::thread::spawn(move || slow.tell(first));
+    assert_eq!(next(), ("slow".to_owned(), 1));
+    to.tell(alert("slow", 2));
+    to.tell(alert("slow", 3));
+    to.tell(alert("other", 4));
+    assert_eq!(next(), ("other".to_owned(), 4));
+    go.send(()).unwrap();
+    assert_eq!(next(), ("slow".to_owned(), 2));
+    assert_eq!(next(), ("slow".to_owned(), 3));
+    t.join().unwrap();
+    to.tell(alert("slow", 5));
+    assert_eq!(next(), ("slow".to_owned(), 5));
 }
 
 /// One join over a fresh connection to `a`: the status the authority answers.

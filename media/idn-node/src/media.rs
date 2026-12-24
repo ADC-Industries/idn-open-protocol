@@ -36,7 +36,7 @@ pub const ID_PREFIX: &str = "media:";
 pub const REPLACE_PREFIX: &str = "media-replace:";
 /// The largest file taken (a long 4K service recording).
 pub const MAX_FILE: u64 = 64 << 30;
-/// Transfers kept in the list.
+/// Transfers kept in the list (more only while more than that come in at once).
 const KEPT: usize = 50;
 
 /// The media folder: on the system's service, a folder every user of the machine reads
@@ -226,7 +226,7 @@ impl MediaNow {
 /// The channel's application: takes media files pushed by the site's machines.
 pub struct Media {
     me: Weak<Media>,
-    dir: Mutex<PathBuf>,
+    dir: PathBuf,
     /// The machine's storage locations: where the library's archive is kept, when one is
     /// named.
     storage: Arc<Storage>,
@@ -298,7 +298,7 @@ impl Media {
     pub fn new(dir: PathBuf, storage: Arc<Storage>) -> Arc<Media> {
         let media = Arc::new_cyclic(|me| Media {
             me: me.clone(),
-            dir: Mutex::new(dir),
+            dir,
             storage,
             transfers: Mutex::new(VecDeque::new()),
             library: AtomicBool::new(false),
@@ -333,12 +333,8 @@ impl Media {
     /// folder is the site's library.
     pub fn index(&self) -> Option<Arc<lib::server::LibraryServer>> {
         let mut s = self.server.lock_ok();
-        let dir = self.dir();
-        if s.as_ref().is_some_and(|x| x.dir() != dir) {
-            *s = None;
-        }
         if s.is_none() {
-            match lib::server::LibraryServer::open(&dir, &self.name.lock_ok()) {
+            match lib::server::LibraryServer::open(&self.dir, &self.name.lock_ok()) {
                 Ok(x) => {
                     if let Some(c) = self.admins.lock_ok().clone() {
                         x.set_admin_check(c);
@@ -349,9 +345,10 @@ impl Media {
                     library_from_env(&x, &self.storage);
                     *s = Some(x)
                 }
-                Err(e) => {
-                    idn_open_protocol::log::log(&format!("library: opening {}: {e}", dir.display()))
-                }
+                Err(e) => idn_open_protocol::log::log(&format!(
+                    "library: opening {}: {e}",
+                    self.dir.display()
+                )),
             }
         }
         s.clone()
@@ -472,7 +469,10 @@ impl Media {
             None,
             Arc::new(move |r: Request| match me.upgrade() {
                 Some(m) => m.serve_link(&r),
-                None => Response::json_err("404 Not Found", "gone"),
+                None => crate::refused::http(
+                    "404 Not Found",
+                    crate::refused::Code::NotFound.why("gone"),
+                ),
             }),
             self.link_stop.clone(),
         )
@@ -483,7 +483,12 @@ impl Media {
 
     /// `GET /lib/TOKEN/NAME` with a byte range: up to [`LINK_CHUNK`] of the file.
     fn serve_link(&self, r: &Request) -> Response {
-        let not_found = || Response::json_err("404 Not Found", "no such link");
+        let not_found = || {
+            crate::refused::http(
+                "404 Not Found",
+                crate::refused::Code::NotFound.why("no such link"),
+            )
+        };
         if r.method != "GET" && r.method != "HEAD" {
             return not_found();
         }
@@ -570,12 +575,7 @@ impl Media {
 
     /// The media folder.
     pub fn dir(&self) -> PathBuf {
-        self.dir.lock_ok().clone()
-    }
-
-    /// Moves the media folder (the system's service has its own, §N.25).
-    pub fn set_dir(&self, dir: PathBuf) {
-        *self.dir.lock_ok() = dir;
+        self.dir.clone()
     }
 
     /// `<media dir><transfer way offer peer file size done state at/>…</media>`, the
@@ -616,9 +616,7 @@ impl Media {
     pub fn note(&self, t: Transfer) {
         let mut l = self.transfers.lock_ok();
         l.push_back(t);
-        while l.len() > KEPT {
-            l.pop_front();
-        }
+        drop_ended(&mut l);
     }
 
     fn set_state(&self, peer: &str, id: &str, state: String) {
@@ -685,6 +683,20 @@ impl Media {
             // (A later fetch that resumes and finishes makes it "sent" after all.)
             Served::Failed(e) => t.state = format!("failed: {e}"),
         }
+    }
+}
+
+/// The list `l` brought back to [`KEPT`]: its oldest go, but none still coming in (its file's
+/// name is taken until it ends: another of the name would write into the same partial file).
+fn drop_ended(l: &mut VecDeque<Transfer>) {
+    while l.len() > KEPT {
+        let Some(i) = l
+            .iter()
+            .position(|t| !(t.way == "in" && t.state == "receiving"))
+        else {
+            return;
+        };
+        l.remove(i);
     }
 }
 
@@ -959,9 +971,7 @@ impl Handler for Media {
                 state: "receiving".into(),
                 at: idn_common::epoch::secs(),
             });
-            while l.len() > KEPT {
-                l.pop_front();
-            }
+            drop_ended(&mut l);
             path
         };
         Some(Box::new(Counting {
@@ -1179,6 +1189,53 @@ mod tests {
         assert!(!inside(dir, dir));
         assert!(!inside(dir, Path::new("/etc/hostname")));
         assert!(!inside(dir, Path::new("v.mp4")), "relative: refused");
+    }
+
+    /// The list drops what has ended, never a file still coming in: a later one of its name
+    /// goes beside it, however many transfers came between.
+    #[test]
+    fn a_file_still_coming_in_stays_in_the_list() {
+        let tmp = idn_common::testing::TempDir::new("idn-media-kept");
+        let m = Media::new(
+            tmp.path().to_path_buf(),
+            Storage::at(&tmp.path().join("state")),
+        );
+        let peer = |n: &str| Peer {
+            fingerprint: format!("fp-{n}"),
+            name: n.into(),
+            kind: "app".into(),
+        };
+        let offer = |id: &str, name: &str| FileInfo {
+            id: format!("{ID_PREFIX}{id}"),
+            name: name.into(),
+            size: 10,
+            version: "ab".repeat(32),
+        };
+        let first = m.on_push(&peer("a"), &offer("1", "intro.mp4")).unwrap();
+        for i in 0..KEPT {
+            // (Ended at once: marked interrupted.)
+            drop(m.on_push(&peer("b"), &offer(&format!("b{i}"), &format!("{i}.mp4"))));
+            m.note(Transfer {
+                way: "out",
+                id: format!("{ID_PREFIX}o{i}"),
+                peer: "c".into(),
+                peer_fp: "fp-c".into(),
+                file: format!("o{i}.mp4"),
+                size: 1,
+                done: Arc::default(),
+                state: "offered".into(),
+                at: 0,
+            });
+        }
+        let t = m.transfers();
+        assert_eq!(t.len(), KEPT);
+        assert_eq!(
+            (t[KEPT - 1].file.as_str(), t[KEPT - 1].state.as_str()),
+            ("intro.mp4", "receiving")
+        );
+        let second = m.on_push(&peer("d"), &offer("2", "intro.mp4")).unwrap();
+        assert_eq!(m.transfers()[0].file, "intro (2).mp4");
+        drop((first, second));
     }
 
     /// Two machines' files of one name coming in at once go to two files; an offer

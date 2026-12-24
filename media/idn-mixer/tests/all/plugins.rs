@@ -125,7 +125,7 @@ fn inserts_run_in_the_plugin_host_and_survive_it() {
     // A parameter, and its state read back into the settings.
     plugins.set(channel_chain(0), 0, 1, 2.0).unwrap();
     assert!(settles(&mut desk, 1.0), "gain 2");
-    let states = plugins.refresh(false);
+    let states = plugins.refresh(false, None);
     assert_eq!(states.len(), 1);
     store_states(&mut s, &states);
     assert!(!s.channels[0].inserts[0].state.is_empty());
@@ -142,7 +142,7 @@ fn inserts_run_in_the_plugin_host_and_survive_it() {
     // read was kept over the recall).
     plugins.set(channel_chain(0), 0, 1, 0.5).unwrap();
     assert!(settles(&mut desk, 0.25), "gain 0.5");
-    assert_eq!(plugins.refresh(false).len(), 1);
+    assert_eq!(plugins.refresh(false, None).len(), 1);
     let (io, chains) = plugins.apply(&s, true);
     desk.set_plugins(io, chains);
     assert!(settles(&mut desk, 1.0), "the recalled state, gain 2");

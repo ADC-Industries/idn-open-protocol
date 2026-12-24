@@ -216,3 +216,64 @@ fn a_local_input_takes_what_it_asked_for() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// An output that closes and starts again on its port is taken again, in-process, by the
+/// input that was on it, with what was asked of it meanwhile.
+#[test]
+fn an_input_comes_back_when_its_output_restarts() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Arc::new(Output::new(&publisher, OutputConfig::new("Restarted")).unwrap());
+    let port = out.port();
+    let input = Input::open(InputConfig {
+        local: true,
+        ..InputConfig::new(&format!("127.0.0.1:{port}"))
+    })
+    .unwrap();
+    // The next picture's way and width.
+    let picture = || {
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            if let Some(InputEvent::Video(v)) = input.recv(Duration::from_millis(50)) {
+                return Some((v.via, v.picture.width));
+            }
+        }
+        None
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let feeder = feed(out.clone(), stop.clone());
+    assert_eq!(picture(), Some(("local", 640)));
+    stop.store(true, Ordering::Relaxed);
+    feeder.join().unwrap();
+    drop(out);
+    // What waited is taken first, then the loss is heard.
+    let end = Instant::now() + Duration::from_secs(5);
+    while !matches!(
+        input.recv(Duration::from_millis(50)),
+        Some(InputEvent::State(ConnectionState::Lost(_)))
+    ) {
+        assert!(Instant::now() < end, "the output's closing wasn't heard");
+    }
+    input.set_max_size(Some((320, 180)));
+    let end = Instant::now() + Duration::from_secs(10);
+    let out = loop {
+        let cfg = OutputConfig {
+            port,
+            ..OutputConfig::new("Restarted")
+        };
+        match Output::new(&publisher, cfg) {
+            Ok(o) => break Arc::new(o),
+            Err(e) => assert!(Instant::now() < end, "port {port}: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let feeder = feed(out.clone(), stop.clone());
+    assert_eq!(picture(), Some(("local", 320)));
+    assert_eq!(input.stats().reconnects, 1);
+    stop.store(true, Ordering::Relaxed);
+    feeder.join().unwrap();
+}

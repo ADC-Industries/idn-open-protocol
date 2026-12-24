@@ -84,9 +84,28 @@ pub fn parse_map(b: &[u8], internal: u16) -> Option<Result<(u16, Duration), Stri
     Some(Ok((port, Duration::from_secs(lease.into()))))
 }
 
+/// [`map_at`] for a mapping not held yet: the outside address asked first, so that a
+/// router without one (no internet yet) is left with no mapping nobody knows of, open
+/// until its lease ends.
+pub async fn map_first_at(
+    server: SocketAddr,
+    bind: SocketAddr,
+    internal: u16,
+    suggest: u16,
+    lease: Duration,
+) -> io::Result<Granted> {
+    let ip = outside_at(server, bind).await?;
+    let (port, lease) = grant_at(server, bind, internal, suggest, lease).await?;
+    Ok(Granted {
+        external: SocketAddrV4::new(ip, port),
+        lease,
+    })
+}
+
 /// Maps `internal` (the outside port `suggest` asked for) for `lease` at `server`, from a
 /// socket bound to `bind`, and asks the outside address; a zero lease deletes the mapping
-/// (the outside address not asked then).
+/// (the outside address not asked then). A renewal: the lease is renewed even when the
+/// outside address can't be had now.
 pub async fn map_at(
     server: SocketAddr,
     bind: SocketAddr,
@@ -94,6 +113,28 @@ pub async fn map_at(
     suggest: u16,
     lease: Duration,
 ) -> io::Result<Granted> {
+    let (port, granted) = grant_at(server, bind, internal, suggest, lease).await?;
+    if lease.is_zero() {
+        return Ok(Granted {
+            external: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+            lease: Duration::ZERO,
+        });
+    }
+    let ip = outside_at(server, bind).await?;
+    Ok(Granted {
+        external: SocketAddrV4::new(ip, port),
+        lease: granted,
+    })
+}
+
+/// The mapping asked: the outside port and the lease granted.
+async fn grant_at(
+    server: SocketAddr,
+    bind: SocketAddr,
+    internal: u16,
+    suggest: u16,
+    lease: Duration,
+) -> io::Result<(u16, Duration)> {
     let req = map_request(internal, suggest, lease);
     let (port, granted) = exchange(bind, server, &req, &RESEND, ROUTER_WITHIN, |b| {
         parse_map(b, internal)
@@ -101,23 +142,25 @@ pub async fn map_at(
     .await
     .map_err(no_router)?
     .map_err(io::Error::other)?;
-    if lease.is_zero() {
-        return Ok(Granted {
-            external: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
-            lease: Duration::ZERO,
-        });
-    }
-    if port == 0 {
+    if port == 0 && !lease.is_zero() {
         return Err(io::Error::other("the router mapped no port"));
     }
-    let ip = exchange(bind, server, &address_request(), &RESEND, ROUTER_WITHIN, parse_address)
-        .await
-        .map_err(no_router)?
-        .map_err(|e| io::Error::other(format!("the outside address: {e}")))?;
-    Ok(Granted {
-        external: SocketAddrV4::new(ip, port),
-        lease: granted,
-    })
+    Ok((port, granted))
+}
+
+/// The router's outside address asked.
+async fn outside_at(server: SocketAddr, bind: SocketAddr) -> io::Result<Ipv4Addr> {
+    exchange(
+        bind,
+        server,
+        &address_request(),
+        &RESEND,
+        ROUTER_WITHIN,
+        parse_address,
+    )
+    .await
+    .map_err(no_router)?
+    .map_err(|e| io::Error::other(format!("the outside address: {e}")))
 }
 
 fn no_router(e: io::Error) -> io::Error {
@@ -172,8 +215,50 @@ mod tests {
         let e = parse_map(&refused, 29206).unwrap().unwrap_err();
         assert!(e.contains("refused"), "{e}");
         let no_wan = [0, 128, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert!(parse_address(&no_wan).unwrap().unwrap_err().contains("network"));
+        assert!(
+            parse_address(&no_wan)
+                .unwrap()
+                .unwrap_err()
+                .contains("network")
+        );
         assert!(result_text(77).contains("77"));
+    }
+
+    /// A router that would map the port but has no outside address: the first mapping
+    /// fails and leaves nothing mapped there; a renewal is renewed all the same.
+    #[tokio::test]
+    async fn no_outside_address_leaves_no_mapping() {
+        let router = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = router.local_addr().unwrap();
+        let maps = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let asked = maps.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            loop {
+                let Ok((n, from)) = router.recv_from(&mut buf).await else {
+                    return;
+                };
+                let r = &buf[..n];
+                let answer: Vec<u8> = if n == 12 {
+                    asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let mut a = vec![0, 129, 0, 0, 0, 0, 0, 1];
+                    a.extend_from_slice(&r[4..12]);
+                    a
+                } else {
+                    vec![0, 128, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0]
+                };
+                let _ = router.send_to(&answer, from).await;
+            }
+        });
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let lease = Duration::from_secs(7200);
+        let e = map_first_at(at, bind, 29206, 29206, lease)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("the outside address"), "{e}");
+        assert_eq!(maps.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(map_at(at, bind, 29206, 29206, lease).await.is_err());
+        assert!(maps.load(std::sync::atomic::Ordering::Relaxed) > 0);
     }
 
     /// A stand-in NAT-PMP router on loopback: a mapping and the outside address asked,
@@ -186,7 +271,9 @@ mod tests {
             let mut buf = [0u8; 64];
             let mut dropped = false;
             loop {
-                let Ok((n, from)) = router.recv_from(&mut buf).await else { return };
+                let Ok((n, from)) = router.recv_from(&mut buf).await else {
+                    return;
+                };
                 let r = &buf[..n];
                 if !dropped {
                     dropped = true;
@@ -217,6 +304,14 @@ mod tests {
         .unwrap();
         assert_eq!(g.external, "203.0.113.7:40000".parse().unwrap());
         assert_eq!(g.lease, Duration::from_secs(7200));
+        let first = map_first_at(
+            at,
+            "127.0.0.1:0".parse().unwrap(),
+            29206,
+            29206,
+            Duration::from_secs(7200),
+        );
+        assert_eq!(first.await.unwrap(), g);
         // Nothing listening: refused or timed out, within the bound.
         let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let silent = gone.local_addr().unwrap();

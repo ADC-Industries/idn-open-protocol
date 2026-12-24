@@ -124,7 +124,10 @@ pub struct InputConfig {
     /// ([`receive_video`](Self::receive_video), [`max_size`](Self::max_size),
     /// [`picture_every`](Self::picture_every), [`picture_rate`](Self::picture_rate),
     /// [`audio_channels`](Self::audio_channels), and [`accept_420`](Self::accept_420),
-    /// which the output counts); tally and metadata go nowhere, and RGBA isn't made.
+    /// which the output counts); tally and metadata go nowhere, and RGBA isn't made. An
+    /// output that closes is taken again when it is back at that address (with
+    /// [`reconnect`](Self::reconnect)); if another program's source answers there, that one
+    /// is received over the network.
     /// Default: off (receive over the network, as from any other source).
     pub local: bool,
     /// The largest picture this input decodes; larger ones are rejected unread

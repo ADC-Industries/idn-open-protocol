@@ -691,13 +691,14 @@ fn backup(
 /// ([`crate::host::Handle::run`]: audited, the store's copy of the folder told, the same
 /// rules as over HTTP). Without the API (`--no-panel`): refused, said so.
 fn as_admin(site: &crate::host::Handle, c: &SiteCommand) -> std::io::Result<()> {
-    site.run(crate::users::ADMIN, c).map(|_| ()).map_err(|e| {
-        std::io::Error::other(if site.api().is_none() {
-            format!("{e} (the console's changes go through the Site Manager's API: start it without --no-panel)")
-        } else {
-            e
+    site.run(crate::users::ADMIN, c)
+        .map(|_| ())
+        .map_err(|mut e| {
+            if site.api().is_none() {
+                e.text += " (the console's changes go through the Site Manager's API: start it without --no-panel)";
+            }
+            std::io::Error::other(e)
         })
-    })
 }
 
 /// The site password the start sets ([`crate::host::Config::password`]): the

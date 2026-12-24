@@ -260,7 +260,7 @@ fn old_leftovers_of_every_copy_are_cleared_and_nothing_else() {
     let place = folder(&d);
     let own = ["IDN/new/box".to_owned()];
     let clear =
-        |before, stop: bool| clear_leftovers(&place, "IDN", &own, before, &|| stop).unwrap();
+        |before, stop: bool| clear_leftovers(&place, "IDN", &own, false, before, &|| stop).unwrap();
     assert_eq!(clear(1_000, false), 0, "too young");
     // (Given an old time just now, as one is that is about to get its name.)
     assert_eq!(clear(2_000, false), 0, "being finished");
@@ -271,6 +271,53 @@ fn old_leftovers_of_every_copy_are_cleared_and_nothing_else() {
     assert!(ours.iter().all(|f| !d.join(f).exists()));
     assert!(others.iter().all(|f| d.join(f).exists()));
     assert!(!d.join("IDN/new").exists());
+}
+
+/// Only the copies of others looked at, each in its `current`: its own next run clears a
+/// machine's own.
+#[test]
+fn old_leftovers_of_the_others_alone_are_cleared_when_asked_so() {
+    let d = idn_common::testing::TempDir::new("idn-own-leftovers-others");
+    let left = "x.mov.0123abcd.partial";
+    let gone = format!("IDN/media/gone/current/a/{left}");
+    let kept = [
+        format!("IDN/site/office/current/{left}"),
+        format!("IDN/media/gone/removed/2030-01-02/030405/{left}"),
+    ];
+    for f in kept.iter().chain([&gone]) {
+        write(&d, f, "ha", 1_000);
+    }
+    let own = ["IDN/site/office".to_owned()];
+    let later = idn_common::epoch::secs() + 3_600;
+    let cleared = clear_leftovers(&folder(&d), "IDN", &own, true, later, &|| false);
+    assert_eq!(cleared.unwrap(), 1);
+    assert!(!d.join(gone).exists());
+    assert!(kept.iter().all(|f| d.join(f).exists()));
+}
+
+/// A whole file on its way to a name nothing has, and that isn't wanted here now: kept with
+/// what the run removed, as it may be the only copy.
+#[test]
+fn a_whole_file_left_between_two_names_is_never_thrown_away() {
+    let d = idn_common::testing::TempDir::new("idn-own-between");
+    let (src, dest) = (d.join("src"), d.join("dest"));
+    write(&src, "a.txt", "one", 1_000);
+    write(&src, "b.txt", "changed", 5_000);
+    let base = dest.join("site/job/box");
+    let cur = base.join("current");
+    write(&cur, "a.txt", "one", 1_000);
+    // (Beside its file: half sent. The others: of a file deleted, and of one changed.)
+    write(&cur, "a.txt.0123abcd.new.partial", "o", 1_000);
+    write(&cur, "gone.txt.0123abcd.new.partial", "gone", 1_000);
+    write(&cur, "b.txt.0123abcd.new.partial", "two", 1_000);
+    let stamp = "2030-01-02/030405";
+    run(&folder(&dest), &src, &[], stamp, &mut Sent::default());
+    assert_eq!(std::fs::read_dir(&cur).unwrap().count(), 2);
+    assert_eq!(read(&cur, "b.txt").as_deref(), Some("changed"));
+    let removed = base.join("removed").join(stamp);
+    assert_eq!(read(&removed, "gone.txt").as_deref(), Some("gone"));
+    assert_eq!(read(&removed, "b.txt").as_deref(), Some("two"));
+    assert_eq!(std::fs::read_dir(&removed).unwrap().count(), 2);
 }
 
 #[test]
@@ -1003,13 +1050,20 @@ enum Ends {
     Lost,
 }
 
-/// A copy of `src` to the folder `root` through rclone, ended at its call number `at` (0
+/// What rclone says of a remote that takes two names that differ only in their letters' case
+/// for one, as a share.
+fn a_share() -> Option<Value> {
+    Some(json!({"Precision": 100, "Features": {"CaseInsensitive": true}}))
+}
+
+/// A copy of `src` to the folder `root` through rclone, a share to it, ended at its call number `at` (0
 /// the first): whether it got that far.
 fn through_rclone(src: &Path, root: &Path, stamp: &str, ends: Ends, at: usize) -> bool {
     let stop = Arc::new(AtomicBool::new(false));
     let calls = Arc::new(AtomicUsize::new(0));
     let (told, seen) = (stop.clone(), calls.clone());
     let r = Stand {
+        info: a_share(),
         fails: Some(Box::new(move |_, _| {
             let n = seen.fetch_add(1, Ordering::Relaxed);
             if n >= at && ends == Ends::Stop {
@@ -1170,15 +1224,18 @@ fn several_files_go_at_once_where_the_place_takes_them() {
 }
 
 /// A name changed only in its letters' case, on a place that takes both for one file: the
-/// copy isn't moved away.
+/// copy is given the new name, not sent again nor moved away; a file changed too is replaced
+/// under it. A folder keeps the name it has there.
 #[test]
 fn a_name_in_other_letters_is_the_same_file_where_the_place_says_so() {
     let d = idn_common::testing::TempDir::new("idn-own-case");
     let (src, root) = (d.join("src"), d.join("dest"));
     std::fs::create_dir_all(&root).unwrap();
     write(&src, "Song.txt", "one", 1_000);
+    write(&src, "Sunday/a.txt", "two", 1_000);
+    write(&src, "Sunday/B.txt", "three", 1_000);
     let r = Stand {
-        info: Some(json!({"Precision": 100, "Features": {"CaseInsensitive": true}})),
+        info: a_share(),
         ..Default::default()
     };
     let stop = AtomicBool::new(false);
@@ -1187,14 +1244,87 @@ fn a_name_in_other_letters_is_the_same_file_where_the_place_says_so() {
     let mut sent = Sent::default();
     run(&p, &src, &[], "2030-01-02/030405", &mut sent);
     std::fs::rename(src.join("Song.txt"), src.join("song.txt")).unwrap();
+    std::fs::rename(src.join("Sunday"), src.join("sunday")).unwrap();
+    std::fs::rename(src.join("sunday/B.txt"), src.join("sunday/b.txt")).unwrap();
     let done = run(&p, &src, &[], "2030-01-03/030405", &mut sent);
     assert_eq!(done.files, 0);
     let base = root.join("site/job/box");
+    let there = || {
+        let mut all = Vec::new();
+        p.files("site/job/box/current", &mut |e| {
+            all.push(e.path);
+            Ok(())
+        })
+        .unwrap();
+        all.sort();
+        all
+    };
+    assert_eq!(there(), ["Sunday/a.txt", "Sunday/b.txt", "song.txt"]);
     assert_eq!(
-        read(&base.join("current"), "Song.txt").as_deref(),
+        read(&base.join("current"), "song.txt").as_deref(),
         Some("one")
     );
     assert!(!base.join("removed").exists());
+    // Named as they are to be: nothing more is moved.
+    let moves = || {
+        let calls = r.methods();
+        calls.iter().filter(|m| *m == "operations/movefile").count()
+    };
+    let before = moves();
+    run(&p, &src, &[], "2030-01-04/030405", &mut sent);
+    assert_eq!(moves(), before);
+    // Renamed and changed.
+    std::fs::remove_file(src.join("song.txt")).unwrap();
+    write(&src, "SONG.txt", "newer", 5_000);
+    let done = run(&p, &src, &[], "2030-01-05/030405", &mut sent);
+    assert_eq!(done.files, 1);
+    assert_eq!(there(), ["SONG.txt", "Sunday/a.txt", "Sunday/b.txt"]);
+    assert_eq!(
+        read(&base.join("current"), "SONG.txt").as_deref(),
+        Some("newer")
+    );
+    let kept = base.join("removed/2030-01-05/030405");
+    assert_eq!(read(&kept, "SONG.txt").as_deref(), Some("one"));
+}
+
+/// The new name given ended at every call to rclone in turn: the file is whole there after
+/// each, under one name, and the next run gives it the new one.
+#[test]
+fn a_name_in_other_letters_given_anywhere_ended_loses_no_file() {
+    let d = idn_common::testing::TempDir::new("idn-own-case-steps");
+    let src = d.join("src");
+    let mut between = 0;
+    for ends in [Ends::Stop, Ends::Lost] {
+        for at in 0.. {
+            assert!(at < 500, "the copy never ends");
+            let root = d.join(format!("{ends:?}-{at}/dest"));
+            std::fs::create_dir_all(&root).unwrap();
+            let _ = std::fs::remove_dir_all(&src);
+            write(&src, "Solo.bin", "one", 1_000);
+            let first = "2030-01-02/030405";
+            run(&folder(&root), &src, &[], first, &mut Sent::default());
+            std::fs::rename(src.join("Solo.bin"), src.join("sOLO.bin")).unwrap();
+            let reached = through_rclone(&src, &root, "2030-01-03/030405", ends, at);
+            let base = root.join("site/job/box");
+            let cur = base.join("current");
+            let named = || {
+                let all = std::fs::read_dir(&cur).unwrap();
+                let all = all.map(|e| e.unwrap().file_name().into_string().unwrap());
+                all.collect::<Vec<_>>()
+            };
+            let now = named();
+            assert_eq!(now.len(), 1, "call {at}: {now:?}");
+            assert_eq!(read(&cur, &now[0]).as_deref(), Some("one"), "call {at}");
+            between += usize::from(now[0].ends_with(".partial"));
+            through_rclone(&src, &root, "2030-01-04/030405", ends, usize::MAX);
+            assert_eq!(named(), ["sOLO.bin"], "call {at}");
+            assert!(!base.join("removed").exists(), "call {at}");
+            if !reached {
+                break;
+            }
+        }
+    }
+    assert!(between > 0, "no run ended between the two moves");
 }
 
 /// Old `removed` days are tidied away through rclone as in a folder.

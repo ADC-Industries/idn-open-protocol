@@ -7,6 +7,11 @@ use super::*;
 /// late (an encoder's pipeline is a picture or two deep).
 const FED_KEPT: usize = 16;
 
+/// The compressed forms of pictures kept for the encoders' threads and the receivers' (the
+/// latest few); after this many pictures in a row without one, the source has gone over to
+/// plain pictures and they are forgotten.
+pub(super) const CODED_KEPT: usize = 8;
+
 /// At most one "no thread for an encoder" line this often: the start is tried again on
 /// every picture while threads are out.
 const NO_THREAD_LOG_EVERY: Duration = Duration::from_secs(10);
@@ -22,47 +27,53 @@ impl CodecHub {
         c.iter().find(|(k, _)| *k == id).map(|(_, p)| p.clone())
     }
 
-    /// The codec of the source's own compressed pictures, when it has them (a file or a
+    /// The codec of the source's own compressed pictures, while it has them (a file or a
     /// gateway passing them through, R.12): receivers that decode it get them without an
     /// encode.
     pub(super) fn passing(&self) -> Option<crate::codec::Codec> {
         self.coded.lock_ok().back().map(|(_, p)| p.codec)
     }
 
-    /// Whether a picture on the GPU may be tried with the encoders now: there is a GPU and
-    /// none has missed lately.
-    #[cfg(feature = "gpu")]
-    pub(super) fn gpu_try(&self) -> bool {
-        // (Not with the machine's processor set to the CPU, §N.13.)
-        crate::node::video::machine().processor != Some(crate::node::video::Processor::Cpu)
-            && self.gpu.lock_ok().is_some()
-            && self
-                .gpu_missed
-                .lock_ok()
-                .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
+    /// Notes whether picture `f` came with its compressed form: after [`CODED_KEPT`]
+    /// without, the last ones are forgotten. Kept for good, the codec of a source long gone
+    /// over to plain pictures went on being chosen for its receivers, even one this machine
+    /// can't encode.
+    pub(super) fn note_picture(&self, f: &MediaFrame) {
+        if f.width == 0 {
+            return; // sound
+        }
+        if self.coded_for(f.content_id).is_some() {
+            self.plain.store(0, Ordering::Relaxed);
+        } else if self.plain.fetch_add(1, Ordering::Relaxed) + 1 >= CODED_KEPT {
+            self.coded.lock_ok().clear();
+        }
     }
 
-    /// Whether the encoders take pictures from the GPU now (their receivers need no
-    /// samples).
+    /// Whether pictures on the GPU may go to the encoders at all: there is a GPU. (Not with
+    /// the machine's processor set to the CPU, §N.13.)
     #[cfg(feature = "gpu")]
-    pub(super) fn gpu_ready(&self) -> bool {
-        self.gpu_ok.load(Ordering::Relaxed) && self.gpu_try()
+    pub(super) fn gpu_there(&self) -> bool {
+        crate::node::video::machine().processor != Some(crate::node::video::Processor::Cpu)
+            && self.gpu.lock_ok().is_some()
     }
 
     /// Feeds a picture (or audio) to every running encoder.
     pub(super) fn push(&self, f: &Arc<MediaFrame>) {
+        self.note_picture(f);
         // A picture only on the GPU (planes with sizes, no samples) is encoded there where
         // the encoder takes it; else it can't be here (its sound goes as the serve loop
         // sends it).
+        let missing = f.samples_missing();
         #[cfg(feature = "gpu")]
-        let on_gpu = f.gpu.is_some() && self.gpu_try();
-        #[cfg(not(feature = "gpu"))]
-        let on_gpu = false;
-        if f.samples_missing() && !on_gpu {
-            return;
-        }
+        let on_gpu = missing && f.gpu.is_some() && self.gpu_there();
         for s in self.slots.lock_ok().iter() {
-            s.input.push(f.clone());
+            #[cfg(feature = "gpu")]
+            let takes = !missing || (on_gpu && s.gpu.may_try());
+            #[cfg(not(feature = "gpu"))]
+            let takes = !missing;
+            if takes {
+                s.input.push(f.clone());
+            }
         }
     }
 
@@ -83,6 +94,8 @@ impl CodecHub {
                     subscribers: Mutex::default(),
                     keyframe: AtomicBool::new(true),
                     passing: AtomicBool::new(false),
+                    #[cfg(feature = "gpu")]
+                    gpu: GpuUse::default(),
                 });
                 slots.push(s.clone());
                 let (hub, s2) = (self.clone(), s.clone());
@@ -120,7 +133,8 @@ impl CodecHub {
     }
 
     /// The running encoders for pictures of `size` (`low`) at one picture in `every`:
-    /// their codecs and numbers of receivers.
+    /// their codecs and numbers of receivers. Only codecs the hardware encodes: another one
+    /// ran on the source's own compressed pictures, and ends with them.
     pub(super) fn running(
         &self,
         size: Option<(u32, u32)>,
@@ -131,7 +145,11 @@ impl CodecHub {
         slots
             .iter()
             .filter(|s| {
-                s.key.size == size && s.key.low == low && s.key.every == every && !s.key.only
+                s.key.size == size
+                    && s.key.low == low
+                    && s.key.every == every
+                    && !s.key.only
+                    && self.offered.contains(&s.key.codec)
             })
             .map(|s| (s.key.codec, s.subscribers.lock_ok().len()))
             .filter(|r| r.1 > 0)
@@ -167,6 +185,37 @@ impl CodecHub {
                 encoding.frame(f);
             }
         }
+    }
+}
+
+/// How long an encoder that couldn't take a picture from the GPU gets samples before the
+/// GPU is tried again.
+#[cfg(feature = "gpu")]
+const GPU_MISSED_FOR: Duration = Duration::from_secs(5);
+
+#[cfg(feature = "gpu")]
+impl GpuUse {
+    /// A picture on the GPU may be tried with this encoder now: it hasn't missed lately.
+    pub(super) fn may_try(&self) -> bool {
+        self.missed
+            .lock_ok()
+            .is_none_or(|t| t.elapsed() > GPU_MISSED_FOR)
+    }
+
+    /// The encoder takes its pictures from the GPU now (its receivers need no samples).
+    pub(super) fn ready(&self) -> bool {
+        self.took.load(Ordering::Relaxed) && self.may_try()
+    }
+
+    /// It took a picture from there.
+    pub(super) fn took(&self) {
+        self.took.store(true, Ordering::Relaxed);
+    }
+
+    /// It couldn't: samples again for a while.
+    pub(super) fn missed(&self) {
+        self.took.store(false, Ordering::Relaxed);
+        *self.missed.lock_ok() = Some(Instant::now());
     }
 }
 
@@ -468,26 +517,22 @@ impl Encoding {
             self.last_forced = Some(Instant::now());
         }
         // (The device taken out first: a lock held in the match's scrutinee lasts the
-        // whole match, and `gpu_try` takes it again.)
+        // whole match, and `gpu_there` takes it again.)
         #[cfg(feature = "gpu")]
         let hand = self.hub.gpu.lock_ok().clone();
         #[cfg(feature = "gpu")]
         let from_gpu = match (f.gpu.as_ref(), hand) {
-            // A CPU encoder takes samples: it keeps them coming (as a miss would)
-            // rather than counting a miss every picture.
+            // A CPU encoder takes samples: it keeps them coming, for itself (the output's
+            // hardware encoders go on taking theirs from the GPU).
             _ if self.on_cpu => {
-                self.hub.gpu_ok.store(false, Ordering::Relaxed);
-                *self.hub.gpu_missed.lock_ok() = Some(Instant::now());
+                self.slot.gpu.missed();
                 None
             }
-            (Some(g), Some(hand)) if self.hub.gpu_try() => {
+            (Some(g), Some(hand)) if self.hub.gpu_there() && self.slot.gpu.may_try() => {
                 let r = e.encode_gpu(g, &hand, f.timecode, force);
                 match &r {
-                    Some(Ok(_)) => self.hub.gpu_ok.store(true, Ordering::Relaxed),
-                    _ => {
-                        self.hub.gpu_ok.store(false, Ordering::Relaxed);
-                        *self.hub.gpu_missed.lock_ok() = Some(Instant::now());
-                    }
+                    Some(Ok(_)) => self.slot.gpu.took(),
+                    _ => self.slot.gpu.missed(),
                 }
                 r
             }

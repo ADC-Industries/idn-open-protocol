@@ -41,47 +41,27 @@ pub(super) const NOT_FROM_PROGRAMS: &[&str] = &[
     "site/forget",
 ];
 
-/// The longest a computer's typed name may take to be looked up (the system's lookup has
-/// no limit of its own, and held the panel's request).
-const LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// `host` (`name[:port]`, the link's port when none) looked up on a thread of its own, for
-/// at most [`LOOKUP_WAIT`]: its first IPv4 address.
-fn lookup_v4(host: &str) -> Option<std::net::SocketAddr> {
-    let host = idn_common::net::with_default_port(host, crate::pairs::LINK_PORT);
-    let (tx, rx) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new()
-        .name("idn-lookup".into())
-        .spawn(move || {
-            use std::net::ToSocketAddrs;
-            let a = host
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut a| a.find(|x| x.is_ipv4()));
-            let _ = tx.send(a);
-        });
-    rx.recv_timeout(LOOKUP_WAIT).ok().flatten()
-}
-
 impl State {
     /// Command `cmd` with its JSON `body`, from a session opened by a program (`limited`:
     /// [`NOT_FROM_PROGRAMS`] refused).
     pub(super) fn command(&self, cmd: &str, body: &[u8], limited: bool) -> Response {
         if limited && NOT_FROM_PROGRAMS.contains(&cmd) {
-            return Response::json_err(
+            return refused::http(
                 "403 Forbidden",
-                "this panel was opened by a program: the site is changed from the IDN Node's own panel",
+                Code::NotAllowed.why(
+                    "this panel was opened by a program: the site is changed from the IDN Node's own panel",
+                ),
             );
         }
         match cmd {
             "settings" => match self.settings(body, limited) {
                 Ok(()) => Response::json(r#"{"ok":true}"#),
-                Err(e) => Response::json_err("400 Bad Request", &e),
+                Err(e) => refused::http("400 Bad Request", e),
             },
             // Routes of this machine's receivers (idn-routing.md §A.3).
             "route" => match self.set_routes(body) {
                 Ok(()) => Response::json(r#"{"ok":true}"#),
-                Err(e) => Response::json_err("400 Bad Request", &e),
+                Err(e) => refused::http("400 Bad Request", e),
             },
             // A receiver's latency (idn-routing.md §A.12): `ms` a number, or null for the
             // program's own.
@@ -94,9 +74,9 @@ impl State {
                         false,
                     ) {
                         Ok(()) => Response::json(r#"{"ok":true}"#),
-                        Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
+                        Err(e) => refused::http("400 Bad Request", e),
                     },
-                    Err(e) => Response::json_err("400 Bad Request", e),
+                    Err(e) => refused::http("400 Bad Request", e),
                 }
             }
             // A service switched on or off, keeping its settings (§N.14.4).
@@ -110,7 +90,7 @@ impl State {
                     v.get("auto").and_then(Value::as_bool),
                 );
                 if id.is_empty() || (on.is_none() && auto.is_none()) {
-                    return Response::json_err("400 Bad Request", "give id, and on or auto");
+                    return refused::http("400 Bad Request", "give id, and on or auto");
                 }
                 match self.core.set(Change {
                     service_now: on.map(|on| (id.to_owned(), on)),
@@ -118,14 +98,15 @@ impl State {
                     ..Default::default()
                 }) {
                     Ok(()) => Response::json(r#"{"ok":true}"#),
-                    Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
+                    Err(e) => refused::http("400 Bad Request", e),
                 }
             }
             // (These two change the computer itself: refused on a machine the site has
             // locked, idn-site-manager.md §SM.3.4, as every other change made here.)
-            "vscreens" | "drivers/install" if self.core.site_locked() => Response::json_err(
+            "vscreens" | "drivers/install" if self.core.site_locked() => refused::http(
                 "403 Forbidden",
-                "this machine is locked by the site: change it from the Site Manager",
+                Code::SiteLocked
+                    .why("this machine is locked by the site: change it from the Site Manager"),
             ),
             // A virtual screen added or removed (§N.36): on Windows here and now (the
             // service is LocalSystem); on Linux left for the root helper, done at the next
@@ -137,7 +118,7 @@ impl State {
                 self.devices_changed();
                 match changed {
                     Ok(msg) => Response::json(json!({ "ok": true, "message": msg }).to_string()),
-                    Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
+                    Err(e) => refused::http("400 Bad Request", e),
                 }
             }
             // A bundled driver installed (Windows: IDN's virtual sound card).
@@ -145,7 +126,7 @@ impl State {
                 let v: Value = serde_json::from_slice(body).unwrap_or_default();
                 let key = v.get("driver").and_then(Value::as_str).unwrap_or("");
                 let Some(d) = crate::drivers::by_key(key) else {
-                    return Response::json_err("400 Bad Request", "driver: display or audio");
+                    return refused::http("400 Bad Request", "driver: display or audio");
                 };
                 let installed = crate::drivers::win::install(d);
                 self.devices_changed();
@@ -153,12 +134,12 @@ impl State {
                     Ok(reboot) => {
                         Response::json(json!({ "ok": true, "reboot": reboot }).to_string())
                     }
-                    Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
+                    Err(e) => refused::http("400 Bad Request", e),
                 }
             }
             "update/check" => match self.core.check_updates() {
                 Ok(()) => Response::json(r#"{"ok":true}"#),
-                Err(e) => Response::json_err("400 Bad Request", &e),
+                Err(e) => refused::http("400 Bad Request", e),
             },
             // The programs with sound open, asked of the session runner for the next minute.
             "apps/find" => {
@@ -199,7 +180,7 @@ impl State {
                 // or an address, `:port` only when not the usual one.
                 let addr = match (v["addr"].as_str(), v["port"].as_u64(), v["host"].as_str()) {
                     (Some(a), Some(p), _) => format!("{a}:{p}").parse().ok(),
-                    (_, _, Some(h)) => lookup_v4(h),
+                    (_, _, Some(h)) => crate::pairs::lookup_v4(h),
                     _ => None,
                 };
                 match addr {
@@ -207,12 +188,9 @@ impl State {
                         Ok((name, code)) => Response::json(
                             json!({"ok": true, "name": name, "code": code}).to_string(),
                         ),
-                        Err(e) => Response::json_err("400 Bad Request", &e),
+                        Err(e) => refused::http("400 Bad Request", e),
                     },
-                    None => Response::json_err(
-                        "400 Bad Request",
-                        "the computer to ask: its name or address (not found)",
-                    ),
+                    None => refused::http("400 Bad Request", crate::pairs::not_looked_up()),
                 }
             }
             // This computer's word on the request it made: `{"ok": true}` the codes match,
@@ -224,7 +202,7 @@ impl State {
                     .pair_confirm(v["ok"].as_bool().unwrap_or(false), v["code"].as_str())
                 {
                     Ok(()) => Response::json(r#"{"ok":true}"#),
-                    Err(e) => Response::json_err("400 Bad Request", &e),
+                    Err(e) => refused::http("400 Bad Request", e),
                 }
             }
             // This computer's answer to a request waiting: accept (remembered or this time
@@ -237,7 +215,7 @@ impl State {
                     v["code"].as_str(),
                 ) {
                     Ok(()) => Response::json(r#"{"ok":true}"#),
-                    Err(e) => Response::json_err("400 Bad Request", &e),
+                    Err(e) => refused::http("400 Bad Request", e),
                 }
             }
             // A new site on this machine (§N.11.7):
@@ -246,7 +224,7 @@ impl State {
                 let v: Value = serde_json::from_slice(body).unwrap_or_default();
                 match self.core.create_site(v["password"].as_str().unwrap_or("")) {
                     Ok(()) => Response::json(r#"{"ok":true}"#),
-                    Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
+                    Err(e) => refused::http("400 Bad Request", e),
                 }
             }
             // The one join (§N.46): a join code from the site's Site Manager (§N.11.8),
@@ -260,13 +238,13 @@ impl State {
                     .unwrap_or("");
                 match self.core.join_any(what) {
                     Ok(()) => Response::json(r#"{"ok":true}"#),
-                    Err(e) => Response::json_err("400 Bad Request", &e),
+                    Err(e) => refused::http("400 Bad Request", e),
                 }
             }
             // Leaves the site (§N.42): its certificates forgotten, no site after.
             "site/leave" => match self.core.leave_site() {
                 Ok(()) => Response::json(r#"{"ok":true}"#),
-                Err(e) => Response::json_err("400 Bad Request", &e),
+                Err(e) => refused::http("400 Bad Request", e),
             },
             // Remembered sites (§N.43): one made active, or one not active forgotten.
             "site/switch" | "site/forget" => {
@@ -279,7 +257,7 @@ impl State {
                 };
                 match r {
                     Ok(()) => Response::json(r#"{"ok":true}"#),
-                    Err(e) => Response::json_err("400 Bad Request", &e),
+                    Err(e) => refused::http("400 Bad Request", e),
                 }
             }
             // Joining a site by code: the Site Manager shows the same code, or not.
@@ -290,33 +268,23 @@ impl State {
                         e.confirm_code(v["matches"].as_bool().unwrap_or(false));
                         Response::json(r#"{"ok":true}"#)
                     }
-                    None => Response::json_err("400 Bad Request", "no site being joined"),
+                    None => refused::http(
+                        "400 Bad Request",
+                        Code::Conflict.why("no site being joined"),
+                    ),
                 }
             }
             "pairs/remove" => {
                 let v: Value = serde_json::from_slice(body).unwrap_or_default();
                 match self.core.pair_remove(v["fp"].as_str().unwrap_or("")) {
                     Ok(()) => Response::json(r#"{"ok":true}"#),
-                    Err(e) => Response::json_err("400 Bad Request", &e),
+                    Err(e) => refused::http("400 Bad Request", e),
                 }
             }
-            _ => Response::json_err("404 Not Found", &format!("no command {cmd:?}")),
+            _ => refused::http(
+                "404 Not Found",
+                Code::NotFound.why(format!("no command {cmd:?}")),
+            ),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::lookup_v4;
-
-    /// A typed computer looked up off the request: its IPv4 address, the link's port
-    /// unless one is given; an IPv6 address only is none.
-    #[test]
-    fn a_typed_computer_is_looked_up() {
-        let at = |s: &str| lookup_v4(s).map(|a| a.to_string());
-        let port = crate::pairs::LINK_PORT;
-        assert_eq!(at("192.0.2.7"), Some(format!("192.0.2.7:{port}")));
-        assert_eq!(at("192.0.2.7:4000").as_deref(), Some("192.0.2.7:4000"));
-        assert_eq!(at("[::1]:4000"), None);
     }
 }

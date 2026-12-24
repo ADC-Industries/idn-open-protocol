@@ -6,7 +6,7 @@ impl Worker {
     /// Updates the monitor properties (§E.5.1): NDI's receiver set plus IDN counters.
     pub(super) fn report_monitor(&mut self, now: Instant) {
         let Some(m) = &self.monitor else { return };
-        let st = self.queue.stats.lock_ok().clone();
+        let st = self.queue.stats_now();
         let fps = (st.video.saturating_sub(self.monitor_video)) as f64
             / now.duration_since(self.monitor_at).as_secs_f64();
         (self.monitor_at, self.monitor_video) = (now, st.video);
@@ -50,7 +50,10 @@ impl Worker {
             ("x-idn-fps", format!("{fps:.2}")),
             ("x-idn-frames-received", st.video.to_string()),
             ("x-idn-frames-dropped", st.dropped.to_string()),
-            ("x-idn-frames-lost", st.hx_discarded.to_string()),
+            (
+                "x-idn-frames-lost",
+                (st.hx_discarded + st.video_lost).to_string(),
+            ),
             ("x-idn-decode-errors", st.video_errors.to_string()),
             (
                 "x-idn-rtt-ms",

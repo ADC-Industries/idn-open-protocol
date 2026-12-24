@@ -274,9 +274,9 @@ impl SiteManager {
                 io::Error::new(io::ErrorKind::NotConnected, "the machine isn't connected")
             })?;
         let slot = self.stream_slot(fp).ok_or_else(|| {
-            io::Error::new(
+            idn_common::code::Code::TooMany.io_as(
                 io::ErrorKind::PermissionDenied,
-                format!("{service}: refused: {}", stream::TOO_MANY),
+                format_args!("{service}: refused: {}", stream::TOO_MANY),
             )
         })?;
         let idle = Some(self.0.cfg.link.stream_idle);

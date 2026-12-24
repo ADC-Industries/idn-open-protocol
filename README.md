@@ -29,7 +29,7 @@ clean-room, from public documentation and black-box testing, without vendor code
 
   See [docs/INTEGRATION.md](docs/INTEGRATION.md) for the guide, and
   [CHANGELOG.md](CHANGELOG.md) for versioning and what to depend on — pin the tagged
-  release **`v0.4.50-Beta85`** (a pre-release; 0.4 is the baseline of the one IDN Node
+  release **`v0.4.51-Beta86`** (a pre-release; 0.4 is the baseline of the one IDN Node
   and Site Manager), not `main`. For the API reference, run
   `scripts/build-docs.sh` and open `docs/api/index.html` (static HTML, works offline);
   if you depend on the crate, `cargo doc -p idn-open-protocol` from your own workspace

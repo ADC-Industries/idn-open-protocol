@@ -63,6 +63,9 @@ pub struct Queued {
     /// Kept after it is sent, for a resume to send again (a handset's).
     pub retain: bool,
     pub sent: bool,
+    /// Of one conversation in a dispatch line: dropped when the session becomes someone
+    /// who may not hear it ([`FrameQueue::forget_private`]).
+    pub private: bool,
 }
 
 impl Queued {
@@ -202,6 +205,23 @@ impl FrameQueue {
         out
     }
 
+    /// Drops the frames of dispatch lines' conversations, sent or not: the session is
+    /// another person now (a handset's driver changed), or lost the dispatch permission.
+    pub fn forget_private(&self) {
+        let mut r = self.r.lock_ok();
+        let old = std::mem::take(&mut *r);
+        r.bytes = old.bytes;
+        for (i, e) in old.q.into_iter().enumerate() {
+            if e.private {
+                r.bytes -= e.cost();
+                self.budget.used.fetch_sub(e.cost(), Ordering::Relaxed);
+                continue;
+            }
+            r.cursor += usize::from(i < old.cursor);
+            r.q.push_back(e);
+        }
+    }
+
     /// Frames not yet sent.
     pub fn pending(&self) -> usize {
         let r = self.r.lock_ok();
@@ -255,7 +275,33 @@ mod tests {
             keep: Duration::from_millis(keep_ms),
             retain,
             sent: false,
+            private: false,
         }
+    }
+
+    /// A conversation's frames go, sent or not, when the session becomes someone else; the
+    /// others stay, in order and counted.
+    #[test]
+    fn a_conversations_frames_are_forgotten() {
+        let b = Arc::new(Budget::new(1 << 20));
+        let q = FrameQueue::new(b.clone());
+        for s in 1..=4 {
+            let mut f = frame(7, s, 60_000, true);
+            f.private = s % 2 == 0;
+            q.push(f);
+        }
+        q.take().unwrap();
+        q.take().unwrap();
+        q.forget_private();
+        assert_eq!(q.pending(), 1);
+        assert_eq!(b.used(), 2 * (OVERHEAD + 2));
+        assert_eq!(q.take().unwrap()[9..13], 3u32.to_le_bytes());
+        assert!(q.take().is_none());
+        // Nor does a resume bring them back.
+        let r = FrameQueue::take_from(&q, Some(&HashMap::new()));
+        assert_eq!(r.pending(), 2);
+        drop((q, r));
+        assert_eq!(b.used(), 0);
     }
 
     /// Frames past their window are dropped when taken and when moved to a resumed

@@ -127,6 +127,12 @@ pub struct Channel {
     /// its IDN source, so `as_source` is always on) and to administrators who joined it.
     #[serde(default)]
     pub talkback: bool,
+    /// A dispatch line (half-duplex Walkie-Talkie of `auth` access only): what a member
+    /// without the dispatch permission (a driver) says is heard by the dispatchers in it
+    /// alone; a dispatcher answers one driver, or talks to everyone. Half duplex holds in
+    /// each driver's conversation, not in the whole line.
+    #[serde(default)]
+    pub dispatch_line: bool,
 }
 
 impl Channel {
@@ -631,8 +637,26 @@ impl Settings {
 impl Channel {
     /// Its own overrides checked: store-and-forward 0–300 s, jitter 20–5000 ms to start
     /// and at most 20000 ms, the start not above the maximum; talkback only on a
-    /// full-duplex Walkie-Talkie channel made an IDN source, with no talk source.
+    /// full-duplex Walkie-Talkie channel made an IDN source, with no talk source; a dispatch
+    /// line only on a half-duplex Walkie-Talkie channel of `auth` access, not a talkback
+    /// one, with no talk source.
     pub fn check_overrides(&self) -> Result<(), String> {
+        if self.dispatch_line {
+            if self.talkback {
+                return Err("dispatch_line: not together with talkback".into());
+            }
+            if self.half_duplex().is_none() {
+                return Err("dispatch_line: a half-duplex Walkie-Talkie channel only".into());
+            }
+            // (A guest has no key: no conversation would be theirs.)
+            if !matches!(self.access, Access::Auth { .. }) {
+                return Err("dispatch_line: access auth only".into());
+            }
+            // (A source is no driver and no dispatcher.)
+            if self.talk_source.is_some() {
+                return Err("dispatch_line: a dispatch line takes no talk_source".into());
+            }
+        }
         if self.talkback {
             if !matches!(
                 self.kind,
@@ -1014,6 +1038,7 @@ mod tests {
             jitter_max_ms: None,
             latency: Some(Latency::Low),
             talkback: false,
+            dispatch_line: false,
         };
         let j = serde_json::to_string(&c).unwrap();
         let back: Channel = serde_json::from_str(&j).unwrap();
@@ -1026,7 +1051,7 @@ mod tests {
         .unwrap();
         assert!(iem.is_iem() && iem.record);
         assert_eq!(iem.store_forward_s, None);
-        assert!(!iem.talkback);
+        assert!(!iem.talkback && !iem.dispatch_line);
     }
 
     /// An IEM channel's source: a source's name, or `SOURCE|ch=N` (its channels N, N+1).
@@ -1070,6 +1095,42 @@ mod tests {
             source: "PC (Aux 1)".into(),
         };
         assert!(c.check_overrides().is_err());
+    }
+
+    /// A dispatch line only on a half-duplex Walkie-Talkie channel of `auth` access, with
+    /// no talkback and no talk source.
+    #[test]
+    fn dispatch_lines_are_half_duplex_and_signed_in() {
+        let line: Channel = serde_json::from_value(serde_json::json!({
+            "id": 6, "name": "Dispatch", "kind": "walkie", "half_duplex": true, "limit_s": 60,
+            "access": "auth", "allow": [], "dispatch_line": true
+        }))
+        .unwrap();
+        assert!(line.dispatch_line && line.check_overrides().is_ok());
+        let refused = |change: fn(&mut Channel)| {
+            let mut c = line.clone();
+            change(&mut c);
+            c.check_overrides().is_err()
+        };
+        assert!(refused(|c| {
+            c.kind = Kind::Walkie {
+                half_duplex: false,
+                limit_s: 60,
+            }
+        }));
+        assert!(refused(|c| {
+            c.kind = Kind::Iem {
+                source: "PC (Aux 1)".into(),
+            }
+        }));
+        assert!(refused(|c| c.access = Access::Open));
+        assert!(refused(|c| c.access = Access::Guest));
+        assert!(refused(|c| c.access = Access::Password { hash: "h".into() }));
+        assert!(refused(|c| c.talk_source = Some("PC (Mic)".into())));
+        assert!(refused(|c| {
+            c.talkback = true;
+            c.as_source = true;
+        }));
     }
 
     /// The latency modes: frame sizes and the jitter start clients are told.

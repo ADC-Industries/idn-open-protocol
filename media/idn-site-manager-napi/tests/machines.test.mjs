@@ -31,6 +31,26 @@ test('new tags show in machines() at once', { timeout: 60000 }, async (t) => {
   await ep.close();
 });
 
+test('a machine waits with a waiting token until it is let in', { timeout: 60000 }, async (t) => {
+  const dir = tempDir(t);
+  const { ep } = await startEndpoint(t, dir);
+  const { id } = await ep.mintToken({ name: 'press', tags: { room: 'Booth' }, waiting: true });
+  assert.equal((await ep.tokens()).find((x) => x.id === id).waiting, true);
+  // Nobody asked with it yet.
+  assert.deepEqual(await ep.waiting(), []);
+  await assert.rejects(ep.admitMachine(id), (e) => e.status === 404 && e.code === 'not_found');
+  await assert.rejects(ep.stopUpdate(), (e) => e.status === 409 && e.code === 'conflict');
+  // An option it doesn't know isn't dropped: the update would go to every machine.
+  await assert.rejects(
+    ep.offerUpdate({ product: 'p', version: '1.0.0', scope: 'machine:ab' }),
+    (e) => e.status === 0 && e.code === 'bad_request' && /scope/.test(e.message),
+  );
+  await ep.setUser({ name: 'viv', password: 'a-long-password', role: 'viewer' });
+  assert.ok((await ep.users()).some((u) => u.name === 'viv' && u.role === 'viewer'));
+  await ep.removeUser('viv');
+  await ep.close();
+});
+
 test('health() tells the inbox depth, in all and by machine', { timeout: 60000 }, async (t) => {
   const dir = tempDir(t);
   const { ep } = await startEndpoint(t, dir);

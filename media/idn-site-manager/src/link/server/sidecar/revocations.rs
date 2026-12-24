@@ -195,6 +195,10 @@ impl SiteManager {
         if ca_changed {
             self.files_changed();
         }
+        // (Gone from the site: their links ending is no `offline` beside `revoked`.)
+        for (fp, _) in &added {
+            self.0.journal.gone(fp);
+        }
         // Their links closed (a link put in after this sees the list: `still_admitted`).
         let links: Vec<Link> = {
             let mut on = self.0.online.lock_ok();

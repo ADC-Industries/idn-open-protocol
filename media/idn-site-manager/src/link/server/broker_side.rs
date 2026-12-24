@@ -418,7 +418,10 @@ impl SiteManager {
                         });
                     let me = self.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(e) = me.refuse(&id, &body, &format!("mqtt ({machine})")) {
+                        // (The item is that machine's, whoever else's has its id.)
+                        let fp = me.machine_by_topic(&machine).map(|m| m.fingerprint);
+                        let by = format!("mqtt ({machine})");
+                        if let Err(e) = me.refuse_from(&id, fp.as_deref(), &body, &by) {
                             me.log(&format!("site manager: a refusal of {id}: {e}"));
                         }
                     })
@@ -602,13 +605,9 @@ impl SiteManager {
         Ok(())
     }
 
-    fn command_held(&self, id: &str) -> bool {
-        self.0
-            .store
-            .read(|r| r.get(COMMANDS, id))
-            .ok()
-            .flatten()
-            .is_some()
+    /// Whether command `id` is still held; an error when the store can't be read.
+    fn command_held(&self, id: &str) -> io::Result<bool> {
+        Ok(self.0.store.read(|r| r.get(COMMANDS, id))?.is_some())
     }
 
     /// Cancels a held command (an administrator, idn-site-manager.md §SM.6.3): it isn't sent any more; one
@@ -707,6 +706,16 @@ impl SiteManager {
     }
 
     async fn run_held(self, h: Held) {
+        self.run_held_while(h, Self::command_held).await
+    }
+
+    /// [`run_held`](Self::run_held), sent only while `held` says it is still held; when that
+    /// can't be told, looked at again until it can ([`READ_AGAIN_AFTER`]).
+    async fn run_held_while(
+        self,
+        h: Held,
+        held: impl Fn(&Self, &str) -> io::Result<bool> + Send + Sync,
+    ) {
         let id = h.id();
         let Some(it) = h.item() else {
             // (The commit off the runtime's workers.)
@@ -717,6 +726,7 @@ impl SiteManager {
         let deadline = h.deadline_ms;
         // Machines linking, from before the first look at whether this one is online.
         let mut linked = self.0.events.subscribe();
+        let mut unread_said = false;
         let (status, payload) = loop {
             let left = deadline - wire::now_ms();
             if left <= 0 {
@@ -734,8 +744,25 @@ impl SiteManager {
                 return;
             }
             // Cancelled meanwhile (an administrator; a pin, a newer offer): not sent.
-            if !self.command_held(&id) {
-                return;
+            match held(&self, &id) {
+                Ok(true) => {}
+                Ok(false) => return,
+                // (Neither sent nor given up: it may have been cancelled, and its caller
+                // still waits for its answer.)
+                Err(e) => {
+                    if !unread_said {
+                        unread_said = true;
+                        self.log(&format!(
+                            "site manager: a held command waits, the store can't be read: {e}"
+                        ));
+                    }
+                    let left = Duration::from_millis(left as u64);
+                    tokio::select! {
+                        _ = tokio::time::sleep(READ_AGAIN_AFTER.min(left)) => {}
+                        _ = let_go => {}
+                    }
+                    continue;
+                }
             }
             let online = self.0.online.lock_ok().contains_key(&h.fingerprint);
             if !online {
@@ -767,15 +794,19 @@ impl SiteManager {
         // The Site Manager's own (an update): its answer in the audit, with the way it
         // went (an update's delivery on the LAN has its own entry, `via` `lan`).
         if h.response_topic.is_none() && it.kind.starts_with("idn.") {
+            let mut said = serde_json::json!({ "via": "link", "status": status });
+            if status == wire::ST_OK {
+                said["answer"] = String::from_utf8_lossy(&payload).into();
+            } else {
+                let no = crate::machine_ops::machine_refusal(&payload);
+                said["answer"] = no.text.into();
+                said["code"] = no.code.as_str().into();
+            }
             self.audit(
                 "site manager",
                 &h.fingerprint,
                 &format!("{}.answer", it.kind),
-                serde_json::json!({
-                    "via": "link",
-                    "status": status,
-                    "answer": String::from_utf8_lossy(&payload),
-                }),
+                said,
             );
         }
         self.answer_command(
@@ -1182,6 +1213,47 @@ mod rescan_tests {
             .await
             .expect("ended by the stop, not the deadline")
             .unwrap();
+    }
+
+    /// A held command waits while the store can't be read, and ends once it reads that the
+    /// command isn't held any more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_command_waits_while_the_store_cant_be_read() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let d = idn_common::testing::TempDir::new("idn-sm-held-unread");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let it = Item::new(wire::OP_REQUEST, "idn.test", Vec::new());
+        let h = Held {
+            machine: "booth".into(),
+            fingerprint: "a".repeat(64),
+            item: b64(store::encode(&it)),
+            response_topic: None,
+            correlation: None,
+            deadline_ms: wire::now_ms() + 3_600_000,
+        };
+        // Unread twice, then read: let go.
+        let looks = Arc::new(AtomicU32::new(0));
+        let n = looks.clone();
+        let task =
+            sm.clone()
+                .run_held_while(h, move |_, _| match n.fetch_add(1, Ordering::SeqCst) {
+                    0 | 1 => Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+                    _ => Ok(false),
+                });
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("ended once read");
+        assert_eq!(looks.load(Ordering::SeqCst), 3);
+        sm.shutdown().await;
     }
 
     /// A held command whose link is cut mid-exchange stays held and is sent again (bug

@@ -102,6 +102,10 @@ pub struct SenderConfig {
     /// Quality follows each IDN receiver (`adapt/1`, §E.16.1), never below this floor.
     /// `None`: fixed quality.
     pub adapt_floor: Option<u8>,
+    /// Messages lost on the way to an IDN receiver lower its quality (`adapt/1`), and slow
+    /// file transfers with its device, only above this share of a second's pictures or
+    /// sound messages, in % ([`LOSS_PCT`] by default). One alone never does.
+    pub loss_pct: f64,
     /// Changed regions only (`regions/1`, §E.15), for receivers that ask.
     pub regions: bool,
     /// Who gets the multicast stream, signatures and key changes (`mcast/1`, §E.17),

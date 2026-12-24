@@ -24,6 +24,11 @@ fn read_list(path: &std::path::Path, key: &str, log_name: Option<&str>) -> Vec<s
 
 use crate::settings::MACHINE_OWN;
 
+/// No preset of that name.
+fn no_preset(name: &str) -> SiteError {
+    Code::NotFound.why(format!("no preset {name:?}"))
+}
+
 impl State {
     /// The routing presets (N3): `[{name, saved, receivers: [...]}]`, from their file.
     /// (A file that can't be read is set aside and said, not taken as none and written
@@ -36,28 +41,27 @@ impl State {
         )
     }
 
-    pub(super) fn write_presets(&self, list: &[serde_json::Value]) -> Result<(), String> {
+    pub(super) fn write_presets(&self, list: &[serde_json::Value]) -> Result<(), SiteError> {
         let body = serde_json::json!({ "presets": list }).to_string();
-        idn_common::fsutil::write_private(&self.dir.join(presets::FILE), body.as_bytes())
-            .map_err(|e| e.to_string())?;
+        idn_common::fsutil::write_private(&self.dir.join(presets::FILE), body.as_bytes())?;
         crate::files::changed(&self.dir);
         Ok(())
     }
 
     /// Saves every receiver's routes now as `name` (replacing one of that name): how
     /// many receivers it holds.
-    pub(super) fn save_preset(&self, name: &str) -> Result<usize, String> {
+    pub(super) fn save_preset(&self, name: &str) -> Result<usize, SiteError> {
         let _turn = SAVING.lock_ok();
         if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
             return Err("a preset's name: 1 to 60 characters".into());
         }
         let receivers = presets::snapshot(&self.authority.node_reports());
         if receivers.is_empty() {
-            return Err("no receivers in the site to save".into());
+            return Err(Code::Conflict.why("no receivers in the site to save"));
         }
         let mut list = self.presets();
         if list.len() >= 100 && !list.iter().any(|p| p["name"] == name) {
-            return Err("at most 100 presets".into());
+            return Err(Code::TooMany.why("at most 100 presets"));
         }
         list.retain(|p| p["name"].as_str() != Some(name));
         let saved = idn_common::epoch::secs();
@@ -71,13 +75,13 @@ impl State {
         Ok(n)
     }
 
-    pub(super) fn delete_preset(&self, name: &str) -> Result<(), String> {
+    pub(super) fn delete_preset(&self, name: &str) -> Result<(), SiteError> {
         let _turn = SAVING.lock_ok();
         let mut list = self.presets();
         let before = list.len();
         list.retain(|p| p["name"].as_str() != Some(name));
         if list.len() == before {
-            return Err(format!("no preset {name:?}"));
+            return Err(no_preset(name));
         }
         self.write_presets(&list)?;
         self.log(&format!("panel: routing preset {name:?} deleted"));
@@ -86,12 +90,12 @@ impl State {
 
     /// Recalls preset `name`: each of its receivers set to its saved routes, one message
     /// a machine; each machine's result (`ok`, `unchanged`, `offline` or the error).
-    pub(super) fn recall_preset(&self, name: &str) -> Result<serde_json::Value, String> {
+    pub(super) fn recall_preset(&self, name: &str) -> Result<serde_json::Value, SiteError> {
         let p = self
             .presets()
             .into_iter()
             .find(|p| p["name"].as_str() == Some(name))
-            .ok_or_else(|| format!("no preset {name:?}"))?;
+            .ok_or_else(|| no_preset(name))?;
         let reports = self.authority.node_reports();
         // The changes, by machine.
         let mut by_fp: std::collections::BTreeMap<
@@ -175,7 +179,7 @@ impl State {
         &self,
         name: &str,
         settings: Option<serde_json::Value>,
-    ) -> Result<(), String> {
+    ) -> Result<(), SiteError> {
         let _turn = SAVING.lock_ok();
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
@@ -213,18 +217,15 @@ impl State {
             }
             let text = serde_json::Value::Object(s).to_string();
             self.settings
-                .put(Kind::Template, &Scope::Site, name, &text)
-                .map_err(|e| e.to_string())?;
+                .put(Kind::Template, &Scope::Site, name, &text)?;
         } else {
-            self.settings
-                .remove(Kind::Template, &Scope::Site, name)
-                .map_err(|e| e.to_string())?;
+            self.settings.remove(Kind::Template, &Scope::Site, name)?;
         }
         Ok(())
     }
 
     /// Sends `settings` to each machine of `to` (idn-site-manager.md §SM.5.1): each one's result.
-    pub(super) fn apply(&self, b: &[u8]) -> Result<serde_json::Value, String> {
+    pub(super) fn apply(&self, b: &[u8]) -> Result<serde_json::Value, SiteError> {
         let v: serde_json::Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
         let settings = machine_settings(&v["settings"])?;
         self.send_settings(&strings(&v["to"]), &settings)
@@ -232,14 +233,14 @@ impl State {
 
     /// `POST /api/v1/apply_template {name, to}`: the template's settings to the machines
     /// `to`, its machine-own keys left out whatever an older template holds.
-    pub(super) fn apply_template(&self, b: &[u8]) -> Result<serde_json::Value, String> {
+    pub(super) fn apply_template(&self, b: &[u8]) -> Result<serde_json::Value, SiteError> {
         let v: serde_json::Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
         let name = v["name"].as_str().unwrap_or("").trim();
         let t = self
             .templates()
             .into_iter()
             .find(|t| t["name"].as_str() == Some(name))
-            .ok_or_else(|| format!("no template {name:?}"))?;
+            .ok_or_else(|| Code::NotFound.why(format!("no template {name:?}")))?;
         let mut settings = machine_settings(&t["settings"])?;
         for k in MACHINE_OWN {
             settings.remove(*k);
@@ -251,7 +252,7 @@ impl State {
     /// [`COPY_DEFAULT`](crate::settings::COPY_DEFAULT)) of the machine `from`'s settings
     /// now, onto the machines `to`. Never a machine's own keys nor its PIN (a `pin` given
     /// with the Simple mode group sets theirs).
-    pub(super) fn copy_settings(&self, b: &[u8]) -> Result<serde_json::Value, String> {
+    pub(super) fn copy_settings(&self, b: &[u8]) -> Result<serde_json::Value, SiteError> {
         let v: serde_json::Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
         let from = v["from"].as_str().unwrap_or("");
         let mut groups = strings(&v["groups"]);
@@ -268,10 +269,12 @@ impl State {
             .node_report_now(from, crate::settings::REPORT_OVER_LINK_WAIT)
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotConnected {
-                    "the machine to copy from isn't reporting now (offline, or no IDN Node)"
-                        .to_owned()
+                    Code::MachineOffline.why(
+                        "the machine to copy from isn't reporting now (offline, or no IDN Node)",
+                    )
                 } else {
-                    format!("the machine to copy from: {e}")
+                    idn_common::code::said_as(&e, format_args!("the machine to copy from: {e}"))
+                        .into()
                 }
             })?;
         let values = crate::settings::values_of(&report.report);
@@ -297,7 +300,7 @@ impl State {
         &self,
         to: &[String],
         settings: &serde_json::Map<String, serde_json::Value>,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<serde_json::Value, SiteError> {
         if to.is_empty() || settings.is_empty() {
             return Err("give the machines (to) and the settings".into());
         }

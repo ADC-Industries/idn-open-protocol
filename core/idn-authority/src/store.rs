@@ -280,6 +280,7 @@ impl Authority {
             keys: Mutex::new(keys),
             events: Default::default(),
             traffic: Mutex::new(None),
+            alerts: Default::default(),
             node_link: Mutex::new(None),
             crl: Mutex::new(()),
             saving: Mutex::new(()),

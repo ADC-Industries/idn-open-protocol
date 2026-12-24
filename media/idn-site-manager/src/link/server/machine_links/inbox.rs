@@ -1,6 +1,7 @@
 //! The inbox (items and batches stored, read back) and commands to a machine.
 
 use super::*;
+use idn_common::code::{Code, said_as};
 
 impl SiteManager {
     /// Stored items after `after`, at most `n`: (sequence, machine fingerprint, arrival
@@ -92,9 +93,7 @@ impl SiteManager {
         // Stopping: nothing more is committed; every batch waiting is answered with an
         // error (the machine sends it again after it reconnects).
         if self.refuse_store_while_stopping() {
-            return rx
-                .recv()
-                .unwrap_or_else(|_| Err(io::Error::other("the Site Manager is stopping")));
+            return rx.recv().unwrap_or_else(|_| Err(stopping()));
         }
         let batches = std::mem::take(&mut *self.0.store_waiting.lock_ok());
         let trimmed = match self.store_batches(&batches) {
@@ -106,7 +105,7 @@ impl SiteManager {
             }
             Err(e) => {
                 for (_, _, tx) in &batches {
-                    let _ = tx.send(Err(io::Error::new(e.kind(), e.to_string())));
+                    let _ = tx.send(Err(said_as(&e, &e)));
                 }
                 Vec::new()
             }
@@ -336,6 +335,11 @@ impl SiteManager {
     }
 }
 
+/// Nothing more is stored: the Site Manager is ending.
+fn stopping() -> io::Error {
+    Code::NotRunning.io("the Site Manager is stopping")
+}
+
 /// The link's side of the machines for the site's commands (`crate::machine_ops`): a
 /// Site Manager that may have stopped, and the runtime its requests run on.
 pub(super) struct LinkCommands {
@@ -350,6 +354,13 @@ impl crate::machine_ops::LinkSide for LinkCommands {
             .is_some_and(|sm| sm.0.online.lock_ok().contains_key(fp))
     }
 
+    fn knows(&self, fp: &str) -> bool {
+        // (A record that can't be read now is one all the same.)
+        self.sm
+            .upgrade()
+            .is_some_and(|sm| !matches!(sm.find_machine(fp), Ok(None)))
+    }
+
     fn request(
         &self,
         fp: &str,
@@ -360,7 +371,7 @@ impl crate::machine_ops::LinkSide for LinkCommands {
         let sm = self
             .sm
             .upgrade()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the link isn't running"))?;
+            .ok_or_else(|| crate::machine_ops::no_link().into_io())?;
         // (From a thread outside the runtime: the LAN API's, or a blocking task.)
         self.rt.block_on(sm.command(fp, kind, payload, timeout))
     }
@@ -374,9 +385,7 @@ impl crate::machine_ops::LinkSide for LinkCommands {
         fp: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, crate::site_api::ApiError> {
-        let sm = self.sm.upgrade().ok_or_else(|| {
-            crate::site_api::ApiError::Unavailable("the link isn't running".into())
-        })?;
+        let sm = self.sm.upgrade().ok_or_else(crate::machine_ops::no_link)?;
         sm.link_test(fp, body).map_err(Into::into)
     }
 
@@ -384,13 +393,29 @@ impl crate::machine_ops::LinkSide for LinkCommands {
         &self,
         change: &serde_json::Value,
     ) -> Result<serde_json::Value, crate::site_api::ApiError> {
-        let sm = self.sm.upgrade().ok_or_else(|| {
-            crate::site_api::ApiError::Unavailable("the link isn't running".into())
-        })?;
+        let sm = self.sm.upgrade().ok_or_else(crate::machine_ops::no_link)?;
         let change: super::LinkNeedChange = serde_json::from_value(change.clone())
-            .map_err(|e| crate::site_api::ApiError::BadRequest(e.to_string()))?;
+            .map_err(|e| crate::site_api::ApiError::BadRequest(e.to_string().into()))?;
         let need = sm.set_link_need(&change)?;
         Ok(serde_json::to_value(need).unwrap_or_default())
+    }
+
+    fn waiting(&self) -> io::Result<Vec<super::TokenRecord>> {
+        self.sm
+            .upgrade()
+            .map_or_else(|| Ok(Vec::new()), |sm| sm.waiting())
+    }
+
+    fn decide_waiting(&self, id: &str, admit: bool) -> io::Result<bool> {
+        let sm = self
+            .sm
+            .upgrade()
+            .ok_or_else(|| crate::machine_ops::no_link().into_io())?;
+        if admit {
+            sm.admit_waiting(id)
+        } else {
+            sm.refuse_waiting(id)
+        }
     }
 }
 
@@ -440,7 +465,7 @@ impl LinkCommands {
         let sm = self
             .sm
             .upgrade()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the link isn't running"))?;
+            .ok_or_else(|| crate::machine_ops::no_link().into_io())?;
         let (tx, rx) = std::sync::mpsc::channel();
         let fp = fp.to_owned();
         self.rt.spawn(async move {
@@ -457,14 +482,11 @@ impl LinkCommands {
             ));
         }
         if st != wire::ST_OK {
-            return Err(io::Error::other(if text.is_empty() {
-                "the machine refused".to_owned()
-            } else {
-                text.into_owned()
-            }));
+            return Err(io::Error::other(crate::machine_ops::machine_refusal(&body)));
         }
-        idn_open_protocol::xml::parse(&text)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the machine's answer"))
+        idn_open_protocol::xml::parse(&text).ok_or_else(|| {
+            Code::MachineRefused.io_as(io::ErrorKind::InvalidData, "the machine's answer")
+        })
     }
 }
 

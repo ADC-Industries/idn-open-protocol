@@ -1,9 +1,11 @@
 //! Site monitoring (N5, idn-site-manager.md §SM.7.2): the machines' clocks and network links from
 //! their reports, every stream from the site's own Discovery Server (the monitoring
-//! channel, idn-extensions.md §E.5.1), alerts when something goes wrong and again when
-//! it is right (into the site's alerts, idn-site-manager.md §SM.7.1), and the same as metrics for a
+//! channel, idn-extensions.md §E.5.1), an event in the site's journal (`crate::journal`)
+//! when something goes wrong and again when it is right, one when a machine's version starts
+//! or stops working with this Site Manager (`compat_changed`), and the same as metrics for a
 //! Prometheus-style collector on the site's network (`GET /metrics`, with a token).
 
+use crate::journal::CLOCK_UNLOCKED;
 use idn_authority::{Authority, NodeReport};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::discovery::{Device, DeviceKind, Monitor};
@@ -24,7 +26,18 @@ pub const LOSS_ALERT: f64 = 0.01;
 
 /// What is wrong now, by what it is about (so each is alerted once as it starts and
 /// once as it ends).
-type Conditions = BTreeMap<String, (String, String)>;
+type Conditions = BTreeMap<String, Wrong>;
+
+/// One thing wrong.
+#[derive(Debug, Clone, Default)]
+struct Wrong {
+    /// The machine it is on, by fingerprint, and its name (both empty for a stream's).
+    fp: String,
+    name: String,
+    text: String,
+    /// The clock's state, for a clock not locked.
+    state: Option<String>,
+}
 
 /// The watcher: the monitoring channel's devices, each stream's recent counters, and
 /// what was last alerted.
@@ -34,8 +47,7 @@ pub struct Watch {
     /// after a restart; none is "offline" for that).
     started: Instant,
     state: Mutex<WatchState>,
-    /// The site's one event log (`crate::journal`): the Site Manager's typed events
-    /// (§N.41) and the machines' (passed on by their Nodes); its own go to its log too.
+    /// The site's one event log (`crate::journal`).
     pub events: crate::journal::Journal,
     /// What the link knows of the machines (the roll-up's and the machine list's: one
     /// connected there is never `offline`).
@@ -48,16 +60,11 @@ struct WatchState {
     samples: BTreeMap<String, VecDeque<(Instant, u64, u64)>>,
     /// Since when each machine's clock has been unlocked, by fingerprint.
     unlocked_since: BTreeMap<String, Instant>,
-    /// What was alerted as wrong and not yet as right: key → (fingerprint, text).
+    /// What was alerted as wrong and not yet as right, by key.
     alerted: Conditions,
     /// The roll-up's problems last round (idn-site-manager.md §SM.7.4), as
     /// `fingerprint/problem`, with the machine's name and since when: its ending says both.
     attention: BTreeMap<String, (Value, Instant)>,
-    /// The machines' typed events already put on the push channel: the newest one's time,
-    /// and those of that second; and whether the alerts were read once (those kept before
-    /// the start aren't pushed).
-    machine_events: (u64, std::collections::BTreeSet<String>),
-    machine_events_read: bool,
     /// The join codes waiting last round, by id; and those used or burned since (§E.10.10):
     /// one gone otherwise expired.
     codes: std::collections::BTreeSet<u64>,
@@ -97,8 +104,9 @@ impl Watch {
             .unwrap_or_default()
     }
 
-    /// One round (every few seconds): samples the streams, and alerts what changed.
-    pub fn tick(&self, a: &Authority) {
+    /// One round (every few seconds): samples the streams, and tells what changed.
+    /// `topic_of`: a machine's level as an MQTT topic, for one with no link record.
+    pub fn tick(&self, a: &Authority, topic_of: &dyn Fn(&str) -> Option<String>) {
         let reports = a.node_reports();
         let devices = self.devices();
         let now = Instant::now();
@@ -139,14 +147,27 @@ impl Watch {
                 for (k, text) in clock_conditions(&machine, c, long) {
                     now_wrong.insert(
                         format!("{}/{k}", r.fingerprint),
-                        (r.fingerprint.clone(), text),
+                        Wrong {
+                            fp: r.fingerprint.clone(),
+                            name: machine.clone(),
+                            text,
+                            state: c
+                                .attr("state")
+                                .filter(|_| k == "clock-unlocked")
+                                .map(str::to_owned),
+                        },
                     );
                 }
             }
             for (k, text) in link_conditions(&machine, &r.report) {
                 now_wrong.insert(
                     format!("{}/{k}", r.fingerprint),
-                    (r.fingerprint.clone(), text),
+                    Wrong {
+                        fp: r.fingerprint.clone(),
+                        name: machine.clone(),
+                        text,
+                        state: None,
+                    },
                 );
             }
         }
@@ -159,15 +180,15 @@ impl Watch {
             {
                 now_wrong.insert(
                     format!("stream/{}", d.name),
-                    (
-                        String::new(),
-                        format!(
+                    Wrong {
+                        text: format!(
                             "{} loses {:.1}% of its pictures from {} (the last minute)",
                             d.name,
                             share * 100.0,
                             d.receiving_from().unwrap_or("its source")
                         ),
-                    ),
+                        ..Default::default()
+                    },
                 );
             }
         }
@@ -182,14 +203,14 @@ impl Watch {
             .filter(|d| !d.revoked)
             .map(|d| d.fingerprint)
             .collect();
-        let held: Vec<(String, (String, String))> = st
+        let held: Vec<(String, Wrong)> = st
             .alerted
             .iter()
-            .filter(|(_, (fp, _))| !fp.is_empty() && !reporting.contains(fp.as_str()))
+            .filter(|(_, w)| !w.fp.is_empty() && !reporting.contains(w.fp.as_str()))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for (k, v) in held {
-            if members.contains(&v.0) {
+            if members.contains(&v.fp) {
                 now_wrong.entry(k).or_insert(v);
             } else {
                 st.alerted.remove(&k);
@@ -199,10 +220,10 @@ impl Watch {
         // counters still, too few pictures), let go quietly once it has left the channel
         // (its machine off). Only one measured below the line is right again (
         // a lossy stream whose machine went off was told "right again").
-        let streams: Vec<(String, (String, String))> = st
+        let streams: Vec<(String, Wrong)> = st
             .alerted
             .iter()
-            .filter(|(k, (fp, _))| fp.is_empty() && k.starts_with("stream/"))
+            .filter(|(k, w)| w.fp.is_empty() && k.starts_with("stream/"))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for (k, v) in streams {
@@ -220,43 +241,125 @@ impl Watch {
                 Some(_) => {}
             }
         }
-        // Started: alerted as warnings; ended: as ok, with what it was. Each also a typed
-        // event (§N.41) on the push channel (the alert is its log line).
-        for (k, (fp, text)) in &now_wrong {
+        // Started: told as warnings; ended: as ok, with what it was. The clock's is told by
+        // the machine's Node too: one entry for both (`Journal::outage`).
+        for (k, w) in &now_wrong {
             if !st.alerted.contains_key(k) {
-                let _ = a.add_alert(fp, "site monitoring", "warning", text);
-                self.events
-                    .put(condition_event(k, fp, "warning", text, false));
+                self.condition(k, w, false);
             }
         }
-        let ended: Vec<(String, (String, String))> = st
-            .alerted
-            .iter()
-            .filter(|(k, _)| !now_wrong.contains_key(*k))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for (k, (fp, text)) in &ended {
-            let _ = a.add_alert(fp, "site monitoring", "ok", &format!("right again: {text}"));
-            self.events.put(condition_event(
-                k,
-                fp,
-                "ok",
-                &format!("right again: {text}"),
-                true,
-            ));
+        for (k, w) in &st.alerted {
+            if !now_wrong.contains_key(k) {
+                self.condition(k, w, true);
+            }
         }
         st.alerted = now_wrong;
+        self.clocks_right_again(&st, &reports);
         self.attention_events(&mut st, a, &reports);
-        self.machines_events(&mut st, a);
+        self.version_events(a, &reports, topic_of);
         self.code_events(&mut st, a);
     }
 
+    /// The condition `w` (`key`: [`condition_event`]) starting, or ending (`over`).
+    fn condition(&self, key: &str, w: &Wrong, over: bool) {
+        let ev = condition_event(key, w, over);
+        if ev["event"] == CLOCK_UNLOCKED {
+            self.events.outage(ev);
+        } else {
+            self.events.put(ev);
+        }
+    }
+
+    /// A clock's outage told by its machine whose end never came (the Node stopped before
+    /// it was right again), over by what the machine reports now.
+    fn clocks_right_again(&self, st: &WatchState, reports: &[NodeReport]) {
+        for fp in self
+            .events
+            .out_for(CLOCK_UNLOCKED, UNLOCKED_ALERT.as_secs())
+        {
+            let key = format!("{fp}/clock-unlocked");
+            let Some(r) = reports.iter().find(|r| r.fingerprint == fp) else {
+                continue;
+            };
+            let Some(c) = r.report.child("clock") else {
+                continue;
+            };
+            if clock_unlocked(c) || st.alerted.contains_key(&key) {
+                continue;
+            }
+            let name = r.report.attr("name").unwrap_or("").to_owned();
+            let w = Wrong {
+                text: format!("{name}: the site clock isn't locked"),
+                name,
+                state: None,
+                fp,
+            };
+            self.condition(&key, &w, true);
+        }
+    }
+
+    /// The machines whose version started or stopped working with this Site Manager
+    /// (`compat_changed`): each version looked at once, as the machine's report says it, or
+    /// its link's hello while it is connected there.
+    fn version_events(
+        &self,
+        a: &Authority,
+        reports: &[NodeReport],
+        topic_of: &dyn Fn(&str) -> Option<String>,
+    ) {
+        let sides = self.linked.now();
+        for d in a.devices().into_iter().filter(|d| !d.revoked) {
+            let fp = d.fingerprint.as_str();
+            let report = reports
+                .iter()
+                .find(|r| r.fingerprint == fp)
+                .map(|r| &r.report);
+            let side = sides.get(fp);
+            let Some(version) = report
+                .and_then(|r| r.attr("version"))
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    side.filter(|s| s.online && !s.version.is_empty())
+                        .map(|s| s.version.as_str())
+                })
+            else {
+                continue;
+            };
+            let Some(was) = self.events.machine_version(fp, version) else {
+                continue;
+            };
+            let name = crate::machines::name_now(
+                report.and_then(|r| r.attr("name")),
+                side.and_then(|s| s.record["name"].as_str()),
+                &d.name,
+            );
+            let topic = side
+                .and_then(|s| s.record["topic"].as_str())
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .or_else(|| topic_of(fp))
+                .or_else(|| idn_mqtt::topic::machine_level(name));
+            let changed = crate::link::server::Versioned {
+                fingerprint: fp,
+                topic: topic.as_deref(),
+                name,
+                tags: &crate::machines::tags_of(fp, side, &self.linked.lan_tags()),
+                was: &was,
+                version,
+            }
+            .event();
+            if let Some(ev) = changed {
+                self.events.put(ev);
+            }
+        }
+    }
+
     /// The roll-up's problems starting and ending (idn-site-manager.md §SM.7.4) as typed events, but the
-    /// clock's (the conditions above say it), the Node's own (its Node sent them) and
-    /// `offline`: a machine's going and coming back are its `offline` / `online` events,
-    /// the link's for a machine with a link record, else the trust connection's
-    /// (`crate::mqtt_site`). Told here too, one outage was two offline events ("Lobby:
-    /// offline", "Lobby isn't reporting…") and an online one with an "over"); the problem stays in the roll-up, for the status.
+    /// clock's (the conditions above say it), the Node's own (its Node sent them), a version
+    /// that doesn't work here ([`Self::version_events`] tells it as it changes) and
+    /// `offline`: a machine's going and coming back are its `offline` and `online`
+    /// ([`Journal::connected`](crate::journal::Journal::connected)). Those problems stay in
+    /// the roll-up, for the status.
     fn attention_events(&self, st: &mut WatchState, a: &Authority, reports: &[NodeReport]) {
         if self.started.elapsed() < SETTLE {
             return;
@@ -276,7 +379,7 @@ impl Watch {
                 let name = p["problem"].as_str().unwrap_or("");
                 if !matches!(
                     name,
-                    "service_failed" | "update_failed" | "update_rolled_back" | "version_mismatch"
+                    "service_failed" | "update_failed" | "update_rolled_back"
                 ) {
                     continue;
                 }
@@ -302,6 +405,7 @@ impl Watch {
                 }
             }
             f["fingerprint"] = json!(fp);
+            f["name"] = machine.clone();
             f["machine"] = machine;
             self.events.emit(
                 p["problem"].as_str().unwrap_or(""),
@@ -321,57 +425,10 @@ impl Watch {
                 name,
                 "ok",
                 &problem_over_text(name, who, since.elapsed().as_secs()),
-                json!({"fingerprint": fp, "machine": machine, "over": true}),
+                json!({"fingerprint": fp, "machine": machine, "name": machine, "over": true}),
             );
         }
         st.attention = now;
-    }
-
-    /// The machines' typed events, as their Nodes passed them on into the site's alerts:
-    /// onto the push channel (with the machine's fingerprint), each once.
-    fn machines_events(&self, st: &mut WatchState, a: &Authority) {
-        let entries = a.alert_entries();
-        let first = !std::mem::replace(&mut st.machine_events_read, true);
-        let (since, seen) = &mut st.machine_events;
-        if first {
-            // What was kept before this start: not new.
-            *since = entries.iter().map(|x| x.at).max().unwrap_or(0);
-            for x in entries.iter().filter(|x| x.at == *since) {
-                seen.insert(format!(
-                    "{}\u{1f}{}\u{1f}{}",
-                    x.fingerprint, x.event, x.text
-                ));
-            }
-            return;
-        }
-        let mut fresh: Vec<_> = entries
-            .iter()
-            .filter(|x| !x.event.is_empty() && x.app != "site manager" && x.at >= *since)
-            .filter(|x| {
-                x.at > *since
-                    || !seen.contains(&format!(
-                        "{}\u{1f}{}\u{1f}{}",
-                        x.fingerprint, x.event, x.text
-                    ))
-            })
-            .collect();
-        fresh.reverse();
-        for x in fresh {
-            let mut f: Value = serde_json::from_str(&x.detail).unwrap_or_else(|_| json!({}));
-            f["fingerprint"] = json!(x.fingerprint);
-            f["app"] = json!(x.app);
-            f["at"] = json!(x.at);
-            self.events
-                .put(idn_web::problems::event(&x.event, &x.level, &x.text, f));
-            if x.at > *since {
-                *since = x.at;
-                seen.clear();
-            }
-            seen.insert(format!(
-                "{}\u{1f}{}\u{1f}{}",
-                x.fingerprint, x.event, x.text
-            ));
-        }
     }
 
     /// A join code that left the list neither used nor burned expired (§E.10.10).
@@ -513,26 +570,35 @@ impl Watch {
 
 /// A site-monitoring condition as a typed event: its key's kind (`clock-unlocked` →
 /// `clock_unlocked`, `link-down/eth0` → `link_down` with `link`, `stream/NAME` →
-/// `stream_loss` with `stream`).
-fn condition_event(key: &str, fp: &str, level: &str, text: &str, over: bool) -> Value {
-    let rest = key.strip_prefix(&format!("{fp}/")).unwrap_or(key);
+/// `stream_loss` with `stream`). A warning as it starts, `ok` as it ends (`over`).
+fn condition_event(key: &str, w: &Wrong, over: bool) -> Value {
+    let rest = key.strip_prefix(&format!("{}/", w.fp)).unwrap_or(key);
     let (kind, what) = rest.split_once('/').unwrap_or((rest, ""));
     let (name, field) = match kind {
         "stream" => ("stream_loss", "stream"),
         k => (k, "link"),
     };
-    let mut f = json!({"fingerprint": fp});
+    let mut f = json!({"fingerprint": w.fp});
+    if !w.name.is_empty() {
+        f["name"] = json!(w.name);
+    }
+    if let Some(s) = w.state.as_ref().filter(|_| !over) {
+        f["state"] = json!(s);
+    }
     if !what.is_empty() {
         f[field] = json!(what);
     }
-    if over {
+    let (level, text) = if over {
         f["over"] = json!(true);
-    }
-    idn_web::problems::event(&name.replace('-', "_"), level, text, f)
+        ("ok", format!("right again: {}", w.text))
+    } else {
+        ("warning", w.text.clone())
+    };
+    idn_web::problems::event(&name.replace('-', "_"), level, &text, f)
 }
 
 /// The text of a roll-up problem `name` of machine `who` ending after `secs` seconds:
-/// "Lobby: online again after 12 s", "Lobby: the failed update cleared after 3 min".
+/// "Lobby: the failed update cleared after 3 min".
 fn problem_over_text(name: &str, who: &str, secs: u64) -> String {
     let after = if secs < 120 {
         format!("{secs} s")
@@ -542,11 +608,9 @@ fn problem_over_text(name: &str, who: &str, secs: u64) -> String {
         format!("{} h", secs / 3600)
     };
     let what = match name {
-        "offline" => return format!("{who}: online again after {after}"),
         "service_failed" => "the failed service",
         "update_failed" => "the failed update",
         "update_rolled_back" => "the rolled-back update",
-        "version_mismatch" => "the version that doesn't work with this Site Manager",
         other => other,
     };
     format!("{who}: {what} cleared after {after}")
@@ -739,8 +803,8 @@ mod tests {
     #[test]
     fn a_problem_ending_names_the_machine() {
         assert_eq!(
-            problem_over_text("offline", "Lobby", 12),
-            "Lobby: online again after 12 s"
+            problem_over_text("update_rolled_back", "Lobby", 12),
+            "Lobby: the rolled-back update cleared after 12 s"
         );
         assert_eq!(
             problem_over_text("update_failed", "Lobby", 180),
@@ -750,6 +814,48 @@ mod tests {
             problem_over_text("service_failed", "ab12", 3 * 3600),
             "ab12: the failed service cleared after 3 h"
         );
+    }
+
+    /// A condition's event: the machine's fingerprint and name, the clock's state, and at
+    /// its end what it was; a stream's has no machine.
+    #[test]
+    fn a_conditions_event_names_the_machine() {
+        let w = Wrong {
+            fp: "ab".into(),
+            name: "Lobby".into(),
+            text: "Lobby: the site clock isn't locked".into(),
+            state: Some("listening".into()),
+        };
+        let e = condition_event("ab/clock-unlocked", &w, false);
+        assert_eq!(
+            (&e["event"], &e["level"]),
+            (&json!("clock_unlocked"), &json!("warning"))
+        );
+        assert_eq!(
+            (&e["fingerprint"], &e["name"]),
+            (&json!("ab"), &json!("Lobby"))
+        );
+        assert_eq!(e["state"], "listening");
+        assert!(e.get("over").is_none());
+        let e = condition_event("ab/clock-unlocked", &w, true);
+        assert!(e.get("state").is_none(), "{e}");
+        let e = condition_event("ab/link-down/eth0", &Wrong { state: None, ..w }, true);
+        assert_eq!(
+            (&e["event"], &e["link"]),
+            (&json!("link_down"), &json!("eth0"))
+        );
+        assert_eq!((&e["level"], &e["over"]), (&json!("ok"), &json!(true)));
+        assert!(e["text"].as_str().unwrap().starts_with("right again: "));
+        let stream = Wrong {
+            text: "t".into(),
+            ..Default::default()
+        };
+        let e = condition_event("stream/Cam 1", &stream, false);
+        assert_eq!(
+            (&e["event"], &e["stream"]),
+            (&json!("stream_loss"), &json!("Cam 1"))
+        );
+        assert!(e.get("name").is_none());
     }
 
     #[test]

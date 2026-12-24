@@ -111,7 +111,8 @@ Long` …) over these functions; render from an Oboe callback into a `FloatArray
   keeps going, a `mix_changed` event follows, the desk shows the phone on its new mix).
   Changes to the old mix not yet sent (15 ms at most) are dropped.
 - **Transport:** `auto` (multicast when the desk sends it and audio arrives within
-  `multicast_wait_ms`, 1.5 s; unicast otherwise, or if multicast stops), `unicast`, or
+  `multicast_wait_ms`, 1.5 s; unicast otherwise, or if multicast stops; multicast is
+  tried again when the desk starts again or has another group), `unicast`, or
   `multicast`; `idn_iem_set_transport` changes it live. Multicast on a phone needs:
   Android a `WifiManager.MulticastLock` held while listening and the
   `CHANGE_WIFI_MULTICAST_STATE` permission; iOS the

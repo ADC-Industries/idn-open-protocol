@@ -7,8 +7,8 @@ const ANOTHER_FOLDER: &str = "a switcher service with another folder runs in thi
 
 /// What the service's streams and media are made with ([`Service::start`]'s steps).
 struct Makings {
-    /// The machine's Node.
-    node: Option<Arc<idn_open_protocol::node::Node>>,
+    /// The machine's Node, once there.
+    node: NodeCell,
     /// The folders local files may be in (§S.17a).
     roots: Vec<std::path::PathBuf>,
     /// The folder recordings go in.
@@ -55,12 +55,16 @@ impl Service {
         let ff = Arc::new(idn_ffmpeg::Ffmpeg::probe());
         #[cfg(feature = "ffmpeg")]
         set_codecs(&mut cfg, &ff);
+        let cell = NodeCell::default();
+        if let Some(n) = &node {
+            let _ = cell.set(n.clone());
+        }
         let mk = Makings {
-            node: node.clone(),
+            node: cell.clone(),
             roots,
             recordings: recordings.clone(),
             #[cfg(feature = "ffmpeg")]
-            publisher: media_publisher(&cfg)?,
+            publisher: media_publisher(cfg.secure.clone())?,
             #[cfg(feature = "ffmpeg")]
             ff,
         };
@@ -91,7 +95,6 @@ impl Service {
             cpu_seen: Mutex::new(None),
             gpu_seen: Mutex::default(),
             undo: Mutex::default(),
-            replaying: AtomicBool::new(false),
             setup_gen: std::sync::atomic::AtomicU64::new(0),
             displays,
             sw: sw.clone(),
@@ -107,12 +110,13 @@ impl Service {
             outside: Default::default(),
             seq: Mutex::default(),
             audit: idn_web::audit::Audit::for_engine(Some(&dir)),
-            tokens: node.as_ref().map(|n| {
-                let e = n.enrollment().clone();
+            tokens: {
+                let node = cell.clone();
                 idn_web::TokenCheck::builder("switcher")
-                    .membership(move || Some(e.clone()))
+                    .membership(move || node.get().map(|n| n.enrollment().clone()))
                     .build()
-            }),
+            },
+            node: cell,
             events,
             watcher: Mutex::default(),
         });
@@ -143,7 +147,8 @@ impl Service {
     }
 
     /// Slideshows read their pictures with FFmpeg's decoders, their names as a file
-    /// input's (in the media folder, or the site's library); titles' pictures likewise.
+    /// input's (in the media folder, or the site's library); titles' pictures likewise, and
+    /// again when their file changes.
     #[cfg(feature = "ffmpeg")]
     fn set_picture_loaders(self: &Arc<Self>) {
         let api = Arc::downgrade(self);
@@ -160,6 +165,9 @@ impl Service {
             .set_title_picture_loader(Arc::new(move |path: &str| {
                 load_title_picture(&resolve(path)?)
             }));
+        let api = Arc::downgrade(self);
+        self.sw
+            .set_title_picture_stamp(Arc::new(move |path: &str| api.upgrade()?.media.stamp(path)));
     }
 
     /// The titles, slideshows and scenes kept from the last run, once the inputs named on
@@ -359,10 +367,12 @@ fn set_codecs(cfg: &mut SwitcherConfig, ff: &Arc<idn_ffmpeg::Ffmpeg>) {
 /// Node's identity they were registered with the site's server); on a site-mode Node,
 /// with the machine's site identity.
 #[cfg(feature = "ffmpeg")]
-fn media_publisher(cfg: &SwitcherConfig) -> Result<idn_open_protocol::api::Publisher, String> {
+fn media_publisher(
+    secure: Option<idn_open_protocol::secure::SecureConfig>,
+) -> Result<idn_open_protocol::api::Publisher, String> {
     idn_open_protocol::api::Publisher::new(idn_open_protocol::api::PublisherConfig {
         unlisted: true,
-        secure: cfg.secure.clone(),
+        secure,
         groups: vec!["idn-switcher-media".into()],
         monitoring: false,
         ..Default::default()
@@ -445,6 +455,7 @@ impl Streams {
             live_since: Mutex::default(),
             names: Mutex::default(),
             urls: Mutex::default(),
+            saved: Mutex::default(),
             watch: Mutex::default(),
             alerts: Mutex::default(),
             history: Mutex::default(),
@@ -475,10 +486,11 @@ impl Media {
             #[cfg(feature = "ffmpeg")]
             ten_bit: cfg.hdr != idn_open_protocol::color::Transfer::Sdr,
             #[cfg(feature = "ffmpeg")]
-            publisher: mk.publisher,
+            publishers: Mutex::new(vec![Arc::new(mk.publisher)]),
             #[cfg(feature = "ffmpeg")]
             players: Mutex::default(),
             node: mk.node,
+            late: std::sync::atomic::AtomicBool::new(false),
             roots: mk.roots,
             library: Mutex::new(None),
             #[cfg(feature = "ffmpeg")]
@@ -526,6 +538,7 @@ impl Service {
         use idn_web::problems::problem;
         let mut out = problems::problems(s);
         out.extend(self.unapplied_problems(s));
+        out.extend(self.unrestored_problems());
         let w = self.watcher.lock_ok();
         out.extend(w.sources.values().cloned());
         if let Some((since, part)) = w.overloaded {
@@ -566,6 +579,13 @@ impl Service {
     /// What checks site-signed tokens for this switcher (with a Node), for a network
     /// front ([`idn_web::PasswordGate::with_tokens`]).
     pub fn token_check(&self) -> Option<Arc<idn_web::TokenCheck>> {
+        self.node.get().map(|_| self.tokens.clone())
+    }
+
+    /// As [`token_check`](Self::token_check), for a front made before the Node is there: it
+    /// refuses every token ([`idn_web::TokenCheck::available`] is false) until
+    /// [`attach_node`](Self::attach_node).
+    pub fn token_check_to_come(&self) -> Arc<idn_web::TokenCheck> {
         self.tokens.clone()
     }
 
@@ -576,18 +596,48 @@ impl Service {
 
     /// The machine's IDN Node, reached after the start (it wasn't running then): the
     /// engine takes it ([`Switcher::attach_node`]: the site clock, the routable receiver,
-    /// the desks' feeds), and the typed events go on to the Site Manager through it. What
-    /// else the start made without it stays so until the next start (the site's
-    /// encryption and tokens, the media folder, the machine's rate). Once: false when the
-    /// engine has a Node already.
-    pub fn attach_node(&self, node: Arc<idn_open_protocol::node::Node>) -> bool {
+    /// the desks' feeds), and the typed events and alerts go on to the Site Manager through
+    /// it. From now on inputs, files and streams use it: the site's encryption, its tokens
+    /// and library, the machine's media folder; saved inputs that couldn't be made without
+    /// it are tried again. What runs already is left alone; the outputs' encryption and the
+    /// machine's rate stay as they are until the next start. Once: false when the engine has
+    /// a Node already.
+    pub fn attach_node(self: &Arc<Self>, node: Arc<idn_open_protocol::node::Node>) -> bool {
         if !self.sw.attach_node(node.clone()) {
             return false;
         }
+        // The files opened from now on play into outputs with the site's encryption, as the
+        // inputs that take them are opened with it. (Those playing keep theirs.)
+        #[cfg(feature = "ffmpeg")]
+        match media_publisher(self.sw.secure_now()) {
+            Ok(p) => self.media.publishers.lock_ok().push(Arc::new(p)),
+            Err(e) => idn_open_protocol::log::log(&format!("switcher: {e}")),
+        }
+        if let Ok(m) = node.media_dir() {
+            self.sw.allow_data_dir(m);
+        }
+        self.media
+            .late
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.node.set(node.clone());
         tell_folders(&node, &self.folder(), self.streams.recordings.as_deref());
         self.events.log.to_node(node);
         // (The program's sound kept as the routed one: possible from now on.)
         self.place_waiting();
+        // (On a thread of its own: a file may be fetched from the site's library first.)
+        let api = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new()
+            .name("idn-switcher-restore".into())
+            .spawn(move || {
+                if let Some(api) = api.upgrade() {
+                    api.retry_unrestored();
+                }
+            });
+        if let Err(e) = spawned {
+            idn_open_protocol::log::log(&format!(
+                "switcher: the saved inputs that weren't made aren't tried again: {e}"
+            ));
+        }
         true
     }
 

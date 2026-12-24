@@ -110,15 +110,11 @@ impl Index {
     }
 
     /// A set's items as kept: each through its aliases, once; ids that are no longer an
-    /// item here or in the trash dropped, but not those of items a restore expects back
-    /// with their files ([`Index::expect_back`]).
-    pub(super) fn set_items_kept(&self, items: &[String]) -> Vec<String> {
-        let coming: HashSet<&str> = self
-            .gone
-            .iter()
-            .filter(|(.., back)| *back)
-            .map(|(e, ..)| e.id.as_str())
-            .collect();
+    /// item here or in the trash dropped, but not those of items kept aside, whose files
+    /// may come back: expected by a restore ([`Index::expect_back`]), or renamed and not
+    /// known again yet ([`Index::set_sha`]).
+    pub(crate) fn set_items_kept(&self, items: &[String]) -> Vec<String> {
+        let coming: HashSet<&str> = self.gone.iter().map(|(e, ..)| e.id.as_str()).collect();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for i in items {

@@ -540,3 +540,70 @@ fn absurd_figures_are_held_to_sense() {
     );
     assert!(r.next_due().unwrap().duration_since(arrived) <= Duration::from_secs(3));
 }
+
+/// The lateness of one source's pictures says nothing of the next one's: forgotten, the need
+/// is measured anew; what is held is still shown.
+#[test]
+fn another_source_starts_without_the_last_ones_lateness() {
+    let mut r = system_clocked(SyncDelay::Auto, Duration::ZERO);
+    let late = |r: &mut Receiver, ms: i64| {
+        let ts = (wall_us() - ms * 1000) * 10;
+        r.when(ts, None, Some((50, 1)), Instant::now());
+    };
+    for _ in 0..10 {
+        late(&mut r, 300);
+    }
+    assert!(r.need_ms().unwrap() >= 300.0);
+    let now_ts = wall_us() * 10;
+    let held = r.schedule(video(), true, now_ts, Some((50, 1)), 0, Instant::now());
+    assert!(held.is_none());
+    r.forget_lateness();
+    assert_eq!(r.need_ms(), None);
+    assert!(r.next_due().is_some(), "still shown at its moment");
+    for _ in 0..10 {
+        late(&mut r, 5);
+    }
+    assert!(r.need_ms().unwrap() < 200.0, "{:?}", r.need_ms());
+}
+
+/// A receiver whose writer is stuck (it doesn't read) holds up neither the others of its
+/// group nor the clock of the announcements; let go, it is told the newest delay.
+#[test]
+fn a_stuck_receiver_holds_up_no_one_elses_delay() {
+    let pair = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (theirs, _) = l.accept().unwrap();
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        (Arc::new(Mutex::new(ours)), theirs)
+    };
+    // What a receiver reads until it is told `delay`.
+    let told = |s: &mut TcpStream, delay: &str| {
+        let limits = crate::frame::Limits::default();
+        loop {
+            match crate::frame::read_frame(s, &limits) {
+                Ok(Some(f)) if f.text_payload().is_ok_and(|t| t.contains(delay)) => return true,
+                Ok(Some(_)) => {}
+                _ => return false,
+            }
+        }
+    };
+    let ((stuck, mut stuck_end), (fine, mut fine_end)) = (pair(), pair());
+    // (The lower id: announced to first.)
+    let (a, b) = (member_id(), member_id());
+    let group = format!("stuck-{a}");
+    let held = stuck.lock_ok();
+    report(a, &group, Some(70.0), 70.0, 20.0, stuck.clone());
+    report(b, &group, Some(60.0), 60.0, 20.0, fine.clone());
+    tick();
+    assert!(told(&mut fine_end, "delay_ms=\"70.0\""));
+    report(b, &group, Some(90.0), 70.0, 20.0, fine.clone());
+    tick();
+    assert!(told(&mut fine_end, "delay_ms=\"90.0\""));
+    drop(held);
+    assert!(told(&mut stuck_end, "delay_ms=\"90.0\""));
+    leave(a);
+    leave(b);
+}

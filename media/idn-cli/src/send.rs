@@ -132,6 +132,7 @@ const USAGE: &str = "usage: idn send [--name NAME] [--size WxH] [--fps N/D] [--f
          \x20               [--ds-advertise (with --server)] [--bitrate MBPS] [--static]\n\
          \x20               [--passphrase TEXT | env IDN_PASSPHRASE] [--require-encryption] [--sticky-file PATH] [--no-node]\n\
          \x20               [--p216 [--hdr pq|hlg]] [--pause START:LEN] [--no-link] [--frame-streams] [--adapt [--floor Q]]\n\
+         \x20               [--loss-pct P (messages lost in a second before --adapt and file transfers react, %: 0.5)]\n\
          \x20               [--regions] [--mc-encrypted | --mc-per-receiver] [--mc-unsigned] [--mc-key-interval SECS]\n\
          \x20               [--no-listing] [--separate-audio] [--pace FPS (real rate under the --fps label)]\n\
          \x20               [--site (apply the site's options for this output, with --trust-dir or the IDN Node; they win over flags here)]";
@@ -161,6 +162,7 @@ struct Opts {
     frame_streams: bool,
     adapt: bool,
     floor: u8,
+    loss_pct: f64,
     regions: bool,
     mc: idn_open_protocol::mcast::McConfig,
     interlaced: bool,
@@ -211,6 +213,7 @@ impl Opts {
             frame_streams: false,
             adapt: false,
             floor: 50,
+            loss_pct: idn_open_protocol::sender::LOSS_PCT,
             regions: false,
             mc: idn_open_protocol::mcast::McConfig::default(),
             interlaced: false,
@@ -258,6 +261,7 @@ impl Opts {
             "--frame-streams" => self.frame_streams = true,
             "--adapt" => self.adapt = true,
             "--floor" => self.floor = args.value("--floor"),
+            "--loss-pct" => self.loss_pct = args.value("--loss-pct"),
             "--regions" => self.regions = true,
             "--mc-encrypted" => self.mc.mode = idn_open_protocol::mcast::Mode::Encrypted,
             "--mc-per-receiver" => self.mc.mode = idn_open_protocol::mcast::Mode::PerReceiver,
@@ -379,6 +383,9 @@ impl Opts {
         if let Some(q) = view.u32("adapt.floor") {
             self.floor = q.clamp(1, 100) as u8;
         }
+        if let Some(p) = view.f64("adapt.loss_pct") {
+            self.loss_pct = p.clamp(0.0, 100.0);
+        }
         if let Some(v) = view.bool("link.enabled") {
             self.link = v;
         }
@@ -423,6 +430,7 @@ impl Opts {
             link: self.link.then(idn_open_protocol::link::LinkConfig::default),
             frame_streams: self.frame_streams,
             adapt_floor: self.adapt.then_some(self.floor),
+            loss_pct: self.loss_pct,
             regions: self.regions,
             mc: std::mem::take(&mut self.mc),
             codec: None,

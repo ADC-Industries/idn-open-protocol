@@ -950,11 +950,103 @@ async fn exports_are_held_to_their_limits() {
     assert!(e.to_string().contains("(3 s)"), "{e}");
     let (st, _, _) = request(addr, "POST", export, &ann, &ask("packed")).await;
     assert_eq!(st, 200);
-    // One at a time: while one is being made (its slot held), 429.
+    // One at a time: while one is being made (its slot held), 429, `busy`.
     let slot = v.hub.export_slot().unwrap();
-    let (st, _) = call(addr, "POST", export, &ann, ask("packed")).await;
-    assert_eq!(st, 429);
+    let (st, e) = call(addr, "POST", export, &ann, ask("packed")).await;
+    assert_eq!((st, &e["code"]), (429, &json!("busy")), "{e}");
     drop(slot);
     let (st, _, _) = request(addr, "POST", export, &ann, &ask("packed")).await;
+    assert_eq!(st, 200);
+}
+
+/// What a member missed comes without what is the administrators' (waveforms, where the
+/// sound lies in the bucket, who protected it); their list has it still.
+#[tokio::test(flavor = "multi_thread")]
+async fn missed_talks_come_without_the_administrators_fields() {
+    let (addr, v, _) = server().await;
+    let ann = login(addr, "ann").await;
+    let bob = login(addr, "bob").await;
+    let crew = make_channel(
+        addr,
+        &ann,
+        json!({"name": "Crew", "kind": "walkie", "access": "open"}),
+    )
+    .await;
+    let id = v.hub.store.next_transmission().unwrap();
+    v.hub
+        .store
+        .put_transmission(&Transmission {
+            id,
+            channel: Some(crew as u32),
+            from: "ann".into(),
+            start_ms: now_ms() - 5000,
+            end_ms: now_ms() - 4000,
+            frames: 50,
+            peaks: Some(idn_voice::analyse::peaks(50, &[0; 100])),
+            loudness_db: Some(-23.0),
+            object: Some("voice/site/ann.opus".into()),
+            object_bytes: Some(3000),
+            protected: true,
+            protected_by: Some("ann".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut b = Client::connect(addr, &bob, "").await;
+    b.send(json!({"t": "join", "channel": crew})).await;
+    b.wait("joined").await;
+    b.send(json!({"t": "missed", "since_ms": 0})).await;
+    let missed = b.wait("missed").await;
+    let t = &missed["transmissions"][0];
+    assert_eq!(t["id"], id);
+    assert_eq!((&t["from"], &t["frames"]), (&json!("ann"), &json!(50)));
+    for f in ["peaks", "object", "object_bytes", "protected_by"] {
+        assert!(t.get(f).is_none(), "{f}: {t}");
+    }
+    let l = listed(addr, &ann, "?peaks=1").await;
+    assert_eq!(l[0]["object"], "voice/site/ann.opus");
+    assert_eq!(l[0]["protected_by"], "ann");
+    assert_eq!(l[0]["peaks"]["per_s"], 50);
+}
+
+/// An export whose client goes away while it is made stops there: its file goes, and the
+/// next export needn't wait for it.
+#[cfg(feature = "opus")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_stops_when_its_client_is_gone() {
+    let (addr, v, _) = server_with(|c| {
+        c.export_max_range = Duration::from_secs(100 * 3600);
+        c.export_max_sound = Duration::from_secs(100 * 3600);
+    })
+    .await;
+    let ann = login(addr, "ann").await;
+    // Two short talks 90 hours apart, the time between them kept: minutes of work.
+    let at = now_ms() - 95 * 3_600_000;
+    record(&v, None, "ann", at, &tone(0.2, 0.1));
+    record(&v, None, "ann", at + 90 * 3_600_000, &tone(0.2, 0.1));
+    let export = "/voice/api/recordings/export";
+    let body = json!({"since_ms": at - 1, "until_ms": at + 91 * 3_600_000, "format": "opus"});
+    let body = body.to_string();
+    let making = || {
+        std::fs::read_dir(&v.hub.dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+    };
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST {export} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-IDN-Voice: 1\r\nCookie: {ann}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    until("the export under way", async || making()).await;
+    assert!(v.hub.export_slot().is_none(), "one at a time");
+    drop(s);
+    until("the export stopped", async || {
+        !making() && v.hub.export_slot().is_some()
+    })
+    .await;
+    // The next one is made.
+    let next = json!({"since_ms": at - 1, "until_ms": at + 1000});
+    let (st, _, _) = request(addr, "POST", export, &ann, &next).await;
     assert_eq!(st, 200);
 }

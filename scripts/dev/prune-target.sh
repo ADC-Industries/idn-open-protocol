@@ -10,11 +10,20 @@
 # The builds are package.sh's (Linux, the GPU programs, Windows with OBS's FFmpeg and
 # with FFmpeg 8.1), the test builds (debug and release, the library with `gpu`) and the
 # clippy checks (Linux, Windows): keep the list in step with them.
+# It waits for the heavy-build lock and holds it to the end: a build running beside it
+# could lose its files. Each build runs memory-capped, through IDN_CAP (default
+# capped.sh): PRUNE_MEM (default 20G), PRUNE_JOBS (default 4).
 S=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); source "$S/common.sh"
 # package.sh's program and crate lists.
 # shellcheck source=../programs.sh
 source "$S/../programs.sh"
+# shellcheck source=../lock.sh
+source "$S/../lock.sh"
 set -u
+heavy_lock prune-target
+# Its capped builds stop when this script is gone (capped.sh).
+export IDN_CAP_OWNER="${IDN_CAP_OWNER:+$IDN_CAP_OWNER }$$"
+CAP=${IDN_CAP:-$S/capped.sh}
 delete=${1:-}
 W=$(workdir prune)
 keep=$W/keep.txt
@@ -26,11 +35,15 @@ export Vulkan_INCLUDE_DIR=$K/vulkan-include
 [ -z "${PCSC_LIB_DIR:-}" ] && [ -d "$K/pcsc" ] && export PCSC_LIB_DIR="$K/pcsc"
 WIN=(--release --target x86_64-pc-windows-gnu)
 # One build's artifacts into the keep list: every hash in its artifacts' paths and out
-# dirs. The env and cargo arguments follow.
+# dirs. The builds' settings (NAME=VALUE), `cargo` and its arguments follow.
 failed=0
 units() {
   echo "listing: $*" >&2
-  env "$@" --message-format=json 2>/dev/null > "$W/units.json" || { echo "  that build failed: nothing is removed" >&2; failed=1; }
+  local vars=()
+  while [ "$1" != cargo ]; do vars+=("$1"); shift; done
+  shift
+  # (capped.sh's own lines in the output are no JSON: passed over below.)
+  env "${vars[@]}" "$CAP" prune "${PRUNE_MEM:-20G}" "${PRUNE_JOBS:-4}" "$@" --message-format=json 2>/dev/null > "$W/units.json" || { echo "  that build failed: nothing is removed" >&2; failed=1; }
   python3 -c '
 import json, os, re, sys
 # A program or example is listed as its copy beside deps/ (target/release/idn), with no

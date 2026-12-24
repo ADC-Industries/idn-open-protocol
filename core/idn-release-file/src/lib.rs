@@ -1048,6 +1048,28 @@ impl Store {
         f.write_all(body)
     }
 
+    /// Removes the uploads a stop or a crash left while they were checked
+    /// ([`Store::upload_done`]'s own names, each up to a whole release); how many. Only at
+    /// the program's start: while it runs, one may be being checked. The upload still
+    /// coming in ([`Store::UPLOAD`]) stays: the next one started writes over it.
+    pub fn sweep_uploads(&self) -> usize {
+        let Ok(dir) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        dir.flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .and_then(|n| n.strip_prefix("upload.")?.strip_suffix(".part"))
+                    .and_then(|n| n.split_once('.'))
+                    .is_some_and(|(pid, n)| digits(pid) && digits(n))
+            })
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter(|e| std::fs::remove_file(e.path()).is_ok())
+            .count()
+    }
+
     /// The upload whole: [`Store::add`]ed.
     pub fn upload_done(&self) -> io::Result<Manifest> {
         // Checked under a name of its own: an upload started meanwhile (a piece at 0)

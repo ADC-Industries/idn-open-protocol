@@ -2,16 +2,41 @@
 //! settings, a receiver's latency, audio routes.
 
 use super::*;
+use crate::machine_ops::node_refusal;
+
+/// What `approve` and `deny` name.
+enum RequestId {
+    /// A machine asking on the LAN.
+    Lan(u64),
+    /// The enrolment token a machine waits on.
+    Token(String),
+}
+
+/// The waiting request `id` names in the body `b`: a number is one on the LAN, anything else
+/// an enrolment token's.
+fn request_id(b: &[u8]) -> Result<RequestId, SiteError> {
+    let id = field(b, "id").unwrap_or_default();
+    let id = id.trim();
+    match id.parse() {
+        // (A token's id is 16 hex digits, now and then all of them 0 to 9.)
+        Ok(n) if id.len() < 16 => Ok(RequestId::Lan(n)),
+        Ok(_) => Ok(RequestId::Token(id.to_owned())),
+        Err(_) if id.is_empty() => Err("no request".into()),
+        Err(_) => Ok(RequestId::Token(id.to_owned())),
+    }
+}
 
 impl State {
     /// `approve`: a waiting request approved, the machine named as asked (its Node
     /// named too, once it is in).
-    pub(super) fn change_approve(&self, b: &[u8]) -> io::Result<()> {
+    /// (`id` that of a waiting enrolment token: the machine that asked with it admitted, by
+    /// the name its token or itself gave.)
+    pub(super) fn change_approve(&self, b: &[u8]) -> Result<(), SiteError> {
         let a = &self.authority;
-        let s = |k: &str| field(b, k).unwrap_or_default();
-        let id: u64 = s("id")
-            .parse()
-            .map_err(|_| io::Error::other("no request"))?;
+        let id = match request_id(b)? {
+            RequestId::Lan(id) => id,
+            RequestId::Token(id) => return self.token_decided(&id, true),
+        };
         // Named as it is approved (a client's Site page): the name sent to the machine
         // once it is in.
         // (Cleaned as the certificate's: the Node gets the same name.)
@@ -26,6 +51,7 @@ impl State {
         // The certificate carries the name (the site's records and the machine's
         // own); its Node, if it has one, is named too.
         a.approve(id, named.as_deref())?;
+        self.lists_changed();
         if let (Some(name), Some(fp)) = (named, fp) {
             // (Not keeping the site open meanwhile: holding the authority, the
             // thread kept the site's database open for 10 s after a stop when
@@ -72,8 +98,29 @@ impl State {
         Ok(())
     }
 
+    /// `deny`: a waiting request denied, or the machine waiting on an enrolment token
+    /// refused.
+    pub(super) fn change_deny(&self, b: &[u8]) -> Result<(), SiteError> {
+        match request_id(b)? {
+            RequestId::Lan(id) => self.authority.deny(id)?,
+            RequestId::Token(id) => return self.token_decided(&id, false),
+        }
+        self.lists_changed();
+        Ok(())
+    }
+
+    /// The machine waiting on enrolment token `id` admitted or refused, over the link.
+    fn token_decided(&self, id: &str, admit: bool) -> Result<(), SiteError> {
+        let link = self.link_side.lock_ok().clone();
+        // (Without the link there are no tokens, so none so named either.)
+        match link.map(|l| l.decide_waiting(id, admit)).transpose()? {
+            Some(true) => Ok(()),
+            _ => Err(Code::NotFound.why("no request")),
+        }
+    }
+
     /// `node`: a machine's settings checked and sent to it.
-    pub(super) fn change_node(&self, b: &[u8]) -> Result<(), String> {
+    pub(super) fn change_node(&self, b: &[u8]) -> Result<(), SiteError> {
         let a = &self.authority;
         let s = |k: &str| field(b, k).unwrap_or_default();
         let fp = s("fingerprint");
@@ -82,10 +129,9 @@ impl State {
         if let Ok(serde_json::Value::Object(o)) = serde_json::from_slice(b)
             && let Some(k) = o.keys().find(|k| !node_key(k))
         {
-            return Err(format!(
-                "{k}: not a machine setting here ({})",
-                NODE_KEYS.join(", ")
-            ));
+            return Err(
+                format!("{k}: not a machine setting here ({})", NODE_KEYS.join(", ")).into(),
+            );
         }
         let mut attrs: Vec<(String, String)> = Vec::new();
         for k in ["name", "interface"] {
@@ -123,7 +169,7 @@ impl State {
             if let Some(v) = field(b, k) {
                 let v = v.trim().to_owned();
                 if !v.is_empty() && v.parse::<u8>().is_err() {
-                    return Err(format!("{k}: a number from 0 to 255"));
+                    return Err(format!("{k}: a number from 0 to 255").into());
                 }
                 attrs.push((k.into(), v));
             }
@@ -181,19 +227,13 @@ impl State {
                 ));
                 Ok(())
             }
-            Ok(reply) => Err(io::Error::other(
-                reply
-                    .attr("error")
-                    .unwrap_or("the machine refused")
-                    .to_owned(),
-            )),
-            Err(e) => Err(e),
+            Ok(reply) => Err(node_refusal(&reply, "the machine refused")),
+            Err(e) => Err(self.ways().not_reached(&fp, e).into()),
         }
-        .map_err(|e| e.to_string())
     }
 
     /// `receiver_latency`: a receiver's latency on one machine, sent to it.
-    pub(super) fn change_receiver_latency(&self, b: &[u8]) -> Result<(), String> {
+    pub(super) fn change_receiver_latency(&self, b: &[u8]) -> Result<(), SiteError> {
         let a = &self.authority;
         let s = |k: &str| field(b, k).unwrap_or_default();
         let v: serde_json::Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
@@ -208,19 +248,13 @@ impl State {
                 ));
                 Ok(())
             }
-            Ok(reply) => Err(io::Error::other(
-                reply
-                    .attr("error")
-                    .unwrap_or("the machine refused")
-                    .to_owned(),
-            )),
-            Err(e) => Err(e),
+            Ok(reply) => Err(node_refusal(&reply, "the machine refused")),
+            Err(e) => Err(self.ways().not_reached(&fp, e).into()),
         }
-        .map_err(|e| e.to_string())
     }
 
     /// `route`: audio route changes for one receiver, sent to its machine.
-    pub(super) fn change_route(&self, b: &[u8]) -> Result<(), String> {
+    pub(super) fn change_route(&self, b: &[u8]) -> Result<(), SiteError> {
         let a = &self.authority;
         let s = |k: &str| field(b, k).unwrap_or_default();
         let fp = s("fingerprint");
@@ -273,14 +307,8 @@ impl State {
                 ));
                 Ok(())
             }
-            Ok(reply) => Err(io::Error::other(
-                reply
-                    .attr("error")
-                    .unwrap_or("the machine refused")
-                    .to_owned(),
-            )),
-            Err(e) => Err(e),
+            Ok(reply) => Err(node_refusal(&reply, "the machine refused")),
+            Err(e) => Err(self.ways().not_reached(&fp, e).into()),
         }
-        .map_err(|e| e.to_string())
     }
 }

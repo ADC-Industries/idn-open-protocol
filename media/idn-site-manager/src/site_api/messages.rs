@@ -8,6 +8,7 @@
 
 use super::ApiError;
 use crate::link::server::{Machine, SiteManager, WaitingDown};
+use idn_common::code::Refusal;
 use std::io;
 use std::time::Duration;
 
@@ -241,8 +242,10 @@ pub(crate) fn command_timeout(timeout_s: Option<f64>) -> Duration {
 
 /// `POST /api/machines/{fp}/command {type, payload, timeout_s?}` (operators): a request
 /// sent to the connected machine's program ([`command_kind_ok`], [`payload_bytes`],
-/// [`command_timeout`]), its answer waited for: `{status, ok, payload}`. Audited
-/// `machine.command` under `by` whatever its answer.
+/// [`command_timeout`]), its answer waited for: `{status, ok, payload}`, with
+/// the `error` and `code` of one that isn't ok ([`machine_refusal`](crate::machine_ops::machine_refusal)).
+/// No such machine: 404; one not on the link now: 503.
+/// Audited `machine.command` under `by` whatever its answer.
 pub(crate) async fn command_send(
     sm: &SiteManager,
     fp: &str,
@@ -255,7 +258,8 @@ pub(crate) async fn command_send(
     let payload = payload_bytes(payload);
     let sent = sm
         .command(fp, kind, payload, command_timeout(timeout_s))
-        .await;
+        .await
+        .map_err(|e| sm.ways().not_reached(fp, e));
     // An operator acting on a machine: recorded whatever its answer (under the name
     // checked before the wait).
     sm.audit(
@@ -269,11 +273,17 @@ pub(crate) async fn command_send(
         }),
     );
     let (st, p) = sent?;
-    Ok(serde_json::json!({
+    let mut said = serde_json::json!({
         "status": st,
         "ok": st == idn_link::wire::ST_OK,
         "payload": String::from_utf8_lossy(&p),
-    }))
+    });
+    if st != idn_link::wire::ST_OK {
+        let no = crate::machine_ops::machine_refusal(&p);
+        said["error"] = no.text.into();
+        said["code"] = no.code.as_str().into();
+    }
+    Ok(said)
 }
 
 // --- What waits to go down to a machine (§SM.6.4) ------------------------------------------
@@ -322,7 +332,7 @@ pub(crate) fn down_open(sm: &SiteManager, fp: &str) -> Result<Machine, ApiError>
             Err(ApiError::NotFound("no such machine".into()))
         }
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            Err(ApiError::Unavailable(e.to_string()))
+            Err(ApiError::Unavailable(Refusal::from(&e).into()))
         }
         Err(e) => Err(e.into()),
     }

@@ -10,6 +10,7 @@
 //! - `account`: on Windows, signed in with the account's name and password
 //!   (`LogonUser`), in its own window station.
 
+use crate::refused::Code;
 use idn_common::paths::Helper;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -74,6 +75,16 @@ impl Fail {
             Fail::Error(_) => "error",
             Fail::Refused(_) => "refused",
             Fail::Waiting(_) => "waiting",
+        }
+    }
+
+    /// The refusal's code, for whoever asked for the query.
+    pub(crate) fn code(&self) -> Code {
+        match self {
+            Fail::Unavailable(_) | Fail::Error(_) => Code::OutsideFailed,
+            Fail::Timeout(_) => Code::Timeout,
+            Fail::Refused(_) => Code::BadRequest,
+            Fail::Waiting(_) => Code::NotRunning,
         }
     }
 

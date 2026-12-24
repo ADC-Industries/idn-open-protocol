@@ -35,6 +35,9 @@ pub enum Failure {
     Refused(String),
     /// Nothing listens at 5351 (ICMP "port unreachable").
     Unreachable(String),
+    /// The router made the mapping but gave no outside address or port for it (no internet
+    /// yet): it stays at the router until deleted or its lease ends.
+    NoAddress,
     /// No answer, or something else went wrong.
     Other(String),
 }
@@ -43,6 +46,7 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Failure::OldVersion => f.write_str("the router speaks only NAT-PMP"),
+            Failure::NoAddress => f.write_str("the router mapped no address"),
             Failure::Refused(s) | Failure::Unreachable(s) | Failure::Other(s) => f.write_str(s),
         }
     }
@@ -100,7 +104,8 @@ pub fn parse_map(b: &[u8], nonce: &[u8; 12], internal: u16) -> Option<Result<Gra
     if b.len() >= 4 && b[0] == 0 && b[1] & RESPONSE != 0 {
         return (u16::from_be_bytes([b[2], b[3]]) == 1).then_some(Err(Failure::OldVersion));
     }
-    if b.len() < HEADER || b.len() > MAX || !b.len().is_multiple_of(4) || b[1] != RESPONSE | OP_MAP {
+    if b.len() < HEADER || b.len() > MAX || !b.len().is_multiple_of(4) || b[1] != RESPONSE | OP_MAP
+    {
         return None;
     }
     let code = b[3];
@@ -160,7 +165,7 @@ pub async fn map_at(
         Err(e) => return Err(Failure::Other(e.to_string())),
     };
     if !lease.is_zero() && (g.external.port() == 0 || g.external.ip().is_unspecified()) {
-        return Err(Failure::Other("the router mapped no address".into()));
+        return Err(Failure::NoAddress);
     }
     Ok(g)
 }
@@ -226,7 +231,13 @@ mod tests {
         let mut tcp = ok.clone();
         tcp[HEADER + 12] = 6;
         assert!(parse_map(&tcp, &NONCE, 29206).is_none());
-        let req = map_request(Ipv4Addr::new(192, 168, 1, 10), &NONCE, 29206, 29206, LEASE_1H);
+        let req = map_request(
+            Ipv4Addr::new(192, 168, 1, 10),
+            &NONCE,
+            29206,
+            29206,
+            LEASE_1H,
+        );
         assert!(parse_map(&req, &NONCE, 29206).is_none());
         assert!(parse_map(&ok[..58], &NONCE, 29206).is_none());
         assert!(parse_map(&[0u8; 1104], &NONCE, 29206).is_none());
@@ -254,7 +265,8 @@ mod tests {
         ));
         // An IPv6 outside address on an IPv4 mapping.
         let mut v6 = ok.clone();
-        v6[HEADER + 20..HEADER + 36].copy_from_slice(&"2001:db8::7".parse::<Ipv6Addr>().unwrap().octets());
+        v6[HEADER + 20..HEADER + 36]
+            .copy_from_slice(&"2001:db8::7".parse::<Ipv6Addr>().unwrap().octets());
         assert!(matches!(
             parse_map(&v6, &NONCE, 29206),
             Some(Err(Failure::Other(_)))
@@ -271,7 +283,9 @@ mod tests {
         tokio::spawn(async move {
             let mut buf = [0u8; 1100];
             loop {
-                let Ok((n, from)) = router.recv_from(&mut buf).await else { return };
+                let Ok((n, from)) = router.recv_from(&mut buf).await else {
+                    return;
+                };
                 if n != 60 {
                     continue;
                 }
@@ -279,14 +293,28 @@ mod tests {
                 nonce.copy_from_slice(&buf[24..36]);
                 let internal = u16::from_be_bytes([buf[40], buf[41]]);
                 let lease = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-                let a = answer(0, &nonce, internal, "203.0.113.7:40001".parse().unwrap(), lease);
+                let a = answer(
+                    0,
+                    &nonce,
+                    internal,
+                    "203.0.113.7:40001".parse().unwrap(),
+                    lease,
+                );
                 let _ = router.send_to(&a, from).await;
             }
         });
         let lo = Ipv4Addr::LOCALHOST;
-        let g = map_at(at, "127.0.0.1:0".parse().unwrap(), lo, 29206, 29206, LEASE_1H, &NONCE)
-            .await
-            .unwrap();
+        let g = map_at(
+            at,
+            "127.0.0.1:0".parse().unwrap(),
+            lo,
+            29206,
+            29206,
+            LEASE_1H,
+            &NONCE,
+        )
+        .await
+        .unwrap();
         assert_eq!(g.external, "203.0.113.7:40001".parse().unwrap());
         assert_eq!(g.lease, LEASE_1H);
 
@@ -295,12 +323,22 @@ mod tests {
         tokio::spawn(async move {
             let mut buf = [0u8; 1100];
             loop {
-                let Ok((_, from)) = old.recv_from(&mut buf).await else { return };
+                let Ok((_, from)) = old.recv_from(&mut buf).await else {
+                    return;
+                };
                 let _ = old.send_to(&[0, 129, 0, 1, 0, 0, 0, 0], from).await;
             }
         });
-        let r = map_at(old_at, "127.0.0.1:0".parse().unwrap(), lo, 29206, 29206, LEASE_1H, &NONCE)
-            .await;
+        let r = map_at(
+            old_at,
+            "127.0.0.1:0".parse().unwrap(),
+            lo,
+            29206,
+            29206,
+            LEASE_1H,
+            &NONCE,
+        )
+        .await;
         assert!(matches!(r, Err(Failure::OldVersion)), "{r:?}");
     }
 }

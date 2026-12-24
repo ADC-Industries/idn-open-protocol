@@ -1,6 +1,7 @@
 //! Key requests and pairing codes asked of the authority, their answers, leaving the site.
 
 use super::*;
+use idn_common::code::Code;
 
 impl Enrollment {
     /// Relays a client's pairing to the site's Site Manager (idn-node.md §N.42.3): the
@@ -14,10 +15,10 @@ impl Enrollment {
                 e = e.with_attr("pin", p);
             }
             let r = h.request(e, Duration::from_secs(10))?;
-            return match r.attr("ticket").and_then(|t| t.parse().ok()) {
-                Some(t) => Ok(t),
-                None => Err(node_error(&r, "the IDN Node didn't take it")),
-            };
+            return r
+                .attr("ticket")
+                .and_then(|t| t.parse().ok())
+                .ok_or_else(|| io::Error::other("the IDN Node gave no ticket"));
         }
         if !matches!(self.state(), TrustState::Enrolled { connected: true }) {
             return Err(io::Error::new(
@@ -63,15 +64,12 @@ impl Enrollment {
     /// that arrives after it was taken back is revoked by the site's host.
     pub fn withdraw_key_request(&self, ticket: u64) -> io::Result<()> {
         if let Some(h) = &self.node {
-            let r = h.request(
-                Element::new("key_withdraw").with_attr("ticket", &ticket.to_string()),
-                Duration::from_secs(10),
-            )?;
-            return if r.name == "ok" {
-                Ok(())
-            } else {
-                Err(node_error(&r, "the IDN Node didn't take it back"))
-            };
+            return h
+                .request(
+                    Element::new("key_withdraw").with_attr("ticket", &ticket.to_string()),
+                    Duration::from_secs(10),
+                )
+                .map(drop);
         }
         // Only one still waiting: an answer already here (a key, perhaps) is the
         // client's to collect (it was dropped, the key nobody's).
@@ -84,7 +82,7 @@ impl Enrollment {
                 Some(Some(_)) => {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
-                        "already answered: collect it with key_answer",
+                        Code::Conflict.why("already answered: collect it with key_answer"),
                     ));
                 }
                 None => {
@@ -123,7 +121,7 @@ impl Enrollment {
             let left = r.attr("left").and_then(|l| l.parse().ok()).unwrap_or(0);
             return match (r.attr("code"), r.attr("until").and_then(|u| u.parse().ok())) {
                 (Some(c), Some(u)) => Ok((c.to_owned(), u, Duration::from_secs(left))),
-                _ => Err(node_error(&r, "the IDN Node gave no code")),
+                _ => Err(io::Error::other("the IDN Node gave no code")),
             };
         }
         if !matches!(self.state(), TrustState::Enrolled { connected: true }) {
@@ -224,34 +222,10 @@ impl Enrollment {
     pub fn key_status(&self, ticket: u64) -> super::super::KeyStatus {
         use super::super::{KeyGrant, KeyStatus};
         if let Some(h) = &self.node {
-            let r = match h.request(
+            return node_key_status(h.request(
                 Element::new("key_answer").with_attr("ticket", &ticket.to_string()),
                 Duration::from_secs(10),
-            ) {
-                Ok(r) => r,
-                Err(_) => return KeyStatus::Waiting { code_wrong: false },
-            };
-            if r.name != "ok" {
-                return KeyStatus::Answered(KeyGrant::refused(
-                    r.attr("text")
-                        .or(r.attr("error"))
-                        .unwrap_or("the IDN Node refused"),
-                ));
-            }
-            if r.attr("waiting") == Some("true") {
-                return KeyStatus::Waiting {
-                    code_wrong: r.attr("code") == Some("wrong"),
-                };
-            }
-            let a = |k: &str| r.attr(k).unwrap_or("").to_owned();
-            return KeyStatus::Answered(KeyGrant {
-                approved: r.attr("approved") == Some("true"),
-                id: a("key_id"),
-                key: a("key"),
-                scope: a("scope"),
-                engine: a("engine"),
-                error: a("error"),
-            });
+            ));
         }
         let mut g = self.key_answers.lock_ok();
         match g.1.get(&ticket) {
@@ -335,19 +309,37 @@ impl Enrollment {
     }
 }
 
-/// The IDN Node's error answer as the error the call gives without a Node: its kind kept
-/// (the Node's `kind`, else from its `code`), not all `Other` (a non-relay's
-/// `PermissionDenied`, an answered request's `AlreadyExists` were lost through the Node).
-fn node_error(r: &Element, default: &str) -> io::Error {
-    use io::ErrorKind as K;
-    let kind = match r.attr("kind").or(r.attr("code")) {
-        Some("PermissionDenied" | "denied" | "approval") => K::PermissionDenied,
-        Some("AlreadyExists") => K::AlreadyExists,
-        Some("NotFound") => K::NotFound,
-        Some("NotConnected" | "state") => K::NotConnected,
-        Some("TimedOut") => K::TimedOut,
-        Some("InvalidInput" | "bad") => K::InvalidInput,
-        _ => K::Other,
+/// Where a relayed pairing stands by the IDN Node's answer to `key_answer`. Final, with
+/// why, only when the Node no longer knows the ticket (`not_found`) or its machine is in no
+/// site (`no_site`). Refused for anything else (this program waits for approval there, the
+/// Node is stopping), or not answered (a time-out, the connection lost): the ticket still
+/// waits, asked again.
+pub(super) fn node_key_status(r: io::Result<Element>) -> super::super::KeyStatus {
+    use super::super::{KeyGrant, KeyStatus};
+    let r = match r {
+        Ok(r) => r,
+        Err(e) => {
+            return match crate::node::Refused::of(&e) {
+                Some(why) if matches!(why.code, Code::NotFound | Code::NoSite) => {
+                    KeyStatus::Answered(KeyGrant::refused(&why.text))
+                }
+                _ => KeyStatus::Waiting { code_wrong: false },
+            };
+        }
     };
-    io::Error::new(kind, r.attr("text").unwrap_or(default).to_owned())
+    // (Here `code` is no refusal's: the code typed with the ticket was wrong.)
+    if r.attr("waiting") == Some("true") {
+        return KeyStatus::Waiting {
+            code_wrong: r.attr("code") == Some("wrong"),
+        };
+    }
+    let a = |k: &str| r.attr(k).unwrap_or("").to_owned();
+    KeyStatus::Answered(KeyGrant {
+        approved: r.attr("approved") == Some("true"),
+        id: a("key_id"),
+        key: a("key"),
+        scope: a("scope"),
+        engine: a("engine"),
+        error: a("error"),
+    })
 }

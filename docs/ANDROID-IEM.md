@@ -28,7 +28,7 @@ the C ABI for iOS: spec `idn-iem.md`, `media/idn-iem/README.md`. The desk's side
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-iem-0.4.50-Beta85.aar"))
+    implementation(files("libs/idn-iem-0.4.51-Beta86.aar"))
 }
 ```
 
@@ -60,7 +60,8 @@ iem.close()
   (a musician who plays more than one). A `read` token listens to any mix named in
   `IdnIemConfig.mix` but changes none. Renew it before it expires with `setToken()`.
 - **Transport:** `AUTO` takes multicast when the desk sends it and it arrives, unicast
-  otherwise; `setTransport()` changes it while playing.
+  otherwise, and tries multicast again when the desk starts again; `setTransport()`
+  changes it while playing.
 - **Status:** `status()` is JSON: `session`, `transport`, `buffer_ms`, `loss_pct`,
   `latency_ms` (the desk's tap to the phone's output), `playing`, … .
 

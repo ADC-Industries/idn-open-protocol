@@ -417,6 +417,9 @@ pub struct ReceiverReport {
     pub v_rx: u64,
     /// Video frames known to be lost on the way.
     pub v_lost: u64,
+    /// Of those, the NDI|HX pictures that came but were held back, a keyframe being needed
+    /// first: the others were lost on the way.
+    pub v_held: u64,
     /// Video frames dropped because the receiving application didn't keep up.
     pub v_late: u64,
     /// Video frames that failed to decode.
@@ -444,6 +447,7 @@ impl ReceiverReport {
     pub fn to_xml(&self) -> String {
         let v_rx = self.v_rx.to_string();
         let v_lost = self.v_lost.to_string();
+        let v_held = self.v_held.to_string();
         let v_late = self.v_late.to_string();
         let v_dec_err = self.v_dec_err.to_string();
         let a_rx = self.a_rx.to_string();
@@ -453,6 +457,7 @@ impl ReceiverReport {
         let mut a = vec![
             ("v_rx", v_rx.as_str()),
             ("v_lost", v_lost.as_str()),
+            ("v_held", v_held.as_str()),
             ("v_late", v_late.as_str()),
             ("v_dec_err", v_dec_err.as_str()),
             ("a_rx", a_rx.as_str()),
@@ -473,6 +478,7 @@ impl ReceiverReport {
         ReceiverReport {
             v_rx: n("v_rx"),
             v_lost: n("v_lost"),
+            v_held: n("v_held"),
             v_late: n("v_late"),
             v_dec_err: n("v_dec_err"),
             a_rx: n("a_rx"),
@@ -483,7 +489,11 @@ impl ReceiverReport {
             // Untrusted: anything but a known kind name reads as `other`.
             kind: e
                 .attr("kind")
-                .map(|k| crate::node::routing::ReceiverKind::parse(k).name().to_owned())
+                .map(|k| {
+                    crate::node::routing::ReceiverKind::parse(k)
+                        .name()
+                        .to_owned()
+                })
                 .unwrap_or_default(),
         }
     }
@@ -633,7 +643,10 @@ impl Identify {
         element(
             "x_idn_identify",
             &[
-                ("seconds", &self.seconds.clamp(1, Self::MAX_SECONDS).to_string()),
+                (
+                    "seconds",
+                    &self.seconds.clamp(1, Self::MAX_SECONDS).to_string(),
+                ),
                 ("tone", if self.tone { "true" } else { "false" }),
             ],
         )
@@ -726,7 +739,10 @@ mod tests {
             Some("00-1d-07")
         );
         assert_eq!(parse_channels_metadata(Some(&snd)), Some((vec![2, 0], 4)));
-        assert_eq!(parse_clock_mark(Some(&snd)), Some(("00-1d-07".into(), false)));
+        assert_eq!(
+            parse_clock_mark(Some(&snd)),
+            Some(("00-1d-07".into(), false))
+        );
         assert_eq!(parse_channels_metadata(Some(&m)), Some((vec![2, 0], 4)));
         assert_eq!(parse_channels_metadata(Some("<other/>")), None);
         assert_eq!(parse_channels_metadata(None), None);
@@ -743,8 +759,14 @@ mod tests {
         let old = clock_metadata("00-1d-07");
         let paced = with_paced(old.clone());
         assert_eq!(paced, r#"<x_idn_clock gm="00-1d-07" paced="site"/>"#);
-        assert_eq!(parse_clock_mark(Some(&old)), Some(("00-1d-07".into(), false)));
-        assert_eq!(parse_clock_mark(Some(&paced)), Some(("00-1d-07".into(), true)));
+        assert_eq!(
+            parse_clock_mark(Some(&old)),
+            Some(("00-1d-07".into(), false))
+        );
+        assert_eq!(
+            parse_clock_mark(Some(&paced)),
+            Some(("00-1d-07".into(), true))
+        );
         assert_eq!(
             parse_clock_metadata(Some(&paced)).as_deref(),
             Some("00-1d-07")
@@ -767,16 +789,28 @@ mod tests {
             parse_clock_mark(Some(r#"<x_idn_clock gm="ab12" paced="own"/>"#)),
             Some(("ab12".into(), false))
         );
-        assert_eq!(parse_clock_mark(Some(r#"<x_idn_clock gm="" paced="site"/>"#)), None);
+        assert_eq!(
+            parse_clock_mark(Some(r#"<x_idn_clock gm="" paced="site"/>"#)),
+            None
+        );
         // Nested: with the channel list, and with a picture's colour description too.
         let ch = channels_metadata(&[0, 1], 2);
         let snd = join_metadata(Some(ch.clone()), Some(&paced)).unwrap();
-        assert_eq!(parse_clock_mark(Some(&snd)), Some(("00-1d-07".into(), true)));
+        assert_eq!(
+            parse_clock_mark(Some(&snd)),
+            Some(("00-1d-07".into(), true))
+        );
         assert_eq!(parse_channels_metadata(Some(&snd)), Some((vec![0, 1], 2)));
         let pic = with_color_info(Some(&paced), r#"<ndi_color_info matrix="bt_709"/>"#);
         let both = join_metadata(Some(ch), Some(&pic)).unwrap();
-        assert_eq!(parse_clock_mark(Some(&pic)), Some(("00-1d-07".into(), true)));
-        assert_eq!(parse_clock_mark(Some(&both)), Some(("00-1d-07".into(), true)));
+        assert_eq!(
+            parse_clock_mark(Some(&pic)),
+            Some(("00-1d-07".into(), true))
+        );
+        assert_eq!(
+            parse_clock_mark(Some(&both)),
+            Some(("00-1d-07".into(), true))
+        );
         assert_eq!(parse_clock_mark(None), None);
     }
 
@@ -825,6 +859,7 @@ mod tests {
         let r = ReceiverReport {
             v_rx: 300,
             v_lost: 2,
+            v_held: 1,
             dec_ms: 4.2,
             transport: "quic".into(),
             ..Default::default()
@@ -868,8 +903,14 @@ mod tests {
             shq_encodes: None,
         };
         assert_eq!(SenderReport::parse(&parse_element(&s.to_xml()).unwrap()), s);
-        assert!(!s.to_xml().contains("group_q"), "left out off the multicast stream");
-        assert!(!s.to_xml().contains("shq_encodes"), "left out when not said");
+        assert!(
+            !s.to_xml().contains("group_q"),
+            "left out off the multicast stream"
+        );
+        assert!(
+            !s.to_xml().contains("shq_encodes"),
+            "left out when not said"
+        );
         // The source's count of SpeedHQ encodes, when it gives it.
         let counted = SenderReport {
             shq_encodes: Some(1234),
@@ -911,7 +952,10 @@ mod tests {
         assert_eq!(p("<x_idn_identify/>"), Identify::default());
         assert_eq!(Identify::default(), Identify::new(10, false));
         assert_eq!(p(r#"<x_idn_identify seconds="600"/>"#).seconds, 60);
-        assert_eq!(p(r#"<x_idn_identify seconds="0" tone="yes"/>"#), Identify::new(1, false));
+        assert_eq!(
+            p(r#"<x_idn_identify seconds="0" tone="yes"/>"#),
+            Identify::new(1, false)
+        );
         assert_eq!(p(r#"<x_idn_identify seconds="x"/>"#).seconds, 10);
         assert_eq!(p(r#"<x_idn_identify seconds="NaN"/>"#).seconds, 10);
         assert_eq!(p(r#"<x_idn_identify seconds="-5"/>"#).seconds, 1);

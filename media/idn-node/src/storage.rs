@@ -7,6 +7,7 @@
 //! it. On a machine in no site the list is its own, set through the local API
 //! (`crate::link::local_api`). Its own ones stay when it joins a site, beside the site's.
 
+use crate::refused::{Code, Refusal};
 use idn_common::err::{invalid_input, other};
 use idn_common::sync::LockOk as _;
 use idn_storage::{LiveRule, Location, Order, State, Storage, THIS_MACHINE};
@@ -31,7 +32,8 @@ pub struct NodeStorage {
 fn the_sites() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "this machine is in a site: its storage locations are set at the Site Manager",
+        Code::InSite
+            .why("this machine is in a site: its storage locations are set at the Site Manager"),
     )
 }
 
@@ -76,14 +78,14 @@ impl NodeStorage {
     /// machine's features name, those it hasn't been given too (`wants`), and which weren't
     /// taken as this machine has one of its own with that id (`clashes`: not among the
     /// answer's `locations`).
-    pub fn handle(&self, body: &[u8], site: impl Fn() -> Option<String>) -> Result<Value, String> {
+    pub fn handle(&self, body: &[u8], site: impl Fn() -> Option<String>) -> Result<Value, Refusal> {
         // (What a parser says of it may repeat a sign-in: only where it stopped.)
         let v: Value = serde_json::from_slice(body)
             .map_err(|e| format!("not JSON (line {}, column {})", e.line(), e.column()))?;
         let mut clashes = self.clashes.lock_ok();
         // (Asked with that held: the machine's leaving, which forgets them, comes before this
         // or after all of it.)
-        let site = site().ok_or("this machine is in no site")?;
+        let site = site().ok_or_else(|| Code::NoSite.why("this machine is in no site"))?;
         if let Some(given) = v["locations"].as_array() {
             let given = given
                 .iter()
@@ -96,14 +98,14 @@ impl NodeStorage {
                 .filter_map(|k| k.as_str().map(str::to_owned))
                 .collect();
             let taken = self.here.locations().take_site(&site, given, &keep);
-            *clashes = (site.clone(), taken.map_err(|e| e.to_string())?.own);
+            *clashes = (site.clone(), taken?.own);
         }
         if let Some(live) = v.get("live") {
             let order = match live {
                 Value::Null => None,
                 o => Some(Order::from_json(o)?),
             };
-            self.here.follow_live(order).map_err(|e| e.to_string())?;
+            self.here.follow_live(order)?;
         }
         // (Not one whose own has been removed since.)
         let own = |id: &&String| {
@@ -118,11 +120,11 @@ impl NodeStorage {
         drop(clashes);
         if let Some(id) = v["test"].as_str() {
             if clash.iter().any(|c| c == id) {
-                return Err(format!(
+                return Err(Code::InUse.why(format!(
                     "{id}: this machine has a storage location of its own with that id"
-                ));
+                )));
             }
-            self.here.test(id).map_err(|e| e.to_string())?;
+            self.here.test(id)?;
         }
         let mut answer = self.here.list_json();
         if let Some(all) = answer["locations"].as_array_mut() {
@@ -185,6 +187,10 @@ impl NodeStorage {
         }
         let l = Location::from_call(v, THIS_MACHINE).map_err(invalid_input)?;
         let answer = json!({"id": l.id, "location": l.public_json()});
+        // (Its id another's: said as that, not as a field that is wrong.)
+        if self.here.locations().listed(&l.id).is_some() {
+            return Err(Code::InUse.io("id: already in the list"));
+        }
         self.here.locations().add(l)?;
         Ok(answer)
     }
@@ -204,7 +210,14 @@ impl NodeStorage {
         if listed.is_some_and(|l| l.site.is_some()) {
             return Err(the_sites());
         }
-        self.here.remove(id, &[])?;
+        self.here.remove(id, &[]).map_err(|e| {
+            // (Known by its id: what is left to refuse is a feature that uses it.)
+            if e.kind() == io::ErrorKind::InvalidInput {
+                Code::InUse.io(e.to_string())
+            } else {
+                e
+            }
+        })?;
         Ok(json!({"ok": true}))
     }
 

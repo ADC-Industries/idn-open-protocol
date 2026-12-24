@@ -5,14 +5,19 @@
 use super::*;
 
 impl LinkClient {
-    /// Called with the Site Manager's settings for this machine whenever they change.
+    /// Called with the Site Manager's settings for this machine whenever they change, and
+    /// now with the latest, if any (before this returns).
     pub fn set_on_config(&self, f: impl Fn(&serde_json::Value) + Send + Sync + 'static) {
         let f: OnConfig = Arc::new(f);
+        // Set before the latest are read, and both under `one`: settings that come
+        // meanwhile are handed over after these. (Set last, those that came during the
+        // call found nobody to hand them to, until the next change.)
+        let _one = self.0.config.one.lock_ok();
+        *self.0.config.on_config.lock_ok() = Some(f.clone());
         let now = self.0.config.now.lock_ok().clone();
         if !now.is_null() {
             f(&now);
         }
-        *self.0.config.on_config.lock_ok() = Some(f);
     }
 
     /// Settings the active site's Site Manager pushed another way (the machine's LAN

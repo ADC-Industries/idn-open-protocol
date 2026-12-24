@@ -30,9 +30,10 @@ pub struct Rules {
     pub keep_days: u32,
     /// See [`crate::Plan::hold_back_percent`] (0 to 100, [`HOLD_BACK_PERCENT`] by default).
     pub hold_back_percent: u32,
-    /// Hours a half-sent file in the location (a folder's, an S3 store's) is left alone
-    /// after the last of it came, as another machine's copy may still be sending it; then it
-    /// is taken for one a run cut short left, and removed (1 to [`LEFTOVER_HOURS_MOST`], 24
+    /// Hours a half-sent file of any machine's in the location is left alone after the last
+    /// of it came, as another machine's copy may still be sending it; then it is taken for
+    /// one a run cut short left, and removed (each copy's next run removes its own at once;
+    /// where rclone does the work, the Site Manager alone clears the others') (1 to [`LEFTOVER_HOURS_MOST`], 24
     /// by default).
     pub leftover_hours: u32,
 }

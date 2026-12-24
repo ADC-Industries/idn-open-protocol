@@ -619,6 +619,114 @@ async fn a_v311_publish_not_kept_closes_the_connection_unacked() {
     }
 }
 
+/// A message whose store write fails (a full disk) is handed to nobody: not to the
+/// program, not to a client connected. Sent again once the store works, it comes once.
+#[tokio::test]
+async fn a_message_not_stored_reaches_nobody_until_it_is() {
+    use std::sync::atomic::Ordering;
+    let d = idn_common::testing::TempDir::new("mqtt-write-fails");
+    let (b, mut hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Local).unwrap();
+    // One session kept (so the message is stored), and one client connected now.
+    kept_session(&b, "gone", "plc/#");
+    b.0.state.lock_ok().sessions.insert(
+        "panel".into(),
+        SessionRec {
+            subs: vec![Sub {
+                filter: "plc/#".into(),
+                qos: 1,
+                nolocal: false,
+                rap: false,
+            }],
+            ..Default::default()
+        },
+    );
+    let (tx, mut panel) = mpsc::unbounded_channel();
+    b.0.state.lock_ok().live.insert(
+        "panel".into(),
+        Live {
+            tx,
+            conn: 9,
+            queued: Arc::default(),
+        },
+    );
+    let (mut io, mut buf) = connect5(&b, "dev", ConnectProperties::new(), None).await;
+    while hooks.try_recv().is_ok() {}
+    let publish = |dup: bool| {
+        let mut p = Publish::new("plc/x", QoS::AtLeastOnce, "1", None);
+        p.pkid = 7;
+        p.dup = dup;
+        Packet::Publish(p)
+    };
+    b.0.fail_writes.store(true, Ordering::Relaxed);
+    send(&mut io, &publish(false)).await;
+    let got = next_packet(&mut io, &mut buf).await;
+    assert!(
+        matches!(&got, Some(Packet::PubAck(a)) if a.reason == PubAckReason::UnspecifiedError),
+        "{got:?}"
+    );
+    assert!(hooks.try_recv().is_err(), "handed to the program");
+    assert!(panel.try_recv().is_err(), "handed to a client");
+    // The store works again, and the client sends it again.
+    b.0.fail_writes.store(false, Ordering::Relaxed);
+    send(&mut io, &publish(true)).await;
+    match hooks.recv().await {
+        Some(Hook::Local { msg, saved }) => {
+            assert_eq!(msg.topic, "plc/x");
+            saved.done(true);
+        }
+        h => panic!("{h:?}"),
+    }
+    let got = next_packet(&mut io, &mut buf).await;
+    assert!(
+        matches!(&got, Some(Packet::PubAck(a)) if a.reason == PubAckReason::Success),
+        "{got:?}"
+    );
+    assert!(matches!(panel.try_recv(), Ok(Out::Deliver(_))));
+    assert!(panel.try_recv().is_err(), "once");
+    assert!(hooks.try_recv().is_err(), "once");
+}
+
+/// A SUBSCRIBE of a session to keep is refused while the session can't be saved, and
+/// changes nothing; one of a session that ends with its connection has nothing to save.
+/// Sent again once the store works, it is taken and stored.
+#[tokio::test]
+async fn a_subscription_that_cant_be_saved_is_refused() {
+    use rumqttc::v5::mqttbytes::v5::{Filter, Subscribe};
+    use std::sync::atomic::Ordering;
+    let d = idn_common::testing::TempDir::new("mqtt-subscribe-unsaved");
+    let (b, mut hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Site).unwrap();
+    let mut keep = ConnectProperties::new();
+    keep.session_expiry_interval = Some(3600);
+    let (mut kept, mut kept_buf) = connect5(&b, "kept", keep, None).await;
+    let (mut brief, mut brief_buf) = connect5(&b, "brief", ConnectProperties::new(), None).await;
+    let subscribe = |pkid| {
+        Packet::Subscribe(Subscribe {
+            pkid,
+            filters: vec![Filter::new("a/#", QoS::AtLeastOnce)],
+            properties: None,
+        })
+    };
+    let taken = |p: Option<Packet>| match p {
+        Some(Packet::SubAck(a)) => matches!(a.return_codes[..], [SubscribeReasonCode::Success(_)]),
+        p => panic!("no SUBACK: {p:?}"),
+    };
+    b.0.fail_writes.store(true, Ordering::Relaxed);
+    send(&mut kept, &subscribe(1)).await;
+    assert!(!taken(next_packet(&mut kept, &mut kept_buf).await));
+    assert!(b.0.sessions_unsaved.load(Ordering::Relaxed));
+    assert!(b.0.state.lock_ok().sessions["kept"].subs.is_empty());
+    assert!(hooks.try_recv().is_err(), "nobody subscribed");
+    send(&mut brief, &subscribe(1)).await;
+    assert!(taken(next_packet(&mut brief, &mut brief_buf).await));
+    b.0.fail_writes.store(false, Ordering::Relaxed);
+    send(&mut kept, &subscribe(2)).await;
+    assert!(taken(next_packet(&mut kept, &mut kept_buf).await));
+    assert!(!b.0.sessions_unsaved.load(Ordering::Relaxed));
+    let rec = b.0.db.read(|r| r.get(SESSIONS, "kept")).unwrap().unwrap();
+    let rec = serde_json::from_slice::<SessionRec>(&rec).unwrap();
+    assert_eq!(rec.subs.len(), 1);
+}
+
 /// Clients gone from the QoS 1 resend memory are let go, but over 1024 of them the whole
 /// map is swept at most every `RECENT_SWEEP`, not on every message.
 #[test]

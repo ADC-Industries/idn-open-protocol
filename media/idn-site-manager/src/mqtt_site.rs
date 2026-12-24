@@ -12,10 +12,8 @@
 //!   record, its health values and what needs attention), `<machine>` its topic (the
 //!   link's record's when it has one, §SM.4.5);
 //! - `idn/site/events`: the site's events in one schema (`{"event", "time_ms", "id",
-//!   "machine", "fingerprint", "name", …}`): here a machine on the trust connection
-//!   `online` / `offline` (`transport: "trust"`) and `left`; `joined` from the Site
-//!   Manager's join events. They go through the site's journal (`crate::journal`), which
-//!   publishes every event it keeps here.
+//!   "machine", "fingerprint", "name", …}`), from the site's journal (`crate::journal`),
+//!   which publishes every event it keeps here.
 //!
 //! `idn/site/…` and what machines send are the Site Manager's own; every other topic is
 //! open to logged-in clients (an outside system's own topics, by convention under a name
@@ -70,7 +68,6 @@ pub struct SiteMqtt {
     /// (at the first publish): a machine removed or renamed while the Site Manager was
     /// down has its old report cleared too (it stayed for good).
     read_back: std::sync::atomic::AtomicBool,
-    online: Mutex<BTreeMap<String, bool>>,
     /// The topic level each machine has, by fingerprint and the name it had: a machine
     /// keeps its level while the Site Manager runs, so another one joining never takes
     /// it (its retained topic would change hands without a word). Renamed, it takes the
@@ -78,9 +75,6 @@ pub struct SiteMqtt {
     levels: Mutex<BTreeMap<String, (String, String)>>,
     /// The link component's view, when it runs: each machine's topic from its record.
     link: Mutex<Option<LinkHooks>>,
-    /// The site's journal (the one event log, which publishes on `idn/site/events`);
-    /// `None` (a broker on its own): events published straight.
-    journal: Mutex<Option<crate::journal::Journal>>,
     /// The name its log lines start with (the link server's `Config::log_name`), when it
     /// has one.
     log_name: Option<String>,
@@ -127,10 +121,8 @@ impl SiteMqtt {
             running: Mutex::new(None),
             said: Mutex::new(BTreeMap::new()),
             read_back: std::sync::atomic::AtomicBool::new(false),
-            online: Mutex::new(BTreeMap::new()),
             levels: Mutex::new(BTreeMap::new()),
             link: Mutex::new(None),
-            journal: Mutex::new(None),
             log_name,
         };
         let s = m.settings();
@@ -275,41 +267,13 @@ impl SiteMqtt {
         *self.link.lock_ok() = Some(LinkHooks { topic_of });
     }
 
-    /// The site's journal: every event goes there (and from there onto
-    /// `idn/site/events`); it publishes on this broker unless it has one already.
-    pub(crate) fn set_journal(&self, j: crate::journal::Journal) {
-        *self.journal.lock_ok() = Some(j);
+    /// The topic level the machine `fp` was last given here ([`publish_machines`](Self::publish_machines)).
+    pub(crate) fn level_of(&self, fp: &str) -> Option<String> {
+        self.levels.lock_ok().get(fp).map(|(_, t)| t.clone())
     }
 
-    /// One of the site's events (`{"event", …}`): into the site's journal (which numbers
-    /// and publishes it); without one, onto `idn/site/events` with its `id` and
-    /// `time_ms`.
-    pub fn event(&self, mut ev: Value) {
-        let j = self.journal.lock_ok().clone();
-        if let Some(j) = j {
-            j.add(ev);
-            return;
-        }
-        if ev.get("id").is_none() {
-            ev["id"] = idn_open_protocol::random::token_hex(16).into();
-        }
-        if ev.get("time_ms").is_none() {
-            ev["time_ms"] = idn_mqtt::now_ms().into();
-        }
-        let _ = self.broker.publish(&Msg::new(
-            crate::journal::EVENTS_TOPIC,
-            serde_json::to_vec(&ev).unwrap_or_default(),
-            1,
-            false,
-        ));
-    }
-
-    /// The site's machines from the API's status (its `machines`): published where they
-    /// changed (while [`publishes`](Self::publishes)), and an event for each machine that
-    /// came or went on the trust connection, or left. The trust connection's `online` /
-    /// `offline` are the only ones a machine with no link record gets (the roll-up's
-    /// `offline` is no event of its own), so they are told whether or not
-    /// the machines are published; `left` only with them (it is told of a topic that was).
+    /// The site's machines from the API's status (its `machines`): each given its topic
+    /// level, and published where they changed while [`publishes`](Self::publishes).
     pub fn publish_machines(&self, status: &Value) {
         let publishing = self.publishes();
         let link = self.link.lock_ok().clone();
@@ -317,9 +281,6 @@ impl SiteMqtt {
         let machines = status["machines"].as_array().unwrap_or(&empty);
         let mut list = Vec::new();
         let mut now: BTreeMap<String, String> = BTreeMap::new();
-        let mut online_now: BTreeMap<String, bool> = BTreeMap::new();
-        // The machines with a record on the link: their online and offline are the link's.
-        let mut linked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         // By fingerprint, never in the order the site enrolled them: two machines whose
         // names give the same level are told apart by which comes first here, so the same
         // machines give the same topics however the site's list is ordered. One machine
@@ -359,21 +320,11 @@ impl SiteMqtt {
                 idn_mqtt::topic::unique_machine_level(name, fp, |t| now.contains_key(t))
             });
             levels.insert(fp.to_owned(), (name.to_owned(), topic.clone()));
-            let online = m["online"] == true;
             list.push(json!({
                 "name": m["name"], "topic": topic, "fingerprint": m["fingerprint"],
-                "kind": m["kind"], "online": online,
+                "kind": m["kind"], "online": m["online"] == true,
             }));
-            now.insert(topic.clone(), m.to_string());
-            // The trust connection's own `online` / `offline` events (the link's go
-            // through its journal).
-            let trust = m["connections"]
-                .as_array()
-                .map_or(online, |c| c.iter().any(|x| x == "trust"));
-            if !m["link"].is_null() {
-                linked.insert(topic.clone());
-            }
-            online_now.insert(topic, trust);
+            now.insert(topic, m.to_string());
         }
         let on_site: std::collections::BTreeSet<String> = list
             .iter()
@@ -381,15 +332,17 @@ impl SiteMqtt {
             .collect();
         levels.retain(|fp, _| on_site.contains(fp));
         drop(levels);
+        // (Not published: `said` is left as it is, so all is published once it is.)
+        if !publishing {
+            return;
+        }
         let publish = |topic: &str, payload: Vec<u8>, retain: bool| {
             let _ = self.broker.publish(&Msg::new(topic, payload, 1, retain));
         };
         let mut said = self.said.lock_ok();
-        // (Not published: `said` is left as it is, so all is published once it is.)
-        if publishing
-            && !self
-                .read_back
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        if !self
+            .read_back
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             for m in self.broker.retained_matching("idn/+/report") {
                 let level = m
@@ -405,31 +358,16 @@ impl SiteMqtt {
                 }
             }
         }
-        let mut was_online = self.online.lock_ok();
         let list_text = serde_json::to_vec(&list).unwrap_or_default();
-        if publishing && said.get("") != Some(&String::from_utf8_lossy(&list_text).into_owned()) {
+        if said.get("") != Some(&String::from_utf8_lossy(&list_text).into_owned()) {
             publish("idn/site/machines", list_text.clone(), true);
             said.insert(
                 String::new(),
                 String::from_utf8_lossy(&list_text).into_owned(),
             );
         }
-        // (The events after the locks: with the link they are written to its journal.)
-        let mut events = Vec::new();
-        // A machine's event in the site's one shape (its topic, fingerprint and name).
-        let event = |what: &str, machine: &str, text: &str| {
-            let m: Value = serde_json::from_str(text).unwrap_or_default();
-            let mut ev = json!({
-                "event": what, "machine": machine, "fingerprint": m["fingerprint"],
-                "name": m["name"],
-            });
-            if what != "left" {
-                ev["transport"] = "trust".into();
-            }
-            ev
-        };
         for (topic, text) in &now {
-            if publishing && said.get(topic) != Some(text) {
+            if said.get(topic) != Some(text) {
                 publish(
                     &format!("idn/{topic}/report"),
                     text.clone().into_bytes(),
@@ -437,58 +375,22 @@ impl SiteMqtt {
                 );
                 said.insert(topic.clone(), text.clone());
             }
-            let on = online_now[topic];
-            if let Some(what) =
-                trust_event(was_online.get(topic).copied(), on, linked.contains(topic))
-            {
-                events.push(event(what, topic, text));
-            }
         }
-        // Machines gone from the site: their retained topic cleared.
+        // Machines gone from the site, or under another topic since: their retained topic
+        // cleared.
         let gone: Vec<String> = said
             .keys()
-            .filter(|k| publishing && !k.is_empty() && !now.contains_key(*k))
+            .filter(|k| !k.is_empty() && !now.contains_key(*k))
             .cloned()
             .collect();
         for topic in gone {
             publish(&format!("idn/{topic}/report"), Vec::new(), true);
-            if let Some(text) = said.remove(&topic) {
-                // Renamed (its fingerprint still here, under another topic): it hasn't
-                // left the site.
-                let m: Value = serde_json::from_str(&text).unwrap_or_default();
-                if !on_site.contains(fp_of(&m)) {
-                    events.push(event("left", &topic, &text));
-                }
-            }
-        }
-        *was_online = online_now;
-        drop((said, was_online));
-        for ev in events {
-            // The log's line too, as the link logs its own (the roll-up's `offline` was it).
-            if ev["transport"] == "trust" {
-                self.log(&format!(
-                    "site manager: {} is {} on the LAN",
-                    ev["name"].as_str().unwrap_or_else(|| fp_of(&ev)),
-                    ev["event"].as_str().unwrap_or("")
-                ));
-            }
-            self.event(ev);
+            said.remove(&topic);
         }
     }
 
     pub fn broker(&self) -> &Broker {
         &self.broker
-    }
-}
-
-/// The trust connection's event for a machine whose trust connection was `before` (none:
-/// not seen yet) and is `now`: `online` or `offline` when it changed. None for a machine
-/// with a record on the link (`linked`): the link's journal tells its online and offline,
-/// and a Node connected both ways logged each change twice.
-fn trust_event(before: Option<bool>, now: bool, linked: bool) -> Option<&'static str> {
-    match before {
-        Some(b) if b != now && !linked => Some(if now { "online" } else { "offline" }),
-        _ => None,
     }
 }
 

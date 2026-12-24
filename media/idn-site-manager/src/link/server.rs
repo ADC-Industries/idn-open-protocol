@@ -55,7 +55,9 @@ pub(crate) const COMMANDS: Table<str, [u8]> = Table::new("commands");
 /// Items applications refused (idn-site-manager.md §SM.6.5), by a sequence → JSON; never dropped.
 pub(crate) const DEAD: Table<u64, [u8]> = Table::new("dead_letters");
 /// Messages the application's side has taken, kept a while so a later refusal still has
-/// the item (idn-site-manager.md §SM.6.5): a sequence → the inbox record; `RECENT_IDS`: item id → sequence.
+/// the item (idn-site-manager.md §SM.6.5): a sequence → the inbox record;
+/// `RECENT_IDS`: item id (16 bytes), then the machine's fingerprint (64) → the sequence of
+/// the newest one kept (an item is known by the two together).
 pub(crate) const RECENT: Table<u64, [u8]> = Table::new("recent");
 pub(crate) const RECENT_IDS: Table<[u8], u64> = Table::new("recent_ids");
 /// The machine's tags when an inbox item arrived (`plant=PD,role=batch`), by its sequence:
@@ -213,7 +215,7 @@ pub use idn_web::Role;
 pub mod bandwidth;
 mod broker_side;
 pub(crate) mod compat;
-pub(crate) use compat::compat_json;
+pub(crate) use compat::{Versioned, compat_json};
 pub(crate) use updates::release_part_path;
 mod dead_letters;
 mod downlink;

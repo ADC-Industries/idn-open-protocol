@@ -171,3 +171,81 @@ fn a_failed_source_list_is_said_by_the_media_test() {
         "{c:?}"
     );
 }
+
+/// Sources that couldn't even be asked for (no interface to send mDNS on) are said as
+/// that, by the discovery and the media checks, not as "none found".
+#[test]
+fn mdns_that_cant_be_sent_is_not_none_found() {
+    // An address no machine has (set aside for documentation).
+    let opts = Options {
+        use_node: false,
+        groups: Some(vec![Group::Discovery, Group::Media]),
+        test_all: true,
+        interface: Some("192.0.2.77".parse().unwrap()),
+        discovery_time: std::time::Duration::from_secs(1),
+        ..Options::default()
+    };
+    let r = run(&opts);
+    for id in [ids::DISCOVERY_SOURCES, ids::MEDIA_RECEIVE] {
+        let c = r.check(id, None).unwrap();
+        assert_eq!(c.status, Status::Failed, "{c:?}");
+        assert!(
+            c.explanation.contains("could not send mDNS queries"),
+            "{c:?}"
+        );
+    }
+}
+
+/// Without a network the checks that ask by mDNS say so, as the network check does, and
+/// blame no firewall: the system takes a query on loopback or a card with no cable without
+/// an error, and nothing answers.
+#[test]
+fn without_a_network_nothing_blames_a_firewall() {
+    use crate::checks::{heard, off_network, run_on};
+    let link = |up: bool| idn_common::net::Link {
+        name: "eth0".into(),
+        addr: "10.0.0.5".parse().unwrap(),
+        prefix: 24,
+        multicast: true,
+        up,
+        speed_mbps: None,
+        physical: true,
+        wireless: false,
+        mac: None,
+    };
+    assert!(off_network(&[]) && off_network(&[link(false)]));
+    assert!(!off_network(&[link(false), link(true)]));
+    // Nothing heard; what was found on the machine itself still counts.
+    let e = heard(Ok(Vec::<u8>::new()), true).unwrap_err();
+    assert!(e.contains("not on a network"), "{e}");
+    assert_eq!(heard(Ok(vec![1u8]), true), Ok(vec![1]));
+    assert_eq!(heard(Ok(Vec::<u8>::new()), false), Ok(Vec::new()));
+    // (An address no machine has: nothing is asked on the network of this one.)
+    let opts = Options {
+        use_node: false,
+        groups: Some(vec![
+            Group::Network,
+            Group::SharedNetwork,
+            Group::Discovery,
+            Group::Media,
+        ]),
+        test_all: true,
+        interface: Some("192.0.2.77".parse().unwrap()),
+        discovery_time: std::time::Duration::from_secs(1),
+        service_types_time: std::time::Duration::from_secs(1),
+        ..Options::default()
+    };
+    let r = run_on(&opts, |_| {}, vec![link(false)]);
+    for id in [
+        ids::NETWORK_UP,
+        ids::SHARED_NETWORK_DEVICES,
+        ids::DISCOVERY_SOURCES,
+        ids::MEDIA_RECEIVE,
+    ] {
+        let c = r.check(id, None).unwrap();
+        assert_eq!(c.status, Status::Failed, "{c:?}");
+        assert!(c.explanation.contains("not on a network"), "{c:?}");
+        assert!(!c.explanation.contains("firewall"), "{c:?}");
+        assert!(c.fix.as_ref().unwrap().contains("Connect it"), "{c:?}");
+    }
+}

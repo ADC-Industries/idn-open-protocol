@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write as _};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Steps kept when a desk's setting doesn't say.
 pub const STEPS_DEFAULT: usize = 500;
@@ -241,10 +242,11 @@ impl Step {
 }
 
 /// A list's history: its steps, and the place in them (the steps before it are done,
-/// those from it on are turned back and can be done again).
-#[derive(Debug)]
+/// those from it on are turned back and can be done again). Its steps are shared with its
+/// copies: a copy costs little, to be changed and kept only once it is saved.
+#[derive(Debug, Clone)]
 pub struct History {
-    steps: Vec<Step>,
+    steps: Vec<Arc<Step>>,
     position: usize,
     max: usize,
     /// Lines to add to the file at the next save; `None`: the file is written whole.
@@ -278,12 +280,12 @@ impl History {
                 h.position = usize::try_from(p).unwrap_or(usize::MAX).min(h.steps.len());
             } else if let Ok(s) = serde_json::from_value::<Step>(v["step"].clone()) {
                 h.steps.truncate(h.position);
-                h.steps.push(s);
+                h.steps.push(Arc::new(s));
                 h.position = h.steps.len();
             } else if let Ok(s) = serde_json::from_value::<Step>(v["replace"].clone()) {
                 h.steps.truncate(h.position);
                 h.steps.pop();
-                h.steps.push(s);
+                h.steps.push(Arc::new(s));
                 h.position = h.steps.len();
             }
         }
@@ -323,7 +325,7 @@ impl History {
     pub fn push(&mut self, step: Step) {
         self.steps.truncate(self.position);
         self.line(&json!({"step": step}));
-        self.steps.push(step);
+        self.steps.push(Arc::new(step));
         self.position = self.steps.len();
         self.trim();
     }
@@ -336,13 +338,16 @@ impl History {
         self.steps.truncate(self.position);
         self.line(&json!({"replace": step}));
         self.steps.pop();
-        self.steps.push(step);
+        self.steps.push(Arc::new(step));
         self.position = self.steps.len();
     }
 
     /// The last step done.
     pub fn last(&self) -> Option<&Step> {
-        self.position.checked_sub(1).and_then(|i| self.steps.get(i))
+        self.position
+            .checked_sub(1)
+            .and_then(|i| self.steps.get(i))
+            .map(|s| &**s)
     }
 
     /// The place in the steps: those before it are done.
@@ -356,10 +361,11 @@ impl History {
         let Some(s) = self.steps.get_mut(i).filter(|s| s.taken != taken) else {
             return false;
         };
+        let s = Arc::make_mut(s);
         s.taken = taken;
         if last {
-            let s = s.clone();
-            self.line(&json!({"replace": s}));
+            let line = json!({"replace": s});
+            self.line(&line);
         } else {
             // (Another step than the last: the file written whole.)
             self.pending = None;
@@ -398,7 +404,7 @@ impl History {
 
     /// One step forth: the step to do again.
     pub fn redo(&mut self) -> Option<Step> {
-        let s = self.steps.get(self.position)?.clone();
+        let s = Step::clone(self.steps.get(self.position)?);
         self.position += 1;
         let p = self.position;
         self.line(&json!({"position": p}));
@@ -421,7 +427,7 @@ impl History {
     fn whole(&self) -> String {
         let mut t = String::new();
         for s in &self.steps {
-            t.push_str(&json!({"step": s}).to_string());
+            t.push_str(&json!({"step": **s}).to_string());
             t.push('\n');
         }
         t.push_str(&json!({"position": self.position}).to_string());
@@ -429,7 +435,8 @@ impl History {
         t
     }
 
-    /// Brought up to date in folder `dir` for list `name`.
+    /// Brought up to date in folder `dir` for list `name`. An error leaves its file as it
+    /// was; this history, saved again, is then written whole.
     pub fn save(&mut self, dir: &Path, name: &str) -> io::Result<()> {
         let file = undo_file(name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a list's name"))?;
@@ -440,11 +447,9 @@ impl History {
             // (Added at the end while the file is mostly lines still wanted.)
             Some(add) if path.is_file() && grown <= 2 * self.steps.len() + 16 => {
                 if !add.is_empty() {
-                    let mut f = std::fs::OpenOptions::new().append(true).open(&path)?;
                     let mut t = add.join("\n");
                     t.push('\n');
-                    f.write_all(t.as_bytes())?;
-                    f.sync_data()?;
+                    append(&path, t.as_bytes())?;
                 }
                 self.lines = grown;
             }
@@ -463,4 +468,21 @@ impl History {
         self.pending = Some(Vec::new());
         Ok(())
     }
+}
+
+/// `bytes` added at the end of the file at `path`, on the disk; at an error (a full disk)
+/// what came of them is taken off again: half a line there would spoil the next one.
+fn append(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut f = std::fs::OpenOptions::new().append(true).open(path)?;
+    let was = f.metadata()?.len();
+    let done = f.write_all(bytes).and_then(|()| f.sync_data());
+    if done.is_err() {
+        // (A handle that only appends can't shorten the file everywhere.)
+        drop(f);
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_len(was));
+    }
+    done
 }

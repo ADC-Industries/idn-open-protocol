@@ -10,12 +10,16 @@
 //!   the program's).
 //! - Delays: `delay_short` (an input's picture delay cut short by the most held, §S.28:
 //!   `by` `pictures` or `memory`, the hold asked for and reached), the same with `over`.
+//! - Pictures: `gpu_read_failed` (a problem only): an input's pictures, kept on the GPU,
+//!   can't be read back from there; the last one read stays.
 //! - PTZ: `camera_unreachable`, and the same with `over` once it answers.
 //! - Sound: `desk_link_lost` (a desk whose feed is taken stopped answering), `desk_link`
 //!   (back).
 //! - Settings: `setting_not_restored` (a problem only): an input's saved filters or other
 //!   setting couldn't be given back (a LUT file that can't be read); kept as saved and
 //!   tried again.
+//! - Saved inputs: `input_not_restored` (a problem only): one that couldn't be made (at the
+//!   start, or from a setup); kept in the saved inputs and tried again once a Node is there.
 //! - The engine: `overloaded` (`part` `compositor`: frames late; `encoder`: pictures
 //!   skipped), the same with `over`.
 //! - Streams and recordings (streams.rs): `stream_auth_expired`, `stream_failed`,
@@ -57,8 +61,19 @@ pub fn stream_reason(error: &str) -> Option<&'static str> {
         "bad secret",
         "badsecret",
         "wrong passphrase",
-        "expired",
     ];
+    // A key or login that expired: not a timer or a connection that did.
+    const EXPIRES: &[&str] = &[
+        "token",
+        "tokens",
+        "key",
+        "login",
+        "password",
+        "credential",
+        "credentials",
+    ];
+    let words = || e.split(|c: char| !c.is_ascii_alphanumeric());
+    let expired = words().any(|w| w == "expired") && words().any(|w| EXPIRES.contains(&w));
     // The HTTP codes only as numbers of their own: not inside a port, a size or a file's
     // name (Sunday_1403.mp4 was typed a refused key).
     let word = |b: Option<char>| b.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -67,7 +82,7 @@ pub fn stream_reason(error: &str) -> Option<&'static str> {
             !word(e[..i].chars().next_back()) && !word(e[i + c.len()..].chars().next())
         })
     };
-    (AUTH.iter().any(|k| e.contains(k)) || ["401", "403"].into_iter().any(code))
+    (expired || AUTH.iter().any(|k| e.contains(k)) || ["401", "403"].into_iter().any(code))
         .then_some("auth_expired")
 }
 
@@ -349,6 +364,17 @@ pub fn problems(st: &Value) -> Vec<Value> {
             let (text, f) = delay_short(i);
             out.push(problem("delay_short", "warning", &text, f));
         }
+        if let Some(e) = i["read_back_error"].as_str() {
+            out.push(problem(
+                "gpu_read_failed",
+                "warning",
+                &format!(
+                    "{}: its pictures can't be read back from the GPU, the last one stays: {e}",
+                    label(i)
+                ),
+                json!({"input": i["id"], "error": e}),
+            ));
+        }
         if let Some(e) = camera_error(i) {
             out.push(problem(
                 "camera_unreachable",
@@ -391,7 +417,9 @@ pub struct Watcher {
 impl Watcher {
     /// Network inputs' sources gone from the network (not listed for [`GONE_AFTER`]) or
     /// renamed (another name at the same address); `listed`: every source with its
-    /// address, `None` while the list isn't read yet.
+    /// address, `None` while the list isn't read yet. With nothing listed at all, an input
+    /// still connected isn't gone: it is the list that is missing (the Discovery Server
+    /// away).
     pub fn sources(
         &mut self,
         st: &Value,
@@ -400,7 +428,7 @@ impl Watcher {
     ) -> Vec<Ev> {
         use idn_web::problems::problem;
         let mut out = Vec::new();
-        let Some(listed) = listed.filter(|l| !l.is_empty()) else {
+        let Some(listed) = listed else {
             return out;
         };
         let names: BTreeSet<&str> = listed.iter().map(|(n, _)| n.as_str()).collect();
@@ -430,6 +458,10 @@ impl Watcher {
                     ));
                 }
                 self.sources.remove(id);
+                continue;
+            }
+            if listed.is_empty() && i["connected"] == true {
+                self.unlisted.retain(|k, (_, _, said)| k != id || *said);
                 continue;
             }
             let e = self
@@ -617,6 +649,23 @@ mod tests {
         assert!(problems(&silent(true)).is_empty());
     }
 
+    /// An input whose pictures can't be read back from the GPU: a problem while it lasts.
+    #[test]
+    fn a_failed_read_from_the_gpu_is_a_problem() {
+        let st = |error: Option<&str>| {
+            json!({"inputs": [{"id": 4, "label": "Wide", "source": {"network": "A (Wide)"},
+                "connected": true, "read_back_error": error}], "feeds": []})
+        };
+        assert!(problems(&st(None)).is_empty());
+        let p = problems(&st(Some("device lost")));
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0]["problem"], "gpu_read_failed");
+        assert_eq!(
+            (&p[0]["input"], &p[0]["error"]),
+            (&json!(4), &json!("device lost"))
+        );
+    }
+
     /// An input's picture delay cut short by the most held: a problem while it lasts, an
     /// event as it starts and as it ends (not again in between), with the hold asked for
     /// and reached.
@@ -669,6 +718,10 @@ mod tests {
         );
         assert_eq!(stream_reason("Connection timed out"), None);
         assert_eq!(stream_reason("Broken pipe"), None);
+        // A key that expired, not a timer.
+        assert_eq!(stream_reason("OAuth token expired"), Some("auth_expired"));
+        assert_eq!(stream_reason("the key has expired"), Some("auth_expired"));
+        assert_eq!(stream_reason("srt: connection timer expired"), None);
         // The codes only as numbers of their own.
         assert_eq!(stream_reason("HTTP/1.1 401"), Some("auth_expired"));
         assert_eq!(
@@ -744,6 +797,19 @@ mod tests {
             names(&w.sources(&st, Some(&other), t0 + Duration::from_secs(11))),
             ["gone"]
         );
+        // The only source there was: gone as well, from an empty list, once it is no longer
+        // connected.
+        let mut w = Watcher::default();
+        assert!(w.sources(&st, Some(&listed), t0).is_empty());
+        let after = |s: u64| t0 + Duration::from_secs(s);
+        assert!(w.sources(&st, Some(&[]), after(2)).is_empty());
+        assert!(w.sources(&st, Some(&[]), after(20)).is_empty(), "connected");
+        let lost = state(Some("connection timed out"), 0, false, 0, 0.0);
+        assert!(w.sources(&lost, Some(&[]), after(21)).is_empty());
+        assert_eq!(names(&w.sources(&lost, Some(&[]), after(32))), ["gone"]);
+        assert_eq!(w.sources.len(), 1);
+        let e = w.sources(&st, Some(&listed), after(33));
+        assert_eq!((e[0].0, e[0].1), ("gone", "ok"));
         // No list yet: nothing.
         assert!(Watcher::default().sources(&st, None, t0).is_empty());
     }

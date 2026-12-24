@@ -199,7 +199,7 @@ async fn serve_with(
     // (every hosted Node counted as the service).
     let service = cfg.service;
     crate::update::at_start(&place.state, service);
-    let core = NodeCore::start(&place.state)?;
+    let core = NodeCore::start_as(&place.state, service)?;
     *LOG_CORE.lock_ok() = Some(Arc::downgrade(&core));
     ending.core = Some(core.clone());
     // The Site Manager the host runs beside it, before the link, the panel or the site
@@ -207,7 +207,6 @@ async fn serve_with(
     if let Some((dir, server)) = &cfg.own_site_manager {
         core.set_own_site_manager(Some((dir.clone(), server.clone())));
     }
-    core.set_service(service);
     core.set_auto_switch_override(cfg.auto_switch);
     // Ports given on the command line win for this run.
     if let Some(p) = cfg.panel_port {
@@ -721,14 +720,14 @@ impl Handle {
     ///
     /// [`site_status`]: Self::site_status
     pub fn join_with_code(&self, code: &str) -> Result<(), String> {
-        self.core.join_code(code)
+        self.core.join_code(code).map_err(|e| e.to_string())
     }
 
     /// Leaves the site, or cancels a join still waiting (§N.42): the site is told, its
     /// certificates on this machine forgotten, its address cleared. Refused on a machine
     /// its site locked, or that runs the site's Site Manager.
     pub fn leave_site(&self) -> Result<(), String> {
-        self.core.leave_site()
+        self.core.leave_site().map_err(|e| e.to_string())
     }
 
     /// The sites found on the network by site search (their name, address and join mode),
@@ -753,13 +752,15 @@ impl Handle {
     /// this machine runs its site's Site Manager, or for a site that revoked it. The
     /// `site_switched {from, to, why}` notice follows ([`notices_since`]).
     pub fn switch_site(&self, which: &str) -> Result<(), String> {
-        self.core.switch_site(which, false)
+        self.core
+            .switch_site(which, false)
+            .map_err(|e| e.to_string())
     }
 
     /// Forgets a remembered site that isn't active (§N.43.3): its certificates and pushed
     /// settings deleted here; the site isn't told.
     pub fn forget_site(&self, which: &str) -> Result<(), String> {
-        self.core.forget_site(which)
+        self.core.forget_site(which).map_err(|e| e.to_string())
     }
 
     /// The machine's site membership, typed ([`site_status`] of this Node).
@@ -796,7 +797,7 @@ impl Handle {
     /// again with it, as `idn-node set` does. Refused with why: a value out of range, or a
     /// machine its site locked (its settings come from the Site Manager then).
     pub fn set_settings(&self, settings: &serde_json::Value) -> Result<(), String> {
-        let c = crate::server::change_from_panel(settings, false)?;
+        let c = crate::server::change_from_panel(settings, false).map_err(|e| e.to_string())?;
         self.core.set(c).map_err(|e| e.to_string())
     }
 
@@ -833,13 +834,14 @@ impl Handle {
     /// library item id | "path": FOLDER, "start": true, "card_out"?, "block"?, "name"?}`
     /// starts it, `{"start": false}` stops it, `{"discard": FOLDER | "all"}` removes for
     /// good the work the answer's `unsent` lists, `{}` tells how it is. The answer:
-    /// `{"state": "none" | "fetching" | "running" | "failed", …}`; running: its API's
+    /// `{"state": "none" | "fetching" | "starting" | "running" | "failed", …}`: a start is
+    /// answered at once, `starting` until the desk's API answers (ask again); running: its API's
     /// `port` on this machine, and `lan_port`, `address` and `key` for another machine
     /// (the key is that run's password for `POST /api/v1/login`; the site's desk tokens
     /// are taken too). One per machine. (A program hosting the desk itself has
     /// `Console::start_offline` instead: no process.)
     pub fn offline_desk(&self, ask: &serde_json::Value) -> Result<serde_json::Value, String> {
-        self.core.offline_desk(ask, true)
+        self.core.offline_desk(ask, true).map_err(|e| e.to_string())
     }
 
     /// As [`offline_desk`](Self::offline_desk), on machine `machine` of the site (its
@@ -851,7 +853,9 @@ impl Handle {
         machine: &str,
         ask: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        self.core.offline_desk_on(machine, ask)
+        self.core
+            .offline_desk_on(machine, ask)
+            .map_err(|e| e.to_string())
     }
 
     /// The Node itself (its internal interface: not a stable API).
@@ -1002,12 +1006,15 @@ pub enum Level {
 /// - `site_switched`: `from` and `to` (site ids, the `site` of their tokens; `from` null
 ///   when none was active), `from_name` and `to_name` (their names), `why`: exactly
 ///   `"hand"` (`switch_site`, the panel, the CLI) or `"auto"` (the auto-switch).
-/// - `site_revoked`: `site` (the site's id, as in `RememberedSite::id`) and `server` (its
-///   address as set); the site's name is in [`Handle::sites`].
+/// - `site_revoked`: the site removed this machine, said once: `site` (the site's id, as in
+///   `RememberedSite::id`) and `server` (its address as set); the site's name is in
+///   [`Handle::sites`]. Let in again: once more, with `over: true` beside them.
+/// - `site_record_damaged`: `site` (its id, empty when not known) and `slot`: what the
+///   machine kept of a remembered site was damaged (`RememberedSite::damaged`).
 /// - `too_many_sites`: `max` (the `sites.max` setting).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Notice {
-    /// Its name (`clock_lost`, `site_manager_unreachable`, `revoked`, …).
+    /// Its name (`clock_lost`, `site_manager_unreachable`, `site_revoked`, …).
     pub event: String,
     pub level: Level,
     /// Words for people.

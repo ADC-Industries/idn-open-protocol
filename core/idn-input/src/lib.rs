@@ -210,15 +210,19 @@ impl Injector for Unavailable {
 }
 
 /// The Linux evdev keycode for a `KeyboardEvent.code`. The base block's codes equal the
-/// PS/2 set-1 scan codes ([`scancode`]); the extended (grey) keys have their own.
+/// PS/2 set-1 scan codes ([`scancode`]); the extended (grey) keys, and the plain ones past
+/// F12, have their own.
 #[cfg(target_os = "linux")]
 pub fn linux_keycode(code: &str) -> Option<u16> {
     match scancode(code) {
-        Some((c, false)) => Some(c),
-        Some((_, true)) => Some(match code {
+        // The base block, F11 and F12, and the key beside the left Shift.
+        Some((c, false)) if c <= 0x58 => Some(c),
+        // (Pause has no scan code of its own.)
+        _ => Some(match code {
             "NumpadEnter" => 96,
             "ControlRight" => 97,
             "NumpadDivide" => 98,
+            "PrintScreen" => 99,
             "AltRight" => 100,
             "Home" => 102,
             "ArrowUp" => 103,
@@ -230,12 +234,53 @@ pub fn linux_keycode(code: &str) -> Option<u16> {
             "PageDown" => 109,
             "Insert" => 110,
             "Delete" => 111,
+            "NumpadEqual" => 117,
+            "Pause" => 119,
+            "NumpadComma" => 121,
+            "Lang1" => 122,
+            "Lang2" => 123,
+            "IntlYen" => 124,
             "MetaLeft" => 125,
             "MetaRight" => 126,
             "ContextMenu" => 127,
+            "IntlRo" => 89,
+            "Convert" => 92,
+            "KanaMode" => 93,
+            "NonConvert" => 94,
+            "F13" => 183,
+            "F14" => 184,
+            "F15" => 185,
+            "F16" => 186,
+            "F17" => 187,
+            "F18" => 188,
+            "F19" => 189,
+            "F20" => 190,
+            "F21" => 191,
+            "F22" => 192,
+            "F23" => 193,
+            "F24" => 194,
             _ => return None,
         }),
-        None => None,
+    }
+}
+
+/// Unknown key names said in the log, at most (a viewer can send any).
+const UNKNOWN_KEYS_SAID: usize = 32;
+
+/// A key this machine has no code for, `code`: whether it is the first time, noted in
+/// `said`.
+fn first_unknown(said: &mut std::collections::BTreeSet<String>, code: &str) -> bool {
+    said.len() < UNKNOWN_KEYS_SAID && code.len() <= 64 && said.insert(code.to_owned())
+}
+
+/// Says in the log, once for each, that the key `code` isn't known: it does nothing here.
+pub fn unknown_key(code: &str) {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    if first_unknown(&mut SAID.lock_ok(), code) {
+        idn_open_protocol::log::log(&format!(
+            "remote: the key {code:?} isn't known here: skipped"
+        ));
     }
 }
 
@@ -263,7 +308,8 @@ impl Injector for Recording {
 
 /// The PS/2 set-1 scan code for a `KeyboardEvent.code`, and whether it is an extended
 /// key (the `E0` prefix: the grey navigation keys, the right-hand modifiers, the keypad
-/// Enter and slash). Unknown codes return `None`.
+/// Enter and slash, Print Screen). Unknown codes return `None`; so does `Pause`, whose scan
+/// code is a sequence of its own (the injectors send it their own way).
 pub fn scancode(code: &str) -> Option<(u16, bool)> {
     let s = |c| Some((c, false));
     let e = |c| Some((c, true));
@@ -351,12 +397,37 @@ pub fn scancode(code: &str) -> Option<(u16, bool)> {
         "Numpad3" => s(0x51),
         "Numpad0" => s(0x52),
         "NumpadDecimal" => s(0x53),
+        // Beside the left Shift on ISO keyboards.
+        "IntlBackslash" => s(0x56),
         "F11" => s(0x57),
         "F12" => s(0x58),
+        "NumpadEqual" => s(0x59),
+        "F13" => s(0x64),
+        "F14" => s(0x65),
+        "F15" => s(0x66),
+        "F16" => s(0x67),
+        "F17" => s(0x68),
+        "F18" => s(0x69),
+        "F19" => s(0x6A),
+        "F20" => s(0x6B),
+        "F21" => s(0x6C),
+        "F22" => s(0x6D),
+        "F23" => s(0x6E),
+        "F24" => s(0x76),
+        // Japanese, Korean and Brazilian keyboards' own.
+        "KanaMode" => s(0x70),
+        "Lang2" => s(0x71),
+        "Lang1" => s(0x72),
+        "IntlRo" => s(0x73),
+        "Convert" => s(0x79),
+        "NonConvert" => s(0x7B),
+        "IntlYen" => s(0x7D),
+        "NumpadComma" => s(0x7E),
         // Extended (E0) keys.
         "NumpadEnter" => e(0x1C),
         "ControlRight" => e(0x1D),
         "NumpadDivide" => e(0x35),
+        "PrintScreen" => e(0x37),
         "AltRight" => e(0x38),
         "Home" => e(0x47),
         "ArrowUp" => e(0x48),
@@ -394,7 +465,7 @@ mod win {
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
         MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
         MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-        MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+        MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VK_PAUSE,
     };
 
     /// Injects on Windows. `SendSAS` is loaded from sas.dll the first time Ctrl+Alt+Del
@@ -439,6 +510,23 @@ mod win {
                     wVk: 0,
                     wScan: scan,
                     dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    /// The Pause key, by its virtual key: its scan code is a sequence `SendInput` has no
+    /// flag for.
+    fn pause(up: bool) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_PAUSE,
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -503,7 +591,12 @@ mod win {
                     // the viewers' wheel scrolled the wrong way on Windows).
                     // (Values from the viewer: bounded.)
                     if *dy != 0 {
-                        v.push(mouse(MOUSEEVENTF_WHEEL, 0, 0, super::wheel_notches(*dy) * 120));
+                        v.push(mouse(
+                            MOUSEEVENTF_WHEEL,
+                            0,
+                            0,
+                            super::wheel_notches(*dy) * 120,
+                        ));
                     }
                     if *dx != 0 {
                         v.push(mouse(
@@ -520,6 +613,10 @@ mod win {
                 Event::Key { code, down } => {
                     if let Some((scan, ext)) = super::scancode(code) {
                         send(&[key(scan, ext, !*down)])?;
+                    } else if code == "Pause" {
+                        send(&[pause(!*down)])?;
+                    } else {
+                        super::unknown_key(code);
                     }
                 }
                 Event::Cad => self.send_sas()?,
@@ -961,6 +1058,8 @@ mod uinput {
                     if let Some(k) = super::linux_keycode(code) {
                         self.emit(EV_KEY, k, *down as i32)?;
                         self.syn()?;
+                    } else {
+                        super::unknown_key(code);
                     }
                 }
                 Event::Cad => {
@@ -1060,7 +1159,26 @@ mod tests {
         assert_eq!(scancode("Enter"), Some((0x1C, false)));
         assert_eq!(scancode("ArrowUp"), Some((0x48, true)));
         assert_eq!(scancode("NumpadEnter"), Some((0x1C, true)));
+        assert_eq!(scancode("IntlBackslash"), Some((0x56, false)));
+        assert_eq!(scancode("IntlRo"), Some((0x73, false)));
+        assert_eq!(scancode("PrintScreen"), Some((0x37, true)));
+        assert_eq!(scancode("F13"), Some((0x64, false)));
+        assert_eq!(scancode("F24"), Some((0x76, false)));
         assert_eq!(scancode("Nonsense"), None);
+    }
+
+    /// A key this machine doesn't know is said once, and a viewer sending ever-new names
+    /// doesn't fill the log.
+    #[test]
+    fn an_unknown_key_is_said_once() {
+        let mut said = std::collections::BTreeSet::new();
+        assert!(first_unknown(&mut said, "BrowserBack"));
+        assert!(!first_unknown(&mut said, "BrowserBack"));
+        assert!(!first_unknown(&mut said, &"x".repeat(65)));
+        let more = (0..1000)
+            .filter(|k| first_unknown(&mut said, &format!("Key{k}")))
+            .count();
+        assert_eq!(more, UNKNOWN_KEYS_SAID - 1);
     }
 
     #[cfg(target_os = "linux")]
@@ -1072,6 +1190,14 @@ mod tests {
         assert_eq!(super::linux_keycode("ArrowUp"), Some(103)); // KEY_UP
         assert_eq!(super::linux_keycode("ControlRight"), Some(97)); // KEY_RIGHTCTRL
         assert_eq!(super::linux_keycode("Delete"), Some(111)); // KEY_DELETE
+        assert_eq!(super::linux_keycode("F12"), Some(88)); // KEY_F12
+        // The keys whose evdev code isn't their scan code.
+        assert_eq!(super::linux_keycode("IntlBackslash"), Some(86)); // KEY_102ND
+        assert_eq!(super::linux_keycode("IntlRo"), Some(89)); // KEY_RO
+        assert_eq!(super::linux_keycode("PrintScreen"), Some(99)); // KEY_SYSRQ
+        assert_eq!(super::linux_keycode("Pause"), Some(119)); // KEY_PAUSE
+        assert_eq!(super::linux_keycode("F13"), Some(183)); // KEY_F13
+        assert_eq!(super::linux_keycode("F24"), Some(194)); // KEY_F24
         assert_eq!(super::linux_keycode("Nonsense"), None);
     }
 

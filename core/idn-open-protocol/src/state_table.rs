@@ -54,6 +54,8 @@ pub const NOT_ROWS: Marks = Marks(16);
 /// the key this installation seals its sign-ins with, and what must not leave with a
 /// backup though it has to outlast a state folder made again.
 pub const NOT_BACKUP: Marks = Marks(32);
+/// Left out of a snapshot of the folder: copies of the state themselves, and logs.
+pub const NOT_SNAPSHOT: Marks = Marks(64);
 
 /// Which files a row is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +113,11 @@ pub const STATE: &[Row] = &[
     row(Ends(".part"), TEMPORARY, "an upload or a copy half done"),
     row(Starts(".partial"), TEMPORARY, "a folder half written"),
     row(Holds(".bad-"), TEMPORARY, "a damaged file set aside"),
+    row(
+        Ends(".talk"),
+        TEMPORARY,
+        "whose recording a sound file is, until its entry is written",
+    ),
     row(
         Ends(".redb.moved"),
         TEMPORARY,
@@ -197,7 +204,11 @@ pub const STATE: &[Row] = &[
         SECRET.and(NOT_BACKUP),
         "the site backup's passphrase, sealed with this installation's key",
     ),
-    row(Path("backups"), BULKY, "the site's backups"),
+    row(
+        Path("backups"),
+        BULKY.and(NOT_SNAPSHOT),
+        "the site's backups",
+    ),
     row(
         Path(crate::backup::STAGED),
         SECRET.and(TEMPORARY),
@@ -285,10 +296,23 @@ pub const STATE: &[Row] = &[
         "this machine's certificate waiting for its Node",
     ),
     // Large, or history.
-    row(Path("alerts.tsv"), BULKY, "the alerts"),
     row(Path("audit.jsonl"), BULKY, "the audit"),
-    row(Path("reports"), BULKY, "crash reports"),
-    row(Path("node-logs"), BULKY, "the machines' logs"),
+    row(Path("reports"), BULKY.and(NOT_SNAPSHOT), "crash reports"),
+    row(
+        Path("node-logs"),
+        BULKY.and(NOT_SNAPSHOT),
+        "the machines' logs",
+    ),
+    row(
+        Path("authority/reports"),
+        BULKY.and(NOT_SNAPSHOT),
+        "crash reports, with the site CA in a folder of its own",
+    ),
+    row(
+        Path("authority/node-logs"),
+        BULKY.and(NOT_SNAPSHOT),
+        "the machines' logs, with the site CA in a folder of its own",
+    ),
     row(Path("releases"), BULKY, "releases offered to the machines"),
     row(
         Path("files"),
@@ -335,10 +359,10 @@ pub fn backup_skip() -> Vec<&'static str> {
         .collect()
 }
 
-/// Whether a snapshot of the state folder leaves out `rel`: what is temporary, and this
-/// machine's own.
+/// Whether a snapshot of the state folder leaves out `rel`: what is temporary, this
+/// machine's own, the site's backups and the logs.
 pub fn not_in_snapshot(rel: &str) -> bool {
-    has_any(rel, TEMPORARY | MACHINE_ONLY)
+    has_any(rel, TEMPORARY | MACHINE_ONLY | NOT_SNAPSHOT)
 }
 
 /// Whether the copy of the state folder's files kept in Postgres leaves out `rel`: as a
@@ -486,6 +510,24 @@ mod tests {
         assert!(not_in_rows("site.redb") && !not_in_snapshot("site.redb"));
     }
 
+    /// A snapshot holds neither the backups beside the state nor the logs, wherever the site
+    /// CA's folder is; the audit and Voice's recordings it does.
+    #[test]
+    fn backups_and_logs_are_in_no_snapshot() {
+        for out in [
+            "backups/site-backup-a.idnsite",
+            "reports/ab/crash-1.txt",
+            "node-logs/ab/1/idn.log",
+            "authority/reports/ab/crash-1.txt",
+            "authority/node-logs/ab/1/idn.log",
+        ] {
+            assert!(not_in_snapshot(out), "{out}");
+        }
+        for kept in ["audit.jsonl", "authority/ca.key", "voice/rec/1.vfr"] {
+            assert!(!not_in_snapshot(kept), "{kept}");
+        }
+    }
+
     #[test]
     fn files_on_their_way_are_known_by_their_names() {
         for n in [
@@ -495,6 +537,7 @@ mod tests {
             ".partial-1",
             "x.json.bad-12",
             "site.redb.moved",
+            "7.talk",
         ] {
             assert!(temporary_name(n), "{n}");
             assert!(not_in_snapshot(&format!("voice/{n}")), "{n}");

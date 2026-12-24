@@ -603,9 +603,7 @@ fn followed(all: Vec<Announced>, sdp: &Sdp) -> Option<Announced> {
     let newest = |own: bool| {
         all.iter()
             .filter(|a| a.sdp.name == sdp.name)
-            .filter(|a| {
-                !own || (a.sdp.origin == sdp.origin && a.sdp.session_id == sdp.session_id)
-            })
+            .filter(|a| !own || (a.sdp.origin == sdp.origin && a.sdp.session_id == sdp.session_id))
             .max_by_key(|a| (a.sdp.version, a.heard))
             .cloned()
     };
@@ -702,10 +700,7 @@ fn tai_now() -> (Ns, bool) {
 /// The monotonic time ([`idn_open_protocol::ptp::mono_ns`]) at site time `t`.
 fn mono_at(t: Ns) -> i64 {
     let now_mono = idn_open_protocol::ptp::mono_ns();
-    match idn_open_protocol::node::clock::status()
-        .filter(|c| c.usable())
-        .and_then(|c| c.mapping)
-    {
+    match idn_open_protocol::node::clock::usable_mapping() {
         Some(m) => m.mono(t),
         None => now_mono + (t - tai_now().0) as i64,
     }

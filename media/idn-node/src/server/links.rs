@@ -29,9 +29,9 @@ impl NodeCore {
 
     /// Asks the computer at `addr` to link (IDN Remote, the panel; §N.32): its name and the
     /// code both show; its person's answer comes as the outgoing request's state.
-    pub fn pair_ask(&self, addr: std::net::SocketAddr) -> Result<(String, String), String> {
+    pub fn pair_ask(&self, addr: std::net::SocketAddr) -> Result<(String, String), Refusal> {
         if self.in_site() {
-            return Err("this computer is in a site: it uses the site, not links".into());
+            return Err(Code::InSite.why("this computer is in a site: it uses the site, not links"));
         }
         self.pairs
             .ask(
@@ -40,12 +40,12 @@ impl NodeCore {
                 &self.device_key.spki(),
                 self.pairs_changed(),
             )
-            .map_err(|e| e.to_string())
+            .map_err(Refusal::from)
     }
 
     /// This machine's person's word on the request it made: the codes match (kept once
     /// accepted there), or cancel (§N.32).
-    pub fn pair_confirm(&self, ok: bool, code: Option<&str>) -> Result<(), String> {
+    pub fn pair_confirm(&self, ok: bool, code: Option<&str>) -> Result<(), Refusal> {
         let r = self.pairs.confirm(ok, code);
         (self.pairs_changed())();
         r
@@ -57,7 +57,7 @@ impl NodeCore {
         accept: bool,
         remember: bool,
         code: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refusal> {
         self.pairs.answer(accept, remember, code)
     }
 
@@ -88,9 +88,9 @@ impl NodeCore {
     }
 
     /// Forgets a link (fingerprint, whole or its first 16 digits).
-    pub fn pair_remove(&self, fp: &str) -> Result<(), String> {
+    pub fn pair_remove(&self, fp: &str) -> Result<(), Refusal> {
         if !self.pairs.remove(fp) {
-            return Err("no such linked computer".into());
+            return Err(Code::NotFound.why("no such linked computer"));
         }
         (self.pairs_changed())();
         Ok(())
@@ -103,16 +103,25 @@ impl NodeCore {
 
     pub(super) fn req_pair_request(&self, rq: &Req<'_>) -> Element {
         let m = rq.m;
-        let addr = m
-            .attr("addr")
-            .zip(m.attr("port"))
-            .and_then(|(a, p)| format!("{a}:{p}").parse().ok());
+        // An address and port (found on the network), or `host`: a name or an address, `:port`
+        // only when not the usual one.
+        let addr = match (m.attr("addr").zip(m.attr("port")), m.attr("host")) {
+            (Some((a, p)), _) => format!("{a}:{p}").parse().ok(),
+            (None, Some(h)) => match crate::pairs::lookup_v4(h) {
+                Some(a) => Some(a),
+                None => return rq.refused(crate::pairs::not_looked_up()),
+            },
+            (None, None) => None,
+        };
         match addr {
             Some(a) => match self.pair_ask(a) {
                 Ok((name, code)) => rq.ok().with_attr("name", &name).with_attr("code", &code),
-                Err(e) => rq.error("bad", &e),
+                Err(e) => rq.refused(e),
             },
-            None => rq.error("bad", "addr and port: the computer to ask"),
+            None => rq.error(
+                Code::BadRequest,
+                "addr and port, or host: the computer to ask",
+            ),
         }
     }
 
@@ -120,7 +129,7 @@ impl NodeCore {
         let m = rq.m;
         match self.pair_confirm(m.attr("ok") == Some("true"), m.attr("code")) {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("bad", &e),
+            Err(e) => rq.refused(e),
         }
     }
 
@@ -132,7 +141,7 @@ impl NodeCore {
             m.attr("code"),
         ) {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("bad", &e),
+            Err(e) => rq.refused(e),
         }
     }
 
@@ -149,7 +158,7 @@ impl NodeCore {
         let m = rq.m;
         match self.pair_remove(m.attr("fp").unwrap_or("")) {
             Ok(()) => rq.ok(),
-            Err(e) => rq.error("bad", &e),
+            Err(e) => rq.refused(e),
         }
     }
 

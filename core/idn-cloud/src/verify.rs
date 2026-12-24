@@ -348,6 +348,12 @@ fn check_copy(
         }
     };
     go_on(stop)?;
+    if let Some(items) = &mut index
+        && items.iter().any(|i| !listed.contains_key(&i.path))
+        && place.ignores_case()
+    {
+        as_named_there(items, &listed);
+    }
     let kept = kept.filter(|_| same_kind).map(|(_, s)| s);
     compare(&mut cc, &listed, index.as_deref(), &sums, kept.as_ref());
     cc.error = errors.join("; ");
@@ -422,13 +428,30 @@ fn index_items(bytes: &[u8]) -> io::Result<Vec<Indexed>> {
         out.push(Indexed {
             path: path.to_owned(),
             size: Some(x["size"].as_u64().unwrap_or(0)),
+            // (One just moved: its SHA-256 was still to be checked, so says nothing.)
             sha256: x["sha256"]
                 .as_str()
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && x["unsettled"] != true)
                 .map(str::to_ascii_lowercase),
         });
     }
     Ok(out)
+}
+
+/// Each of `items` that `listed` has only in a folder named in another case taken for that
+/// one, in a place that takes both names for one: a folder there keeps the name it was made
+/// with. The file's own name has to be the same.
+fn as_named_there(items: &mut [Indexed], listed: &BTreeMap<String, u64>) {
+    let name = |p: &str| p.rsplit('/').next().map(str::to_owned);
+    let folded: BTreeMap<String, &String> = listed.keys().map(|p| (p.to_lowercase(), p)).collect();
+    for it in items {
+        if !listed.contains_key(&it.path)
+            && let Some(there) = folded.get(&it.path.to_lowercase())
+            && name(there) == name(&it.path)
+        {
+            it.path.clone_from(there);
+        }
+    }
 }
 
 /// A copy's files (`listed`, each with its size) against what was read back (`sums`) and its

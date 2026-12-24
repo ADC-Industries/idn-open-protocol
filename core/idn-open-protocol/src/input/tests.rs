@@ -60,6 +60,7 @@ fn dropping_an_hx_frame_never_leaves_a_broken_sequence() {
         stats: Default::default(),
         hx_broken: AtomicBool::new(false),
         mc_rejected: Arc::default(),
+        media_lost: Arc::default(),
         spare_rgba: Mutex::default(),
         identify: Mutex::default(),
     };
@@ -91,6 +92,7 @@ fn dropping_an_hx_frame_keeps_frames_from_a_queued_keyframe() {
         stats: Default::default(),
         hx_broken: AtomicBool::new(false),
         mc_rejected: Arc::default(),
+        media_lost: Arc::default(),
         spare_rgba: Mutex::default(),
         identify: Mutex::default(),
     };
@@ -181,6 +183,7 @@ fn a_queue_kept_for_a_file_drops_no_sound() {
         stats: Default::default(),
         hx_broken: AtomicBool::new(false),
         mc_rejected: Arc::default(),
+        media_lost: Arc::default(),
         spare_rgba: Mutex::default(),
         identify: Mutex::default(),
     };
@@ -601,6 +604,7 @@ fn queue() -> Arc<Queue> {
         stats: Default::default(),
         hx_broken: AtomicBool::new(false),
         mc_rejected: Arc::default(),
+        media_lost: Arc::default(),
         spare_rgba: Mutex::default(),
         identify: Mutex::default(),
     })
@@ -879,6 +883,7 @@ fn a_failed_rejoin_for_another_quality_keeps_the_groups_joined() {
         Limits::default(),
         trx::Allowed::default(),
         w.sink.clone(),
+        Arc::default(),
     )
     .unwrap();
     w.multicast = Some(u.endpoint);
@@ -1140,4 +1145,350 @@ fn every_session_says_whether_more_than_8_bits_are_wanted() {
             w.end_session();
         }
     }
+}
+
+/// A session's end and a routing source's next target both let the open decoder's pictures
+/// go: one a few pictures behind handed the old source's over as the new one's.
+#[test]
+fn pictures_still_in_the_decoder_go_with_their_source() {
+    let mut w = worker();
+    let header = VideoHeader {
+        fourcc: *b"H264",
+        width: 2,
+        height: 2,
+        frame_rate_n: 30,
+        frame_rate_d: 1,
+        aspect_ratio: 1.0,
+        field_id: 0,
+        stream: 1,
+        timecode: 0,
+        timestamp: 0,
+        metadata: None,
+    };
+    let given = |w: &mut Worker| {
+        w.codec_meta
+            .push_back((0, header.clone(), "quic", Instant::now()));
+        w.hx_need_key = false;
+    };
+    let plane = |n: usize| Plane {
+        width: n,
+        height: n,
+        data: vec![128; n * n],
+    };
+    // The picture of that access unit comes out: is it handed over?
+    let shown = |w: &mut Worker| {
+        let p = crate::codec::Decoded {
+            width: 2,
+            height: 2,
+            planes: vec![plane(2), plane(1), plane(1)],
+            full_range: None,
+            matrix: None,
+            pts: Some(0),
+        };
+        w.decoded(Codec::H264, Ok(Ok(Some(p))), None);
+        let mut q = w.queue.q.lock_ok();
+        q.drain(..).any(|e| matches!(e, InputEvent::Video(_)))
+    };
+    given(&mut w);
+    assert!(shown(&mut w), "while its session runs");
+    given(&mut w);
+    w.end_session();
+    assert!(w.hx_need_key, "the next decoder starts on a keyframe");
+    assert!(!shown(&mut w), "its session ended");
+
+    // Routed on to another source (§1.8).
+    let (c, _router) = tcp_pair();
+    w.conns.insert(1, c);
+    (w.active, w.next_conn) = (1, 1);
+    given(&mut w);
+    let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let xml = format!(
+        r#"<ndi_routing name="HOST (Next)" ip="{}"/>"#,
+        target.local_addr().unwrap()
+    );
+    let f = Frame::text(kind::METADATA, 0, &xml);
+    assert!(w.handle(Incoming::Tcp(1, Ok(Some(f)))).is_none());
+    assert_eq!(w.routing, Some(1), "it follows the route");
+    assert!(w.hx_need_key);
+    assert!(!shown(&mut w), "the last target's");
+}
+
+/// Messages lost on the way are in the input's figures, and in what its report to the
+/// source counts from: since the connection started (§E.5).
+#[test]
+fn messages_lost_on_the_way_are_counted() {
+    let mut w = worker();
+    w.queue.media_lost.add(MediaKind::Video, 3);
+    w.queue.media_lost.add(MediaKind::Audio, 2);
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    w.start_session(addr, TcpStream::connect(addr).unwrap(), None)
+        .unwrap();
+    let (mut source, _) = l.accept().unwrap();
+    // An HX picture held back, and one more of each lost, one of them come but unreadable.
+    w.stat(|s| s.hx_discarded += 1);
+    w.queue.media_lost.add(MediaKind::Audio, 1);
+    let epoch = w.media_epoch.load(Ordering::Relaxed);
+    let bad = Incoming::Media(MediaKind::Video, "udp", Err(FrameError::BadText), epoch);
+    assert!(w.handle(bad).is_none());
+    let st = w.queue.stats_now();
+    assert_eq!((st.video_lost, st.audio_lost), (4, 3));
+    w.ext = crate::ext::Active::negotiate_with(Some("stats/1"), false);
+    w.last_report = Instant::now() - Duration::from_secs(2);
+    w.tick(&mut None);
+    source
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let report = loop {
+        let f = read_frame(&mut source, &Limits::default())
+            .unwrap()
+            .unwrap();
+        let text = f.text_payload().unwrap();
+        if let Some(e) = parse_element(text).filter(|e| e.name == "x_idn_stats") {
+            break crate::ext::ReceiverReport::parse(&e);
+        }
+    };
+    assert_eq!((report.v_lost, report.v_held, report.a_lost), (2, 1, 1));
+}
+
+/// Stand-in decoders: the GPU's fails a unit that starts with `x`, or every one (`cant`),
+/// at once or (`late`) when next asked for a picture; software's decodes everything.
+struct Decoders {
+    cant: bool,
+    late: bool,
+    /// The GPU's goes on in software by itself, and says so.
+    refuses: bool,
+    /// Software's fails everything too.
+    software_cant: bool,
+    opened: Arc<Mutex<Vec<&'static str>>>,
+}
+
+struct StandIn {
+    fails_all: bool,
+    fails_damaged: bool,
+    late: bool,
+    owed: bool,
+    refused: bool,
+}
+
+impl crate::codec::VideoDecoder for StandIn {
+    fn gpu_refused(&self) -> bool {
+        self.refused
+    }
+
+    fn decode(
+        &mut self,
+        data: &[u8],
+        _keyframe: bool,
+        pts: i64,
+    ) -> io::Result<Option<crate::codec::Decoded>> {
+        if self.fails_all || (self.fails_damaged && data[0] == b'x') {
+            if self.late {
+                self.owed = true;
+                return Ok(None);
+            }
+            return Err(io::Error::other("no such profile"));
+        }
+        let plane = |n: usize| Plane {
+            width: n,
+            height: n,
+            data: vec![128; n * n],
+        };
+        Ok(Some(crate::codec::Decoded {
+            width: 2,
+            height: 2,
+            planes: vec![plane(2), plane(1), plane(1)],
+            full_range: None,
+            matrix: None,
+            pts: Some(pts),
+        }))
+    }
+
+    fn poll(&mut self) -> io::Result<Option<crate::codec::Decoded>> {
+        if std::mem::take(&mut self.owed) {
+            return Err(io::Error::other("no such profile"));
+        }
+        Ok(None)
+    }
+}
+
+impl crate::codec::DecoderFactory for Decoders {
+    fn codecs(&self) -> Vec<Codec> {
+        vec![Codec::H264]
+    }
+
+    fn open(&self, _: Codec) -> io::Result<Box<dyn crate::codec::VideoDecoder>> {
+        self.opened.lock_ok().push("gpu");
+        Ok(Box::new(StandIn {
+            fails_all: self.cant,
+            fails_damaged: true,
+            late: self.late,
+            owed: false,
+            refused: self.refuses,
+        }))
+    }
+
+    fn open_software(&self, _: Codec) -> io::Result<Box<dyn crate::codec::VideoDecoder>> {
+        self.opened.lock_ok().push("software");
+        Ok(Box::new(StandIn {
+            fails_all: self.software_cant,
+            fails_damaged: false,
+            late: false,
+            owed: false,
+            refused: false,
+        }))
+    }
+}
+
+/// An input with [`Decoders`], and what they opened.
+fn worker_decoding(cant: bool, late: bool) -> (Worker, Arc<Mutex<Vec<&'static str>>>) {
+    worker_opening(Decoders {
+        cant,
+        late,
+        refuses: false,
+        software_cant: false,
+        opened: Default::default(),
+    })
+}
+
+fn worker_opening(decoders: Decoders) -> (Worker, Arc<Mutex<Vec<&'static str>>>) {
+    let mut w = worker();
+    let opened = decoders.opened.clone();
+    w.cfg.codec = Some(crate::codec::CodecInput::new(
+        Arc::new(decoders),
+        crate::codec::CodecUse::Prefer,
+    ));
+    (w, opened)
+}
+
+/// An H.264 keyframe message comes in, number `n`; whether a picture is handed over.
+fn keyframe_shown(w: &mut Worker, n: i64, data: &[u8]) -> bool {
+    keyframe_events(w, n, data)
+        .iter()
+        .any(|e| matches!(e, InputEvent::Video(_)))
+}
+
+/// An H.264 keyframe message comes in, number `n`; what is handed over.
+fn keyframe_events(w: &mut Worker, n: i64, data: &[u8]) -> Vec<InputEvent> {
+    let header = VideoHeader {
+        fourcc: *b"H264",
+        width: 2,
+        height: 2,
+        frame_rate_n: 30,
+        frame_rate_d: 1,
+        aspect_ratio: 1.0,
+        field_id: 0,
+        stream: 1,
+        timecode: n,
+        timestamp: n,
+        metadata: None,
+    };
+    let packet = hx::CompressedPacket {
+        fourcc: *b"H264",
+        pts: n,
+        dts: n,
+        counter: n as u64,
+        flags: hx::FLAG_KEYFRAME,
+        data,
+        extra: &[],
+    };
+    let f = Frame {
+        kind: kind::VIDEO,
+        scrambled: false,
+        version: 2,
+        ext: header.encode(),
+        payload: packet.encode(),
+    };
+    w.on_video(f, "quic", Instant::now());
+    w.poll_decoder();
+    let mut q = w.queue.q.lock_ok();
+    q.drain(..).collect()
+}
+
+/// A video the GPU can't decode reaches software at its third keyframe, though each error
+/// closes the decoder; it stays there until another source follows.
+#[test]
+fn a_video_the_gpu_cant_decode_moves_to_software() {
+    let (mut w, opened) = worker_decoding(true, false);
+    assert!(!keyframe_shown(&mut w, 1, b"k"));
+    assert!(!keyframe_shown(&mut w, 2, b"k"));
+    assert!(keyframe_shown(&mut w, 3, b"k"), "that keyframe, decoded");
+    assert!(keyframe_shown(&mut w, 4, b"k"));
+    assert_eq!(*opened.lock_ok(), ["gpu", "gpu", "gpu", "software"]);
+    // A decoder opened again for the same source: software at once.
+    w.decoder = None;
+    assert!(keyframe_shown(&mut w, 5, b"k"));
+    assert_eq!(opened.lock_ok().last(), Some(&"software"));
+    w.forget_source();
+    assert!(!keyframe_shown(&mut w, 6, b"k"));
+    assert_eq!(opened.lock_ok().last(), Some(&"gpu"), "another source");
+
+    // The errors come after the keyframes (a pipelined decoder): the next one is shown.
+    let (mut w, opened) = worker_decoding(true, true);
+    for n in 1..=3 {
+        assert!(!keyframe_shown(&mut w, n, b"k"));
+    }
+    assert!(keyframe_shown(&mut w, 4, b"k"));
+    assert_eq!(*opened.lock_ok(), ["gpu", "gpu", "gpu", "software"]);
+}
+
+/// Damaged keyframes with a picture between them leave the video on the GPU.
+#[test]
+fn damaged_keyframes_leave_the_video_on_the_gpu() {
+    let (mut w, opened) = worker_decoding(false, false);
+    for n in 0..4 {
+        assert!(!keyframe_shown(&mut w, 3 * n, b"x"));
+        assert!(!keyframe_shown(&mut w, 3 * n + 1, b"x"));
+        assert!(keyframe_shown(&mut w, 3 * n + 2, b"k"));
+    }
+    assert!(opened.lock_ok().iter().all(|o| *o == "gpu"));
+}
+
+/// A video software can't decode either is said once, not at every keyframe; its errors go on
+/// being counted, and the decoder isn't opened again and again.
+#[test]
+fn a_video_nothing_decodes_is_said_once() {
+    let (mut w, opened) = worker_opening(Decoders {
+        cant: true,
+        late: false,
+        refuses: false,
+        software_cant: true,
+        opened: Default::default(),
+    });
+    let mut said = Vec::new();
+    for n in 1..=9 {
+        for e in keyframe_events(&mut w, n, b"k") {
+            if let InputEvent::Error(m) = e {
+                said.push((n, m));
+            }
+        }
+    }
+    let when: Vec<i64> = said.iter().map(|(n, _)| *n).collect();
+    assert_eq!(when, [1, 2, 3, 4, 5], "{said:?}");
+    let (last, before) = said.split_last().unwrap();
+    assert!(last.1.contains("can't be decoded here (no such profile)"));
+    assert!(before.iter().all(|(_, m)| m.contains("decode failed")));
+    // (The third keyframe failed on the GPU and in software.)
+    assert_eq!(w.queue.stats.lock_ok().video_errors, 10);
+    assert_eq!(
+        *opened.lock_ok(),
+        ["gpu", "gpu", "gpu", "software", "software", "software"]
+    );
+}
+
+/// A GPU decoder that went on in software by itself: after a damaged picture the next
+/// decoder is software's at once.
+#[test]
+fn a_decoder_that_left_the_gpu_isnt_followed_by_the_gpu() {
+    let (mut w, opened) = worker_opening(Decoders {
+        cant: false,
+        late: false,
+        refuses: true,
+        software_cant: false,
+        opened: Default::default(),
+    });
+    assert!(keyframe_shown(&mut w, 1, b"k"));
+    assert!(!keyframe_shown(&mut w, 2, b"x"));
+    assert!(keyframe_shown(&mut w, 3, b"k"));
+    assert_eq!(*opened.lock_ok(), ["gpu", "software"]);
 }

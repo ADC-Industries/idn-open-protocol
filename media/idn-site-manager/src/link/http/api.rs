@@ -75,9 +75,18 @@ fn engine_token_for(app: &App, c: Caller, h: &HeaderMap, peer: &str, body: &[u8]
     match app.sm.site_users().try_role(&sub) {
         Ok(Some(_)) => {}
         Ok(None) => return not_a_person(),
-        Err(e) => return err(StatusCode::SERVICE_UNAVAILABLE, format!("the users: {e}")),
+        Err(e) => {
+            return idn_web::axum::refused(
+                StatusCode::SERVICE_UNAVAILABLE,
+                idn_common::code::Code::Internal,
+                format!("the users: {e}"),
+            );
+        }
     }
-    let ask: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let ask: serde_json::Value = match crate::requests::json_body(body) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
     let client = super::client_of(h);
     // The token presented: the new one ends no later (seconds left, one kept back for
     // the second the new one may be issued in).
@@ -119,6 +128,22 @@ pub(super) async fn tokens(State(app): State<App>, h: HeaderMap) -> Response {
         return e;
     }
     match crate::site_api::site_admin::tokens_list(&app.sm) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(&e),
+    }
+}
+
+/// `GET /api/waiting` (admins): everything that waits for a person's answer, as the LAN
+/// API's `GET /api/v1/waiting` ([`crate::waiting`]).
+pub(super) async fn waiting(State(app): State<App>, h: HeaderMap) -> Response {
+    if let Err(e) = require(&app, &h, Role::Admin) {
+        return e;
+    }
+    let r = crate::site_api::messages::off_workers(&app.sm, |sm| {
+        Ok(crate::waiting::with_tokens(sm.authority(), &sm.waiting()?))
+    })
+    .await;
+    match r {
         Ok(v) => Json(v).into_response(),
         Err(e) => api_err(&e),
     }
@@ -216,7 +241,7 @@ pub(super) async fn revoke(
     let (sm, f2, b2) = (app.sm.clone(), fp.clone(), by.clone());
     let revoked = tokio::task::spawn_blocking(move || crate::site_api::revoke(&sm, &f2, &b2))
         .await
-        .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string())));
+        .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string().into())));
     match revoked {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {

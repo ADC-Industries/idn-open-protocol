@@ -372,6 +372,7 @@ impl Shared {
                 })
             }
             "talkers" => {
+                let text = |v: &Value| v.as_str().map(str::to_owned);
                 let talkers = v["talkers"]
                     .as_array()
                     .into_iter()
@@ -379,6 +380,9 @@ impl Shared {
                     .map(|t| Talker {
                         sid: t["sid"].as_u64().unwrap_or(0) as u32,
                         name: t["name"].as_str().unwrap_or_default().to_owned(),
+                        key: text(&t["key"]),
+                        conversation: text(&t["conversation"]),
+                        conversation_name: text(&t["conversation_name"]),
                     })
                     .collect();
                 self.emit(Event::Talking { channel, talkers });

@@ -136,8 +136,10 @@ pub struct LaneStats {
     /// By time, filtering: the drift measured over the last steady stretch, ppm (under
     /// 10 the samples pass through, with `IDN_LANE_THROUGH`).
     pub calm_drift_ppm: f64,
-    /// Why passing through last ended: `pause`, `jump`, `drift` (two fixes within 5
-    /// minutes) or `measure` (site time came or went); empty if it never has.
+    /// Why passing through last ended: `pause`, `jump`, `drift` (three fixes the same way,
+    /// each within 5 minutes of the last), `measure` (site time came or went) or `level`
+    /// (the latency held changed in sound with no quiet moment: resampled until it has
+    /// stood still); empty if it never has.
     pub through_ended: &'static str,
     /// No block has come from the source for over 2 s ([`Lane::stats`]): what the lane
     /// last said of its lock is no longer news (a stopped source's
@@ -211,13 +213,14 @@ pub struct LaneLock {
 
 impl LaneLock {
     /// One of the reasons [`LaneStats::through_ended`] names (`pause`, `jump`, `drift`,
-    /// `measure`), as that `'static` name; "" for anything else.
+    /// `measure`, `level`), as that `'static` name; "" for anything else.
     pub fn ended_name(s: &str) -> &'static str {
         match s {
             "pause" => "pause",
             "jump" => "jump",
             "drift" => "drift",
             "measure" => "measure",
+            "level" => "level",
             _ => "",
         }
     }
@@ -250,7 +253,10 @@ impl LaneLock {
             return "nothing has come from the source for over 2 s".to_owned();
         }
         if self.through {
-            format!("passing through untouched; {:.0} ms adjusted", self.fixed_ms)
+            format!(
+                "passing through untouched; {:.0} ms adjusted",
+                self.fixed_ms
+            )
         } else {
             "resampled to follow the source's clock".to_owned()
         }
@@ -264,6 +270,7 @@ impl LaneLock {
             "jump" => "a jump in time",
             "drift" => "the clocks drifted",
             "measure" => "the site clock came or went",
+            "level" => "the latency held changed",
             _ => "",
         }
     }
@@ -1541,9 +1548,11 @@ use watch::*;
 
 mod edits;
 mod push;
+mod routed;
 mod servo;
 use edits::*;
 use push::*;
+pub use routed::{Follow, RoutedLanes};
 use servo::*;
 
 #[cfg(test)]

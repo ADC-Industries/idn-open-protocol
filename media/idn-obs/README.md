@@ -98,8 +98,9 @@ options, and shows their receivers and frames, in one of two ways (`src/panel.rs
 The state: `settings` (below, and `enabled`, `preview_enabled`, `preview_name`; the
 passphrase always `""`, `passphrase_set` says whether one is set; `passphrase: ""` in a
 change removes it), the program output's `running`, `full_name`, `receivers`, `frames`,
-`dropped` and `error`, the same for the preview under `preview`, and `api` (the local
-API's address). The output can still be made from a script
+`dropped` and `error` (why it didn't start; a script reads the same from
+`obs_output_get_last_error`), the same for the preview under `preview`, and `api` (the
+local API's address). The output can still be made from a script
 (`obs.obs_output_create("idn_output", "IDN", settings, nil)` then `obs_output_start`).
 OBS's log (Help → Log Files) shows `[idn-obs]` lines and the library's own.
 

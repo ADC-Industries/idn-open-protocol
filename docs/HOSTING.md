@@ -97,7 +97,7 @@ whatever the recordings' store: `store` (`waiting`: messages, recordings' entrie
 records not written yet; `failing_since_ms`: since when writing fails, null while it works;
 `lost`: entries and SOS records lost since the start), `settings_unread` (true while the
 site's Voice settings can't be read: Voice runs on the defaults and removes no recording by
-itself), `set_aside` (`files`, `bytes`: recordings' files without an entry, kept in
+itself), `set_aside` (`files`, `bytes`: recordings' files that can't be listed, kept in
 `voice/rec/unlisted/`; `moved`: those moved there at this start), `recordings_cut_short`
 (files the disk didn't take whole, since the start) and `problems`, what is wrong now
 (empty: nothing), each `{problem, level, text}`:
@@ -141,7 +141,7 @@ the log have that.
 `location`), `location` (its id) and `state` (how the location does, whatever uses it: `ok`,
 `refused`, `not_mounted`…; both null for the database), `waiting`, `waiting_bytes`,
 `last_error`, `uploaded`, `delete_failed`. An outage is told once by the location's own events,
-`storage_location_failed` and `storage_location_working`.
+`storage_location_failed`, at its end with `over: true`.
 
 `Config::check()` refuses a `location` store that names none, a folder that isn't a plain
 path and a number out of range, naming the field (`voice_recordings.location: …`). Whether
@@ -280,6 +280,7 @@ HTTP port, `Handle::link_error()` says why.
 | `issue_token(user, &TokenAud, scope, ttl)` | An engine token (§SM.3.5) for one of the host's users. No role is checked here. `ttl` at most 12 hours. Works without the API. |
 | `verify_token(token, app)` | Checks a token for the host's own API (audience `app:<app>`): signature, audience, life, withdrawal. Gives `SiteToken` with its claims and the holder's role. |
 | `join_own_site(dir, name, role)` | A service of the host on this machine joins the site, approved at once without a click. Waits up to 15 s. |
+| `waiting()` | Everything that waits for a person's answer: machines asking to join, on the LAN or with a waiting enrolment token, and programs asking for a key. As `GET /api/v1/waiting`; needs no API. |
 | `key_requests()`, `approve_key_request(…)`, `deny_key_request(…)` | Pairings relayed through another machine of the site (§N.42.3), with the PIN each client typed. Approving needs the API. |
 | `api_keys()`, `withdraw_tokens(user)`, `set_password(p)` | Named API keys (needs the API); a user's tokens withdrawn; the site password (every API session ends). |
 | `remote_access()`, `set_remote_access(ra)`, `reach()` | Off-site reach (§SM.17.2). `None` / `NotConnected` without the link component. |
@@ -287,6 +288,11 @@ HTTP port, `Handle::link_error()` says why.
 | `log(line)` | A line for the Site Manager's log. |
 | `backup(passphrase)`, `stage_restore(…)` | See "Backup and restore". |
 | `stop()` | Stops it and waits for its database to close. |
+
+`run`, `issue_token`, `verify_token`, the key requests' calls, `withdraw_tokens` and
+`waiting` refuse with `idn_site_manager::SiteError { code, text }`. Act on `code`
+([the list](MEDIA-API.md#refusal-codes)); `to_string()` is the text for a person. The calls
+that return an `io::Error` carry the same code: `idn_common::code::code_of(&e)`.
 
 `SiteEvent` is `#[non_exhaustive]`: match it with a `_` arm. After `missed`, read
 `authority().pending()` and `devices()` once, then go on from `next`.
@@ -331,6 +337,18 @@ pairings. It shows as `DeviceHealth::relay`.
   ending is waited for, `host::STORE_CLOSE_MOST` (15 s) at most, and the log says so when
   it took over a second, with the process's thread names. `start` on the same folder then
   works at once.
+- The parts of a stop share one limit, `host::PARTS_MOST` (10 s), whatever the database
+  does. A Postgres that gives no answer within `host::STORE_ANSWER_MOST` (2 s, a second more
+  for each megabyte of a file sent) isn't asked again. What Voice couldn't write then waits
+  in its folder for the next start: messages, entries and SOS records in
+  `voice/waiting.jsonl`, and each recording beside its sound file (docs/VOICE-CLIENT.md,
+  "When the store fails").
+- With the store in Postgres, a stop sends what changed in the state folder to it a last time,
+  once Voice's recordings are finished (talks still going on are ended), so a start on an empty
+  folder has everything. While it runs, files that libraries write reach the store within 30 s:
+  a process that is killed may leave the last of those out. A stop that can't send them, or not
+  in time, says so in the log. `SiteManager::shutdown()` (the link part alone, an endpoint)
+  then answers `false`, and `close()` of the Node.js binding has `files` in its `late`.
 - A stop ends every wait for a machine's answer at once (a machine being named, an
   update being sent): none keeps the site's files open after it.
 - A `Handle` that is only dropped stops the same way, **without** that wait. Call
@@ -350,7 +368,7 @@ A backup is the Site Manager's folder in one file, encrypted with a passphrase o
 least 8 characters, 512 MB at most (§SM.8).
 
 - **Running:** `Handle::backup(passphrase) -> io::Result<Vec<u8>>`. It holds the folder's
-  files (without `idn_site_manager::backup_skip()`: crash reports, logs, alerts, the audit,
+  files (without `idn_site_manager::backup_skip()`: crash reports, logs, the audit,
   releases, the broker's store, a staged restore, scheduled backups, Voice's recordings,
   the link's file store) and a consistent copy of the open database (and of Voice's).
 - **Stopped:** `idn_site_manager::backup_stopped(dir, passphrase)`, the same contents from

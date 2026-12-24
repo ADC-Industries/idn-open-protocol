@@ -8,6 +8,8 @@
 //! trust stream (`<idn_screen session="…"/>`, [`TrustTraffic`]), the same records.
 
 use super::*;
+use crate::machine_ops::machine_refusal;
+use idn_common::code::{Code, Refusal};
 use idn_open_protocol::trust::{MAX_REMOTE_PAYLOAD, check_remote_text, remote_payload_size};
 
 /// The Site Manager's side of what Nodes send over their trust connections
@@ -55,13 +57,13 @@ impl idn_authority::NodeTraffic for TrustTraffic {
         &self,
         fingerprint: &str,
         first: &idn_open_protocol::xml::Element,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refusal> {
         let sm = self
             .sm
             .upgrade()
-            .ok_or_else(|| "the Site Manager is stopping".to_owned())?;
+            .ok_or_else(|| Code::NotRunning.why("the Site Manager is stopping"))?;
         if first.name != "idn_screen" {
-            return Err(format!("no streams of kind {:?} here", first.name));
+            return Err(Code::Unsupported.why(format!("no streams of kind {:?} here", first.name)));
         }
         let session = first.attr("session").unwrap_or("");
         let ours =
@@ -72,7 +74,7 @@ impl idn_authority::NodeTraffic for TrustTraffic {
         if ours {
             Ok(())
         } else {
-            Err("no such screen session for this machine".to_owned())
+            Err(Code::NotFound.why("no such screen session for this machine"))
         }
     }
 
@@ -105,6 +107,16 @@ impl idn_authority::NodeTraffic for TrustTraffic {
             });
         }
     }
+}
+
+/// A machine's refusal of a remote support request, with the code it gave.
+fn machine_said(body: &[u8]) -> io::Error {
+    io::Error::other(machine_refusal(body))
+}
+
+/// A text over what a machine takes at once.
+fn too_large(why: String) -> io::Error {
+    Code::TooLarge.io_as(io::ErrorKind::InvalidInput, why)
 }
 
 /// The largest picture taken from a machine.
@@ -177,9 +189,9 @@ impl SiteManager {
         let text = String::from_utf8(payload).map_err(idn_common::err::invalid_data)?;
         let size = remote_payload_size(&text);
         if size > MAX_REMOTE_PAYLOAD {
-            return Err(io::Error::new(
+            return Err(Code::TooLarge.io_as(
                 io::ErrorKind::InvalidInput,
-                format!(
+                format_args!(
                     "the request is too large for remote support ({} KiB; at most {} KiB)",
                     size.div_ceil(1024),
                     MAX_REMOTE_PAYLOAD >> 10
@@ -361,7 +373,7 @@ impl SiteManager {
                 // Refused at the machine (the person there said no, nobody was there to
                 // ask, its remote support is off) or failed there: its reason, audited.
                 self.0.screens.lock_ok().remove(&session);
-                let reason = String::from_utf8_lossy(&p).into_owned();
+                let no = machine_refusal(&p);
                 let machine = self.machine(fp).map(|m| m.topic).unwrap_or_default();
                 self.audit(
                     user,
@@ -372,15 +384,16 @@ impl SiteManager {
                         "control": control,
                         "unattended": unattended,
                         "refused": status == wire::ST_REFUSED,
-                        "reason": reason,
+                        "reason": no.text,
+                        "code": no.code,
                     }),
                 );
                 // A refusal (no, nobody to ask, remote support off) is the machine's
                 // answer, not a failure: `PermissionDenied`, so the API says 403.
                 Err(if status == wire::ST_REFUSED {
-                    io::Error::new(io::ErrorKind::PermissionDenied, reason)
+                    no.code.io_as(io::ErrorKind::PermissionDenied, no.text)
                 } else {
-                    io::Error::other(reason)
+                    no.code.io_as(io::ErrorKind::Other, no.text)
                 })
             }
             Err(e) => {
@@ -632,8 +645,7 @@ impl SiteManager {
         for e in events.as_array().into_iter().flatten() {
             if e.get("t").and_then(|t| t.as_str()) == Some("clipboardset") {
                 let text = e.get("text").and_then(|t| t.as_str()).unwrap_or("");
-                check_remote_text("the clipboard", text)
-                    .map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m))?;
+                check_remote_text("the clipboard", text).map_err(too_large)?;
             }
         }
         let body = serde_json::json!({ "session": session, "events": events });
@@ -650,7 +662,7 @@ impl SiteManager {
         if st == wire::ST_OK {
             Ok(serde_json::from_slice(&p).unwrap_or(serde_json::json!({})))
         } else {
-            Err(io::Error::other(String::from_utf8_lossy(&p).into_owned()))
+            Err(machine_said(&p))
         }
     }
 
@@ -668,7 +680,7 @@ impl SiteManager {
             )
             .await?;
         if st != wire::ST_OK {
-            return Err(io::Error::other(String::from_utf8_lossy(&p).into_owned()));
+            return Err(machine_said(&p));
         }
         Ok(monitors_of(&p))
     }
@@ -679,8 +691,7 @@ impl SiteManager {
     /// [`MAX_REMOTE_TEXT`](idn_open_protocol::trust::MAX_REMOTE_TEXT) as it travels is
     /// refused.
     pub async fn send_chat(&self, fp: &str, from: &str, text: &str) -> io::Result<()> {
-        check_remote_text("the chat message", text)
-            .map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m))?;
+        check_remote_text("the chat message", text).map_err(too_large)?;
         let body = serde_json::json!({ "from": from, "text": text });
         let payload = serde_json::to_vec(&body).unwrap_or_default();
         let running = self
@@ -711,7 +722,7 @@ impl SiteManager {
         if st == wire::ST_OK {
             Ok(())
         } else {
-            Err(io::Error::other(String::from_utf8_lossy(&p).into_owned()))
+            Err(machine_said(&p))
         }
     }
 }

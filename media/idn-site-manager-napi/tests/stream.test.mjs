@@ -63,8 +63,14 @@ test('a machine enrols; its items are acked, rejected and retried; commands are 
   assert.deepEqual(JSON.parse(answer.payload), { pong: 1 });
 
   // The API's errors carry the sidecar's status.
-  await assert.rejects(ep.deadLetter(999999), (e) => e.name === 'IdnError' && e.status === 404);
-  await assert.rejects(ep.applyRevocations(['not a fingerprint']), (e) => e.status === 400);
+  await assert.rejects(
+    ep.deadLetter(999999),
+    (e) => e.name === 'IdnError' && e.status === 404 && e.code === 'not_found',
+  );
+  await assert.rejects(
+    ep.applyRevocations(['not a fingerprint']),
+    (e) => e.status === 400 && e.code === 'bad_request',
+  );
 
   const health = await ep.health();
   assert.equal(health.sidecar, true);

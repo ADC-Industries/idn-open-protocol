@@ -735,6 +735,48 @@ fn a_10_bit_picture_turns_at_both_depths() {
     assert_eq!(p[0].data[h - 1], flat[0].data[h * w - 1]);
 }
 
+/// A list's items keep their ids when they are replaced, given with them or not, so the one
+/// playing is found again: the second of a file listed twice too.
+#[test]
+fn a_list_edited_finds_the_item_playing() {
+    let make = |items: &[(&str, Option<u64>)]| -> Vec<ListItem> {
+        items
+            .iter()
+            .map(|&(path, id)| ListItem {
+                path: path.into(),
+                seconds: 5.0,
+                id,
+            })
+            .collect()
+    };
+    let ids = |items: &[ListItem]| items.iter().map(|i| i.id.unwrap()).collect::<Vec<_>>();
+    let mut was = make(&[("a", None), ("b", None), ("a", None)]);
+    list::number(&mut was, &[]);
+    assert_eq!(ids(&was), [1, 2, 3]);
+    // The second "a" plays; the list comes back by its files, one added in front.
+    let mut new = make(&[("c", None), ("a", None), ("b", None), ("a", None)]);
+    list::number(&mut new, &was);
+    assert_eq!(ids(&new), [4, 1, 2, 3]);
+    assert_eq!(list::place_of(&was, 2, &new), Some(3));
+    // With the ids, in another order; an id given twice stays the first one's.
+    let mut new = make(&[
+        ("a", Some(3)),
+        ("a", Some(3)),
+        ("b", Some(2)),
+        ("a", Some(1)),
+    ]);
+    list::number(&mut new, &was);
+    assert_eq!(ids(&new), [3, 4, 2, 1]);
+    assert_eq!(list::place_of(&was, 2, &new), Some(0));
+    // One "a" fewer: the one there is. None: nowhere.
+    let mut new = make(&[("b", None), ("a", None)]);
+    list::number(&mut new, &was);
+    assert_eq!(list::place_of(&was, 2, &new), Some(1));
+    let mut new = make(&[("b", None)]);
+    list::number(&mut new, &was);
+    assert_eq!(list::place_of(&was, 2, &new), None);
+}
+
 /// A list going from an 8-bit file to a 10-bit one and back tells the output each item's
 /// bits before its first picture, and hands over 16-bit samples with the 10-bit one's
 /// pictures only; with the setting off, 8 bits throughout. (The files are YUV4MPEG2, made
@@ -756,6 +798,7 @@ fn a_list_tells_each_items_bits() {
         ListItem {
             path: path.to_string_lossy().into_owned(),
             seconds: 1.0,
+            id: None,
         }
     };
     let eight = clip("eight.y4m", "420mpeg2", &|v| vec![(v >> 2) as u8]);

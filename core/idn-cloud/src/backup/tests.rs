@@ -17,6 +17,25 @@ fn a_wait_between_looks_ends_at_a_stop() {
     t.join().unwrap();
 }
 
+/// A copy told to stop just before it rests doesn't rest, whatever wake-ups it saw; one
+/// that rests already is woken.
+#[test]
+fn a_copy_told_to_stop_doesnt_rest() {
+    let state: Shared = Arc::default();
+    let stop = Arc::new(AtomicBool::new(true));
+    let began = Instant::now();
+    rest(&state, REST, 0, 0, &stop);
+    assert!(began.elapsed() < REST / 2);
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-stop-rest");
+    for n in 0..20 {
+        let b = Backup::start(d.join("work"), all_day(&d), storage(&d));
+        std::thread::sleep(Duration::from_millis(n * 5));
+        let began = Instant::now();
+        drop(b);
+        assert!(began.elapsed() < REST / 2, "{n}");
+    }
+}
+
 fn at(day: u8, hour: u8) -> LocalTime {
     LocalTime {
         year: 2026,
@@ -275,14 +294,143 @@ fn failed_copies_wait_longer_each_time() {
 #[test]
 fn a_failed_copy_says_when() {
     let mut js = JobState::default();
-    failed(&mut js, "the location: unreachable", true, None, "now-1");
+    failed(&mut js, "a file: unreadable", false, true, None, "now-1");
     assert!(js.failed_at > 0);
-    assert_eq!(js.last_error, "the location: unreachable");
-    // Tried again once (a "now"), then done for the round.
-    assert!(js.retry.is_some());
-    failed(&mut js, "the location: unreachable", true, None, "now-1");
+    assert_eq!(js.last_error, "a file: unreadable");
+    // Tried again once (a "now"), then done for the round, and nothing waits.
+    assert!(js.retry.is_some() && js.retry_at > 0);
+    failed(&mut js, "a file: unreadable", false, true, None, "now-1");
     assert!(js.is_done("now-1") && js.done_night.is_empty());
     assert!(js.failed_at > 0);
+    assert!(js.retry.is_none() && js.retry_at == 0);
+}
+
+/// A "now" whose location fails is tried again for as long as it does; a fault of its own
+/// after that still has its one more try.
+#[test]
+fn a_now_is_tried_again_while_its_location_fails() {
+    let mut js = JobState::default();
+    for n in 1..=8 {
+        let before = idn_common::epoch::secs();
+        failed(&mut js, "the location: gone", true, true, None, "now-1");
+        assert!(js.location_failed && !js.is_done("now-1"), "{n}");
+        assert!(js.retry_at >= before + retry_wait(n).as_secs(), "{n}");
+        assert_eq!(soonest(std::slice::from_ref(&js)), Some(js.retry_at));
+    }
+    failed(&mut js, "a file: unreadable", false, true, None, "now-1");
+    assert!(!js.location_failed && !js.is_done("now-1"));
+    assert_eq!(soonest(std::slice::from_ref(&js)), None);
+    failed(&mut js, "a file: unreadable", false, true, None, "now-1");
+    assert!(js.is_done("now-1"));
+    // The night's round ends with its hours, whatever fails.
+    let mut js = JobState::default();
+    let night = Some("2026-12-05");
+    failed(&mut js, "gone", true, false, night, "2026-12-05");
+    assert!(js.retry_at > 0);
+    failed(&mut js, "gone", true, false, None, "2026-12-05");
+    assert!(js.is_done("2026-12-05") && js.retry_at == 0);
+}
+
+#[test]
+fn a_try_that_has_passed_is_not_the_next() {
+    let now = idn_common::epoch::secs();
+    let waits = |retry_at| JobState {
+        location_failed: true,
+        retry_at,
+        ..Default::default()
+    };
+    assert_eq!(soonest(&[]), None);
+    assert_eq!(soonest(&[waits(0), waits(now - 5)]), None);
+    let (soon, later) = (now + 500, now + 900);
+    assert_eq!(
+        soonest(&[waits(later), waits(now - 5), waits(soon)]),
+        Some(soon)
+    );
+}
+
+#[test]
+fn a_now_gives_way_to_the_hours_that_begin_after_it() {
+    let (first, second) = (Some("2026-12-05"), Some("2026-12-06"));
+    // Asked outside the hours: until they begin.
+    assert!(!hours_began(None, None));
+    assert!(hours_began(first, None));
+    // Asked inside them: past their end, until the next.
+    assert!(!hours_began(first, first));
+    assert!(!hours_began(None, first));
+    assert!(hours_began(second, first));
+}
+
+/// The health's next try is this copy's to change only while it is the one it told.
+#[test]
+fn the_next_try_said_is_the_copys_own() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-say-retry");
+    let storage = storage(&d);
+    let l = all_day(&d).location;
+    storage.locations().add(l.clone()).unwrap();
+    let next = || storage.health(&l.id).next_retry;
+    let gone = told(idn_rclone::place::Trouble::NotReached, "gone");
+    storage.report_failed(&l.id, &gone);
+    let mut said = None;
+    say_retry(&storage, &l.id, &mut said, Some(50));
+    assert_eq!((next(), said), (Some(50), Some(50)));
+    say_retry(&storage, &l.id, &mut said, None);
+    assert_eq!((next(), said), (None, None));
+    // Another feature's since: left.
+    say_retry(&storage, &l.id, &mut said, Some(60));
+    storage.retry_at(&l.id, Some(70));
+    say_retry(&storage, &l.id, &mut said, None);
+    assert_eq!(next(), Some(70));
+    // It works: nothing waits for it.
+    storage.report_ok(&l.id);
+    say_retry(&storage, &l.id, &mut said, Some(80));
+    assert_eq!(next(), None);
+}
+
+/// A copy asked for outside the hours, its location away: tried again more than once, its
+/// health saying when, until the location is back; one that is stopped leaves no next try.
+#[test]
+fn a_now_outside_the_hours_goes_on_until_its_location_is_back() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-now-away");
+    let mut plan = all_day(&d);
+    let hour = idn_open_protocol::localtime::now().hour;
+    plan.from_hour = (hour + 2) % 24;
+    plan.to_hour = (hour + 3) % 24;
+    let dest = d.join("dest");
+    std::fs::remove_dir(&dest).unwrap();
+    let storage = storage(&d);
+    storage.locations().add(plan.location.clone()).unwrap();
+    let id = plan.location.id.clone();
+    let wait = Duration::from_secs(20);
+    let start = || Backup::start(d.join("work"), plan.clone(), storage.clone());
+    let retry_at = |b: &Backup| b.status()["jobs"][0]["retry_at"].as_u64().unwrap();
+    let next = || storage.health(&id).next_retry;
+
+    let b = start();
+    b.run_now();
+    // (Each wait is longer than the one before: a later time is another try that failed.)
+    let mut last = idn_common::epoch::secs();
+    for n in 0..3 {
+        idn_common::testing::wait_for("a failed try", wait, || {
+            retry_at(&b) > last && next() == Some(retry_at(&b))
+        });
+        assert!(storage.health(&id).state.is_bad(), "{n}");
+        last = retry_at(&b);
+        if n < 2 {
+            b.wake();
+        }
+    }
+    drop(b);
+    assert_eq!(next(), None);
+    assert!(storage.health(&id).state.is_bad());
+
+    let b = start();
+    b.run_now();
+    idn_common::testing::wait_for("a failed try", wait, || next().is_some());
+    std::fs::create_dir_all(&dest).unwrap();
+    b.wake();
+    idn_common::testing::wait_for("the copy", wait, || b.status()["jobs"][0]["last_ok"] != 0);
+    let h = storage.health(&id);
+    assert_eq!((h.state.as_str(), h.next_retry), ("ok", None));
 }
 
 #[test]

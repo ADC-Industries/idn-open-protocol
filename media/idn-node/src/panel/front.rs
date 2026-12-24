@@ -208,14 +208,10 @@ impl Engine for State {
         let resp = self.command(cmd, body.to_string().as_bytes(), limited);
         self.status_cache.changed();
         let answer: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-        let error = (!resp.status.starts_with('2')).then(|| {
-            answer["error"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| String::from_utf8_lossy(&resp.body).into_owned())
-        });
-        self.audit.record(who, cmd, body, error.as_deref());
-        match error {
+        let no = (!resp.status.starts_with('2')).then(|| web::refusal_of(&resp));
+        let error = no.as_ref().map(|no| no.text.as_str());
+        self.audit.record(who, cmd, body, error);
+        match no {
             None => Ok(match answer {
                 Value::Object(mut m) => {
                     m.remove("ok");
@@ -223,7 +219,8 @@ impl Engine for State {
                 }
                 _ => Value::Null,
             }),
-            Some(why) => Err(Refusal::new(status_of(resp.status), why)),
+            // (With the answer's own code.)
+            Some(no) => Err(Refusal::coded(status_of(resp.status), no)),
         }
     }
 

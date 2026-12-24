@@ -4,6 +4,7 @@
 use crate::common;
 use common::free_port;
 
+use idn_authority::{Authority, AuthorityConfig};
 use idn_common::testing::{TempDir, wait_until};
 use idn_open_protocol::api::{Output, OutputConfig, Publisher, PublisherConfig, VideoFrame};
 use idn_open_protocol::color::AlphaMode;
@@ -11,7 +12,6 @@ use idn_open_protocol::input::{Input, InputConfig, InputEvent};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::secure::SecureConfig;
 use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig, TrustState};
-use idn_authority::{Authority, AuthorityConfig};
 use idn_open_protocol::xml::Element;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -328,7 +328,7 @@ fn passphrase_through_the_node_and_signing_only_handshakes() {
                 .with_attr("data", "PGlkbl9hZG1pbiBvcD0icmV2b2tlIi8+"),
         );
         let e = r.expect_err("signed arbitrary data").to_string();
-        assert!(e.contains("denied"), "{key}: {e}");
+        assert!(e.contains("(not_allowed)"), "{key}: {e}");
     }
 }
 

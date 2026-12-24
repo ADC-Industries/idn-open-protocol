@@ -11,9 +11,11 @@
 //! HTTP APIs (`/api/v1/release…`, `/api/v1/update`, `/api/releases`, `/api/updates`,
 //! `/api/machines/{fp}/rollback|pin`) and a host call this one manager.
 
+use crate::SiteError;
 use crate::link::server::log_as;
 pub use crate::reach::Tried;
 use idn_authority::Authority;
+use idn_common::code::Code;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::release::{self, Release};
 use idn_open_protocol::xml::Element;
@@ -27,7 +29,9 @@ use std::time::{Duration, Instant};
 mod releases;
 mod rollout;
 mod sending;
+mod to;
 use sending::*;
+pub use to::To;
 
 /// How long the first machine has (installing, then its check-in) before a staged rollout
 /// stops; "at the next restart", a day.
@@ -188,6 +192,14 @@ struct Job {
     sent: Vec<SendResult>,
 }
 
+impl Job {
+    /// Whether machines still wait for it: for the first one's install, or while the rest
+    /// are sent. It can be stopped then, and neither may another start nor its release go.
+    fn under_way(&self) -> bool {
+        self.first.is_some() || self.state == SENDING
+    }
+}
+
 /// A machine as the manager sees it: its fingerprint, the ways that reach it in the order
 /// they are tried (never none), and what the first knows of it.
 type Reach = (String, Vec<Arc<dyn UpdateWay>>, UpdateFacts);
@@ -214,7 +226,7 @@ pub struct Updates {
     /// Tokens for the LAN's pieces: the product and version they open, until when.
     tokens: Mutex<HashMap<String, (String, String, Instant)>>,
     job: Mutex<Option<Job>>,
-    /// Held through a whole [`start`](Updates::start): two at once can't both find no
+    /// Held through a whole [`send`](Updates::send): two at once can't both find no
     /// rollout waiting and both start one.
     starting: Mutex<()>,
     /// The release store as last built, and the carrier keys file's change time it was

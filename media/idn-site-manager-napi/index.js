@@ -41,13 +41,68 @@ function loadNative() {
 
 const native = loadNative();
 
-/** An answer from the engine's API that isn't a success: its status and words. */
+/** The code of a refusal known by its HTTP status alone (an answer with no `code` of its own). */
+function codeOfStatus(status) {
+  const known = {
+    401: 'not_signed_in',
+    403: 'not_allowed',
+    404: 'not_found',
+    408: 'timeout',
+    409: 'conflict',
+    413: 'too_large',
+    429: 'too_many',
+    501: 'unsupported',
+    502: 'outside_failed',
+    503: 'not_running',
+    504: 'timeout',
+    507: 'no_room',
+  };
+  return known[status] || (status >= 400 && status < 500 ? 'bad_request' : 'internal');
+}
+
+/**
+ * A call refused or failed: `code` for the program to act on, the message for a person.
+ * `status` and `body` are the engine's API's answer; 0 and null for one that never reached
+ * it (an option refused, the endpoint closed).
+ */
 class IdnError extends Error {
-  constructor(status, message, body) {
+  constructor(status, message, body, code) {
     super(message);
     this.name = 'IdnError';
+    this.code = code || codeOfStatus(status);
     this.status = status;
     this.body = body;
+  }
+}
+
+/** What parts a native error's code from its words. */
+const CODE_END = '\x1f';
+
+/** A native error as an IdnError: its code taken off its words. */
+function said(e) {
+  if (!(e instanceof Error) || e instanceof IdnError) return e;
+  const at = e.message.indexOf(CODE_END);
+  if (at >= 0) return new IdnError(0, e.message.slice(at + 1), null, e.message.slice(0, at));
+  // An argument of the wrong kind, refused before the addon's own code ran.
+  if (/(Expected|InvalidArg)$/.test(String(e.code))) return new IdnError(0, e.message, null, 'bad_request');
+  return new IdnError(0, e.message, null, 'internal');
+}
+
+/** What the native call `f` gives, its error an IdnError. */
+function now(f) {
+  try {
+    return f();
+  } catch (e) {
+    throw said(e);
+  }
+}
+
+/** What the native call `f` resolves to, its error an IdnError. */
+async function later(f) {
+  try {
+    return await f();
+  } catch (e) {
+    throw said(e);
   }
 }
 
@@ -60,12 +115,12 @@ class EventStream {
 
   /** The next message, or null once the stream has ended. One call at a time. */
   next() {
-    return this.#native.next();
+    return later(() => this.#native.next());
   }
 
   async *[Symbol.asyncIterator]() {
     for (;;) {
-      const m = await this.#native.next();
+      const m = await this.next();
       if (m === null || m === undefined) return;
       yield m;
     }
@@ -73,12 +128,12 @@ class EventStream {
 
   /** Items the application's database has committed: they leave the inbox. */
   ack(seqs) {
-    return this.#native.ack(Array.isArray(seqs) ? seqs : [seqs]);
+    return later(() => this.#native.ack(Array.isArray(seqs) ? seqs : [seqs]));
   }
 
   /** An item refused: a dead letter with code and reason; resolves to its number. */
   reject(seq, code, reason) {
-    return this.#native.reject(seq, code ?? null, reason ?? '');
+    return later(() => this.#native.reject(seq, code ?? null, reason ?? ''));
   }
 
   /** Ends the stream; items not acknowledged come again on the next one. */
@@ -139,7 +194,7 @@ class Endpoint {
 
   /** Makes the endpoint; `start()` runs it. `Endpoint.open()` does both. */
   constructor(options) {
-    this.#native = new native.NativeEndpoint(options);
+    this.#native = now(() => new native.NativeEndpoint(options));
   }
 
   /** A started endpoint. */
@@ -150,7 +205,7 @@ class Endpoint {
   }
 
   async start() {
-    this.#info = await this.#native.start();
+    this.#info = await later(() => this.#native.start());
     return this.#info;
   }
 
@@ -170,9 +225,11 @@ class Endpoint {
    * when empty) for a 2xx status, else rejects with an IdnError carrying `status`.
    */
   async request(method, apiPath, body, opts = {}) {
-    const r = opts.file
-      ? await this.#native.requestFile(method, apiPath, opts.file)
-      : await this.#native.request(method, apiPath, body ?? null, opts.text ?? null);
+    const r = await later(() =>
+      opts.file
+        ? this.#native.requestFile(method, apiPath, opts.file)
+        : this.#native.request(method, apiPath, body ?? null, opts.text ?? null),
+    );
     return this.#answer(r);
   }
 
@@ -180,7 +237,7 @@ class Endpoint {
   #answer(r) {
     if (r.status >= 200 && r.status < 300) return r.body;
     const why = (r.body && r.body.error) || (typeof r.body === 'string' ? r.body : '') || `HTTP ${r.status}`;
-    throw new IdnError(r.status, why, r.body);
+    throw new IdnError(r.status, why, r.body, r.body && r.body.code);
   }
 
   /**
@@ -190,7 +247,7 @@ class Endpoint {
    */
   requestRaw(method, apiPath, body, headers) {
     const bytes = body == null ? null : Buffer.isBuffer(body) ? body : Buffer.from(String(body));
-    return this.#native.requestRaw(method, apiPath, bytes, headers ?? null);
+    return later(() => this.#native.requestRaw(method, apiPath, bytes, headers ?? null));
   }
 
   // ---- the event stream (sidecar §SC.3)
@@ -198,7 +255,7 @@ class Endpoint {
   /** { eventsAfter, stream, window }: the cursor the application kept, and its stream id. */
   stream(opts = {}) {
     return new EventStream(
-      this.#native.openStream(opts.eventsAfter ?? null, opts.stream ?? null, opts.window ?? null),
+      now(() => this.#native.openStream(opts.eventsAfter ?? null, opts.stream ?? null, opts.window ?? null)),
     );
   }
 
@@ -209,15 +266,30 @@ class Endpoint {
 
   // ---- tokens (idn-site-manager.md §SM.4.4)
 
-  /** { name?, tags?, hours? } → { token, id, name, tags, expires_ms }. */
-  mintToken({ name, tags, hours } = {}) {
-    return this.request('POST', '/api/tokens', { name, tags: tags ?? {}, hours });
+  /**
+   * { name?, tags?, hours?, waiting? } → { token, id, name, tags, expires_ms }. `waiting`:
+   * the machine that joins with it waits until admitMachine() or refuseMachine().
+   */
+  mintToken({ name, tags, hours, waiting } = {}) {
+    return this.request('POST', '/api/tokens', { name, tags: tags ?? {}, hours, waiting: !!waiting });
   }
   tokens() {
     return this.request('GET', '/api/tokens');
   }
   withdrawToken(id) {
     return this.request('DELETE', `/api/tokens/${enc(id)}`);
+  }
+  /** Everything that waits for a person's answer, the longest waiting first; each with its `kind`. */
+  waiting() {
+    return this.request('GET', '/api/waiting');
+  }
+  /** The machine waiting on enrolment token `id` let in (within seconds while it runs). */
+  admitMachine(id) {
+    return this.request('POST', `/api/tokens/${enc(id)}/admit`);
+  }
+  /** The machine waiting on enrolment token `id` refused; the token is spent. */
+  refuseMachine(id) {
+    return this.request('POST', `/api/tokens/${enc(id)}/refuse`);
   }
 
   // ---- machines
@@ -234,6 +306,32 @@ class Endpoint {
   /** The machine's recent logs (it must be connected; 15 s). */
   machineLogs(fingerprint) {
     return this.request('POST', `/api/machines/${enc(fingerprint)}/logs`);
+  }
+  /** One of its services (`switcher`, `desk`, …) off, then on. */
+  restartService(fingerprint, service) {
+    return this.request('POST', `/api/machines/${enc(fingerprint)}/restart`, { service });
+  }
+  /** Its name on its screens, `seconds` 1 to 60 (default 10). */
+  identify(fingerprint, seconds) {
+    return this.request('POST', `/api/machines/${enc(fingerprint)}/identify`, { seconds });
+  }
+  /**
+   * A test of its link, answered at once; the result is in the machine's
+   * `link.online.bandwidth.test` and a `site_link_tested` event.
+   */
+  linkTest(fingerprint, { needUpKbps, needDownKbps } = {}) {
+    return this.request('POST', `/api/machines/${enc(fingerprint)}/link-test`, {
+      need_up_kbps: needUpKbps,
+      need_down_kbps: needDownKbps,
+    });
+  }
+  /** Its latest values, by name. */
+  machineValues(fingerprint) {
+    return this.request('GET', `/api/machines/${enc(fingerprint)}/values`);
+  }
+  /** A message to the person at the machine. */
+  chat(fingerprint, text) {
+    return this.request('POST', `/api/machines/${enc(fingerprint)}/chat`, { text });
   }
   rollback(fingerprint) {
     return this.request('POST', `/api/machines/${enc(fingerprint)}/rollback`);
@@ -268,6 +366,23 @@ class Endpoint {
   cancelCommand(id) {
     return this.request('DELETE', `/api/commands/${enc(id)}`);
   }
+  /** A machine's `request` event answered: `status` 0 is done; `payload`, or `payloadB64` as bytes. */
+  answerRequest(id, { status = 0, payload, payloadB64 } = {}) {
+    return this.request('POST', `/api/requests/${enc(id)}/answer`, {
+      status,
+      payload,
+      payload_b64: payloadB64,
+    });
+  }
+  /** Published on the machine's own MQTT broker, kept for it while it is away → { id }. */
+  sendDown(fingerprint, topic, payload, { retain = false, qos } = {}) {
+    return this.request('POST', `/api/machines/${enc(fingerprint)}/to`, {
+      topic,
+      payload: payload ?? null,
+      retain,
+      qos,
+    });
+  }
   /** Items waiting to go down to one machine (operators). */
   waitingDown(fingerprint) {
     return this.request('GET', `/api/machines/${enc(fingerprint)}/to`);
@@ -275,6 +390,53 @@ class Endpoint {
   /** One waiting item dropped before it goes down (admins). */
   dropDown(fingerprint, id) {
     return this.request('DELETE', `/api/machines/${enc(fingerprint)}/to/${enc(id)}`);
+  }
+
+  // ---- large files (idn-link.md §L.9.2)
+
+  files() {
+    return this.request('GET', '/api/files');
+  }
+  /** A kept file as a Buffer, whole or its bytes `start` to `end` (both counted in). */
+  async getFile(id, { start, end } = {}) {
+    const part = start === undefined && end === undefined ? null : { Range: `bytes=${start ?? 0}-${end ?? ''}` };
+    const r = await this.requestRaw('GET', `/api/files/${enc(id)}`, null, part);
+    if (r.status >= 200 && r.status < 300) return r.body;
+    let body = r.body.toString();
+    try {
+      body = JSON.parse(body);
+    } catch {
+      // (Not JSON: its text.)
+    }
+    return this.#answer({ status: r.status, body });
+  }
+  /** The file at path `file` kept as `id`, streamed from disk → { id, name, size, sha256 }. */
+  putFile(id, file, { name } = {}) {
+    return this.request('PUT', `/api/files/${enc(id)}${query({ name })}`, null, { file });
+  }
+  removeFile(id) {
+    return this.request('DELETE', `/api/files/${enc(id)}`);
+  }
+  /** A kept file offered to one machine, which fetches it → { id }. */
+  offerFile(fingerprint, file, { name } = {}) {
+    return this.request('POST', `/api/machines/${enc(fingerprint)}/files`, { file, name });
+  }
+
+  // ---- remote support (idn-site-manager.md §SM.10)
+
+  /** The screen sessions open now. */
+  screens() {
+    return this.request('GET', '/api/screens');
+  }
+  /** { control?, notify?, … } → { session, width, height, ticket, ws }. */
+  startScreen(fingerprint, options = {}) {
+    return this.request('POST', `/api/machines/${enc(fingerprint)}/screen`, options);
+  }
+  monitors(fingerprint) {
+    return this.request('GET', `/api/machines/${enc(fingerprint)}/monitors`);
+  }
+  stopScreen(session) {
+    return this.request('POST', `/api/screen/${enc(session)}/stop`);
   }
 
   // ---- the inbox and dead letters (idn-site-manager.md §SM.6.5)
@@ -330,11 +492,13 @@ class Endpoint {
   /** { name, remote, limit?, id? } → { ok, id, location }. The application's own call:
    * any folder and any rclone remote (`request()` is held to `storageFolders`). */
   async addStorageLocation(location) {
-    return this.#answer(await this.#native.storageRequest('POST', '/api/storage', location));
+    return this.#answer(await later(() => this.#native.storageRequest('POST', '/api/storage', location)));
   }
   /** The fields given; a sign-in left out stays. Another place while it is in use: `moved`. */
   async changeStorageLocation(id, change) {
-    return this.#answer(await this.#native.storageRequest('PUT', `/api/storage/${enc(id)}`, change));
+    return this.#answer(
+      await later(() => this.#native.storageRequest('PUT', `/api/storage/${enc(id)}`, change)),
+    );
   }
   removeStorageLocation(id) {
     return this.request('DELETE', `/api/storage/${enc(id)}`);
@@ -358,9 +522,31 @@ class Endpoint {
   updates() {
     return this.request('GET', '/api/updates');
   }
-  /** { product, version, scope: 'all' | 'machine:<fp>' | 'tag:<k>=<v>', when: 'now' | … }. */
-  offerUpdate({ product, version, scope = 'all', when = 'now' }) {
-    return this.request('POST', '/api/updates', { product, version, scope, when });
+  /**
+   * { product, version, to: 'all' | 'machine:<fp>' | 'tag:<k>=<v>' | [fp, …], when: 'now' |
+   * 'restart', staged }. `staged` (the default): one machine first, the others once it is
+   * well; `false`: all at once. Another option is refused: one left unread that says which
+   * machines would send the update to all of them.
+   */
+  async offerUpdate({ product, version, to = 'all', when = 'now', staged = true, ...others }) {
+    const [other] = Object.keys(others);
+    if (other !== undefined) {
+      const why = `offerUpdate: unknown option \`${other}\`, expected one of: product, version, to, when, staged`;
+      throw new IdnError(0, why, null, 'bad_request');
+    }
+    return this.request('POST', '/api/updates', { product, version, to, when, staged });
+  }
+  /** Stops the staged update under way: the machines not sent it yet aren't. */
+  stopUpdate() {
+    return this.request('POST', '/api/updates/stop');
+  }
+  /** The carrying applications' release keys: { keys: [{ product, key }] }. */
+  releaseKeys() {
+    return this.request('GET', '/api/releases/keys');
+  }
+  /** All of them set anew: [{ product, key }], `key` 64 hex digits; empty: none. */
+  setReleaseKeys(keys) {
+    return this.request('PUT', '/api/releases/keys', { keys });
   }
 
   // ---- the site
@@ -375,9 +561,42 @@ class Endpoint {
   site() {
     return this.request('GET', '/api/site');
   }
-  /** A consistent copy of the state folder, into one of `snapshotDirs` (sidecar §SC.4). */
-  snapshot(dir) {
-    return this.request('POST', '/api/snapshot', { path: dir });
+  /** { holdDays?, remoteUnattended?, linkNeed? }: those given are changed. */
+  setSite({ holdDays, remoteUnattended, linkNeed } = {}) {
+    return this.request('PUT', '/api/site', {
+      hold_days: holdDays,
+      remote_unattended: remoteUnattended,
+      link_need: linkNeed,
+    });
+  }
+  users() {
+    return this.request('GET', '/api/users');
+  }
+  /** { name, password?, role? }: made, or what is given changed. */
+  setUser({ name, password, role }) {
+    return this.request('POST', '/api/users', { name, password, role });
+  }
+  removeUser(name) {
+    return this.request('DELETE', `/api/users/${enc(name)}`);
+  }
+  /** What makes the site reachable from off site, tokens left out. */
+  remoteAccess() {
+    return this.request('GET', '/api/remote-access');
+  }
+  /** The whole setting; a DDNS or tunnel token left out stays. */
+  setRemoteAccess(setting) {
+    return this.request('PUT', '/api/remote-access', setting);
+  }
+  /** How the site is reached from off site now. */
+  reach() {
+    return this.request('GET', '/api/reach');
+  }
+  /**
+   * A consistent copy of the state folder, into one of `snapshotDirs` (sidecar §SC.4);
+   * `voiceRecordings: false` leaves Voice's recordings out.
+   */
+  snapshot(dir, { voiceRecordings } = {}) {
+    return this.request('POST', '/api/snapshot', { path: dir, voice_recordings: voiceRecordings });
   }
   audit({ after = 0, n } = {}) {
     return this.request('GET', `/api/audit${query({ after, n })}`);
@@ -500,7 +719,7 @@ class Endpoint {
     const { host, port } = this.linkAddress;
     if (!port) {
       res.writeHead(503, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'the endpoint is not running' }));
+      res.end(JSON.stringify({ ok: false, error: 'the endpoint is not running', code: 'not_running' }));
       return;
     }
     const headers = {};
@@ -526,7 +745,7 @@ class Endpoint {
     upstream.on('error', () => {
       if (!res.headersSent) {
         res.writeHead(502, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'the endpoint did not answer' }));
+        res.end(JSON.stringify({ ok: false, error: 'the endpoint did not answer', code: 'timeout' }));
       } else {
         res.destroy();
       }
@@ -539,13 +758,15 @@ class Endpoint {
   }
 
   /**
-   * Stops cleanly within 10 s (the sidecar's SIGTERM): resolves to { closed }. The
-   * sockets handed over (handleUpgrade) are closed by then: each is ended, what was
-   * still buffered for its client written (1 s at most), and destroyed, so the
-   * application's HTTP server can close at once whatever the clients do.
+   * Stops cleanly within 10 s (the sidecar's SIGTERM): resolves to { closed }, with `late`
+   * (`engine`, `server`) too when one of them ran past its 4 s and was cut, or (`files`)
+   * the state folder's last changes didn't all reach the `store`. The sockets
+   * handed over (handleUpgrade) are closed by then: each is ended, what was still buffered
+   * for its client written (1 s at most), and destroyed, so the application's HTTP server
+   * can close at once whatever the clients do.
    */
   async close() {
-    const answer = await this.#native.close();
+    const answer = await later(() => this.#native.close());
     await Promise.all([...this.#handed].map(endNow));
     return answer;
   }
@@ -582,7 +803,7 @@ function endNow(socket) {
 
 /** A snapshot back into a stopped endpoint's state folder (sidecar §SC.4.2). */
 function restoreSnapshot(from, dataDir, { replace = false } = {}) {
-  return native.restoreSnapshot(from, dataDir, replace);
+  return later(() => native.restoreSnapshot(from, dataDir, replace));
 }
 
 /**
@@ -591,7 +812,7 @@ function restoreSnapshot(from, dataDir, { replace = false } = {}) {
  * Rejects while an endpoint runs on that schema.
  */
 function markRestored(store) {
-  return native.markRestored(store);
+  return later(() => native.markRestored(store));
 }
 
 /**
@@ -600,17 +821,17 @@ function markRestored(store) {
  * { addr }.
  */
 function openDoor(addr, opts) {
-  return native.openDoor(addr, opts ?? null);
+  return later(() => native.openDoor(addr, opts ?? null));
 }
 
 /** Closes the door `openDoor()` opened; rejects while an endpoint uses it. */
 function closeDoor() {
-  return native.closeDoor();
+  return later(() => native.closeDoor());
 }
 
 /** Where the engine's log lines go, for the whole process: 'json' (stdout), 'plain' (stderr), 'off'. */
 function setLogMode(mode) {
-  native.setLogMode(mode);
+  now(() => native.setLogMode(mode));
 }
 
 /**
@@ -618,7 +839,7 @@ function setLogMode(mode) {
  * first endpoint with `voice` starts. Once: false when it was set already.
  */
 function setProgramsDir(dir) {
-  return native.setProgramsDir(dir);
+  return now(() => native.setProgramsDir(dir));
 }
 
 module.exports = {

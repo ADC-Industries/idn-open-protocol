@@ -131,6 +131,9 @@ pub struct RememberedSite {
     pub locked: bool,
     /// It refused this machine's certificate: only Forget is left.
     pub revoked: bool,
+    /// What this machine kept of it was damaged: its address, passphrase and settings are
+    /// gone until the machine reaches it again (its address set again, for one not active).
+    pub damaged: bool,
     /// Joined: it approved this machine (false while waiting to join).
     pub joined: bool,
     /// When it was last active (Unix seconds; 0: never yet).
@@ -150,9 +153,12 @@ pub(super) fn runs_own_site(s: &Settings) -> bool {
 
 /// The refusal of one site more than `sites.max` (§N.43.3).
 pub(super) fn too_many_sites(max: u32) -> io::Error {
-    idn_common::err::invalid_input(format!(
-        "too_many_sites: this machine remembers {max} sites already; forget one first"
-    ))
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        Code::TooMany.why(format!(
+            "too_many_sites: this machine remembers {max} sites already; forget one first"
+        )),
+    )
 }
 
 /// The id of the site whose CA a slot holds.

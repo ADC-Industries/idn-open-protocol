@@ -9,6 +9,11 @@ pub(super) const CLOUD_FILE: &str = "cloud-backup.json";
 pub(super) const NO_LOCATION: &str =
     "no storage location set (cloud_backup's location: one of storage.locations)";
 
+/// [`NO_LOCATION`] as a refusal.
+pub(super) fn no_location() -> SiteError {
+    Code::Conflict.why(NO_LOCATION)
+}
+
 /// The settings as kept.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Settings {
@@ -127,7 +132,7 @@ pub(super) enum Planned {
     /// On, but its storage location can't be used here (gone from the list, or its sign-in
     /// can't be opened), and why: nothing can be copied from here nor a plan sent, and none
     /// is taken back either.
-    Broken(String),
+    Broken(SiteError),
 }
 
 impl Planned {
@@ -140,7 +145,7 @@ impl Planned {
 
     pub(super) fn broken(&self) -> Option<&str> {
         match self {
-            Planned::Broken(why) => Some(why),
+            Planned::Broken(why) => Some(&why.text),
             _ => None,
         }
     }
@@ -175,12 +180,14 @@ impl State {
     }
 
     /// The storage location copies go to, with its sign-in; `None` when none is set.
-    pub(super) fn location_of(&self, s: &Settings) -> Result<Option<Location>, String> {
+    pub(super) fn location_of(&self, s: &Settings) -> Result<Option<Location>, SiteError> {
         if s.location.is_empty() {
             return Ok(None);
         }
         let all = self.storage.here.locations();
-        all.get(&s.location).map(Some).map_err(|e| e.to_string())
+        all.get(&s.location)
+            .map(Some)
+            .map_err(|e| crate::storage::place_error(&e, ""))
     }
 
     /// Whether machine `fp` copies to the location of `s`: one location is every machine's,
@@ -220,18 +227,18 @@ impl State {
         }
         match self.location_of(s) {
             Ok(Some(l)) => Planned::On(Box::new(s.plan(l, self.own_folder(s)))),
-            Ok(None) => Planned::Broken(NO_LOCATION.into()),
+            Ok(None) => Planned::Broken(no_location()),
             Err(e) => Planned::Broken(e),
         }
     }
 
     /// The fields of `v` changed in `s`, checked ([`State::cloud_backup`]).
-    pub(super) fn cloud_change(&self, s: &mut Settings, v: &Value) -> Result<(), String> {
+    pub(super) fn cloud_change(&self, s: &mut Settings, v: &Value) -> Result<(), SiteError> {
         if !v["location"].is_null() {
             let id = v["location"].as_str().ok_or("location: its id")?.trim();
             if !id.is_empty() {
                 let known = self.storage.here.locations().get(id);
-                known.map_err(|e| format!("location: {e}"))?;
+                known.map_err(|e| crate::storage::place_error(&e, "location: "))?;
             }
             s.location = id.to_owned();
             if id.is_empty() && s.on && v["on"].is_null() {
@@ -247,7 +254,7 @@ impl State {
             Value::Null => {}
             Value::Bool(on) => {
                 if *on && s.location.is_empty() {
-                    return Err(NO_LOCATION.into());
+                    return Err(no_location());
                 }
                 s.on = *on;
             }
@@ -257,7 +264,7 @@ impl State {
         if s.on
             && let Planned::Broken(why) = self.plan_of(s)
         {
-            return Err(format!("location: {why}"));
+            return Err(why.code.why(format!("location: {why}")));
         }
         Ok(())
     }

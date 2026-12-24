@@ -1126,7 +1126,9 @@ fn panel_bodies_make_the_old_changes() {
         bodies.push(all);
     }
     for b in &bodies {
-        let new = change_from_panel(b, false).map(|c| format!("{c:?}"));
+        let new = change_from_panel(b, false)
+            .map(|c| format!("{c:?}"))
+            .map_err(|e| e.text);
         let old = old_from_panel(b).map(|c| format!("{c:?}"));
         assert_eq!(new, old, "{b}");
     }

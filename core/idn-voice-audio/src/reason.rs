@@ -53,9 +53,14 @@ pub mod talk {
     pub const DRIVER_CHANGED: &str = "driver changed";
     /// The handset's talk in the channel was switched off.
     pub const TALK_OFF: &str = "talk switched off";
+    /// The driver a dispatcher was talking to left the dispatch line (or is no driver in it
+    /// any more).
+    pub const DRIVER_LEFT: &str = "driver left";
+    /// The call talked into ended.
+    pub const CALL_ENDED: &str = "call ended";
 
     /// Every reason above.
-    pub const ALL: [&str; 12] = [
+    pub const ALL: [&str; 14] = [
         RELEASED,
         REPLACED,
         NEW_RECORDING,
@@ -68,6 +73,8 @@ pub mod talk {
         ACCESS_CHANGED,
         DRIVER_CHANGED,
         TALK_OFF,
+        DRIVER_LEFT,
+        CALL_ENDED,
     ];
 
     /// Whether a talk ended with `why` was ended by the client's own doing (or goes on by
@@ -106,6 +113,8 @@ mod tests {
             assert!(!(talk::own(w) && talk::interrupted(w)), "{w}");
         }
         assert!(talk::interrupted(talk::NO_SOUND) && talk::own(talk::RELEASED));
+        // (The client's microphone stops, and isn't started again.)
+        assert!(!talk::own(talk::CALL_ENDED) && !talk::interrupted(talk::CALL_ENDED));
         assert!(!talk::own("your role changed") && !talk::interrupted("your role changed"));
     }
 }

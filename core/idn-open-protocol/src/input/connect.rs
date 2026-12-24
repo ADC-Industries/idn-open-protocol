@@ -499,13 +499,15 @@ impl Worker {
             s.link_mode = link_mode;
             s.peer_fp = peer_fp.clone();
         });
-        let st = self.queue.stats.lock_ok().clone();
+        let st = self.queue.stats_now();
         self.report_base = [
             (st.video + st.late + self.more_fields) as u64,
-            st.hx_discarded as u64,
+            (st.hx_discarded + st.video_lost) as u64,
             (st.video_dropped + st.late) as u64,
             st.video_errors as u64,
             st.audio as u64,
+            st.audio_lost as u64,
+            st.hx_discarded as u64,
         ];
         // New identifiers, then the new generation: the UDP loops take the identifiers
         // when they see it.
@@ -883,7 +885,7 @@ impl Worker {
         }
         if self.ext.has("stats") && now.duration_since(self.last_report) >= Duration::from_secs(1) {
             self.last_report = now;
-            let st = self.queue.stats.lock_ok().clone();
+            let st = self.queue.stats_now();
             let q_depth = self
                 .queue
                 .q
@@ -896,11 +898,13 @@ impl Worker {
                 // Pictures received (shown or skipped as late), and those that came too
                 // late to show: skipped, or dropped from the application's queue (§E.5).
                 v_rx: ((st.video + st.late + self.more_fields) as u64).saturating_sub(b[0]),
-                v_lost: (st.hx_discarded as u64).saturating_sub(b[1]),
+                // Lost on the way, and HX pictures held back because of it.
+                v_lost: ((st.hx_discarded + st.video_lost) as u64).saturating_sub(b[1]),
+                v_held: (st.hx_discarded as u64).saturating_sub(b[6]),
                 v_late: ((st.video_dropped + st.late) as u64).saturating_sub(b[2]),
                 v_dec_err: (st.video_errors as u64).saturating_sub(b[3]),
                 a_rx: (st.audio as u64).saturating_sub(b[4]),
-                a_lost: 0,
+                a_lost: (st.audio_lost as u64).saturating_sub(b[5]),
                 q_depth,
                 dec_ms: if self.dec_n > 0 {
                     self.dec_time * 1000.0 / self.dec_n as f64
@@ -962,6 +966,7 @@ impl Worker {
         // Its multicast messages held for a lost one too, and a field waiting for its second.
         self.mc_seq = Default::default();
         self.first_field = None;
+        self.forget_source();
         if let Some(i) = &self.stream_ids[0] {
             i.renew();
         }
@@ -970,6 +975,24 @@ impl Worker {
         }
         if let Some(g) = &self.udp_session {
             g.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Forgets what is the source's own, as its session ends or another source follows: the
+    /// open video decoder with the headers of the pictures still in it (a few pictures
+    /// behind, it handed the old source's over as the new one's), and how late its pictures
+    /// were (counted 10 s long in the delay the next one's sync group needed). Not for a
+    /// session that only moves to the link: the source stays.
+    pub(super) fn forget_source(&mut self) {
+        self.decoder = None;
+        self.decoding = Default::default();
+        self.codec_meta.clear();
+        self.dec_color = None;
+        // (A new decoder starts on a keyframe.)
+        self.hx_need_key = true;
+        self.hx_wait = Some(HX_WAIT_NEW);
+        if let Some(s) = &mut self.sync {
+            s.forget_lateness();
         }
     }
 

@@ -8,6 +8,8 @@ pub struct Decoder {
     pkt: Packet,
     frame: Frame,
     next: Frame,
+    /// It decodes on the GPU: opened there, and not found to decode in software
+    /// ([`Decoder::left_gpu`]).
     pub hardware: bool,
 }
 
@@ -22,7 +24,8 @@ impl Drop for Decoder {
 }
 
 /// Chooses the GPU's format ([`HwDecode::attach`] keeps it in `opaque`) when the decoder
-/// offers it, else the first software format.
+/// offers it, else the first software format (never another GPU's, whose device isn't
+/// there).
 pub(super) unsafe extern "C" fn pick_hw(
     ctx: *mut ff::AVCodecContext,
     fmts: *const ff::AVPixelFormat,
@@ -32,13 +35,49 @@ pub(super) unsafe extern "C" fn pick_hw(
     // AV_PIX_FMT_NONE; `opaque` holds the format `attach` put there.
     unsafe {
         let want = (*ctx).opaque as isize as i32;
+        let mut software = None;
         while *p != ff::AVPixelFormat::AV_PIX_FMT_NONE {
             if *p as i32 == want {
                 return *p;
             }
+            if FrameRef::flags_of(*p) & ff::AV_PIX_FMT_FLAG_HWACCEL as u64 == 0 {
+                software = software.or(Some(*p));
+            }
             p = p.add(1);
         }
-        *fmts
+        software.unwrap_or(*fmts)
+    }
+}
+
+/// Whether a decoder opened on the GPU (`asked`) decodes in software all the same: its
+/// picture isn't in GPU memory. FFmpeg does so, with no error, where the GPU's decoder
+/// lacks the video's profile.
+fn software_came(asked: bool, on_gpu: bool) -> bool {
+    asked && !on_gpu
+}
+
+/// What the video in `f` is, for a log line: its profile where FFmpeg names it, and the
+/// pixel format of its pictures (`High 10, yuv420p10le`).
+///
+/// # Safety
+/// `ctx` is a live, open decoder context.
+pub(super) unsafe fn video_format(ctx: *const ff::AVCodecContext, f: &Frame) -> String {
+    let name = |p: *const std::ffi::c_char| {
+        // SAFETY: null, or one of FFmpeg's static NUL-terminated names.
+        (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+    };
+    // SAFETY: plain fields of the caller's live context (this fn's contract), and lookups in
+    // FFmpeg's tables.
+    let (profile, format) = unsafe {
+        (
+            name(ff::avcodec_profile_name((*ctx).codec_id, (*ctx).profile)),
+            name(ff::av_get_pix_fmt_name(f.description().format)),
+        )
+    };
+    let format = format.unwrap_or_else(|| "an unknown pixel format".to_owned());
+    match profile {
+        Some(p) => format!("{p}, {format}"),
+        None => format,
     }
 }
 
@@ -103,6 +142,27 @@ impl Decoder {
             )?;
         }
         Ok(dec)
+    }
+
+    /// Whether `f`, just decoded, came from software though this decoder was opened on the
+    /// GPU: what the video is, for the log.
+    pub fn left_gpu(&self, f: &Frame) -> Option<String> {
+        software_came(self.hardware, on_gpu(f.0)).then(|| {
+            // SAFETY: the decoder's own context, open while it lives.
+            unsafe { video_format(self.ctx, f) }
+        })
+    }
+
+    /// In software from here on, with the same decoder (which does so already): the GPU
+    /// isn't taken again should the stream's format change.
+    pub fn stay_in_software(&mut self) {
+        self.hardware = false;
+        // SAFETY: the decoder's own context; `opaque` is only the number `pick_hw` looks for
+        // (called within a decode, on this thread: slice threads), here one never offered.
+        unsafe {
+            (*self.ctx).opaque =
+                ff::AVPixelFormat::AV_PIX_FMT_NONE as i32 as isize as *mut std::ffi::c_void;
+        }
     }
 
     /// Decodes one access unit tagged `pts`: the newest picture out, if any, still in
@@ -191,7 +251,7 @@ pub fn picture_of<T>(fr: &Frame, sw: &Frame, f: impl FnOnce(Picture) -> T) -> io
                 )
             }
         };
-        let ch = h.div_ceil(2);
+        let ch = chroma_rows(fmt, h);
         let pic = Picture {
             format: fmt,
             width: w,
@@ -203,5 +263,46 @@ pub fn picture_of<T>(fr: &Frame, sw: &Frame, f: impl FnOnce(Picture) -> T) -> io
         };
         // (`mapped` unmaps when dropped, after `f`.)
         Ok(f(pic))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ff::AVPixelFormat::*;
+
+    /// A GPU decoder that lacks the profile: FFmpeg gives software pictures and no error,
+    /// and that was reported as the GPU's work.
+    #[test]
+    fn software_pictures_from_a_gpu_decoder_are_told() {
+        assert!(software_came(true, false));
+        assert!(!software_came(true, true));
+        // Opened in software: nothing to tell.
+        assert!(!software_came(false, false));
+    }
+
+    #[test]
+    fn the_gpus_format_else_the_first_software_one() {
+        // SAFETY: a context of ours, freed below; each list ends with AV_PIX_FMT_NONE.
+        unsafe {
+            let mut ctx = ff::avcodec_alloc_context3(ptr::null());
+            assert!(!ctx.is_null());
+            let pick = |want: ff::AVPixelFormat, offered: &[ff::AVPixelFormat]| {
+                (*ctx).opaque = want as i32 as isize as *mut std::ffi::c_void;
+                pick_hw(ctx, offered.as_ptr())
+            };
+            let all = [
+                AV_PIX_FMT_VDPAU,
+                AV_PIX_FMT_VAAPI,
+                AV_PIX_FMT_YUV420P,
+                AV_PIX_FMT_NONE,
+            ];
+            assert_eq!(pick(AV_PIX_FMT_VAAPI, &all), AV_PIX_FMT_VAAPI);
+            // Not offered: software, not another GPU's.
+            assert_eq!(pick(AV_PIX_FMT_CUDA, &all), AV_PIX_FMT_YUV420P);
+            // Left for software.
+            assert_eq!(pick(AV_PIX_FMT_NONE, &all), AV_PIX_FMT_YUV420P);
+            ff::avcodec_free_context(&mut ctx);
+        }
     }
 }

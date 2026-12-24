@@ -278,6 +278,7 @@ fn what_a_click_on_each_cell_means() {
     assert!(
         click("idn/aa/Desk", 3, "B-IDN (network audio)", 0, None)
             .unwrap_err()
+            .text
             .contains("own IDN device")
     );
     assert!(click("idn/zz/Desk", 0, "A (Mic)", 0, None).is_err());
@@ -292,6 +293,7 @@ fn what_a_click_on_each_cell_means() {
             &json!({"receiver_id": "net/Amp", "ch": 3, "tx_id": "A (Mic)", "tx_ch": 0})
         )
         .unwrap_err()
+        .text
         .contains("read only")
     );
     assert!(
