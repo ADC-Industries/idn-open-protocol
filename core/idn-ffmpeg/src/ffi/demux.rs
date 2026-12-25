@@ -98,9 +98,27 @@ pub struct Demuxer {
 /// (`IDN_MEDIA_OPEN_WAIT_S`): a server that takes the connection and never answers was
 /// waited for without end.
 pub fn address_wait() -> std::time::Duration {
-    let set = idn_common::switches::value("IDN_MEDIA_OPEN_WAIT_S")
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    std::time::Duration::from_secs(set.unwrap_or(10).clamp(1, 600))
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let set = idn_common::switches::value("IDN_MEDIA_OPEN_WAIT_S");
+    let (secs, why) = open_wait(set.as_deref());
+    if let Some(why) = why {
+        SAID.call_once(|| idn_common::log::log_or_stderr(&why));
+    }
+    std::time::Duration::from_secs(secs)
+}
+
+/// The seconds `IDN_MEDIA_OPEN_WAIT_S` set to `set` gives, and what to say of a value that
+/// isn't taken as it is. (One out of range was cut, one unreadable passed over, unsaid.)
+fn open_wait(set: Option<&str>) -> (u64, Option<String>) {
+    const DEFAULT: u64 = 10;
+    let Some(v) = set.map(str::trim).filter(|v| !v.is_empty()) else {
+        return (DEFAULT, None);
+    };
+    let used = v.parse::<u64>().map_or(DEFAULT, |s| s.clamp(1, 600));
+    let why = (v.parse::<u64>().ok() != Some(used)).then(|| {
+        format!("media: IDN_MEDIA_OPEN_WAIT_S {v:?}: whole seconds, 1 to 600; {used} s used")
+    });
+    (used, why)
 }
 
 /// What interrupts FFmpeg's waits on a network stream: `stop`, or a read that waited past
@@ -528,6 +546,22 @@ impl Demuxer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `IDN_MEDIA_OPEN_WAIT_S`: a value taken as it is says nothing; one out of range or
+    /// unreadable says what is used instead.
+    #[test]
+    fn an_open_wait_not_taken_as_it_is_is_said() {
+        assert_eq!(open_wait(None), (10, None));
+        assert_eq!(open_wait(Some(" ")), (10, None));
+        assert_eq!(open_wait(Some(" 30 ")), (30, None));
+        for (set, used) in [("0", 1), ("9999", 600), ("soon", 10), ("-5", 10)] {
+            let (s, said) = open_wait(Some(set));
+            assert_eq!(s, used, "{set}");
+            let said = said.expect("said");
+            assert!(said.contains("IDN_MEDIA_OPEN_WAIT_S"), "{said}");
+            assert!(said.contains(&format!("{used} s used")), "{said}");
+        }
+    }
 
     /// A stream that can't be opened: its login is not in the message (it goes into an
     /// ingest's status and log). An option with a NUL in it is refused (before anything

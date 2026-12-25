@@ -146,7 +146,11 @@ impl MixSender {
                             let _ = o.send_planes(pf);
                         }
                         #[cfg(feature = "gpu")]
-                        MixJob::Gpu(f, (w, h), stamps) => send_gpu(&o, f, (w, h), stamps, &reads),
+                        MixJob::Gpu(f, (w, h), stamps) => {
+                            send_gpu(&o, f, (w, h), stamps, &reads);
+                            // (Nobody wants its samples for now: no buffers kept for it.)
+                            reads.let_go_unused();
+                        }
                     }
                 }
             });

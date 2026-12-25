@@ -41,9 +41,11 @@ mod kept_program;
 mod lifecycle;
 mod parsing;
 mod report;
+mod under_way;
 use files::*;
 pub use parsing::parse_format;
 use parsing::*;
+use under_way::UnderWay;
 
 /// The machine's Node, once there: at the start, or reached after it
 /// ([`Service::attach_node`]). Shared by the service, its media and its streams.
@@ -187,19 +189,25 @@ pub struct Service {
     /// Saved preset inputs and virtual shots whose camera isn't here yet (§S.21): made
     /// when that input appears, kept in `sources.json` meanwhile.
     pending_shots: Mutex<Vec<Value>>,
-    /// Saved inputs that couldn't be made at the start (a video on a drive not there yet):
-    /// kept in the saved list, not dropped by the next save, and tried again every
-    /// [`RETRY_EVERY`] and once a Node is there. Each a problem meanwhile.
+    /// Saved inputs still to be made: those that couldn't be (a video on a drive not there
+    /// yet), and those whose making waits on the network, which nothing else waits for.
+    /// Each holds its place among the inputs ([`Source::Waiting`]: its id, uid and label),
+    /// stays saved as it was, and is tried again every [`RETRY_EVERY`] and once a Node is
+    /// there. Each a problem meanwhile. (Taken before the engine's locks, never while one
+    /// is held.)
     unrestored: Mutex<Vec<Unmade>>,
-    /// Held while a setup is loaded, and while one of `unrestored` is made (not while its
-    /// files are fetched: a setup never waits for that): no input of one setup is made in
-    /// another, and none twice.
+    /// Held while a setup is loaded, while one of `unrestored` is added, and while an undo
+    /// puts one back: no input of one setup is made in another, none twice, and none is
+    /// taken for the one an undo just put back. Not while an input's files are fetched or
+    /// its server is waited for: it is added with what was opened then
+    /// ([`media::Ready`]), so a setup never waits for that.
     restoring: Mutex<()>,
     /// Asks for `unrestored` to be tried now; gone with the service, or once it is closed
     /// (`None`), which ends their thread.
     retry_now: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-    /// Held while the scenes or the global layers are looked at and written: an older look
-    /// never goes over a newer one.
+    /// Held while something kept in the folder (the inputs, scenes, mixes, timers…) is
+    /// looked at and written: an older look never goes over a newer one. (Not the show:
+    /// that is written with `show` held.)
     saving: Mutex<()>,
     /// Saved scene items whose input isn't here, by the scene's uid: kept the same way.
     unplaced_items: Mutex<std::collections::BTreeMap<String, Vec<saved::Unplaced>>>,
@@ -256,9 +264,11 @@ pub struct Service {
     watcher: Mutex<problems::Watcher>,
 }
 
-/// A saved input that couldn't be made: as it is kept, and why (none of its secrets).
+/// A saved input still to be made: the input that holds its place, how it is kept, and why
+/// it isn't here (none of its secrets).
 #[derive(Clone)]
 struct Unmade {
+    id: u32,
     saved: Value,
     error: String,
 }
@@ -326,8 +336,14 @@ struct UndoLog {
     ids: std::collections::BTreeMap<u64, u64>,
 }
 
-/// How often the saved inputs that couldn't be made are tried again.
+/// Why a saved input whose making waits on the network isn't here, until it was tried.
+const NOT_ANSWERED: &str = "waiting for its address, or the site's library, to answer";
+
+/// How often the saved inputs still to be made are tried again.
 const RETRY_EVERY: Duration = Duration::from_secs(30);
+
+/// Saved inputs that ask the site's library at once, at most.
+const LIBRARY_TRIES: usize = 4;
 
 /// Steps kept each way.
 const UNDO_STEPS: usize = 100;
@@ -455,8 +471,6 @@ struct Media {
 /// Where the media's files are found: the allowed folders and the site's library. Nothing
 /// that plays or sends is in it.
 struct MediaFiles {
-    #[cfg(feature = "ffmpeg")]
-    ff: Arc<idn_ffmpeg::Ffmpeg>,
     /// The machine's Node: its media folder (relative names) and the site's library.
     node: NodeCell,
     /// The Node was reached after the start: files found in the switcher's own folder until
@@ -475,6 +489,13 @@ struct MediaFiles {
             idn_library::Catalog,
         )>,
     >,
+    /// The library's files being fetched now, by where they go: one asked for twice is
+    /// fetched once.
+    fetching: Arc<UnderWay<std::path::PathBuf>>,
+    /// The saved inputs being tried now, by id: none is tried twice at once.
+    trying: Arc<UnderWay<u32>>,
+    /// Those of them that ask the site's library, [`LIBRARY_TRIES`] at most.
+    asking: Arc<UnderWay<u32>>,
 }
 
 /// The starters built in (G6, §S.32).

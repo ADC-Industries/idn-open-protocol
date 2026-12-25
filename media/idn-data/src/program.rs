@@ -38,9 +38,6 @@ usage: idn data [--port N] [--lan-port N] [--no-lan] [--local-feeds] [--state-di
   audit.jsonl in the state directory (GET /api/v1/audit). A feed's address (and its
   redirects) is never read from this machine itself unless --local-feeds.";
 
-/// How long an API session lasts.
-const SESSION: Duration = Duration::from_secs(12 * 3600);
-
 pub fn main() {
     idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
     // Its log file and crash reports (§N.16).
@@ -193,7 +190,7 @@ pub fn main() {
         library,
         dir: dir.clone(),
         handoff,
-        sessions: Sessions::new(SESSION),
+        sessions: Sessions::new(idn_web::login_life()),
         audit: idn_web::audit::Audit::for_engine(Some(&dir)),
         lan: tokens.clone().map(|t| {
             web::PasswordGate::tokens_only(t, web::guard::DATA.session(), web::guard::DATA.header)
@@ -836,7 +833,7 @@ mod tests {
             library,
             dir: dir.join("state"),
             handoff: HandOff::random(),
-            sessions: Sessions::new(SESSION),
+            sessions: Sessions::new(idn_web::login_life()),
             audit: idn_web::audit::Audit::for_engine(Some(&dir.join("state"))),
             lan: Some(web::PasswordGate::tokens_only(
                 check.clone(),

@@ -9,13 +9,14 @@ use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig,
 };
 use idn_open_protocol::audio::{Follow, Lane, LaneConfig, Mixer, RoutedLanes};
+use idn_open_protocol::discovery::extra_source_name;
 use idn_open_protocol::input::{ConnectionState, Input, InputConfig, InputEvent};
 use idn_open_protocol::shq::{Fourcc, Plane};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod chroma_choice;
@@ -64,10 +65,10 @@ pub(crate) use support::gpu_from;
 #[cfg(feature = "gpu")]
 use support::make_gpu;
 use support::{
-    bump, complete, complete_mix, data_row, effective_scenes, fed_output_config, filter_time,
-    filtered, gpu_pictures, heard_lately, multiview_every, multiview_rate, output_config,
-    redraw_title, resolve_bus, resolve_with, row_value, run_event, shown, slide_action_name,
-    stinger_of, to_planes,
+    EXTRA_OUTPUTS, MONITOR_OUTPUT, MULTIVIEW_OUTPUT, PREVIEW_OUTPUT, bump, complete, complete_mix,
+    data_row, effective_scenes, fed_output_config, filter_time, filtered, gpu_pictures,
+    heard_lately, multiview_every, multiview_rate, output_config, redraw_title, resolve_bus,
+    resolve_with, row_value, run_event, shown, slide_action_name, stinger_of, to_planes,
 };
 pub use types::{
     AudioSource, FileStamp, InputName, PictureLoader, SlideAction, Slideshow, Source, Stinger,
@@ -98,13 +99,13 @@ pub struct SwitcherConfig {
     pub width: usize,
     pub height: usize,
     pub fps: (u32, u32),
-    /// Also send the preview bus, as `name (Preview)`.
+    /// Also send the preview bus, as `name Preview`.
     pub preview_output: bool,
     /// Announce the program on the network (`name` as a source) from the start. Off: it
     /// still records, streams and feeds the monitor, but no receiver finds it until
     /// [`Switcher::publish_program`] (a cameras-only setup). Default on.
     pub publish_program: bool,
-    /// Send the multiview from the start (§S.7), as `name (Multiview)`, 1920 × 1080 at
+    /// Send the multiview from the start (§S.7), as `name Multiview`, 1920 × 1080 at
     /// about 15 fps; [`Switcher::multiview_output`] turns it on and off later.
     pub multiview_output: bool,
     /// How long an input no longer in use keeps receiving before it disconnects (§S.3):
@@ -414,7 +415,9 @@ struct Slot {
     /// What it is known by in the saved files ([`Switcher::add_input_as`]): its own, not
     /// its label, which another input may have too. Never in the state clients read.
     uid: Mutex<String>,
-    source: Source,
+    /// What it shows ([`Slot::source`]), set once: empty while it holds the place of an
+    /// input that isn't here yet ([`Source::Waiting`]).
+    source: OnceLock<Source>,
     /// A scene: the desk snapshot recalled when it goes to program (desk source name,
     /// snapshot name; "recall a desk snapshot when live").
     on_air_snapshot: Mutex<Option<(String, String)>>,
@@ -430,15 +433,21 @@ struct Slot {
     rec: SlotIso,
 }
 
+/// How long after whole pictures were asked for a smaller one may still come.
+const WHOLE_SETTLES: Duration = Duration::from_secs(2);
+
 /// An input's connection and its worker (`Slot::link`).
 struct SlotLink {
     input: Mutex<Option<Arc<Input>>>,
     /// A network input's connection settings (opened again when it comes into use, §S.3),
-    /// and the connection while it is open.
-    input_cfg: Option<InputConfig>,
+    /// set before its source is; its connection, while open, is `input`.
+    input_cfg: OnceLock<InputConfig>,
     /// (on program, on preview, the size asked for: `None` full) as last told to the
     /// source.
     told: Mutex<Option<Told>>,
+    /// When its source was asked for whole pictures; `None` while a smaller size is asked
+    /// for ([`SlotLink::small`]).
+    whole_since: Mutex<Option<Instant>>,
     /// Kept receiving while not in use (§S.3).
     keep_active: AtomicBool,
     /// When it was last in use (the frame clock marks it each frame it is): it receives
@@ -743,10 +752,13 @@ struct TitleParts {
 
 /// A title's picture as read, and its file's stamp then (`None`: not known).
 #[derive(Clone)]
-struct TitlePicture {
-    picture: Arc<crate::title::Picture>,
-    stamp: Option<FileStamp>,
+pub(crate) struct TitlePicture {
+    pub(crate) picture: Arc<crate::title::Picture>,
+    pub(crate) stamp: Option<FileStamp>,
 }
+
+/// Titles' pictures as read, by their names.
+pub(crate) type TitlePictures = BTreeMap<String, TitlePicture>;
 
 /// Cameras' control and virtual shots (`Shared::cams`).
 struct CameraParts {

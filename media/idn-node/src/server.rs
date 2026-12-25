@@ -338,6 +338,8 @@ pub struct NodeCore {
     /// With the clock's protocol automatic (idn-clock.md §C.8): whether it runs as a
     /// bridge (v1 and v2) now, and since when it has run as it does.
     clock_auto: Mutex<(bool, std::time::Instant)>,
+    /// Where the clock running joined its multicast group.
+    clock_joined: Mutex<site_clock::JoinedAt>,
     /// The clock's offset sampled once a second while it is locked, the last minute's:
     /// its jitter (N5, idn-site-manager.md §SM.7.2).
     offsets: Mutex<std::collections::VecDeque<(std::time::Instant, f64)>>,

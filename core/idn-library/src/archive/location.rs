@@ -79,6 +79,11 @@ impl LocationBucket {
         self.storage.locations().listed(&self.id).is_some()
     }
 
+    /// A removal owed there failed with `e` ([`Storage::removal_failed`]).
+    pub(crate) fn removal_failed(&self, e: &io::Error) {
+        self.storage.removal_failed(&self.feature, &self.id, e);
+    }
+
     /// The one opened already, unless the location was changed since.
     fn kept(&self) -> Option<Arc<Now>> {
         let now = self.now.lock_ok();
@@ -252,6 +257,7 @@ impl Place for LocationBucket {
             false,
             |n| n.opened.remove(path),
         )
+        .inspect_err(|e| self.removal_failed(e))
     }
 
     fn remove_all(&self, dir: &str) -> io::Result<()> {

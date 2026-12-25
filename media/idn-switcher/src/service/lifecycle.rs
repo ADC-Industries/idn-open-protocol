@@ -159,7 +159,7 @@ impl Service {
         let api = Arc::downgrade(self);
         // (Each read checked: inside the allowed folders, §S.17a.)
         let resolve = move |path: &str| match api.upgrade() {
-            Some(a) => a.media.resolve(path),
+            Some(a) => a.media.files.resolve(path),
             None => Err("the switcher service has stopped".into()),
         };
         let r = resolve.clone();
@@ -178,7 +178,8 @@ impl Service {
     /// The titles, slideshows and scenes kept from the last run, once the inputs named on
     /// the command line exist (titles and slideshows first: scenes show them), and the
     /// program's settings; what was on air only after a restart of the switcher's own
-    /// `restart_within` ago at most.
+    /// `restart_within` ago at most. A saved input that isn't here yet holds its place, so
+    /// all that names it is put back as it was; none is waited for on the network.
     fn restore_saved(&self, restart_within: Duration) {
         self.restore_timers();
         self.restore_monitor();
@@ -487,7 +488,7 @@ impl Media {
                 .gpu()
                 .filter(|_| idn_common::switches::on("IDN_SWITCHER_GPU_INPUTS")),
             #[cfg(feature = "ffmpeg")]
-            ff: mk.ff.clone(),
+            ff: mk.ff,
             #[cfg(feature = "ffmpeg")]
             fps: cfg.fps,
             #[cfg(feature = "ffmpeg")]
@@ -497,12 +498,13 @@ impl Media {
             #[cfg(feature = "ffmpeg")]
             players: Mutex::default(),
             files: Arc::new(MediaFiles {
-                #[cfg(feature = "ffmpeg")]
-                ff: mk.ff,
                 node: mk.node,
                 late: std::sync::atomic::AtomicBool::new(false),
                 roots: mk.roots,
                 library: Mutex::new(None),
+                fetching: Arc::default(),
+                trying: Arc::default(),
+                asking: Arc::default(),
             }),
             #[cfg(feature = "ffmpeg")]
             lists: Mutex::default(),
@@ -637,9 +639,7 @@ impl Service {
         // (The program's sound kept as the routed one: possible from now on.)
         self.place_waiting();
         // (On their own thread: a file may be fetched from the site's library first.)
-        if let Some(ask) = &*self.retry_now.lock_ok() {
-            let _ = ask.send(());
-        }
+        self.ask_retry();
         true
     }
 

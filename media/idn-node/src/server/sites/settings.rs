@@ -42,8 +42,9 @@ impl NodeCore {
         }
         // (`own.toml` is made at the start: gone only if removed while the Node runs.)
         let mut s = self.settings();
-        if s.site.is_some() {
+        if let Some(slot) = s.site.clone() {
             s.psk = None;
+            without_given_name(&mut s, &self.record(&slot));
         }
         s.server = None;
         s.site = None;
@@ -178,6 +179,15 @@ impl NodeCore {
     }
 }
 
+/// Takes the name site `r` gave the machine out of `s`, where it is the one there: it is
+/// that site's, not the machine's own.
+fn without_given_name(s: &mut Settings, r: &SiteRecord) {
+    if r.given_name().is_some_and(|n| n == s.name) {
+        s.name = Settings::defaults().name;
+        s.name_set = false;
+    }
+}
+
 /// At the start, before the Node runs: the machine's own settings (`own.toml`) made from
 /// `node.toml` when there are none yet (§N.43.4), without any site's.
 pub(in crate::server) fn make_own_settings(dir: &Path, s: &Settings) -> io::Result<()> {
@@ -188,6 +198,9 @@ pub(in crate::server) fn make_own_settings(dir: &Path, s: &Settings) -> io::Resu
     // A passphrase with a site (or a server) set is that site's: it goes with it.
     if own.site.is_some() || own.server.is_some() {
         own.psk = None;
+    }
+    if let Some(slot) = &s.site {
+        without_given_name(&mut own, &SiteRecord::load(&dir.join(SITES_DIR).join(slot)));
     }
     own.server = None;
     own.site = None;

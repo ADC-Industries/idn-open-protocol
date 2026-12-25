@@ -2,6 +2,8 @@
 //! The receiving is the kit's (`SourceSide`); here OBS's callbacks, and the pictures and
 //! sound handed to OBS ([`sink`]).
 
+use crate::audio::SourcePtr;
+use crate::entry::{guarded, object, on};
 use crate::names::{SOURCE_GPU_ID, SOURCE_GPU_NAME, SOURCE_ID, SOURCE_NAME};
 use crate::{ObsSettings, ffi, log};
 use idn_plugin_kit::{SourceSettings, SourceSide, Tally, Timing};
@@ -26,21 +28,6 @@ struct IdnSource {
     gpu: Option<Arc<crate::gpu_view::GpuView>>,
     side: SourceSide,
 }
-
-/// The source behind OBS's pointer, shared (see [`IdnSource`]).
-unsafe fn get<'a>(data: *mut c_void) -> &'a IdnSource {
-    // SAFETY: `data` is the Box from `create`, alive until `destroy`; shared, never `&mut`
-    // (its fields are under locks or atomic).
-    unsafe { &*(data as *const IdnSource) }
-}
-
-/// The OBS source pointer, handed to threads and the registry (OBS keeps it valid
-/// until `destroy`, which removes it from both first).
-#[derive(Clone, Copy)]
-struct SourcePtr(*mut ffi::obs_source_t);
-// SAFETY: libobs's source calls used with it (output video and sound, active, name) may be
-// made from any thread; that the source is still alive is each use's to show.
-unsafe impl Send for SourcePtr {}
 
 static WATCHING: AtomicBool = AtomicBool::new(false);
 
@@ -112,29 +99,47 @@ unsafe extern "C" fn create_gpu(
     settings: *mut ffi::obs_data_t,
     source: *mut ffi::obs_source_t,
 ) -> *mut c_void {
-    let gpu = match crate::gpu_view::GpuView::new() {
-        Ok(g) => Some(Arc::new(g)),
-        Err(e) => {
-            log(ffi::LOG_WARNING, &format!("IDN Source (GPU): {e}"));
-            None
-        }
-    };
-    let s = Box::new(IdnSource {
+    guarded("IDN Source (GPU): create", std::ptr::null_mut(), || {
+        let gpu = match crate::gpu_view::GpuView::new() {
+            Ok(g) => Some(Arc::new(g)),
+            Err(e) => {
+                log(ffi::LOG_WARNING, &format!("IDN Source (GPU): {e}"));
+                None
+            }
+        };
+        // SAFETY: OBS's source and settings, for this call.
+        unsafe { made(source, gpu, settings) }
+    })
+}
+
+/// A source of ours for OBS's `source`, started with `settings`: what OBS hands back to
+/// every callback.
+///
+/// # Safety
+/// `source` is OBS's, alive until `destroy`; `settings` are OBS's, live for the call.
+unsafe fn made(
+    source: *mut ffi::obs_source_t,
+    gpu: Option<Arc<crate::gpu_view::GpuView>>,
+    settings: *mut ffi::obs_data_t,
+) -> *mut c_void {
+    let p = Box::into_raw(Box::new(IdnSource {
         source,
         gpu,
         side: SourceSide::new(),
-    });
-    let p = Box::into_raw(s);
-    // SAFETY: `p` was just made from a Box, and the settings are OBS's for this call.
-    unsafe { update(p as *mut c_void, settings) };
-    p as *mut c_void
+    })) as *mut c_void;
+    // SAFETY: `p` was just made from a Box; the caller's settings.
+    unsafe { update(p, settings) };
+    p
 }
 
 unsafe extern "C" fn video_render(data: *mut c_void, _effect: *mut ffi::gs_effect_t) {
-    // SAFETY: `data` is the source from `create_gpu`, alive until `destroy`.
-    if let Some(g) = &unsafe { get(data) }.gpu {
-        g.render();
-    }
+    // SAFETY: `data` is null or the source from `create_gpu`, alive until `destroy`.
+    let s = unsafe { object::<IdnSource>(data) };
+    on("IDN Source (GPU): video_render", s, (), |s| {
+        if let Some(g) = &s.gpu {
+            g.render();
+        }
+    });
 }
 
 unsafe extern "C" fn get_name(_: *mut c_void) -> *const c_char {
@@ -145,90 +150,118 @@ unsafe extern "C" fn create(
     settings: *mut ffi::obs_data_t,
     source: *mut ffi::obs_source_t,
 ) -> *mut c_void {
-    let s = Box::new(IdnSource {
-        source,
-        gpu: None,
-        side: SourceSide::new(),
-    });
-    let p = Box::into_raw(s);
-    // SAFETY: `p` was just made from a Box, and the settings are OBS's for this call.
-    unsafe { update(p as *mut c_void, settings) };
-    p as *mut c_void
+    guarded("IDN Source: create", std::ptr::null_mut(), || {
+        // SAFETY: OBS's source and settings, for this call.
+        unsafe { made(source, None, settings) }
+    })
 }
 
 unsafe extern "C" fn destroy(data: *mut c_void) {
+    if data.is_null() {
+        return;
+    }
     // SAFETY: `data` is the Box from `create` (or `create_gpu`); OBS calls `destroy` once,
     // last.
     let s = unsafe { Box::from_raw(data as *mut IdnSource) };
-    tally_unregister(s.source);
-    s.side.stop();
+    // (Each step on its own: a fault in one must not leave the others undone, as OBS frees
+    // the source after this.)
+    guarded("IDN Source: destroy", (), || tally_unregister(s.source));
+    guarded("IDN Source: destroy", (), || s.side.stop());
+    guarded("IDN Source: destroy", (), move || drop(s));
 }
 
 unsafe extern "C" fn update(data: *mut c_void, settings: *mut ffi::obs_data_t) {
-    // SAFETY: `data` is the source from `create`, alive until `destroy`.
-    let s = unsafe { get(data) };
-    // SAFETY: the settings and the source are OBS's for this call; read before it returns.
-    let cfg = unsafe { SourceSettings::read(&ObsSettings::new(settings), &own_name(s.source)) };
-    if !s.side.needs_restart(&cfg) {
-        return;
+    // SAFETY: `data` is null or the source from `create`, alive until `destroy`.
+    let s = unsafe { object::<IdnSource>(data) };
+    on("IDN Source: update", s, (), |s| {
+        // SAFETY: the settings and the source are OBS's for this call.
+        unsafe { s.update(settings) };
+    });
+}
+
+impl IdnSource {
+    /// The settings taken: the receiving started again if it needs to be.
+    ///
+    /// # Safety
+    /// `settings` are OBS's, live for the call, and so is the source.
+    unsafe fn update(&self, settings: *mut ffi::obs_data_t) {
+        // SAFETY: the caller's settings and our source; read before this returns.
+        let cfg =
+            unsafe { SourceSettings::read(&ObsSettings::new(settings), &own_name(self.source)) };
+        if !self.side.needs_restart(&cfg) {
+            return;
+        }
+        self.side.stop();
+        tally_unregister(self.source);
+        if cfg.source.is_empty() {
+            return;
+        }
+        // SAFETY: our source, alive until `destroy`.
+        unsafe {
+            ffi::obs_source_set_async_unbuffered(self.source, cfg.timing == Timing::Unbuffered)
+        };
+        let sink = sink::ObsSink::new(SourcePtr(self.source), self.gpu.clone());
+        let tally = self.side.start(cfg, Box::new(sink));
+        tally_register(self.source, tally);
+        if WATCHING.load(Ordering::Relaxed) {
+            recompute_tally();
+        }
     }
-    s.side.stop();
-    tally_unregister(s.source);
-    if cfg.source.is_empty() {
-        return;
-    }
-    // SAFETY: our source, alive until `destroy`.
-    unsafe { ffi::obs_source_set_async_unbuffered(s.source, cfg.timing == Timing::Unbuffered) };
-    let sink = sink::ObsSink::new(SourcePtr(s.source), s.gpu.clone());
-    let tally = s.side.start(cfg, Box::new(sink));
-    tally_register(s.source, tally);
-    if WATCHING.load(Ordering::Relaxed) {
-        recompute_tally();
+
+    /// The shown picture's size.
+    fn size(&self) -> (u32, u32) {
+        match &self.gpu {
+            Some(g) => g.size(),
+            None => self.side.size(),
+        }
     }
 }
 
 unsafe extern "C" fn activate(data: *mut c_void) {
-    // SAFETY: `data` is the source from `create`, alive until `destroy`.
-    let s = unsafe { get(data) };
-    s.side.tally().set(Tally {
-        program: true,
-        preview: false,
+    // SAFETY: `data` is null or the source from `create`, alive until `destroy`.
+    let s = unsafe { object::<IdnSource>(data) };
+    on("IDN Source: activate", s, (), |s| {
+        s.side.tally().set(Tally {
+            program: true,
+            preview: false,
+        });
+        if WATCHING.load(Ordering::Relaxed) {
+            recompute_tally();
+        }
     });
-    if WATCHING.load(Ordering::Relaxed) {
-        recompute_tally();
-    }
 }
+
 unsafe extern "C" fn deactivate(data: *mut c_void) {
-    // SAFETY: `data` is the source from `create`, alive until `destroy`.
-    let s = unsafe { get(data) };
-    let tally = s.side.tally();
-    tally.set(Tally {
-        program: false,
-        preview: tally.get().preview,
+    // SAFETY: `data` is null or the source from `create`, alive until `destroy`.
+    let s = unsafe { object::<IdnSource>(data) };
+    on("IDN Source: deactivate", s, (), |s| {
+        let tally = s.side.tally();
+        tally.set(Tally {
+            program: false,
+            preview: tally.get().preview,
+        });
+        if WATCHING.load(Ordering::Relaxed) {
+            recompute_tally();
+        }
     });
-    if WATCHING.load(Ordering::Relaxed) {
-        recompute_tally();
-    }
 }
+
 unsafe extern "C" fn recompute_cb(_: *mut c_void) {
-    if WATCHING.load(Ordering::Relaxed) {
-        recompute_tally();
-    }
+    guarded("IDN Source: show or hide", (), || {
+        if WATCHING.load(Ordering::Relaxed) {
+            recompute_tally();
+        }
+    });
 }
 
 unsafe extern "C" fn get_width(data: *mut c_void) -> u32 {
-    // SAFETY: `data` is the source from `create`, alive until `destroy`.
-    let s = unsafe { get(data) };
-    match &s.gpu {
-        Some(g) => g.size().0,
-        None => s.side.size().0,
-    }
+    // SAFETY: `data` is null or the source from `create`, alive until `destroy`.
+    let s = unsafe { object::<IdnSource>(data) };
+    on("IDN Source: get_width", s, 0, |s| s.size().0)
 }
+
 unsafe extern "C" fn get_height(data: *mut c_void) -> u32 {
-    // SAFETY: `data` is the source from `create`, alive until `destroy`.
-    let s = unsafe { get(data) };
-    match &s.gpu {
-        Some(g) => g.size().1,
-        None => s.side.size().1,
-    }
+    // SAFETY: `data` is null or the source from `create`, alive until `destroy`.
+    let s = unsafe { object::<IdnSource>(data) };
+    on("IDN Source: get_height", s, 0, |s| s.size().1)
 }

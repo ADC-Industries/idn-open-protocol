@@ -110,6 +110,7 @@ impl Watch {
     pub fn tick(&self, a: &Authority, topic_of: &dyn Fn(&str) -> Option<String>) {
         let reports = a.node_reports();
         let devices = self.devices();
+        let linked = self.linked.now();
         let now = Instant::now();
         let mut st = self.state.lock_ok();
         for d in devices.iter().filter(|d| d.kind == DeviceKind::Receiver) {
@@ -131,7 +132,7 @@ impl Watch {
         st.samples.retain(|k, _| ids.contains(k.as_str()));
         let mut now_wrong = Conditions::new();
         for r in &reports {
-            let machine = r.report.attr("name").unwrap_or("").to_owned();
+            let machine = crate::machines::name_of_report(a, r, &linked);
             if let Some(c) = r.report.child("clock") {
                 let unlocked = clock_unlocked(c);
                 if unlocked {
@@ -255,7 +256,7 @@ impl Watch {
             }
         }
         st.alerted = now_wrong;
-        self.clocks_right_again(&st, &reports);
+        self.clocks_right_again(a, &st, &reports, &linked);
         self.attention_events(&mut st, a, &reports);
         self.version_events(a, &reports, topic_of);
         self.code_events(&mut st, a);
@@ -273,7 +274,13 @@ impl Watch {
 
     /// A clock's outage told by its machine whose end never came (the Node stopped before
     /// it was right again), over by what the machine reports now.
-    fn clocks_right_again(&self, st: &WatchState, reports: &[NodeReport]) {
+    fn clocks_right_again(
+        &self,
+        a: &Authority,
+        st: &WatchState,
+        reports: &[NodeReport],
+        linked: &crate::machines::LinkSides,
+    ) {
         for fp in self
             .events
             .out_for(CLOCK_UNLOCKED, UNLOCKED_ALERT.as_secs())
@@ -288,7 +295,7 @@ impl Watch {
             if clock_unlocked(c) || st.alerted.contains_key(&key) {
                 continue;
             }
-            let name = r.report.attr("name").unwrap_or("").to_owned();
+            let name = crate::machines::name_of_report(a, r, linked);
             let w = Wrong {
                 text: format!("{name}: the site clock isn't locked"),
                 name,
@@ -337,7 +344,7 @@ impl Watch {
                 None => continue,
             };
             let name = crate::machines::name_now(
-                report.and_then(|r| r.attr("name")),
+                report.and_then(crate::machines::reported_name),
                 side.and_then(|s| s.record["name"].as_str()),
                 &d.name,
             );
@@ -496,16 +503,29 @@ impl Watch {
 
     /// The site as metrics (Prometheus text format, version 0.0.4).
     pub fn metrics(&self, a: &Authority) -> String {
-        let reports = a.node_reports();
+        // (One name for a machine in every series, the machine list's.)
+        let linked = self.linked.now();
+        let reports = crate::machines::named(a, &linked, a.node_reports());
         let st = self.state.lock_ok();
         let mut m = Metrics::default();
         for d in a.devices() {
             let r = reports.iter().find(|r| r.fingerprint == d.fingerprint);
+            let machine = crate::machines::name_now(
+                r.and_then(|r| r.report.attr("name")),
+                linked
+                    .get(&d.fingerprint)
+                    .and_then(|l| l.record["name"].as_str()),
+                &d.name,
+            );
+            // (As the machine list's `online`: over the LAN's trust connection or the link.
+            // It went by the report alone, and said 0 for every machine on the link only.)
+            let link = linked.get(&d.fingerprint);
+            let online = !crate::machines::connections(r.is_some(), link).is_empty();
             m.put(
                 "idn_machine_online",
-                "Whether the machine reports to the Site Manager",
-                &[("machine", &d.name), ("fingerprint", &d.fingerprint)],
-                r.is_some() as u8 as f64,
+                "Whether the machine is connected to the Site Manager (on the LAN or by its link)",
+                &[("machine", machine), ("fingerprint", &d.fingerprint)],
+                online as u8 as f64,
             );
         }
         for r in &reports {
@@ -719,7 +739,7 @@ fn put_stream(m: &mut Metrics, d: &Device, loss: Option<f64>) {
     }
 }
 
-/// One machine's clock and links as metrics.
+/// One machine's clock and links as metrics (`r` under its machine's name in the site).
 fn put_machine(m: &mut Metrics, r: &NodeReport) {
     let machine = r.report.attr("name").unwrap_or("");
     let base = [

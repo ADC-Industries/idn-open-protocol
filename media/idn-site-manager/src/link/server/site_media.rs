@@ -257,7 +257,7 @@ impl SiteManager {
                     said: None,
                 };
                 let me = self.downgrade();
-                let spec = ChildSpec::new(codec)
+                let mut spec = ChildSpec::new(codec)
                     .args(want.args())
                     .env("IDN_SITE_LINK_TOKEN", &token)
                     .log_as("site media")
@@ -282,6 +282,9 @@ impl SiteManager {
                             }
                         }
                     });
+                if let Some(node) = &self.0.cfg.node {
+                    spec = spec.env("IDN_NODE", node);
+                }
                 Some(Keeper::start(spec))
             } else {
                 *self.0.gateway.lock_ok() = GatewayNow {

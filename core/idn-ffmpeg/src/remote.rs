@@ -142,7 +142,7 @@ impl Feed {
             } => {
                 let start = Instant::now();
                 loop {
-                    if let Some((frame, _)) = dec.receive()? {
+                    if let Some((frame, _)) = dec.receive_or_skip()? {
                         let p = crate::player::to_planar(frame, scaler, scaled, None)?;
                         return Ok(Raw {
                             planes: p.planes,

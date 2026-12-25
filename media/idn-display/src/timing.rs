@@ -33,8 +33,15 @@ const STALE: Duration = Duration::from_millis(500);
 const LEAD_SLACK: Duration = Duration::from_millis(5);
 
 /// A draw this close to the next refresh is not made for it (it would miss it and show
-/// a refresh later): the refresh's own wake draws for the one after.
+/// a refresh later): the refresh's own wake draws for the one after. At most half the
+/// period ([`present_margin`]).
 const PRESENT_MARGIN: Duration = Duration::from_millis(4);
+
+/// [`PRESENT_MARGIN`] on a screen refreshing every `period`: half of it where that is less
+/// (from 125 Hz up), or no draw would ever be early enough on a 250 Hz screen.
+fn present_margin(period: Duration) -> Duration {
+    PRESENT_MARGIN.min(period / 2)
+}
 
 /// The index of the picture to show at `refresh` among pictures whose moments are
 /// `moments` (oldest first; `None`: a picture with no moment, due at once): the newest
@@ -271,7 +278,7 @@ pub enum Target {
 /// What `clock` says to draw at `now`.
 pub fn target(clock: &RefreshClock, now: Instant) -> Target {
     match (clock.next_after(now), clock.period()) {
-        (Some(next), Some(p)) if next.duration_since(now) >= PRESENT_MARGIN => {
+        (Some(next), Some(p)) if next.duration_since(now) >= present_margin(p) => {
             Target::Refresh(next, p)
         }
         (Some(_), Some(_)) => Target::Wait,
@@ -521,6 +528,26 @@ mod tests {
         }
         // 2 ms before the next: not for it.
         assert_eq!(target(&c, last + P60 - ms(2.0)), Target::Wait);
+    }
+
+    /// On a fast screen a draw just after a refresh is made for the next one (with 4 ms
+    /// asked of a 4 ms period, none ever was).
+    #[test]
+    fn a_fast_screen_is_drawn_for_its_next_refresh() {
+        let t0 = Instant::now();
+        for hz in [240.0, 250.0, 360.0] {
+            let p = Duration::from_secs_f64(1.0 / hz);
+            let mut c = RefreshClock::new(Some(p));
+            for k in 0..16 {
+                c.push(t0 + p * k);
+            }
+            let last = t0 + p * 15;
+            assert!(
+                matches!(target(&c, last + ms(0.5)), Target::Refresh(..)),
+                "{hz} Hz"
+            );
+            assert_eq!(target(&c, last + p - ms(0.5)), Target::Wait, "{hz} Hz");
+        }
     }
 
     #[test]

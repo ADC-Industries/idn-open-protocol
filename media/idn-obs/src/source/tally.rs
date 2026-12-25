@@ -67,17 +67,19 @@ pub(crate) fn unwatch_frontend() {
 
 unsafe extern "C" fn on_frontend_event(event: ffi::obs_frontend_event, _: *mut c_void) {
     use ffi::*;
-    if matches!(
-        event,
-        obs_frontend_event_OBS_FRONTEND_EVENT_SCENE_CHANGED
-            | obs_frontend_event_OBS_FRONTEND_EVENT_PREVIEW_SCENE_CHANGED
-            | obs_frontend_event_OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED
-            | obs_frontend_event_OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED
-            | obs_frontend_event_OBS_FRONTEND_EVENT_FINISHED_LOADING
-            | obs_frontend_event_OBS_FRONTEND_EVENT_TRANSITION_STOPPED
-    ) {
-        recompute_tally();
-    }
+    guarded("IDN Source: frontend event", (), || {
+        if matches!(
+            event,
+            obs_frontend_event_OBS_FRONTEND_EVENT_SCENE_CHANGED
+                | obs_frontend_event_OBS_FRONTEND_EVENT_PREVIEW_SCENE_CHANGED
+                | obs_frontend_event_OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED
+                | obs_frontend_event_OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED
+                | obs_frontend_event_OBS_FRONTEND_EVENT_FINISHED_LOADING
+                | obs_frontend_event_OBS_FRONTEND_EVENT_TRANSITION_STOPPED
+        ) {
+            recompute_tally();
+        }
+    });
 }
 
 /// Tally for every IDN source: program = the source is active (in the program output,

@@ -110,7 +110,7 @@ impl Switcher {
     /// `id` as a bus takes it: a scene; an input that isn't one is refused (§S.3).
     pub(super) fn bus_scene(&self, id: u32) -> Result<(), String> {
         let slot = self.slot(id)?;
-        if matches!(slot.source, Source::Scene) {
+        if matches!(slot.source(), Source::Scene) {
             Ok(())
         } else {
             Err(format!(
@@ -202,7 +202,7 @@ impl Switcher {
         had: impl Fn(&crate::scene::Item) -> bool,
     ) -> Result<(), String> {
         let slot = self.slot(id)?;
-        if !matches!(slot.source, Source::Scene) {
+        if !matches!(slot.source(), Source::Scene) {
             return Err(format!("input {id} is not a scene"));
         }
         if items.len() > crate::scene::MAX_ITEMS {
@@ -362,7 +362,7 @@ impl Switcher {
         }
         if let crate::scene::ItemSource::Input(src) = def.source {
             let slot = self.slot(src)?;
-            if matches!(slot.source, Source::Scene) {
+            if matches!(slot.source(), Source::Scene) {
                 // (A scene in every scene would hold itself.)
                 return Err("a global layer shows an input, not a scene".into());
             }
@@ -467,7 +467,7 @@ impl Switcher {
                         self.slot(i)?;
                     }
                     TileKind::Scene(i) => {
-                        if !matches!(self.slot(i)?.source, Source::Scene) {
+                        if !matches!(self.slot(i)?.source(), Source::Scene) {
                             return Err(format!("input {i} is not a scene"));
                         }
                     }
@@ -482,7 +482,7 @@ impl Switcher {
         self.edit(|_| Ok(()))
     }
 
-    /// Sends the multiview on the network as `name (Multiview)` (§S.7), or stops it — at
+    /// Sends the multiview on the network as `name Multiview` (§S.7), or stops it — at
     /// run time; the API's multiview picture works either way.
     pub fn multiview_output(&self, on: bool) -> Result<(), String> {
         let sh = &self.shared;
@@ -492,7 +492,7 @@ impl Switcher {
             // every frame; one made by a call at the same time is kept.
             let o = Output::new(
                 &sh.outs.publisher,
-                OutputConfig::new(&format!("{} (Multiview)", sh.cfg.name)),
+                OutputConfig::new(&extra_source_name(&sh.cfg.name, MULTIVIEW_OUTPUT)),
             )
             .map_err(|e| format!("the multiview's output: {e}"))?;
             o.set_frame_rate(multiview_rate(sh.cfg.fps));
@@ -577,6 +577,24 @@ impl Switcher {
             sh.monitor.monitor_net.port(),
         ));
         v
+    }
+
+    /// The full names that are this switcher's own: every output's ([`outputs`](Self::outputs))
+    /// and those of its preview, multiview and monitor, sent now or not.
+    pub fn own_names(&self) -> Vec<String> {
+        let sh = &self.shared;
+        let own = &sh.cfg.name;
+        std::iter::once(own.clone())
+            .chain(EXTRA_OUTPUTS.iter().map(|o| extra_source_name(own, o)))
+            .map(|n| sh.outs.publisher.full_name(&n))
+            .chain(
+                sh.outs
+                    .mix_outs
+                    .lock_ok()
+                    .values()
+                    .map(|o| o.name().to_owned()),
+            )
+            .collect()
     }
 
     /// Waits until the version ([`version`](Self::version)) moves past `after` (or

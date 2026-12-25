@@ -424,6 +424,11 @@ pub(crate) fn heard(identity: &Element) {
         .next()
         .map(VideoSettings::from_element)
         .unwrap_or_default();
+    take(v);
+}
+
+/// The machine's settings are `v` from now on.
+fn take(v: VideoSettings) {
     // The pool's size set before the settings are published: whoever sees the new
     // settings sees the pool sized by them (a test that looked in between saw the old
     // size).
@@ -439,6 +444,12 @@ pub(crate) fn heard(identity: &Element) {
 /// from their connection.
 pub fn set_here(identity: &Element) {
     heard(identity);
+}
+
+/// The Node running in this process stopped ([`set_here`]): none heard, all unset again
+/// rather than the stopped Node's.
+pub fn clear_here() {
+    take(VideoSettings::default());
 }
 
 #[cfg(test)]

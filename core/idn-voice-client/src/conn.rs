@@ -13,9 +13,14 @@
 //!   [`Conn::quic_connection`]. A port with no room now closes the connection as busy
 //!   ([`Refused::Busy`]): tried again soon.
 //!
+//! App data ([`Conn::data`]) never holds the rest up: on QUIC it has a second stream, opened
+//! after `hello` (its first frame `data_stream`), of a lower priority; on the WebSocket a
+//! long message goes in pieces, everything else waiting sent before the next piece.
+//!
 //! Either way the server's first message is `hello` (or `bye`/`error` and the end).
 
 use crate::config::{Config, ResumeState, parse_url, split_host_port};
+use crate::data::{Outgoing, QUEUE, ToSend};
 use crate::event::Transport;
 use crate::framing::{KIND_JSON, KIND_SOUND, MAX_FROM_SERVER, read_frame, write_frame};
 use crate::tls;
@@ -30,8 +35,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-/// A message either way.
-#[derive(Debug)]
+/// A message either way. (No `Debug`: it may carry an app's data.)
 pub(crate) enum Wire {
     Json(String),
     Sound(Vec<u8>),
@@ -50,11 +54,17 @@ const DATAGRAM_RECEIVE: usize = 64 * 1024;
 /// rather than delaying the newest (a datagram talk is live or not at all).
 const DATAGRAM_SEND: usize = 16 * 1024;
 
+/// How long the server may take to allow the app data's stream; past it (a server that takes
+/// one stream alone) app data goes on the commands' stream.
+const DATA_OPEN: Duration = Duration::from_secs(2);
+
 /// A connection that said `hello`.
 pub(crate) struct Conn {
     pub transport: Transport,
     pub tx: mpsc::Sender<Wire>,
     pub rx: mpsc::Receiver<Wire>,
+    /// App data to the server (what comes is in `rx`).
+    pub data: mpsc::Sender<ToSend>,
     /// The server is the pinned one: QUIC (its pin is required), or TLS whose leaf
     /// certificate matched `cert_sha256` (not a public authority's, not plain).
     pub pinned: bool,
@@ -215,7 +225,10 @@ fn first(text: &str) -> Result<Value, Refused> {
                 Err(Refused::Other(e))
             }
         }
-        _ => Err(Refused::Other(format!("not a hello first: {text:.200}"))),
+        _ => Err(Refused::Other(format!(
+            "not a hello first: {:.40}",
+            v["t"].as_str().unwrap_or("no t")
+        ))),
     }
 }
 
@@ -328,11 +341,19 @@ pub(crate) async fn websocket(
             }
         }
     });
+    let (data, data_rx) = mpsc::channel(QUEUE);
+    let mut data_out = Outgoing::new(data_rx);
     let writer = tokio::spawn(async move {
-        while let Some(w) = out_rx.recv().await {
-            let m = match w {
-                Wire::Json(s) => Message::text(s),
-                Wire::Sound(b) | Wire::Datagram(b) => Message::binary(b),
+        loop {
+            let m = tokio::select! {
+                // Whatever else waits goes before the next piece of app data.
+                biased;
+                w = out_rx.recv() => match w {
+                    Some(Wire::Json(s)) => Message::text(s),
+                    Some(Wire::Sound(b) | Wire::Datagram(b)) => Message::binary(b),
+                    None => break,
+                },
+                p = data_out.next() => Message::text(p),
             };
             if sink.send(m).await.is_err() {
                 break;
@@ -345,6 +366,7 @@ pub(crate) async fn websocket(
             transport: Transport::WebSocket,
             tx,
             rx,
+            data,
             pinned,
             quic: None,
             tasks: vec![reader, writer],
@@ -496,7 +518,8 @@ async fn quic_one(
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(times.keepalive));
     t.max_idle_timeout(Some(times.idle.try_into().map_err(other)?));
-    // Voice uses the one stream the client opens; the server opens none.
+    // Voice uses the streams the client opens (the session's, app data's); the server
+    // opens none.
     t.max_concurrent_bidi_streams(0u32.into());
     t.max_concurrent_uni_streams(0u32.into());
     // Datagrams taken (a `datagram` site sends sound that way) and sent, each way
@@ -545,6 +568,14 @@ async fn quic_one(
     let (tx, mut out_rx) = mpsc::channel::<Wire>(WRITER_QUEUE);
     // The datagrams' reader ends with the stream's (the incoming channel then closes).
     let (stream_done, mut stream_ended) = tokio::sync::oneshot::channel::<()>();
+    // (Its ways into both channels weak: the stream's reader and `flush` end them.)
+    let (data, data_rx) = mpsc::channel(QUEUE);
+    let data_task = tokio::spawn(app_data(
+        conn.clone(),
+        data_rx,
+        tx.downgrade(),
+        in_tx.downgrade(),
+    ));
     let datagram_in = in_tx.clone();
     let dconn = conn.clone();
     let datagrams = tokio::spawn(async move {
@@ -601,23 +632,85 @@ async fn quic_one(
             transport: Transport::Quic,
             tx,
             rx,
+            data,
             pinned: true,
             quic: Some(conn),
             // (The writer second: `flush` waits on it.)
-            tasks: vec![reader, writer, datagrams],
+            tasks: vec![reader, writer, datagrams, data_task],
         },
         hello,
     ))
+}
+
+/// App data on QUIC, both ways, on a stream of its own. Where the server doesn't give the
+/// stream, or ends it, what is still to go goes on the commands' stream, the message being
+/// written then too. (A frame the stream didn't take whole never reached the server: sent
+/// there, it still goes once.)
+async fn app_data(
+    conn: quinn::Connection,
+    mut out: mpsc::Receiver<ToSend>,
+    commands: mpsc::WeakSender<Wire>,
+    incoming: mpsc::WeakSender<Wire>,
+) {
+    // The message being written; kept out here, as `writing` is dropped when `reading` ends
+    // first.
+    let mut left: Option<String> = None;
+    if let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(DATA_OPEN, conn.open_bi()).await {
+        // After the commands and the sound of the session's stream (priority 0).
+        let _ = send.set_priority(-1);
+        let reading = async {
+            while let Ok(Some((kind, b))) = read_frame(&mut recv, MAX_FROM_SERVER).await {
+                if kind != KIND_JSON {
+                    continue;
+                }
+                let Some(tx) = incoming.upgrade() else {
+                    return;
+                };
+                let w = Wire::Json(String::from_utf8_lossy(&b).into_owned());
+                if tx.send(w).await.is_err() {
+                    return;
+                }
+            }
+        };
+        let writing = async {
+            let first = br#"{"t":"data_stream"}"#;
+            if write_frame(&mut send, KIND_JSON, first).await.is_err() {
+                return;
+            }
+            while let Some((m, _)) = out.recv().await {
+                let m = left.insert(m);
+                if write_frame(&mut send, KIND_JSON, m.as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                left = None;
+            }
+        };
+        tokio::select! {
+            _ = reading => {}
+            _ = writing => {}
+        }
+    }
+    loop {
+        let next = match left.take() {
+            Some(m) => Some(m),
+            None => out.recv().await.map(|(m, _)| m),
+        };
+        let (Some(m), Some(tx)) = (next, commands.upgrade()) else {
+            return;
+        };
+        let _ = tx.send(Wire::Json(m)).await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A port with no room now closes the connection as busy (as a door does, code
-    /// `0x11`): told apart from another close; the site's name went as the server name.
-    #[tokio::test]
-    async fn a_busy_close_is_told_apart_and_the_site_s_name_is_sent() {
+    /// A QUIC server on this machine with a certificate of its own, and its pin.
+    fn server(transport: quinn::TransportConfig) -> (quinn::Endpoint, [u8; 32]) {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
         let cert = rcgen::CertificateParams::new(vec!["idn-link".to_owned()])
             .unwrap()
@@ -637,10 +730,75 @@ mod tests {
             )
             .unwrap();
         st.alpn_protocols = vec![tls::ALPN_VOICE.to_vec()];
-        let sc = quinn::ServerConfig::with_crypto(Arc::new(
+        let mut sc = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(st).unwrap(),
         ));
+        sc.transport_config(Arc::new(transport));
         let server = quinn::Endpoint::server(sc, "127.0.0.1:0".parse().unwrap()).unwrap();
+        (server, pin)
+    }
+
+    /// The server ends the app data's stream while a message is half written: it goes on
+    /// the commands' stream, once, and those after it too.
+    #[tokio::test]
+    async fn a_message_half_written_when_the_stream_ends_goes_with_the_commands() {
+        const WITHIN: Duration = Duration::from_secs(5);
+        async fn next(sent: &mut mpsc::Receiver<Wire>) -> String {
+            match tokio::time::timeout(WITHIN, sent.recv()).await {
+                Ok(Some(Wire::Json(m))) => m,
+                _ => panic!("no message on the commands' stream"),
+            }
+        }
+        // (Room for a small part of the message, never read.)
+        let mut t = quinn::TransportConfig::default();
+        t.stream_receive_window(1024u32.into());
+        let (server, pin) = server(t);
+        let addr = server.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let (mut send, recv) = conn.accept_bi().await.unwrap();
+            send.finish().unwrap();
+            // (Held, not stopped: the client's write only waits.)
+            let _held = (server, recv);
+            conn.closed().await;
+        });
+        let crypto =
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls::link_config(pin).unwrap())
+                .unwrap();
+        let client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let conn = client
+            .connect_with(quinn::ClientConfig::new(Arc::new(crypto)), addr, "idn-link")
+            .unwrap()
+            .await
+            .unwrap();
+        let (data, data_rx) = mpsc::channel::<ToSend>(QUEUE);
+        let (commands, mut sent) = mpsc::channel(WRITER_QUEUE);
+        let (incoming, _in_rx) = mpsc::channel(WRITER_QUEUE);
+        let long = "x".repeat(20_000);
+        data.send((long.clone(), 0)).await.unwrap();
+        let task = tokio::spawn(app_data(
+            conn.clone(),
+            data_rx,
+            commands.downgrade(),
+            incoming.downgrade(),
+        ));
+        assert_eq!(next(&mut sent).await, long);
+        data.send(("after".into(), 0)).await.unwrap();
+        assert_eq!(next(&mut sent).await, "after");
+        drop(data);
+        tokio::time::timeout(WITHIN, task).await.unwrap().unwrap();
+        conn.close(0u32.into(), b"");
+        tokio::time::timeout(WITHIN, serving)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A port with no room now closes the connection as busy (as a door does, code
+    /// `0x11`): told apart from another close; the site's name went as the server name.
+    #[tokio::test]
+    async fn a_busy_close_is_told_apart_and_the_site_s_name_is_sent() {
+        let (server, pin) = server(quinn::TransportConfig::default());
         let addr = server.local_addr().unwrap();
         // Each connection closed at once with the next code; the name it sent told.
         let (named_tx, mut named) = mpsc::unbounded_channel::<Option<String>>();

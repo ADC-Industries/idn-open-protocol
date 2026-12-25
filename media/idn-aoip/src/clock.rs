@@ -126,14 +126,7 @@ pub fn idn_timestamp(t: u64) -> i64 {
 /// A PTP clock identity ("aa-bb-…" or hex) as its 8 bytes.
 pub fn clock_identity(text: &str) -> Option<[u8; 8]> {
     let hex: String = text.chars().filter(char::is_ascii_hexdigit).collect();
-    if hex.len() != 16 {
-        return None;
-    }
-    let mut id = [0u8; 8];
-    for (i, b) in id.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(id)
+    idn_common::hex::unhex(&hex)?.try_into().ok()
 }
 
 #[cfg(test)]

@@ -353,6 +353,45 @@ fn a_set_aside_plugin_shows_with_the_errors_but_does_not_refuse_new_ones() {
     assert_eq!(load[0]["strip"], strip_name(5));
 }
 
+/// A plugin that couldn't be started again shows with its strip's errors until it can, and
+/// neither counts as a chain that stopped answering (the host was let go of ten seconds
+/// on) nor refuses a plugin added; it goes with its chain.
+#[test]
+fn a_plugin_that_cant_start_again_is_said_and_its_chain_goes_on() {
+    let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+        "/nonexistent/idn-plugin-host",
+    )));
+    let heard = p.heard();
+    let failed = |index: usize| {
+        heard.event(
+            &json!({"event": "plugin_failed", "chain": 3, "index": index,
+            "error": format!("P{index} couldn't be started again")}),
+        );
+    };
+    failed(0);
+    failed(1);
+    assert!(p.stuck_since.lock_ok().is_empty());
+    assert!(p.load_errors().is_empty());
+    let all = p.errors();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0]["strip"], strip_name(3));
+    let said = all[0]["error"].as_str().unwrap().to_owned();
+    assert!(said.contains("P0") && said.contains("P1"), "{said}");
+    // One started again since: the other's stays, also when the strip answers again.
+    heard.event(&json!({"event": "plugin_running", "chain": 3, "index": 0}));
+    heard.event(&json!({"event": "running", "chain": 3}));
+    assert_eq!(p.errors()[0]["error"], "P1 couldn't be started again");
+    p.built
+        .lock_ok()
+        .insert(3, chain(vec![insert("clap:/a#x", "s0", false)]));
+    let _ = p.apply(&Settings::new(2), false);
+    assert!(p.errors().is_empty());
+    // A chain whose sound ended is stuck.
+    heard.event(&json!({"event": "failed", "chain": 3, "error": "ended"}));
+    assert!(p.stuck_since.lock_ok().contains_key(&3));
+    assert_eq!(p.errors()[0]["error"], "ended");
+}
+
 /// A host that stops with no plugin in use is let go of by the next look at the settings,
 /// though they ask for nothing: held on to, it was said to have stopped again and again.
 #[cfg(unix)]

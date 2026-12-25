@@ -83,18 +83,9 @@ impl Told for Speed {
 }
 
 impl Speed {
-    /// `limit`, the location `location`'s (its id), shared by nobody yet.
-    pub fn new(location: &str, limit: &str) -> Arc<Speed> {
-        Speed::on(location, limit, Machine::this())
-    }
-
-    /// [`Speed::new`], its busy members counted with those `machine` has for the location
-    /// (`None`: with nobody's).
-    pub fn on(location: &str, limit: &str, machine: Option<Arc<Machine>>) -> Arc<Speed> {
-        Speed::with(location, limit, machine, Live::this())
-    }
-
-    /// [`Speed::on`], paused and slowed by `live`.
+    /// `limit`, the location `location`'s (its id), shared by nobody yet: its busy members
+    /// counted with those `machine` has for the location (`None`: with nobody's), paused and
+    /// slowed by `live`.
     pub fn with(
         location: &str,
         limit: &str,
@@ -452,7 +443,7 @@ mod tests {
 
     #[test]
     fn members_come_and_go() {
-        let s = Speed::new("loc-a", " 8M ");
+        let s = Speed::with("loc-a", " 8M ", None, Live::new());
         assert_eq!(s.limit(), "8M");
         // (No rclone needed: one gone is skipped.)
         let m = {

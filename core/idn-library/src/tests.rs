@@ -277,6 +277,24 @@ fn the_client_filters_by_kind_and_undoes_an_overwrite() {
     drop(server);
 }
 
+/// A fetch stopped on its way leaves no file; the next one brings it whole.
+#[test]
+fn a_fetch_ends_when_told() {
+    let base = idn_common::testing::TempDir::new("lib-client-stop");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Notes.pdf"), b"%PDF notes").unwrap();
+    let server = server::LibraryServer::open(&dir, "MyLibrary").unwrap();
+    let lib = Library::over(served(&server), Duration::from_secs(5)).unwrap();
+    let id = lib.catalog().unwrap().items[0].id.clone();
+    let to = base.join("copy.pdf");
+    assert!(lib.fetch_until(&id, &to, &|| true, &mut |_, _| {}).is_err());
+    assert!(!to.exists());
+    lib.fetch_until(&id, &to, &|| false, &mut |_, _| {})
+        .unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), b"%PDF notes");
+}
+
 /// A recording read from another machine: its facts, its files, one file fetched by
 /// its path in it, never one outside it.
 #[test]

@@ -60,9 +60,18 @@ pub(crate) fn lan_tags(store: &idn_store::Store, log_name: Option<&str>) -> LanT
     out
 }
 
+/// The name a Node's report gives its machine, when it was set on purpose: `None` for the
+/// host name a Node goes by for want of one (`name_default`), which never takes the place
+/// of the name the machine has here.
+pub(crate) fn reported_name(report: &Element) -> Option<&str> {
+    report
+        .attr("name")
+        .filter(|n| !n.is_empty() && report.attr("name_default") != Some("true"))
+}
+
 /// A machine's name now, the one rule every list and event about a machine names it by
-/// (§SM.7): its Node's as its last report says (a rename on its panel shows there first),
-/// else its link record's (its last hello's, or its last report's: the record follows a
+/// (§SM.7): its Node's as its last report says (a rename on its panel shows there first;
+/// [`reported_name`]), else its link record's (its last hello's, or its last report's: the record follows a
 /// rename, `SiteManager::follow_name`), else as enrolled. Empty ones are passed over. (One machine's events said "machine r" and "R".)
 pub(crate) fn name_now<'a>(
     report: Option<&'a str>,
@@ -82,7 +91,7 @@ pub(crate) fn name_on_site(a: &idn_authority::Authority, fp: &str, record: Optio
         .node_reports()
         .into_iter()
         .find(|r| r.fingerprint == fp)
-        .and_then(|r| r.report.attr("name").map(str::to_owned));
+        .and_then(|r| reported_name(&r.report).map(str::to_owned));
     let enrolled = a
         .devices()
         .into_iter()
@@ -90,6 +99,58 @@ pub(crate) fn name_on_site(a: &idn_authority::Authority, fp: &str, record: Optio
         .map(|d| d.name)
         .unwrap_or_default();
     name_now(reported.as_deref(), record, &enrolled).to_owned()
+}
+
+/// [`name_now`] of the machine whose report `r` is (`linked`: what the link knows).
+pub(crate) fn name_of_report(
+    a: &idn_authority::Authority,
+    r: &idn_authority::NodeReport,
+    linked: &LinkSides,
+) -> String {
+    reported_name(&r.report)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let record = linked
+                .get(&r.fingerprint)
+                .and_then(|l| l.record["name"].as_str());
+            name_on_site(a, &r.fingerprint, record)
+        })
+}
+
+/// The `reports`, each under its machine's name in this site ([`name_now`]) where it gives
+/// only a default (`linked`: what the link knows): what shows a report's own `name` (the
+/// routing matrix, its presets, the network's devices, the metrics) names a machine as the
+/// machine list does. (An enrolled `front-pc` was `FRONT-PC` there, a second machine to
+/// look at.)
+pub(crate) fn named(
+    a: &idn_authority::Authority,
+    linked: &LinkSides,
+    mut reports: Vec<idn_authority::NodeReport>,
+) -> Vec<idn_authority::NodeReport> {
+    let mut enrolled: Option<BTreeMap<String, String>> = None;
+    for r in &mut reports {
+        if reported_name(&r.report).is_some() {
+            continue;
+        }
+        let enrolled = enrolled.get_or_insert_with(|| {
+            a.devices()
+                .into_iter()
+                .map(|d| (d.fingerprint, d.name))
+                .collect()
+        });
+        let record = linked
+            .get(&r.fingerprint)
+            .and_then(|l| l.record["name"].as_str());
+        let known = enrolled.get(&r.fingerprint).map_or("", String::as_str);
+        let name = name_now(None, record, known).to_owned();
+        // (Known by no name: as reported.)
+        if name.is_empty() {
+            continue;
+        }
+        r.report.attrs.retain(|(k, _)| k != "name");
+        r.report.attrs.push(("name".to_owned(), name));
+    }
+    reports
 }
 
 /// A machine's tags (§SM.4.5): its link record's when it has one (`link`), else those it
@@ -235,6 +296,21 @@ pub(crate) fn connections(trust: bool, link: Option<&LinkSide>) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// A machine is connected by the LAN's trust connection, by its link, or by both; one
+    /// on the link only is online too (a metric said it wasn't).
+    #[test]
+    fn a_machine_on_the_link_only_is_connected() {
+        let link = |online| LinkSide {
+            online,
+            ..Default::default()
+        };
+        assert!(connections(false, None).is_empty());
+        assert!(connections(false, Some(&link(false))).is_empty());
+        assert_eq!(connections(false, Some(&link(true))), ["link"]);
+        assert_eq!(connections(true, Some(&link(false))), ["trust"]);
+        assert_eq!(connections(true, Some(&link(true))), ["trust", "link"]);
+    }
+
     /// A report's health values, and the newer of a name when the link has it too.
     #[test]
     fn health_values_from_the_report_and_the_link() {
@@ -291,6 +367,76 @@ mod tests {
         assert_eq!(name_now(None, Some("R"), "machine r"), "R");
         assert_eq!(name_now(Some(""), Some(""), "machine r"), "machine r");
         assert_eq!(name_now(None, None, "machine r"), "machine r");
+    }
+
+    /// A Node's host name, said to be only a default, isn't taken for the machine's name.
+    #[test]
+    fn a_default_name_doesnt_rename_a_machine() {
+        let report = |default: &str| {
+            Element::new("idn_node_report")
+                .with_attr("name", "HOST")
+                .with_attr("name_default", default)
+        };
+        let (set, default) = (report("false"), report("true"));
+        assert_eq!(name_now(reported_name(&set), Some("Stage"), "x"), "HOST");
+        assert_eq!(
+            name_now(reported_name(&default), Some("Stage"), "x"),
+            "Stage"
+        );
+        assert_eq!(name_now(reported_name(&default), None, "x"), "x");
+    }
+
+    /// The matrix, the presets and the network's devices name a machine as the list does: a
+    /// report's default name gives way to the record's, else the enrolled one; a set one
+    /// stays.
+    #[test]
+    fn reports_go_by_the_machines_name_in_the_site() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-named-reports");
+        let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+            state_dir: dir.join("authority"),
+            passphrase: None,
+        })
+        .unwrap();
+        let key = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+        a.enrol_approved(&key.spki(), "front-pc", "app").unwrap();
+        let fp = a.devices()[0].fingerprint.clone();
+        let report = |fp: &str, name: &str, default: &str| idn_authority::NodeReport {
+            fingerprint: fp.into(),
+            report: Element::new("idn_node_report")
+                .with_attr("name", name)
+                .with_attr("name_default", default)
+                .with_child(Element::new("audio_tx").with_attr("name", "Mic"))
+                .with_child(Element::new("audio_rx").with_attr("name", "Desk"))
+                .with_child(Element::new("netaudio").with_attr("read_only", "true"))
+                .with_child(Element::new("network_devices")),
+            age: std::time::Duration::ZERO,
+            address: None,
+        };
+        let names = |linked: &LinkSides, default: &str| {
+            let reports = named(&a, linked, vec![report(&fp, "FRONT-PC", default)]);
+            let audio = crate::status::audio_json(&reports, &[]);
+            let net = crate::netaudio::devices_json(&reports);
+            let all = [
+                audio["transmitters"][0]["machine"].clone(),
+                audio["receivers"][0]["machine"].clone(),
+                net["machines"][0]["name"].clone(),
+                net["read_only"][0].clone(),
+                crate::presets::snapshot(&reports)[0]["machine"].clone(),
+            ];
+            assert!(all.iter().all(|n| *n == all[0]), "{all:?}");
+            all[0].as_str().unwrap().to_owned()
+        };
+        assert_eq!(names(&LinkSides::new(), "true"), "front-pc");
+        assert_eq!(names(&LinkSides::new(), "false"), "FRONT-PC");
+        let side = LinkSide {
+            record: json!({"name": "Stage"}),
+            ..Default::default()
+        };
+        let linked = LinkSides::from([(fp.clone(), side)]);
+        assert_eq!(names(&linked, "true"), "Stage");
+        // A machine the site has no name for: as it reports.
+        let r = named(&a, &linked, vec![report("ff", "PC", "true")]);
+        assert_eq!(r[0].report.attr("name"), Some("PC"));
     }
 
     /// A machine's tags: its record's when it has one, else those it was given on the LAN.

@@ -1,9 +1,10 @@
 //! `idn audio recv`: an IDN source played on a sound card; and the routable receiver
 //! (`recv --routable`, and `mic`'s).
 
-use super::{finish, level, through};
+use super::{finish, jumps, level, through};
 use crate::{Playback, PlaybackConfig};
 use idn_common::sync::LockOk as _;
+use idn_open_protocol::discovery;
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -168,7 +169,7 @@ pub(super) fn recv_routable(
             for (tx, lane) in lanes.lock_ok().iter() {
                 let st = lane.stats();
                 println!(
-                    "      {tx}: {} blocks ({} ch {} Hz), {}, correction {:+.1} ppm, underruns {}, pauses {}, dropped {:.0} ms{}",
+                    "      {tx}: {} blocks ({} ch {} Hz), {}, correction {:+.1} ppm, underruns {}, pauses {}, dropped {:.0} ms, {}{}",
                     st.blocks_in,
                     st.source_channels,
                     st.source_rate,
@@ -177,6 +178,7 @@ pub(super) fn recv_routable(
                     st.underruns,
                     st.pauses,
                     st.dropped_ms,
+                    jumps(&st),
                     through(&st),
                 );
             }
@@ -267,11 +269,10 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
         return;
     }
     let source = source.unwrap_or_else(|| args.fail("missing source"));
-    let host = idn_open_protocol::discovery::hostname().to_uppercase();
     let secure_cfg = secure.config_with(
         &args,
         server.as_deref(),
-        &format!("{host} (idn-audio)"),
+        &discovery::full_name(&discovery::hostname(), "idn-audio"),
         idn_open_protocol::trust::DeviceRole::Input,
     );
     let mut playback = Some(Playback::start(&cfg).unwrap_or_else(|e| {
@@ -376,7 +377,7 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
             };
             let st = p.stats();
             println!(
-                "{:4.0} s: {} blocks in ({} ch {} Hz), {} frames out (device block {}), {}, correction {:+.1} ppm, underruns {}, pauses {}, dropped {:.0} ms, errors {}, streams {}{}",
+                "{:4.0} s: {} blocks in ({} ch {} Hz), {} frames out (device block {}), {}, correction {:+.1} ppm, underruns {}, pauses {}, dropped {:.0} ms, errors {}, {}{}",
                 start.elapsed().as_secs_f64(),
                 st.blocks_in,
                 st.source_channels,
@@ -389,7 +390,7 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
                 st.pauses,
                 st.dropped_ms,
                 st.errors,
-                st.streams,
+                jumps(&st),
                 through(&st),
             );
             next += Duration::from_secs(10);

@@ -48,6 +48,8 @@ pub(super) const NOT_KEPT: [&str; 5] = [
 pub(super) const PUSHED_SERVICE: &str = "service:";
 /// The pushed setting that gives a slot joined on the LAN its link addresses.
 pub(super) const LINK_URLS: &str = "link_urls";
+/// The machine's name in a site's pushed values: the one that site gave it.
+const NAME: &str = "name";
 /// The Site Manager's message value carrying this machine's settings over the trust
 /// connection (§N.45): the link's `idn.config` less what the trust connection carries
 /// itself. Taken, not kept as a setting.
@@ -146,7 +148,8 @@ pub struct RememberedSite {
 }
 
 /// Whether these settings have this machine run its site's Site Manager (its server its
-/// own, §N.11.7): no switching or joining elsewhere then, nor leaving.
+/// own, §N.11.7): no switching or joining elsewhere then, nor leaving. The settings alone:
+/// asked through [`NodeCore::runs_own_site_now`], which knows a hosted one.
 pub(super) fn runs_own_site(s: &Settings) -> bool {
     s.server.as_deref() == Some(site_here::OWN_SERVER) && s.sitemanager.on
 }

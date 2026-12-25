@@ -23,6 +23,12 @@ const CLSID: &str = "{35676BB1-B34F-4615-929E-85FC4BD40D3B}";
 /// Its name in ASIO programs' driver lists.
 const NAME: &str = "IDN";
 
+/// Runs a DLL function's work: a panic in it is `E_FAIL` and a line in the log, not the
+/// end of the program that loaded the DLL.
+fn guarded(entry: &'static str, f: impl FnOnce() -> HRESULT) -> HRESULT {
+    idn_common::entry::guarded(idn_common::log::log, entry, E_FAIL, f)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllGetClassObject(
     rclsid: *const GUID,
@@ -31,8 +37,10 @@ pub unsafe extern "system" fn DllGetClassObject(
 ) -> HRESULT {
     // Never unloaded once used: its threads (the desk's link, discovery) outlive the
     // driver object, and COM unloads a DLL whose objects are all gone.
-    idn_common::module::pin_own_module();
-    crate::object::class_object(rclsid, riid, ppv)
+    guarded("DllGetClassObject", || {
+        idn_common::module::pin_own_module();
+        crate::object::class_object(rclsid, riid, ppv)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -105,6 +113,10 @@ fn set_key(root: HKEY, path: &str, values: &[(&str, &str)]) -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllRegisterServer() -> HRESULT {
+    guarded("DllRegisterServer", register)
+}
+
+fn register() -> HRESULT {
     let Some(path) = dll_path() else {
         return E_FAIL;
     };
@@ -127,6 +139,10 @@ pub extern "system" fn DllRegisterServer() -> HRESULT {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllUnregisterServer() -> HRESULT {
+    guarded("DllUnregisterServer", unregister)
+}
+
+fn unregister() -> HRESULT {
     // Every name listing this class (the installer's and `idn asio register`'s), so an
     // uninstall leaves none pointing at a removed DLL; a name another driver holds ("IDN"
     // too) is left alone. (Listed first, then taken off.)

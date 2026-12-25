@@ -31,6 +31,10 @@ impl NodeCore {
                 Code::InSite.why("this machine is in a site already (or runs one)"),
             ));
         }
+        // (The folder below may be the hosted one's: it was set aside under it.)
+        if self.has_hosted_site_manager() {
+            return Err(hosted_already());
+        }
         // A site this machine ran before (its Site Manager off since): set aside, not
         // reused — its devices, users and denials would carry over into the "new" site,
         // and one that had denied this machine refused it for good.
@@ -96,7 +100,22 @@ impl NodeCore {
     }
 }
 
+/// Why this Node starts no Site Manager of its own beside the hosting program's
+/// ([`NodeCore::set_own_site_manager`]): one site, one set of ports a machine.
+pub(super) fn hosted_already() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        Code::Conflict.why("the program hosting this Node runs this machine's Site Manager"),
+    )
+}
+
 impl NodeCore {
+    /// Whether the program hosting this Node runs a Site Manager beside it
+    /// ([`Self::set_own_site_manager`]).
+    pub(crate) fn has_hosted_site_manager(&self) -> bool {
+        self.own_site_manager.lock_ok().is_some()
+    }
+
     /// The Site Manager the program hosting this Node runs beside it (`dir`, its folder;
     /// `server`, the address its machines reach its Discovery Server on, `HOST[:PORT]`),
     /// started with this machine as its host (its `Config::host`: [`Self::device_spki_hex`]
@@ -143,9 +162,12 @@ impl NodeCore {
     /// Whether this machine runs the site active in `s` (its Site Manager): the one the
     /// Node runs itself (its server its own, §N.11.7), or the one the hosting program runs
     /// beside it when that site is the active one. Leaving, switching away, the
-    /// auto-switch and a token join are refused then.
+    /// auto-switch and a token join are refused then. Beside a hosted Site Manager the
+    /// Node runs none itself, whatever its settings say. (Its `[sitemanager] on`, ignored,
+    /// still held the machine in the site it ran before: the hosted one's was never made
+    /// active.)
     pub(crate) fn runs_own_site_now(&self, s: &Settings) -> bool {
-        if sites::runs_own_site(s) {
+        if sites::runs_own_site(s) && !self.has_hosted_site_manager() {
             return true;
         }
         let Some(slot) = s.site.as_deref() else {
@@ -241,9 +263,13 @@ impl NodeCore {
                 Some(slot) => slot.clone(),
                 None => self.new_slot()?,
             };
-            if let Err(e) =
-                idn_open_protocol::trust::install_issued(&self.slot_dir(&slot), &ca, &cert)
-            {
+            // (Installed by a pass before that couldn't switch: not written again.)
+            let d = self.slot_dir(&slot);
+            let there = |f: &str, want: &[u8]| std::fs::read(d.join(f)).is_ok_and(|b| b == want);
+            if there("ca.crt", &ca) && there("device.crt", &cert) {
+                return Ok(slot);
+            }
+            if let Err(e) = idn_open_protocol::trust::install_issued(&d, &ca, &cert) {
                 // (A new slot left without its site's id was made again at each try.)
                 if existing.is_none() {
                     self.drop_slot(&slot);
@@ -252,44 +278,48 @@ impl NodeCore {
             }
             let mut rec = self.record(&slot);
             rec.id = id;
+            // (A new certificate from it: a revocation of before is over.)
+            rec.revoked = false;
             if rec.name.is_empty() {
                 rec.name = idn_open_protocol::discovery::hostname();
             }
             self.save_record(&slot, &rec);
             Ok(slot)
         })();
-        // Taken in: the certificate is done with (the CA stays: the site is found by it
-        // at the next start). Not taken in: kept, and tried again at the loop's next
-        // pass, the failure said once (the Site Manager issues it only as it starts).
-        static FAILED: Mutex<String> = Mutex::new(String::new());
-        if r.is_ok() {
-            let _ = std::fs::remove_file(&cert_p);
-            FAILED.lock_ok().clear();
-        }
         let taken = "site: this machine's certificate from the Site Manager it runs beside";
-        match r {
+        let done = match r {
             Ok(slot) if self.settings().site.as_deref() == Some(slot.as_str()) => {
-                self.log(taken);
                 // (Its address, if another, through the settings: else written back.)
                 if !matches!(self.own_address(&slot, &server), Ok(true)) {
                     self.rebuild_member();
                 }
+                Ok(taken.to_owned())
             }
-            Ok(slot) => match self
+            Ok(slot) => self
                 .own_address(&slot, &server)
                 .map_err(Refusal::from)
                 .and_then(|_| self.switch_site(&slot, false))
-            {
-                Ok(()) => self.log(&format!("{taken}; its site is the active one")),
-                Err(e) => self.log(&format!("{taken}; making it the active site: {e}")),
-            },
-            Err(e) => {
-                let said = e.to_string();
-                let mut last = FAILED.lock_ok();
+                .map(|()| format!("{taken}; its site is the active one"))
+                .map_err(|e| format!("{taken}; making it the active site: {e} (tried again)")),
+            Err(e) => Err(format!(
+                "site: the certificate from the Site Manager this machine runs beside couldn't be taken in: {e}"
+            )),
+        };
+        // Taken in and its site active: the certificate is done with (the CA stays: the
+        // site is found by it at the next start). Else kept, and tried again at the loop's
+        // next pass, the failure said once (the Site Manager issues it only as it starts;
+        // gone before a switch that failed, the machine stayed in its site of before).
+        static FAILED: Mutex<String> = Mutex::new(String::new());
+        let mut last = FAILED.lock_ok();
+        match done {
+            Ok(said) => {
+                let _ = std::fs::remove_file(&cert_p);
+                last.clear();
+                self.log(&said);
+            }
+            Err(said) => {
                 if *last != said {
-                    self.log(&format!(
-                        "site: the certificate from the Site Manager this machine runs beside couldn't be taken in: {said}"
-                    ));
+                    self.log(&said);
                     *last = said;
                 }
             }
@@ -305,9 +335,15 @@ impl NodeCore {
     /// itself): the certificate it issued to this machine from the
     /// restored keys, taken in, and the site joined again with it. Nothing when there is
     /// none. One that can't be taken in (a full disk) is kept, and tried again at the Node's
-    /// next look.
+    /// next look. Nothing while the hosting program runs a Site Manager
+    /// ([`Self::take_own_issued`] is that one's): with its folder where the Node's own would
+    /// be, its site was given the Node's own Site Manager's address here and its CA taken
+    /// away.
     pub fn take_host_issued(&self, dir: &std::path::Path) {
         use idn_open_protocol::backup::{HOST_CA, HOST_CERT};
+        if self.has_hosted_site_manager() {
+            return;
+        }
         let (ca_p, cert_p) = (dir.join(HOST_CA), dir.join(HOST_CERT));
         if !cert_p.exists() {
             return;

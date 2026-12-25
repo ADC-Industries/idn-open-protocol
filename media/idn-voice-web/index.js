@@ -2,6 +2,7 @@
 // (docs/VOICE-CLIENT.md). MIT OR Apache-2.0, ADC Industries.
 
 export { VoiceClient, VoiceError } from './src/client.js';
+export { DATA_MAX_BYTES, DATA_PIECE_BYTES, DATA_TIMEOUT_MS } from './src/appdata.js';
 export { BrowserAudio, createBrowserAudio, detectCapabilities } from './src/audio.js';
 export { Emitter } from './src/events.js';
 export { LEVEL_DEFAULTS, levelGain, measureLevel, parsePeaks, peakOf } from './src/level.js';

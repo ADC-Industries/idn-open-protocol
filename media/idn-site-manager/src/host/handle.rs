@@ -35,7 +35,7 @@ pub struct Handle {
     pub(super) link: Option<LinkRunning>,
     /// Why the link component asked for doesn't run, or its HTTP port isn't served.
     pub(super) link_error: Option<String>,
-    /// IDN Voice, when it runs ([`Config::voice`]).
+    /// IDN Voice, when it runs ([`Config::voice_options`]).
     pub(super) voice: Option<crate::voice::Running>,
     /// The name its log lines start with ([`Config::log_name`]), when it has one.
     pub(super) log_name: Option<String>,
@@ -521,6 +521,57 @@ impl Handle {
     pub fn voice_info(&self) -> Option<serde_json::Value> {
         let found = self.voice.as_ref()?.found()?;
         Some(crate::voice::info(Some(&found), None, None))
+    }
+
+    /// IDN Voice's three switches for the site changed while it runs (one not given stays as
+    /// it is), as `by`; what is on now. Voice and messaging off: sign-in, presence, SOS and
+    /// app data go on. Kept over
+    /// a restart with the same [`Config::voice`] and [`Config::messaging`]. `not_running`
+    /// when Voice doesn't run here. On a thread that may wait (the store).
+    pub fn set_voice_features(
+        &self,
+        voice: Option<bool>,
+        messaging: Option<bool>,
+        data: Option<bool>,
+        by: &str,
+    ) -> Result<crate::VoiceFeatures, SiteError> {
+        crate::voice::set_features(self.running_voice(), voice, messaging, data, by)
+    }
+
+    fn running_voice(&self) -> Option<idn_voice::Voice> {
+        self.voice.as_ref().and_then(crate::voice::Running::voice)
+    }
+
+    /// `payload` pushed under `topic` to every session of the people `keys` connected to IDN
+    /// Voice now; how many it was handed to. At most once: nothing is kept for the others.
+    /// `not_running` when Voice doesn't run here.
+    pub fn send_data(
+        &self,
+        keys: &[String],
+        topic: &str,
+        payload: &str,
+    ) -> Result<usize, SiteError> {
+        crate::voice::send_data(self.running_voice(), keys, topic, payload)
+    }
+
+    /// The answer to a session's request, which came to the link component's event stream
+    /// as `voice.data` ([`SiteManager::answer_data`](crate::link::server::SiteManager::answer_data)).
+    /// `not_running` without Voice or the link component.
+    pub fn answer_data(
+        &self,
+        request: u64,
+        status: &str,
+        payload: Option<String>,
+    ) -> Result<(), SiteError> {
+        self.link()
+            .ok_or_else(crate::voice::not_running)?
+            .answer_data(request, status, payload)
+    }
+
+    /// IDN Voice's sessions now, those waiting to resume too. `not_running` when Voice
+    /// doesn't run here.
+    pub fn voice_sessions(&self) -> Result<Vec<crate::VoiceSession>, SiteError> {
+        crate::voice::sessions(self.running_voice())
     }
 
     /// A line for the Site Manager's log (as the program's console lines).

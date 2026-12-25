@@ -5,8 +5,8 @@
 
 use crate::hub::Who;
 use crate::model::{
-    Access, Allowed, Channel, Kind, Latency, Settings, channel_name_error, iem_source_error,
-    valid_name,
+    Access, Allowed, Channel, Kind, Latency, Settings, SwitchesGiven, channel_name_error,
+    iem_source_error, valid_name,
 };
 use crate::{User, Voice};
 use axum::body::Bytes;
@@ -14,8 +14,9 @@ use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use idn_common::code::Code;
 use idn_common::sync::LockOk as _;
 use idn_web::{PasswordChecks, SameSite, Sessions, cookie, set_cookie};
 use serde::Deserialize;
@@ -32,8 +33,6 @@ pub(crate) mod people;
 mod recordings;
 mod transcripts;
 
-/// A login lasts this long without use.
-const LOGIN_FOR: Duration = Duration::from_secs(12 * 3600);
 /// A console link (§V.10) works once, within this long.
 const LINK_FOR: Duration = Duration::from_secs(300);
 const COOKIE: &str = idn_web::guard::VOICE.session();
@@ -41,29 +40,28 @@ const COOKIE: &str = idn_web::guard::VOICE.session();
 /// Voice's own logins (its page's sign-in) and console links.
 pub struct Logins {
     /// Each login: its user's name, the user and their password stamp when it signed in
-    /// ([`crate::Host::password_stamp`]); 12 hours from signing in, not kept going by use
-    /// (a login taken stayed one for ever while used).
+    /// ([`crate::Host::password_stamp`]); [`idn_web::login_life`] from signing in, not
+    /// kept going by use (a login taken stayed one for ever while used).
     sessions: Sessions<(User, Option<u64>)>,
     links: Mutex<HashMap<String, (String, Instant)>>,
     /// Wrong passwords by address in the last minute (the Site Managers' own count: the
     /// check and the count in one step).
     pub(crate) fails: idn_web::Logins,
+    /// Passwords checked at once, sign-ins' and channels' (Argon2: each a few tens of MB
+    /// and a core for a while): Voice's own, so a flood of them here doesn't hold up the
+    /// Site Manager's or the Node's logins.
+    pub(crate) checks: PasswordChecks,
 }
 
 impl Default for Logins {
     fn default() -> Self {
         Logins {
-            sessions: Sessions::with_payload(LOGIN_FOR),
+            sessions: Sessions::with_payload(idn_web::login_life()),
             links: Mutex::default(),
             fails: Default::default(),
+            checks: PasswordChecks::default(),
         }
     }
-}
-
-/// Passwords checked at once (Argon2: each a few tens of MB and a core for a while): the
-/// process's cap, shared with the Site Manager's own logins.
-pub(crate) fn checks() -> &'static PasswordChecks {
-    PasswordChecks::shared()
 }
 
 /// A login's or a console link's token.
@@ -265,8 +263,8 @@ pub(crate) fn who_of(u: &User) -> Who {
 
 // The one error format and the refusals layer: idn-open-protocol's, shared by every
 // axum server.
-pub(crate) use idn_web::axum::err;
 pub use idn_web::axum::json_errors;
+pub(crate) use idn_web::axum::{err, refused};
 
 fn denied(why: &str) -> Response {
     err(StatusCode::FORBIDDEN, why)
@@ -307,6 +305,7 @@ pub fn router(v: Voice) -> Router {
         .route("/api/channels", get(channels_list).post(channel_put))
         .route("/api/channels/{id}", delete(channel_remove))
         .route("/api/settings", get(settings_get).post(settings_put))
+        .route("/api/switches/{key}", put(switches_put))
         .route("/api/recordings", get(recordings::list))
         .route("/api/recordings/listened", get(recordings::listened_list))
         .route("/api/recordings/export", post(recordings::export))
@@ -475,12 +474,7 @@ async fn login(
     let ip = idn_web::client_ip(&headers, peer.ip(), |p| host.trusted_proxy(p));
     // Counted here per address, and by the host's own limits (per name too).
     let (name, pw) = (b.user.clone(), b.password.clone());
-    let check = async move {
-        checks()
-            .run(move || host.login(&name, &pw, ip))
-            .await
-            .unwrap_or(Err(crate::LoginRefused::Wrong))
-    };
+    let check = v.logins.checks.run(move || host.login(&name, &pw, ip));
     let u = match v.logins.fails.check_async(ip, check).await {
         Ok(u) => u,
         Err(crate::LoginRefused::TooMany) => {
@@ -505,7 +499,7 @@ async fn login(
         [(
             header::SET_COOKIE,
             set_cookie(COOKIE, &t)
-                .max_age(LOGIN_FOR)
+                .max_age(idn_web::login_life())
                 .secure(https)
                 .to_string(),
         )],
@@ -652,6 +646,11 @@ struct ChannelBody {
     /// driver in it talks with dispatch alone. Left out: kept as it was (off for a new
     /// channel).
     dispatch_line: Option<bool>,
+    /// Voice and text messages in it, each on or off. Left out: kept as they were (on for
+    /// a new channel), so a program that posts the whole channel again without knowing
+    /// them switches nothing on.
+    voice: Option<bool>,
+    messaging: Option<bool>,
 }
 
 /// A field that was given, `null` included (`Some(Value::Null)`); left out: `None` (by
@@ -803,6 +802,10 @@ async fn channel_put(
         latency,
         talkback,
         dispatch_line,
+        voice: b.voice.unwrap_or_else(|| old.is_none_or(|c| c.voice)),
+        messaging: b
+            .messaging
+            .unwrap_or_else(|| old.is_none_or(|c| c.messaging)),
     };
     let o = |g: &Option<Value>, f: fn(&Channel) -> Option<u32>, n: &str| {
         override_of(g, old.and_then(f), n)
@@ -833,7 +836,7 @@ async fn channel_put(
                 },
                 c.public(),
             );
-            v.feeds.sync(|| v.hub.channels());
+            v.sync_feeds();
             Json(c.public()).into_response()
         }
         Err(e) => bad(e),
@@ -857,7 +860,7 @@ async fn channel_remove(
             v.hub
                 .host
                 .audit(&who.name, "voice.channel.remove", json!({"id": id}));
-            v.feeds.sync(|| v.hub.channels());
+            v.sync_feeds();
             Json(json!({})).into_response()
         }
         Ok(false) => err(StatusCode::NOT_FOUND, "no such channel"),
@@ -901,7 +904,7 @@ async fn settings_get(State(v): State<Voice>, headers: HeaderMap) -> Response {
         .collect();
     // (`quic`: where Voice over IDN's link is offered, §V.14; `null` where it isn't.)
     Json(json!({
-        "settings": v.hub.settings(), "users": users,
+        "settings": v.hub.settings().public(), "users": users,
         "quic": v.hub.link_offer(),
         // Why the site's own can't be read, while these are the defaults in their place.
         "settings_error": v.hub.settings_error(),
@@ -943,7 +946,8 @@ async fn settings_put(
             ),
         );
     }
-    let mut now = json!(v.hub.settings());
+    let kept = v.hub.settings();
+    let mut now = kept.public();
     for (k, x) in given {
         // (A misspelt setting was taken without a word, and nothing changed.)
         if now.get(k).is_none() {
@@ -951,10 +955,11 @@ async fn settings_put(
         }
         now[k] = x.clone();
     }
-    let s: Settings = match serde_json::from_value(now) {
+    let mut s: Settings = match serde_json::from_value(now) {
         Ok(s) => s,
         Err(e) => return bad(e),
     };
+    s.start_options = kept.start_options;
     // (The list given only: one stored before stays as it is.)
     if let Some(list) = given.get("dispatch")
         && let Some(why) = allowed_error("dispatch", list, &s.dispatch)
@@ -966,12 +971,17 @@ async fn settings_put(
     }
     match v.hub.put_settings(s.clone()) {
         Ok(()) => {
-            v.hub.host.audit(&who.name, "voice.settings", json!(s));
+            v.hub.host.audit(&who.name, "voice.settings", s.public());
             // (More transcript jobs at once may be allowed now: those waiting are handed
             // over without waiting for one to end.)
-            let hub = v.hub.clone();
-            tokio::task::spawn_blocking(move || hub.transcripts.pump());
-            Json(json!(s)).into_response()
+            // (And the channels' programs run while voice is on: those stopped say goodbye
+            // first, so not waited for here.)
+            let v2 = v.clone();
+            tokio::task::spawn_blocking(move || {
+                v2.hub.transcripts.pump();
+                v2.sync_feeds();
+            });
+            Json(s.public()).into_response()
         }
         Err(e) => bad(e),
     }
@@ -1025,7 +1035,44 @@ async fn post_message(
         .unwrap_or_else(|| who.name.clone());
     match v.hub.post(c.id, &from, &b.text) {
         Ok(m) => Json(json!(m)).into_response(),
+        Err(e) if e.code == Code::TurnedOff => refused(StatusCode::FORBIDDEN, e.code, e),
         Err(e) => bad(e),
+    }
+}
+
+/// `PUT /api/switches/{key}` `{voice, messaging}`: one person's own switches (`key`: a site
+/// user's name, `driver:ID`, `handset:ID`, `person:ID`), each `true`, `false`, `null` (their
+/// roles') or left out (kept); followed at once. The answer: as they are now, so `{}` reads
+/// them.
+async fn switches_put(
+    State(v): State<Voice>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(given): Json<SwitchesGiven>,
+) -> Response {
+    if !asked_here(&headers) {
+        return not_here();
+    }
+    let who = match admin(&v, &headers) {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let (hub, k) = (v.hub.clone(), key.clone());
+    let done = tokio::task::spawn_blocking(move || hub.set_switches(&k, given, &who.name))
+        .await
+        .unwrap_or_else(|_| Err(Code::Internal.why("the switches couldn't be kept")));
+    match done {
+        Ok(s) => {
+            Json(json!({"key": key, "voice": s.voice, "messaging": s.messaging})).into_response()
+        }
+        Err(e) => {
+            let status = match e.code {
+                Code::NotFound => StatusCode::NOT_FOUND,
+                Code::BadRequest => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            refused(status, e.code, e)
+        }
     }
 }
 
@@ -1099,7 +1146,7 @@ async fn link_open(
     let cookie = [(
         header::SET_COOKIE,
         set_cookie(COOKIE, &tok)
-            .max_age(LOGIN_FOR)
+            .max_age(idn_web::login_life())
             .same_site(same_site)
             .to_string(),
     )];

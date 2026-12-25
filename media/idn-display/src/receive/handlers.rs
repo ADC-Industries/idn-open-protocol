@@ -8,6 +8,8 @@ use super::*;
 pub(super) struct Pictures {
     pub(super) recon: idn_shq_gpu::OrCpu,
     pub(super) tone: ToneOnGpu,
+    /// Read-back buffers, for HDR pictures the GPU can't tone-map.
+    pub(super) down: idn_open_protocol::gpu::ReadBuffers,
     pub(super) on_gpu_said: bool,
     pub(super) unshown_said: bool,
 }
@@ -196,7 +198,10 @@ fn tone_hdr(
     link: &Link,
 ) -> Option<(Option<idn_open_protocol::gpu::GpuPicture>, bool)> {
     let Pictures {
-        tone, unshown_said, ..
+        tone,
+        down,
+        unshown_said,
+        ..
     } = pics;
     let mut toned = None;
     let mut toned_from_memory = false;
@@ -206,7 +211,7 @@ fn tone_hdr(
         let Some(hand) = gpu else { return None };
         toned = tone.map(hand, g, (w as u32, h as u32), &v.rgb);
         if toned.is_none() {
-            match g.read_planes(hand) {
+            match g.read_planes_kept(hand, down) {
                 Ok(data) => {
                     for (pl, d) in v.picture.planes.iter_mut().zip(data) {
                         pl.data = d;

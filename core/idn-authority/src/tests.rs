@@ -638,6 +638,74 @@ fn online_peer(a: &Authority, fp: &str, id: u64) -> TcpStream {
     peer
 }
 
+/// A device whose connection takes nothing for now doesn't hold a message back from the
+/// others, and one whose connection is gone is named.
+#[test]
+fn a_message_to_all_is_not_held_up_by_one_device() {
+    let dir = idn_common::testing::TempDir::new("auth-send-all");
+    let a = Authority::open(AuthorityConfig {
+        state_dir: dir.to_path_buf(),
+        passphrase: None,
+    })
+    .unwrap();
+    let _stuck = online_peer(&a, "stuck", 1);
+    let _gone = online_peer(&a, "gone", 2);
+    let mut last = online_peer(&a, "last", 3);
+    let to = a.0.sessions.lock_ok().online.clone();
+    to[1]
+        .2
+        .lock_ok()
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
+    // Its writer is held, as by a write that waits.
+    let held = to[0].2.lock_ok();
+    std::thread::scope(|s| {
+        let sent = s.spawn(|| send_to_all(&to, "<idn_test/>"));
+        let m = proto::recv(&mut last).unwrap().expect("a message");
+        assert_eq!(m.name, "idn_test");
+        assert!(!sent.is_finished());
+        drop(held);
+        assert_eq!(sent.join().unwrap(), [2]);
+    });
+    assert!(send_to_all(&[], "<idn_test/>").is_empty());
+}
+
+/// The options of a store opened later reach every device, whichever one takes nothing for
+/// now.
+#[test]
+fn options_kept_elsewhere_are_not_held_up_by_one_device() {
+    use idn_open_protocol::trust::options::{OptionScope, OptionsStore, SiteOptions};
+    struct Kept(SiteOptions);
+    impl OptionsStore for Kept {
+        fn load(&self) -> io::Result<Option<SiteOptions>> {
+            Ok(Some(self.0.clone()))
+        }
+        fn save(&self, _: &SiteOptions) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = idn_common::testing::TempDir::new("auth-options-all");
+    let a = Authority::open(AuthorityConfig {
+        state_dir: dir.to_path_buf(),
+        passphrase: None,
+    })
+    .unwrap();
+    let mut doc = a.options();
+    doc.set(&OptionScope::Site, "quality", "80", "").unwrap();
+    let _stuck = online_peer(&a, "stuck", 1);
+    let mut last = online_peer(&a, "last", 2);
+    let stuck = a.0.sessions.lock_ok().online[0].2.clone();
+    let held = stuck.lock_ok();
+    std::thread::scope(|s| {
+        let kept = s.spawn(|| a.keep_options_in(Arc::new(Kept(doc))));
+        let m = proto::recv(&mut last).unwrap().expect("a message");
+        assert_eq!(m.name, "idn_options");
+        assert!(!kept.is_finished());
+        drop(held);
+        kept.join().unwrap().unwrap();
+    });
+}
+
 #[test]
 fn a_crl_is_pushed_even_when_its_number_cannot_be_written() {
     let dir = idn_common::testing::TempDir::new("auth-crl-unwritable");

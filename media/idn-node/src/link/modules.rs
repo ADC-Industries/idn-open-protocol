@@ -405,6 +405,34 @@ pub struct Supervisor {
     ended: Arc<AtomicBool>,
 }
 
+/// A message of a site that isn't the active one any more.
+fn other_site() -> Refusal {
+    Code::Conflict.why("this machine's active site changed: not applied")
+}
+
+/// The Site Manager's cloud backup item `payload`, come on the link of the site in `slot`:
+/// only the active site's is taken. One the site changed under goes again: the change may
+/// have looked for another site's plan before this one was kept.
+fn cloud_item(
+    node: &LinkClient,
+    cloud: &CloudCopy,
+    slot: &str,
+    payload: &[u8],
+) -> Result<serde_json::Value, Refusal> {
+    // (The site read before its slot: a change in between is seen.)
+    let site = node.status().site;
+    let changed = || node.site_slot().as_deref() != Some(slot);
+    if changed() {
+        return Err(other_site());
+    }
+    let r = cloud.handle(payload, site.as_deref());
+    if changed() {
+        cloud.site_changed(node.status().site.as_deref());
+        return Err(other_site());
+    }
+    r
+}
+
 impl Supervisor {
     /// Says whether the Node runs as the system's service (for the updates offered over
     /// the link: the Node's own word, as its core has it, not a fact of the process).
@@ -651,13 +679,15 @@ impl Supervisor {
         self.restart_needed_for(&load(&self.state).settings)
     }
 
-    /// [`restart_needed`](Self::restart_needed) for the settings `now`: the name against
-    /// the one the link runs with.
+    /// [`restart_needed`](Self::restart_needed) for the settings `now`: the name, where no
+    /// Node holds it, against the one the link runs with.
     fn restart_needed_for(&self, now: &Settings) -> Vec<&'static str> {
+        let held = self.node.sites().machine_name().is_some();
+        let running = (!held).then(|| self.node.machine_name());
         crate::link::settings::restart_needed(
             &self.started,
             now,
-            &self.node.machine_name(),
+            running.as_deref(),
             &crate::link::service::default_machine_name(),
         )
     }
@@ -699,8 +729,19 @@ impl Supervisor {
         self.warnings.lock_ok().clone()
     }
 
+    /// Whether a message that came on the link of the site in `slot` is the active site's.
+    fn is_from_active(&self, slot: &str) -> bool {
+        self.node.site_slot().as_deref() == Some(slot)
+    }
+
     /// A command for the modules, answered here; anything else back to the caller.
     pub async fn handle(&self, c: Command) -> Option<Command> {
+        // Only the active site's: one that was still on its way when the site changed is
+        // the last site's (its backup plan was kept as the new site's, its update taken).
+        if !self.is_from_active(c.slot()) {
+            c.answer(false, link_payload(other_site()));
+            return None;
+        }
         // Remote support (screen, input, chat) first.
         if let Some((status, payload)) = self.remote.handle(&c).await {
             c.respond(status, payload);
@@ -774,8 +815,8 @@ impl Supervisor {
         // This machine's part of the site's backup to the cloud (§SM.8.2).
         if c.kind == idn_cloud::LINK_CLOUD {
             let (cloud, payload) = (self.cloud.clone(), c.payload.clone());
-            let site = self.node.status().site;
-            let r = tokio::task::spawn_blocking(move || cloud.handle(&payload, site.as_deref()))
+            let (node, slot) = (self.node.clone(), c.slot().to_owned());
+            let r = tokio::task::spawn_blocking(move || cloud_item(&node, &cloud, &slot, &payload))
                 .await
                 .unwrap_or_else(|e| Err(Code::Internal.why(e.to_string())));
             match r {
@@ -787,9 +828,13 @@ impl Supervisor {
         // The site's storage locations (`crate::storage`).
         if c.kind == idn_storage::LINK_STORAGE {
             let (storage, payload) = (self.storage.clone(), c.payload.clone());
-            let node = self.node.clone();
+            let (node, slot) = (self.node.clone(), c.slot().to_owned());
             let r = tokio::task::spawn_blocking(move || {
-                storage.handle(&payload, || node.status().site)
+                // (The site read before its slot: a change in between gives none.)
+                storage.handle(&payload, || {
+                    let site = node.status().site;
+                    site.filter(|_| node.site_slot().as_deref() == Some(slot.as_str()))
+                })
             })
             .await
             .unwrap_or_else(|e| Err(Code::Internal.why(e.to_string())));
@@ -1241,6 +1286,84 @@ mod tests {
         drop(said);
         reload.join().unwrap();
         assert_eq!(sup.settings().service.len(), 1);
+        node.stop();
+    }
+
+    /// Sites a test sets: the one in `slot` is active, or none.
+    struct TestSites {
+        key: idn_open_protocol::trust::pki::KeyFile,
+        slot: Mutex<Option<&'static str>>,
+        ca: Vec<u8>,
+    }
+
+    impl crate::link::sites::SiteStore for TestSites {
+        fn key(&self) -> &idn_open_protocol::trust::pki::KeyFile {
+            &self.key
+        }
+        fn active(&self) -> Option<crate::link::sites::LinkSite> {
+            let slot = (*self.slot.lock_ok())?;
+            Some(crate::link::sites::LinkSite {
+                slot: slot.into(),
+                urls: vec!["ws://127.0.0.1:1/l".into()],
+                ca: self.ca.clone(),
+                cert: Vec::new(),
+                crl: Vec::new(),
+                name: String::new(),
+                tags: BTreeMap::new(),
+            })
+        }
+        fn join(&self, _j: &crate::link::sites::Joined) -> io::Result<String> {
+            Err(io::Error::other("no joins here"))
+        }
+        fn keep_crl(&self, _slot: &str, _der: &[u8]) {}
+        fn leave(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What came on the link of a site switched away from is not taken as the new site's:
+    /// its cloud backup plan isn't kept, its commands aren't run.
+    #[test]
+    fn a_plan_of_a_site_switched_away_from_is_not_kept() {
+        use idn_open_protocol::trust::pki::{Ca, KeyFile};
+        let d = idn_common::testing::TempDir::new("modules-old-plan");
+        let sites = Arc::new(TestSites {
+            key: KeyFile::load_or_create(&d.join("device.key")).unwrap(),
+            slot: Mutex::new(Some("site-1")),
+            ca: Ca::from_key(KeyFile::generate().unwrap())
+                .unwrap()
+                .cert_der(),
+        });
+        let node = LinkClient::start(crate::link::client::LinkConfig {
+            state_dir: d.join("link"),
+            name: "plan".into(),
+            version: "test".into(),
+            sites: Some(sites.clone()),
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        let sup = Supervisor::start(node.clone(), d.to_path_buf());
+        let plan = serde_json::json!({"plan": {"location": "loc-1", "folder": "IDN",
+            "machine": "box", "from_hour": 0, "to_hour": 0}})
+        .to_string();
+        let send = |slot: &str| cloud_item(&node, &sup.cloud, slot, plan.as_bytes());
+        assert!(sup.is_from_active("site-1"));
+        send("site-1").expect("the active site's plan");
+        // The switch: what the first site sent and is still on its way comes after it.
+        *sites.slot.lock_ok() = Some("site-2");
+        node.refresh_site();
+        sup.cloud.forget_plan();
+        assert!(!sup.is_from_active("site-1"), "its commands aren't run");
+        let no = send("site-1").expect_err("the last site's plan");
+        assert_eq!(no.code, Code::Conflict);
+        let none = cloud_item(&node, &sup.cloud, "site-2", br#"{"status": true}"#).unwrap();
+        assert!(
+            none["backup"].is_null() && none["plan_error"] == "",
+            "{none}"
+        );
+        send("site-2").expect("the new site's plan");
+        sup.stop();
         node.stop();
     }
 }

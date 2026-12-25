@@ -181,7 +181,8 @@ no desktop worker is started: remote support can't show or drive the screen (sec
 `%ProgramData%\IDN Node` holds the machine's key, its site membership, its settings
 (`node.toml`, one document: the Node's own settings and the modules'; change it with
 `idn-node set`, `idn-node module …` or the local API, by hand only while the service is
-stopped; a `node.xml` from an earlier build is not read), the local API's token
+stopped; a `node.xml` from an earlier build is not read; `name` is in it only when the
+machine was given one, else it goes by its computer's name), the local API's token
 (`api.token`), secrets and the link's unsent items. It is **SYSTEM's and
 administrators' only**, not inherited from ProgramData (whose default lets every user
 read it, which would hand any user the whole local API). `idn-node service install` sets
@@ -417,7 +418,7 @@ Not both on one machine (the same ports). Its ports: 5959 (discovery and the sit
 connections), 29202 (the HTTPS API on the LAN, `/api/v1/`), 29203 TCP (Voice over HTTPS),
 29206 UDP (the site's door: the machines' link and Voice over QUIC), 8080 (HTTP: the link API
 `/api/…`, the link's WebSocket `/idn/link`, `/mqtt`, a screen session's WebSocket), 1883 (MQTT, when
-the broker is on). A Node that runs the Site Manager puts its own local MQTT endpoint on
+the broker is on). A Node that runs the Site Manager, or whose hosting program runs one beside it, puts its own local MQTT endpoint on
 127.0.0.1:1885 instead of 1883. Beside a Site Manager run as its own service, give the
 Node's endpoint 1885 yourself (`[mqtt] loopback = "127.0.0.1:1885"` in the Node's
 `node.toml`): on Windows its loopback bind on 1883 succeeds next to the broker's and

@@ -189,10 +189,13 @@ fn give(s: &mut Settings, folder: &str, fp: &str) -> Option<String> {
 }
 
 impl State {
-    /// `{"ok": true, "sources": `[`Runner::sources_state`]`, "take_place": `[`Taking::state`]`}`.
+    /// `{"ok": true, "sources": `[`Runner::sources_state`]`, "take_place": `[`Taking::state`]`,
+    /// "unused": null | the staged site that a start set aside instead of putting it in
+    /// place (`idn_open_protocol::backup::staged_unused`)}`.
     pub(crate) fn restore_sources_state(&self) -> Value {
         json!({"ok": true, "sources": self.cloud.runner.sources_state(),
-            "take_place": self.cloud.taking.state()})
+            "take_place": self.cloud.taking.state(),
+            "unused": idn_open_protocol::backup::staged_unused(&self.dir)})
     }
 
     /// `restore/sources {location | remote | recovery…, folder?, job?, machine?}` (admins):

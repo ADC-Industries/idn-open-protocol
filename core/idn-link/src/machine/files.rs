@@ -574,14 +574,7 @@ fn out_ids(dir: &Path) -> HashSet<String> {
 
 /// The file's 32-hex id as an item id.
 fn hex16(id: &str) -> Option<[u8; 16]> {
-    if id.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(id.get(i * 2..i * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
+    idn_common::hex::unhex(id)?.try_into().ok()
 }
 
 /// Fetches the Site Manager's offers while the link client lives (`node` gives it while

@@ -12,10 +12,10 @@
 //! the year's changes out.
 
 use super::auth::Who;
+use super::ring::Ring;
 use idn_common::sync::LockOk as _;
 use idn_common::text::url_host_only;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -213,9 +213,8 @@ struct Pending {
 
 #[derive(Default)]
 struct Inner {
-    /// Lines written, counted (the push channel's place).
-    seq: u64,
-    recent: VecDeque<(u64, Value)>,
+    /// The newest lines written, numbered (the push channel's place).
+    recent: Ring<Value, RECENT>,
     pending: Option<Pending>,
 }
 
@@ -391,12 +390,7 @@ impl Audit {
         if !taken && let Some(path) = &self.path {
             append(path, std::slice::from_ref(&line));
         }
-        g.seq += 1;
-        let seq = g.seq;
-        g.recent.push_back((seq, line));
-        while g.recent.len() > RECENT {
-            g.recent.pop_front();
-        }
+        g.recent.put(line);
     }
 
     /// The newest `n` lines, newest first.
@@ -417,12 +411,7 @@ impl Audit {
                 .collect();
         }
         let g = self.inner.lock_ok();
-        g.recent
-            .iter()
-            .rev()
-            .take(n)
-            .map(|(_, v)| v.clone())
-            .collect()
+        g.recent.newest().take(n).cloned().collect()
     }
 
     /// The newest `n` lines numbered after `after`, newest first: the sink's (its lines
@@ -441,20 +430,15 @@ impl Audit {
 
     /// The place of the newest line written (for [`since`](Self::since)).
     pub fn seq(&self) -> u64 {
-        self.inner.lock_ok().seq
+        self.inner.lock_ok().recent.seq()
     }
 
     /// The lines written after place `seq`, oldest first, and the place now (a push
     /// channel's `audit` topic).
     pub fn since(&self, seq: u64) -> (Vec<Value>, u64) {
         let g = self.inner.lock_ok();
-        let out = g
-            .recent
-            .iter()
-            .filter(|(s, _)| *s > seq)
-            .map(|(_, v)| v.clone())
-            .collect();
-        (out, g.seq)
+        let out = g.recent.since(seq).map(|(_, v)| v.clone()).collect();
+        (out, g.recent.seq())
     }
 }
 

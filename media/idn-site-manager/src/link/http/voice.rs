@@ -1,5 +1,5 @@
 //! IDN Voice for a Site Manager that is the link component alone (a sidecar with
-//! `IDN_VOICE=on`): the one Voice ([`crate::voice`]) started with this Site Manager's
+//! `IDN_VOICE=on` or `IDN_MESSAGING=on`): the one Voice ([`crate::voice`]) started with this Site Manager's
 //! users, audit, broker and API key, held by it, its routes at `/voice`.
 
 use super::App;
@@ -58,6 +58,7 @@ pub(super) fn start(app: &App) -> Option<axum::Router> {
         logins: Arc::new(idn_web::Logins::default()),
         broker: Some(sm.broker().clone()),
         notices: Some(notices(sm)),
+        data: Some(sm.data_host()),
         backend: Some(sm.backend().clone()),
         caller: Some(caller),
         sessions: None,
@@ -69,8 +70,10 @@ pub(super) fn start(app: &App) -> Option<axum::Router> {
         door_site: sm.door_site_name(),
         door_addrs: Some(door_addrs(sm)),
         log_name: sm.log_name(),
+        node: sm.node_endpoint(),
         recordings: sm.voice_recordings().store.clone(),
         transcripts: sm.voice_recordings().transcripts.clone(),
+        options: sm.voice_options(),
         public_urls: Some({
             let w = sm.downgrade();
             Arc::new(move || w.upgrade().map(|sm| sm.public_urls()).unwrap_or_default())

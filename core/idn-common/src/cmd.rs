@@ -124,8 +124,7 @@ pub fn gently(cmd: &mut Command) {
     {
         use std::os::windows::process::CommandExt;
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW);
+        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | crate::supervisor::CREATE_NO_WINDOW);
     }
     #[cfg(not(any(unix, windows)))]
     let _ = cmd;
@@ -142,7 +141,6 @@ pub fn kill_all(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         // By its full path: a bare name is looked for in the program's folder and the
         // current one first, where anyone who can write there could put a `taskkill.exe`.
         let system = std::env::var_os("SystemRoot")
@@ -156,7 +154,7 @@ pub fn kill_all(child: &mut std::process::Child) {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(crate::supervisor::CREATE_NO_WINDOW)
             .spawn()
         {
             let end = Instant::now() + Duration::from_secs(10);

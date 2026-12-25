@@ -31,7 +31,8 @@ idn-site-manager-tenants.md, idn-site-manager-napi.md; idn-store.md §ST.10 (Pos
 ## Settings
 
 Environment variables include `IDN_DATA` (the state folder), `IDN_HTTP`, `IDN_QUIC`,
-`IDN_PUBLIC_URLS`, `IDN_API_KEY`, `IDN_TRUST_PROXY`, `IDN_MQTT`, `IDN_VOICE`, `IDN_STORE`
+`IDN_PUBLIC_URLS`, `IDN_API_KEY`, `IDN_TRUST_PROXY`, `IDN_MQTT`, `IDN_VOICE`,
+`IDN_MESSAGING` (text messages in IDN Voice: as `IDN_VOICE` unless set), `IDN_STORE`
 (`postgres://…` with the `postgres` feature), `IDN_SIDECAR`, `IDN_TENANTS` and
 `IDN_SITE_MANAGER_ARGS` for the LAN side (e.g. `--no-announce` off the site's network).
 Files and streams over the link: `IDN_FILE_MAX_GB` (one file, default 16),

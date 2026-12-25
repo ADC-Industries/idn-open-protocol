@@ -14,6 +14,7 @@
 
 pub mod analyse;
 pub mod clips;
+pub mod data;
 #[cfg(feature = "opus")]
 pub mod export;
 pub mod feeds;
@@ -33,6 +34,7 @@ pub use clips::{
     ClipFuture, ClipPlaces, ClipSettings, ClipStatus, ClipStore, ClipsConfig, MemoryClips,
     Recordings,
 };
+pub use data::{DataAnswer, DataFrom, DataHost, DataReply, DataRequest, SessionEvent};
 pub use link::{LinkName, LinkOffer, VoiceLink};
 pub use store::ClipPlace;
 pub use transcripts::{
@@ -180,6 +182,10 @@ pub struct VoiceConfig {
     pub codec: Option<PathBuf>,
     /// How feeds reach this server (e.g. `ws://127.0.0.1:8080/voice/ws`).
     pub feed_url: Option<String>,
+    /// The endpoint of the IDN Node the feeds and talk sources use (their `IDN_NODE`), when
+    /// it isn't where programs look by themselves: a Node in the same program, on an
+    /// endpoint of its own. `None`: as this program's environment says.
+    pub node: Option<String>,
     /// The SHA-256 of the certificate clients see (`AA:BB:…`), told to handsets at
     /// enrolment and in their QR code to pin (§V.13): the host's own certificate (IDN
     /// Media: the panel's), else `IDN_VOICE_CERT_SHA256` (a proxy's in front); `None`:
@@ -236,6 +242,7 @@ impl VoiceConfig {
             base: "/voice".into(),
             codec: None,
             feed_url: None,
+            node: None,
             cert_sha256: switches::value("IDN_VOICE_CERT_SHA256")
                 .and_then(|v| model::fingerprint_text(&v)),
             urls: urls_setting(switches::value("IDN_VOICE_URLS").as_deref()),
@@ -439,6 +446,7 @@ impl Voice {
         // (Threads, not tasks: a Site Manager may build its routes before its runtime runs.)
         // (Weak: the thread ends once the Site Manager lets Voice go.)
         let weak = Arc::downgrade(&v.hub);
+        let feeds = Arc::downgrade(&v.feeds);
         let settings_retry = v.cfg.settings_retry;
         std::thread::Builder::new()
             .name("idn-voice-tick".into())
@@ -455,6 +463,12 @@ impl Voice {
                     }
                     if h.settings_error().is_some() && settings_tried.elapsed() >= settings_retry {
                         h.read_settings_again();
+                        // (Read now: they may have voice off.)
+                        if h.settings_error().is_none()
+                            && let Some(f) = feeds.upgrade()
+                        {
+                            f.sync(|| h.feed_channels());
+                        }
                         settings_tried = std::time::Instant::now();
                     }
                     // Each hour, from the first minute: what is past its retention.
@@ -464,7 +478,7 @@ impl Voice {
                     n += 1;
                 }
             })?;
-        v.feeds.sync(|| v.hub.channels());
+        v.sync_feeds();
         Ok(v)
     }
 

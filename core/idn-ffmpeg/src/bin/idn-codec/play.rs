@@ -78,6 +78,7 @@ pub(super) fn play(mut args: idn_open_protocol::cli::Args) {
         ..Default::default()
     })
     .unwrap_or_else(|e| args.fail(&format!("publisher: {e}")));
+    let looped = cfg.looped;
     let player = FilePlayer::open(
         &p,
         OutputConfig {
@@ -126,7 +127,9 @@ pub(super) fn play(mut args: idn_open_protocol::cli::Args) {
             // Pictures the output had no time for (replaced by the next one).
             os.replaced
         );
-        if st.state == PlayerState::Ended || matches!(st.state, PlayerState::Failed(_)) {
+        // (A looped file that failed is opened again.)
+        if st.state == PlayerState::Ended || (!looped && matches!(st.state, PlayerState::Failed(_)))
+        {
             break;
         }
     }

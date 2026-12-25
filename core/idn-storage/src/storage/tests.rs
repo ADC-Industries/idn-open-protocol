@@ -600,3 +600,54 @@ fn one_for_each_state_folder() {
     assert!(Arc::ptr_eq(&a, &Storage::at(d.path())));
     assert!(!Arc::ptr_eq(&a, &Storage::at(&d.join("other"))));
 }
+
+/// Two parts of one program (a Site Manager and a Node) that follow the same site's order:
+/// what one is told, or its end, changes nothing for the other.
+#[test]
+fn an_order_is_of_one_state_folder_only() {
+    let d = TempDir::new("storage-live-apart");
+    let site = Storage::at(&d.join("site"));
+    let node = Storage::at(&d.join("node"));
+    let pause = Order::new(&LiveRule {
+        mode: LiveMode::Pause,
+        lift_after: LIFT_AFTER,
+    });
+    let paused = |s: &Storage| s.live().is_some_and(|l| l.mode == LiveMode::Pause);
+    site.follow_live(Some(pause.clone())).unwrap();
+    assert!(paused(&site) && !paused(&node));
+    node.follow_live(Some(pause.clone())).unwrap();
+    assert!(paused(&site) && paused(&node));
+    // The Node out of the site; the Site Manager is told the same order again.
+    node.follow_live(None).unwrap();
+    site.follow_live(Some(pause.clone())).unwrap();
+    assert!(paused(&site) && !paused(&node));
+    // The Node alone let go on while the rest of the site is paused.
+    let go_on = Order::go_on(pause.lifts_at);
+    node.follow_live(Some(go_on)).unwrap();
+    assert!(paused(&site) && !paused(&node));
+    // The Site Manager ended: its order holds for nobody else, and again for its own folder.
+    site.stop();
+    drop(site);
+    assert!(!paused(&node) && !paused(&Storage::at(&d.join("other"))));
+    assert!(paused(&Storage::at(&d.join("site"))));
+}
+
+/// A location that refuses the sign-in while a removal is owed there: said when that starts,
+/// not at the next tries, and again after it worked meanwhile. Any other failure isn't this.
+#[test]
+fn a_refused_sign_in_with_removals_owed_is_said_once() {
+    let d = TempDir::new("storage-owed-refused");
+    let (s, _) = storage(&d);
+    let l = folder("Disk", d.path());
+    s.locations().add(l.clone()).unwrap();
+    let refused = told(Trouble::Refused, "oauth2: \"invalid_grant\"");
+    let away = told(Trouble::NotReached, "no route");
+    let failed = |e: &io::Error| s.removal_failed("voice recordings", &l.id, e);
+    assert!(!failed(&away));
+    assert!(failed(&refused));
+    assert!(!failed(&refused) && !failed(&away));
+    s.report_ok(&l.id);
+    assert!(failed(&refused), "a new outage");
+    s.remove_in_use(&l.id).unwrap();
+    assert!(!failed(&refused), "not in the list");
+}

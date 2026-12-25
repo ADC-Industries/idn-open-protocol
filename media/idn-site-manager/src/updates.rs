@@ -106,7 +106,8 @@ pub type Audit = Arc<dyn Fn(&str, &str, &str, Value) + Send + Sync>;
 /// What a way knows of a machine for an update.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UpdateFacts {
-    /// Its name for people (the fingerprint when it has none).
+    /// Its name for people; empty: this way knows none set on purpose (the census then
+    /// takes its link record's, else the one it was enrolled by, else its fingerprint).
     pub name: String,
     /// The application carrying its IDN (its releases' product); empty: none registered.
     pub carrier: String,
@@ -445,7 +446,9 @@ impl LanWay {
 fn facts_of_report(report: &Element) -> UpdateFacts {
     let u = report.child("update");
     UpdateFacts {
-        name: report.attr("name").unwrap_or("").to_owned(),
+        name: crate::machines::reported_name(report)
+            .unwrap_or("")
+            .to_owned(),
         carrier: managed_by_of(report).unwrap_or_default(),
         update: u.map(|u| {
             (

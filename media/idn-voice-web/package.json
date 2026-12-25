@@ -1,6 +1,6 @@
 {
   "name": "@adc-industries/idn-voice-web",
-  "version": "0.4.52",
+  "version": "0.4.53",
   "description": "IDN Voice in the browser: a client library with no user interface (control WebSocket, Opus through WebCodecs, playback through an AudioWorklet)",
   "private": true,
   "license": "MIT OR Apache-2.0",

@@ -24,6 +24,7 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
+use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
@@ -40,6 +41,26 @@ use idn_vcam::CLSID_TEXT;
 
 fn err(hr: HRESULT) -> windows::core::Error {
     windows::core::Error::from_hresult(hr)
+}
+
+/// Runs an entry point's work (a method Windows calls, or one of the DLL's functions): a
+/// panic in it is the error `E_UNEXPECTED` and a line in the debugger's output, not the
+/// end of the Frame Server and every camera it serves.
+fn guarded<T>(entry: &'static str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    idn_common::entry::guarded(debug_line, entry, None, || Some(f()))
+        .unwrap_or_else(|| Err(err(E_UNEXPECTED)))
+}
+
+/// [`guarded`], for the DLL's functions, which answer with the code alone.
+fn guarded_code(entry: &'static str, f: impl FnOnce() -> HRESULT) -> HRESULT {
+    idn_common::entry::guarded(debug_line, entry, E_UNEXPECTED, f)
+}
+
+/// A line where a service without a log of ours can say one: the debugger's output.
+fn debug_line(text: &str) {
+    let line = wide(&format!("IDN Camera: {text}\n"));
+    // SAFETY: a wide string with its terminating zero, alive for the call.
+    unsafe { OutputDebugStringW(PCWSTR(line.as_ptr())) };
 }
 
 /// The shared memory, made here (a service may make `Global\` names; the user's program may
@@ -352,9 +373,16 @@ impl Stream {
     fn sample(&self, frame: &[u8]) -> Result<IMFSample> {
         // SAFETY: Media Foundation calls on objects made here.
         unsafe {
-            let pooled = self.pool.lock_ok().as_ref().and_then(|p| p.AllocateSample().ok());
+            let pooled = self
+                .pool
+                .lock_ok()
+                .as_ref()
+                .and_then(|p| p.AllocateSample().ok());
             if let Some(sample) = pooled
-                && sample.GetBufferByIndex(0).and_then(|b| fill(&b, frame)).is_ok()
+                && sample
+                    .GetBufferByIndex(0)
+                    .and_then(|b| fill(&b, frame))
+                    .is_ok()
             {
                 return Ok(sample);
             }
@@ -369,16 +397,22 @@ impl Stream {
 
 impl IMFMediaEventGenerator_Impl for Stream_Impl {
     fn GetEvent(&self, flags: MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS) -> Result<IMFMediaEvent> {
-        // SAFETY: Media Foundation call on our own queue.
-        unsafe { self.queue.GetEvent(flags.0) }
+        guarded("Stream::GetEvent", || {
+            // SAFETY: Media Foundation call on our own queue.
+            unsafe { self.queue.GetEvent(flags.0) }
+        })
     }
     fn BeginGetEvent(&self, cb: Ref<IMFAsyncCallback>, state: Ref<IUnknown>) -> Result<()> {
-        // SAFETY: Media Foundation call; the caller's callback and state passed on as given.
-        unsafe { self.queue.BeginGetEvent(cb.as_ref(), state.as_ref()) }
+        guarded("Stream::BeginGetEvent", || {
+            // SAFETY: Media Foundation call; the caller's callback and state passed on as given.
+            unsafe { self.queue.BeginGetEvent(cb.as_ref(), state.as_ref()) }
+        })
     }
     fn EndGetEvent(&self, result: Ref<IMFAsyncResult>) -> Result<IMFMediaEvent> {
-        // SAFETY: Media Foundation call; the caller's result passed on as given.
-        unsafe { self.queue.EndGetEvent(result.as_ref()) }
+        guarded("Stream::EndGetEvent", || {
+            // SAFETY: Media Foundation call; the caller's result passed on as given.
+            unsafe { self.queue.EndGetEvent(result.as_ref()) }
+        })
     }
     fn QueueEvent(
         &self,
@@ -387,79 +421,91 @@ impl IMFMediaEventGenerator_Impl for Stream_Impl {
         hr: HRESULT,
         value: *const PROPVARIANT,
     ) -> Result<()> {
-        // SAFETY: Media Foundation call; COM's caller gives valid (or null) `ext` and `value`.
-        unsafe { self.queue.QueueEventParamVar(met, ext, hr, value) }
+        guarded("Stream::QueueEvent", || {
+            // SAFETY: Media Foundation call; COM's caller gives valid (or null) `ext` and `value`.
+            unsafe { self.queue.QueueEventParamVar(met, ext, hr, value) }
+        })
     }
 }
 
 impl IMFMediaStream_Impl for Stream_Impl {
     fn GetMediaSource(&self) -> Result<IMFMediaSource> {
-        self.source
-            .lock_ok()
-            .clone()
-            .ok_or_else(|| err(MF_E_SHUTDOWN))
+        guarded("Stream::GetMediaSource", || {
+            self.source
+                .lock_ok()
+                .clone()
+                .ok_or_else(|| err(MF_E_SHUTDOWN))
+        })
     }
     fn GetStreamDescriptor(&self) -> Result<IMFStreamDescriptor> {
-        Ok(self.sd.clone())
+        guarded("Stream::GetStreamDescriptor", || Ok(self.sd.clone()))
     }
     fn RequestSample(&self, token: Ref<IUnknown>) -> Result<()> {
-        if self.source.lock_ok().is_none() {
-            return Err(err(MF_E_SHUTDOWN));
-        }
-        if *self.state.lock_ok() != MF_STREAM_STATE_RUNNING {
-            return Err(err(MF_E_MEDIA_SOURCE_WRONGSTATE));
-        }
-        let len = shm::nv12_len(shm::WIDTH, shm::HEIGHT);
-        {
-            // The shared memory may come later (a source made before idn-display ran).
-            let mut s = self.shm.lock_ok();
-            // (Tried once a second while it isn't there, not at every frame.)
-            static TRIED: std::sync::Mutex<Option<std::time::Instant>> =
-                std::sync::Mutex::new(None);
-            if s.is_none() {
-                let mut t = TRIED.lock_ok();
-                if t.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
-                    *t = Some(std::time::Instant::now());
-                    *s = Shm::open().ok();
+        guarded("Stream::RequestSample", || {
+            if self.source.lock_ok().is_none() {
+                return Err(err(MF_E_SHUTDOWN));
+            }
+            if *self.state.lock_ok() != MF_STREAM_STATE_RUNNING {
+                return Err(err(MF_E_MEDIA_SOURCE_WRONGSTATE));
+            }
+            let len = shm::nv12_len(shm::WIDTH, shm::HEIGHT);
+            {
+                // The shared memory may come later (a source made before idn-display ran).
+                let mut s = self.shm.lock_ok();
+                // (Tried once a second while it isn't there, not at every frame.)
+                static TRIED: std::sync::Mutex<Option<std::time::Instant>> =
+                    std::sync::Mutex::new(None);
+                if s.is_none() {
+                    let mut t = TRIED.lock_ok();
+                    if t.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+                        *t = Some(std::time::Instant::now());
+                        *s = Shm::open().ok();
+                    }
+                }
+                let mut frame = self.frame.lock_ok();
+                let mut scratch = self.scratch.lock_ok();
+                let got = s.as_ref().and_then(|s| s.read(&mut scratch));
+                // (Every try met a picture being written: the last one again, not black.)
+                if got == Some(true) {
+                    std::mem::swap(&mut *frame, &mut *scratch);
+                } else if got.is_none() {
+                    // Black made once, not per sample (else 3 MB a request while no writer runs).
+                    static BLACK: std::sync::LazyLock<Vec<u8>> =
+                        std::sync::LazyLock::new(|| shm::black(shm::WIDTH, shm::HEIGHT));
+                    frame.copy_from_slice(&BLACK);
                 }
             }
-            let mut frame = self.frame.lock_ok();
-            let mut scratch = self.scratch.lock_ok();
-            let got = s.as_ref().and_then(|s| s.read(&mut scratch));
-            // (Every try met a picture being written: the last one again, not black.)
-            if got == Some(true) {
-                std::mem::swap(&mut *frame, &mut *scratch);
-            } else if got.is_none() {
-                // Black made once, not per sample (else 3 MB a request while no writer runs).
-                static BLACK: std::sync::LazyLock<Vec<u8>> =
-                    std::sync::LazyLock::new(|| shm::black(shm::WIDTH, shm::HEIGHT));
-                frame.copy_from_slice(&BLACK);
+            let sample = self.sample(&self.frame.lock_ok()[..len])?;
+            // SAFETY: Media Foundation calls on a sample made or pooled here.
+            unsafe {
+                sample.SetSampleTime(MFGetSystemTime())?;
+                sample.SetSampleDuration(10_000_000 / shm::FPS as i64)?;
+                if let Some(t) = token.as_ref() {
+                    sample.SetUnknown(&MFSampleExtension_Token, t)?;
+                } else {
+                    // (A pooled sample may still carry an earlier request's token.)
+                    let _ = sample.DeleteItem(&MFSampleExtension_Token);
+                }
+                self.queue.QueueEventParamUnk(
+                    MEMediaSample.0 as u32,
+                    &GUID::zeroed(),
+                    S_OK,
+                    &sample,
+                )
             }
-        }
-        let sample = self.sample(&self.frame.lock_ok()[..len])?;
-        // SAFETY: Media Foundation calls on a sample made or pooled here.
-        unsafe {
-            sample.SetSampleTime(MFGetSystemTime())?;
-            sample.SetSampleDuration(10_000_000 / shm::FPS as i64)?;
-            if let Some(t) = token.as_ref() {
-                sample.SetUnknown(&MFSampleExtension_Token, t)?;
-            } else {
-                // (A pooled sample may still carry an earlier request's token.)
-                let _ = sample.DeleteItem(&MFSampleExtension_Token);
-            }
-            self.queue
-                .QueueEventParamUnk(MEMediaSample.0 as u32, &GUID::zeroed(), S_OK, &sample)
-        }
+        })
     }
 }
 
 impl IMFMediaStream2_Impl for Stream_Impl {
     fn SetStreamState(&self, value: MF_STREAM_STATE) -> Result<()> {
-        *self.state.lock_ok() = value;
-        Ok(())
+        guarded("Stream::SetStreamState", || {
+            *self.state.lock_ok() = value;
+            Ok(())
+        })
     }
     fn GetStreamState(&self) -> Result<MF_STREAM_STATE> {
-        Ok(*self.state.lock_ok())
+        guarded("Stream::GetStreamState", || Ok(*self.state.lock_ok()))
     }
 }
 
@@ -536,16 +582,22 @@ impl Source {
 
 impl IMFMediaEventGenerator_Impl for Source_Impl {
     fn GetEvent(&self, flags: MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS) -> Result<IMFMediaEvent> {
-        // SAFETY: Media Foundation call on our own queue.
-        unsafe { self.queue.GetEvent(flags.0) }
+        guarded("Source::GetEvent", || {
+            // SAFETY: Media Foundation call on our own queue.
+            unsafe { self.queue.GetEvent(flags.0) }
+        })
     }
     fn BeginGetEvent(&self, cb: Ref<IMFAsyncCallback>, state: Ref<IUnknown>) -> Result<()> {
-        // SAFETY: Media Foundation call; the caller's callback and state passed on as given.
-        unsafe { self.queue.BeginGetEvent(cb.as_ref(), state.as_ref()) }
+        guarded("Source::BeginGetEvent", || {
+            // SAFETY: Media Foundation call; the caller's callback and state passed on as given.
+            unsafe { self.queue.BeginGetEvent(cb.as_ref(), state.as_ref()) }
+        })
     }
     fn EndGetEvent(&self, result: Ref<IMFAsyncResult>) -> Result<IMFMediaEvent> {
-        // SAFETY: Media Foundation call; the caller's result passed on as given.
-        unsafe { self.queue.EndGetEvent(result.as_ref()) }
+        guarded("Source::EndGetEvent", || {
+            // SAFETY: Media Foundation call; the caller's result passed on as given.
+            unsafe { self.queue.EndGetEvent(result.as_ref()) }
+        })
     }
     fn QueueEvent(
         &self,
@@ -554,25 +606,31 @@ impl IMFMediaEventGenerator_Impl for Source_Impl {
         hr: HRESULT,
         value: *const PROPVARIANT,
     ) -> Result<()> {
-        // SAFETY: Media Foundation call; COM's caller gives valid (or null) `ext` and `value`.
-        unsafe { self.queue.QueueEventParamVar(met, ext, hr, value) }
+        guarded("Source::QueueEvent", || {
+            // SAFETY: Media Foundation call; COM's caller gives valid (or null) `ext` and `value`.
+            unsafe { self.queue.QueueEventParamVar(met, ext, hr, value) }
+        })
     }
 }
 
 impl IMFMediaSource_Impl for Source_Impl {
     fn GetCharacteristics(&self) -> Result<u32> {
-        if *self.shut.lock_ok() {
-            return Err(err(MF_E_SHUTDOWN));
-        }
-        Ok(MFMEDIASOURCE_IS_LIVE.0 as u32)
+        guarded("Source::GetCharacteristics", || {
+            if *self.shut.lock_ok() {
+                return Err(err(MF_E_SHUTDOWN));
+            }
+            Ok(MFMEDIASOURCE_IS_LIVE.0 as u32)
+        })
     }
 
     fn CreatePresentationDescriptor(&self) -> Result<IMFPresentationDescriptor> {
-        if *self.shut.lock_ok() {
-            return Err(err(MF_E_SHUTDOWN));
-        }
-        // SAFETY: Media Foundation call on our own descriptor.
-        unsafe { self.pd.Clone() }
+        guarded("Source::CreatePresentationDescriptor", || {
+            if *self.shut.lock_ok() {
+                return Err(err(MF_E_SHUTDOWN));
+            }
+            // SAFETY: Media Foundation call on our own descriptor.
+            unsafe { self.pd.Clone() }
+        })
     }
 
     fn Start(
@@ -581,65 +639,69 @@ impl IMFMediaSource_Impl for Source_Impl {
         _format: *const GUID,
         _start: *const PROPVARIANT,
     ) -> Result<()> {
-        if *self.shut.lock_ok() {
-            return Err(err(MF_E_SHUTDOWN));
-        }
-        let me: IMFMediaSource = self.to_interface::<IMFMediaSourceEx>().cast()?;
-        let mut slot = self.stream.lock_ok();
-        let (stream, event) = match slot.as_ref() {
-            Some(s) => (s.clone(), MEUpdatedStream),
-            None => {
-                let s: IMFMediaStream2 = Stream::new(me, self.sd.clone())?.into();
-                *slot = Some(s.clone());
-                (s, MENewStream)
+        guarded("Source::Start", || {
+            if *self.shut.lock_ok() {
+                return Err(err(MF_E_SHUTDOWN));
             }
-        };
-        drop(slot);
-        // SAFETY: Media Foundation calls.
-        unsafe {
-            self.queue
-                .QueueEventParamUnk(event.0 as u32, &GUID::zeroed(), S_OK, &stream)?;
-            stream.SetStreamState(MF_STREAM_STATE_RUNNING)?;
-            stream.QueueEvent(
-                MEStreamStarted.0 as u32,
-                &GUID::zeroed(),
-                S_OK,
-                &PROPVARIANT::default(),
-            )?;
-            self.queue.QueueEventParamVar(
-                MESourceStarted.0 as u32,
-                &GUID::zeroed(),
-                S_OK,
-                &PROPVARIANT::default(),
-            )
-        }
-    }
-
-    fn Stop(&self) -> Result<()> {
-        if *self.shut.lock_ok() {
-            return Err(err(MF_E_SHUTDOWN));
-        }
-        if let Some(s) = self.stream.lock_ok().as_ref() {
+            let me: IMFMediaSource = self.to_interface::<IMFMediaSourceEx>().cast()?;
+            let mut slot = self.stream.lock_ok();
+            let (stream, event) = match slot.as_ref() {
+                Some(s) => (s.clone(), MEUpdatedStream),
+                None => {
+                    let s: IMFMediaStream2 = Stream::new(me, self.sd.clone())?.into();
+                    *slot = Some(s.clone());
+                    (s, MENewStream)
+                }
+            };
+            drop(slot);
             // SAFETY: Media Foundation calls.
             unsafe {
-                s.SetStreamState(MF_STREAM_STATE_STOPPED)?;
-                s.QueueEvent(
-                    MEStreamStopped.0 as u32,
+                self.queue
+                    .QueueEventParamUnk(event.0 as u32, &GUID::zeroed(), S_OK, &stream)?;
+                stream.SetStreamState(MF_STREAM_STATE_RUNNING)?;
+                stream.QueueEvent(
+                    MEStreamStarted.0 as u32,
                     &GUID::zeroed(),
                     S_OK,
                     &PROPVARIANT::default(),
                 )?;
+                self.queue.QueueEventParamVar(
+                    MESourceStarted.0 as u32,
+                    &GUID::zeroed(),
+                    S_OK,
+                    &PROPVARIANT::default(),
+                )
             }
-        }
-        // SAFETY: Media Foundation call.
-        unsafe {
-            self.queue.QueueEventParamVar(
-                MESourceStopped.0 as u32,
-                &GUID::zeroed(),
-                S_OK,
-                &PROPVARIANT::default(),
-            )
-        }
+        })
+    }
+
+    fn Stop(&self) -> Result<()> {
+        guarded("Source::Stop", || {
+            if *self.shut.lock_ok() {
+                return Err(err(MF_E_SHUTDOWN));
+            }
+            if let Some(s) = self.stream.lock_ok().as_ref() {
+                // SAFETY: Media Foundation calls.
+                unsafe {
+                    s.SetStreamState(MF_STREAM_STATE_STOPPED)?;
+                    s.QueueEvent(
+                        MEStreamStopped.0 as u32,
+                        &GUID::zeroed(),
+                        S_OK,
+                        &PROPVARIANT::default(),
+                    )?;
+                }
+            }
+            // SAFETY: Media Foundation call.
+            unsafe {
+                self.queue.QueueEventParamVar(
+                    MESourceStopped.0 as u32,
+                    &GUID::zeroed(),
+                    S_OK,
+                    &PROPVARIANT::default(),
+                )
+            }
+        })
     }
 
     fn Pause(&self) -> Result<()> {
@@ -647,27 +709,33 @@ impl IMFMediaSource_Impl for Source_Impl {
     }
 
     fn Shutdown(&self) -> Result<()> {
-        *self.shut.lock_ok() = true;
-        if let Some(s) = self.stream.lock_ok().take() {
-            // Our own stream: its queue ends and it lets go of the source.
-            if let Ok(obj) = s.cast_object_ref::<Stream>() {
-                obj.shutdown();
+        guarded("Source::Shutdown", || {
+            *self.shut.lock_ok() = true;
+            if let Some(s) = self.stream.lock_ok().take() {
+                // Our own stream: its queue ends and it lets go of the source.
+                if let Ok(obj) = s.cast_object_ref::<Stream>() {
+                    obj.shutdown();
+                }
             }
-        }
-        // SAFETY: Media Foundation call.
-        unsafe { self.queue.Shutdown() }
+            // SAFETY: Media Foundation call.
+            unsafe { self.queue.Shutdown() }
+        })
     }
 }
 
 impl IMFMediaSourceEx_Impl for Source_Impl {
     fn GetSourceAttributes(&self) -> Result<IMFAttributes> {
-        Ok(self.attributes.clone())
+        guarded("Source::GetSourceAttributes", || {
+            Ok(self.attributes.clone())
+        })
     }
     fn GetStreamAttributes(&self, id: u32) -> Result<IMFAttributes> {
-        if id != 0 {
-            return Err(err(MF_E_INVALIDSTREAMNUMBER));
-        }
-        Ok(self.stream_attributes.clone())
+        guarded("Source::GetStreamAttributes", || {
+            if id != 0 {
+                return Err(err(MF_E_INVALIDSTREAMNUMBER));
+            }
+            Ok(self.stream_attributes.clone())
+        })
     }
     fn SetD3DManager(&self, _: Ref<IUnknown>) -> Result<()> {
         Ok(())
@@ -725,12 +793,14 @@ impl IClassFactory_Impl for Factory_Impl {
         riid: *const GUID,
         out: *mut *mut c_void,
     ) -> Result<()> {
-        if outer.is_some() {
-            return Err(err(CLASS_E_NOAGGREGATION));
-        }
-        let source: IMFMediaSourceEx = Source::new()?.into();
-        // SAFETY: COM's query on an interface made here.
-        unsafe { source.query(riid, out).ok() }
+        guarded("Factory::CreateInstance", || {
+            if outer.is_some() {
+                return Err(err(CLASS_E_NOAGGREGATION));
+            }
+            let source: IMFMediaSourceEx = Source::new()?.into();
+            // SAFETY: COM's query on an interface made here.
+            unsafe { source.query(riid, out).ok() }
+        })
     }
     fn LockServer(&self, _: BOOL) -> Result<()> {
         Ok(())
@@ -744,13 +814,16 @@ extern "system" fn DllGetClassObject(
     riid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    // SAFETY: COM passes valid pointers.
-    if unsafe { *clsid } != CLSID {
-        return CLASS_E_CLASSNOTAVAILABLE;
-    }
-    let f: IClassFactory = Factory.into();
-    // SAFETY: COM passes a valid IID pointer and out slot (as to `CreateInstance` above).
-    unsafe { f.query(riid, out) }
+    guarded_code("DllGetClassObject", || {
+        // SAFETY: COM passes valid pointers.
+        if unsafe { *clsid } != CLSID {
+            return CLASS_E_CLASSNOTAVAILABLE;
+        }
+        let f: IClassFactory = Factory.into();
+        // SAFETY: COM passes a valid IID pointer and out slot (as to `CreateInstance`
+        // above).
+        unsafe { f.query(riid, out) }
+    })
 }
 
 /// COM: kept loaded (the Frame Server holds it for the camera's life).
@@ -798,7 +871,7 @@ fn set_value(key: HKEY, name: PCWSTR, value: &[u16]) -> Result<()> {
 /// administrator): `HKLM\SOFTWARE\Classes\CLSID\{…}\InprocServer32`.
 #[unsafe(no_mangle)]
 extern "system" fn DllRegisterServer() -> HRESULT {
-    let r = (|| -> Result<()> {
+    let r = guarded("DllRegisterServer", || {
         let path = dll_path()?;
         let base = wide(&format!("SOFTWARE\\Classes\\CLSID\\{CLSID_TEXT}"));
         let inproc = wide(&format!(
@@ -838,19 +911,21 @@ extern "system" fn DllRegisterServer() -> HRESULT {
             let _ = RegCloseKey(k);
         }
         Ok(())
-    })();
+    });
     r.map_or_else(|e| e.code(), |()| S_OK)
 }
 
 /// COM: removes the registration.
 #[unsafe(no_mangle)]
 extern "system" fn DllUnregisterServer() -> HRESULT {
-    let base = wide(&format!("SOFTWARE\\Classes\\CLSID\\{CLSID_TEXT}"));
-    // SAFETY: a registry call.
-    let r = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(base.as_ptr())) };
-    if r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND {
-        S_OK
-    } else {
-        HRESULT::from_win32(r.0)
-    }
+    guarded_code("DllUnregisterServer", || {
+        let base = wide(&format!("SOFTWARE\\Classes\\CLSID\\{CLSID_TEXT}"));
+        // SAFETY: a registry call.
+        let r = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(base.as_ptr())) };
+        if r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND {
+            S_OK
+        } else {
+            HRESULT::from_win32(r.0)
+        }
+    })
 }

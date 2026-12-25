@@ -167,16 +167,20 @@ impl Broker {
         login: &Option<rumqttc::v5::mqttbytes::v5::Login>,
         remote: &str,
     ) -> io::Result<()> {
-        let ok = open
-            || match login {
-                Some(l) => self.login(&l.username, &l.password, remote).await,
-                None => false,
-            };
-        if !ok {
-            let _ = write_packet(wr, v4, &refused(ConnectReturnCode::BadUserNamePassword)).await;
-            return Err(err("refused: bad user name or password"));
-        }
-        Ok(())
+        let checked = match login {
+            _ if open => Ok(()),
+            Some(l) => self.login(&l.username, &l.password, remote).await,
+            None => Err(ConnectReturnCode::BadUserNamePassword),
+        };
+        let Err(code) = checked else {
+            return Ok(());
+        };
+        let _ = write_packet(wr, v4, &refused(code)).await;
+        Err(err(if code == ConnectReturnCode::ServerBusy {
+            "refused: too many logins at once"
+        } else {
+            "refused: bad user name or password"
+        }))
     }
 
     /// The client's session taken (made, or a kept one taken up again) and its live

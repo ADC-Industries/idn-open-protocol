@@ -226,6 +226,7 @@ fn settings_round_trip_and_stay_private() {
     let p = dir.join(SETTINGS_FILE);
     let s = Settings {
         name: "BOOTH-PC".into(),
+        name_set: true,
         server: Some("192.168.1.10".into()),
         site: Some("site-2".into()),
         interface: None,
@@ -495,7 +496,7 @@ fn a_link_node_set_from_a_site_switched_away_from_is_not_applied() {
     let dir = idn_common::testing::TempDir::new("idn-node-link-set-switched");
     let mut s = Settings::defaults();
     s.auto_site = false;
-    s.name = "Before".into();
+    (s.name, s.name_set) = ("Before".into(), true);
     s.save(&dir.join(SETTINGS_FILE)).unwrap();
     let core = NodeCore::start(dir.path()).unwrap();
     let (old, new) = (core.new_slot().unwrap(), core.new_slot().unwrap());
@@ -561,6 +562,184 @@ fn a_locked_machine_refuses_a_token_join_first() {
     assert!(e.to_string().contains("locked"), "{e}");
 }
 
+/// A Node with no name of its own takes the one its site gave it at a token join; one set on
+/// it stays.
+#[test]
+fn a_token_join_names_only_a_node_without_a_name() {
+    use crate::link::sites::{Joined, SiteStore};
+    use idn_open_protocol::trust::pki::{Ca, KeyFile};
+    for own in [None, Some("Front desk")] {
+        let dir = idn_common::testing::TempDir::new("idn-node-token-name");
+        let core = NodeCore::start(dir.path()).unwrap();
+        if let Some(n) = own {
+            core.set(Change {
+                name: Some(n.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        assert_eq!(core.machine_name().unwrap().set, own.is_some());
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let (cert, _) = ca.issue(&core.device_key.spki(), "Stage", "app").unwrap();
+        core.join_by_token(&Joined {
+            ca: ca.cert_der(),
+            cert,
+            crl: Vec::new(),
+            urls: vec!["wss://sm.example/link".into()],
+            name: "Stage".into(),
+            name_given: true,
+            site_name: None,
+            tags: Default::default(),
+        })
+        .unwrap();
+        let now = core.machine_name().unwrap();
+        assert_eq!((now.name.as_str(), now.set), (own.unwrap_or("Stage"), true));
+        assert_eq!(core.settings().name, now.name);
+    }
+}
+
+/// A site that gave the machine no name sends back the one the machine offered, its
+/// default: that is no name to keep. The Node's stays unset (none in its settings file), and
+/// goes on following the computer's.
+#[test]
+fn a_default_name_come_back_from_a_join_is_not_kept() {
+    use crate::link::sites::{Joined, SiteStore};
+    use idn_open_protocol::trust::pki::{Ca, KeyFile};
+    let dir = idn_common::testing::TempDir::new("idn-node-token-no-name");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let offered = core.machine_name().unwrap();
+    assert!(!offered.set);
+    let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let (cert, _) = ca
+        .issue(&core.device_key.spki(), &offered.name, "app")
+        .unwrap();
+    let slot = core
+        .join_by_token(&Joined {
+            ca: ca.cert_der(),
+            cert,
+            crl: Vec::new(),
+            urls: vec!["wss://sm.example/link".into()],
+            name: offered.name.clone(),
+            name_given: false,
+            site_name: None,
+            tags: Default::default(),
+        })
+        .unwrap();
+    let now = core.machine_name().unwrap();
+    assert_eq!((now.name.as_str(), now.set), (offered.name.as_str(), false));
+    assert!(!core.settings().name_set);
+    assert_eq!(core.record(&slot).given_name(), None);
+    let file = std::fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap();
+    assert!(
+        !file.lines().any(|l| l.trim_start().starts_with("name =")),
+        "{file}"
+    );
+}
+
+/// A name a site gave the machine is that site's only: it isn't offered to another site,
+/// at its join or its hello, nor kept as the machine's own; back in that site, and over a
+/// restart, it is the machine's there. A person's goes to every site.
+#[test]
+fn a_name_from_a_site_is_that_sites_only() {
+    use crate::link::sites::{Joined, SiteStore};
+    use idn_open_protocol::trust::pki::{Anchor, Ca, KeyFile};
+    let dir = idn_common::testing::TempDir::new("idn-node-site-names");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let host = core.settings().name;
+    let site = || {
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let fp = Anchor::new(ca.cert_der()).unwrap().ca_fp;
+        let fp: [u8; 32] = idn_common::hex::unhex(&fp).unwrap().try_into().unwrap();
+        (ca, fp)
+    };
+    let join = |core: &NodeCore, ca: &Ca, name: &str| {
+        let (cert, _) = ca.issue(&core.device_key.spki(), name, "app").unwrap();
+        core.join_by_token(&Joined {
+            ca: ca.cert_der(),
+            cert,
+            crl: Vec::new(),
+            urls: vec!["wss://sm.example/link".into()],
+            name: name.into(),
+            name_given: true,
+            site_name: None,
+            tags: Default::default(),
+        })
+        .unwrap()
+    };
+    let named = |n: Option<crate::link::sites::MachineName>| {
+        let n = n.unwrap();
+        (n.name, n.set)
+    };
+    let set = |n: &str| (n.to_owned(), true);
+    let ((a, fp_a), (b, fp_b)) = (site(), site());
+    let slot_a = join(&core, &a, "Stage");
+    assert_eq!(named(core.machine_name()), set("Stage"));
+    assert_eq!(named(core.machine_name_for(&fp_a)), set("Stage"));
+    // Joining another while in it: the machine's own, a default.
+    assert_eq!(named(core.machine_name_for(&fp_b)), (host.clone(), false));
+    let slot_b = join(&core, &b, "Booth");
+    assert_eq!(core.settings().name, "Booth");
+    assert_eq!(named(core.machine_name_in(&slot_a)), set("Stage"));
+    assert_eq!(named(core.machine_name_in(&slot_b)), set("Booth"));
+    // Over a restart: kept as the site's, not as the machine's own.
+    core.shutdown();
+    drop(core);
+    let core = NodeCore::start(dir.path()).unwrap();
+    assert_eq!(named(core.machine_name()), set("Booth"));
+    assert!(!core.own_settings().name_set);
+    core.switch_site(&slot_a, false).unwrap();
+    assert_eq!(named(core.machine_name()), set("Stage"));
+    // Its own settings lost: made again without the site's name.
+    core.shutdown();
+    drop(core);
+    std::fs::remove_file(dir.join(sites::OWN)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    assert_eq!(named(core.machine_name()), set("Stage"));
+    let own = core.own_settings();
+    assert_eq!((own.name, own.name_set), (host, false));
+    // A person's: every site's that gave it none since.
+    core.set(Change {
+        name: Some("Front".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(named(core.machine_name_for(&[9; 32])), set("Front"));
+    assert_eq!(named(core.machine_name_in(&slot_a)), set("Front"));
+}
+
+/// The name is in the settings document only when it was set on purpose, and one there was:
+/// a default isn't taken for a set name once the computer is renamed, and a machine named as
+/// its computer keeps that name as set.
+#[test]
+fn a_name_is_in_the_document_only_when_set() {
+    let dir = idn_common::testing::TempDir::new("idn-node-name-document");
+    let p = dir.join(SETTINGS_FILE);
+    let core = NodeCore::start(dir.path()).unwrap();
+    let host = core.settings().name;
+    core.set(Change {
+        keep_awake: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    for f in [p.clone(), dir.join(sites::OWN)] {
+        assert!(!read_document(&f).contains_key("name"), "{}", f.display());
+        assert!(!Settings::load(&f).name_set);
+    }
+    // The computer's own name, set as a document sets it.
+    let part: toml::Table = [("name".to_owned(), toml::Value::String(host.clone()))]
+        .into_iter()
+        .collect();
+    core.set_from_document(&part).unwrap();
+    assert!(core.settings().name_set);
+    core.shutdown();
+    drop(core);
+    for f in [p, dir.join(sites::OWN)] {
+        let s = Settings::load(&f);
+        assert_eq!((s.name.as_str(), s.name_set), (host.as_str(), true));
+    }
+    assert!(NodeCore::start(dir.path()).unwrap().settings().name_set);
+}
+
 /// A site joined by token (§N.43.1) is listed as reached over the link, with the link's
 /// state; found on the network, it is reached on the LAN too with the certificate the
 /// token join brought (no request to join: the membership starts with its credentials,
@@ -582,6 +761,7 @@ fn a_token_joined_site_found_on_the_lan_uses_its_certificate() {
             crl: Vec::new(),
             urls: vec!["wss://sm.example/link".into()],
             name: "PC".into(),
+            name_given: true,
             site_name: Some("Church".into()),
             tags: Default::default(),
         })
@@ -689,6 +869,7 @@ fn another_sites_options_are_not_told_as_this_sites() {
             crl: Vec::new(),
             urls: vec!["wss://sm.example/link".into()],
             name: "PC".into(),
+            name_given: true,
             site_name: None,
             tags: Default::default(),
         })
@@ -710,6 +891,39 @@ fn another_sites_options_are_not_told_as_this_sites() {
     assert_eq!(told(&ca_fp), 9, "its own: told");
 }
 
+/// Whatever comes on the trust connection of a site switched away from is not taken: the
+/// release it offers, its commands.
+#[test]
+fn a_message_of_a_membership_replaced_is_not_applied() {
+    use crate::link::sites::Joined;
+    use idn_open_protocol::trust::pki::{Ca, KeyFile};
+    let dir = idn_common::testing::TempDir::new("idn-node-set-switched");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let (cert, _) = ca.issue(&core.device_key.spki(), "PC", "app").unwrap();
+    core.join_by_token(&Joined {
+        ca: ca.cert_der(),
+        cert,
+        crl: Vec::new(),
+        urls: vec!["wss://sm.example/link".into()],
+        name: "PC".into(),
+        name_given: true,
+        site_name: None,
+        tags: Default::default(),
+    })
+    .unwrap();
+    let old = core.enrollment().expect("a membership from the slot");
+    core.rebuild_member();
+    let new = core.enrollment().expect("a membership from the slot");
+    let ask = |v: &str| Element::new("idn_node_set").with_attr("update_available", v);
+    let r = core.apply_node_set(&ask("9.0.0"), &old);
+    assert_eq!(r.attr("ok"), Some("false"), "{}", r.to_xml());
+    assert_eq!(core.update_element().attr("available"), None);
+    let r = core.apply_node_set(&ask("9.0.1"), &new);
+    assert_eq!(r.attr("ok"), Some("true"), "{}", r.to_xml());
+    assert_eq!(core.update_element().attr("available"), Some("9.0.1"));
+}
+
 /// A site that removed this machine and let it in again by a token: one `site_revoked` with
 /// `over: true`, the site and its address in it; joined with nothing taken back before,
 /// none.
@@ -728,6 +942,7 @@ fn a_site_joined_again_after_a_revocation_says_it_is_over_once() {
             crl: Vec::new(),
             urls: vec!["wss://sm.example/link".into()],
             name: "PC".into(),
+            name_given: true,
             site_name: Some("Church".into()),
             tags: Default::default(),
         })
@@ -1062,6 +1277,51 @@ fn a_restored_sites_certificate_is_joined_with_and_overwrites_no_other_site() {
     );
 }
 
+/// A Site Manager of the hosting program's in the folder the Node's own would have: what it
+/// left there is not taken as the Node's own Site Manager's (its files stay, its site keeps
+/// its address), no site is made in its place, and no second one is switched on or given a
+/// password.
+#[test]
+fn a_hosted_site_manager_is_left_its_folder_and_its_ports() {
+    use idn_open_protocol::backup::{HOST_CA, HOST_CERT};
+    let dir = idn_common::testing::TempDir::new("idn-node-hosted-folder");
+    let state = dir.join("node");
+    std::fs::create_dir_all(&state).unwrap();
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.save(&state.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(&state).unwrap();
+    let sm = core.site_manager_dir();
+    std::fs::create_dir_all(&sm).unwrap();
+    // Said before it has issued anything: nothing to take yet.
+    core.set_own_site_manager(Some((sm.clone(), "127.0.0.1:6060".into())));
+    std::fs::write(sm.join("ca.key"), b"its key").unwrap();
+    std::fs::write(sm.join(HOST_CA), b"its ca").unwrap();
+    std::fs::write(sm.join(HOST_CERT), b"its certificate").unwrap();
+    core.take_host_issued(&sm);
+    assert!(sm.join(HOST_CA).exists() && sm.join(HOST_CERT).exists());
+    assert_eq!((core.settings().site, core.settings().server), (None, None));
+    let e = core.create_site("a long password").unwrap_err();
+    assert!(e.to_string().contains("hosting this Node"), "{e}");
+    assert!(sm.join("ca.key").exists(), "not set aside");
+    let set = |k: &str, v: &str| {
+        core.set(Change {
+            sitemanager: vec![(k.into(), v.into())],
+            ..Default::default()
+        })
+    };
+    let e = set("on", "true").unwrap_err();
+    assert!(e.to_string().contains("hosting this Node"), "{e}");
+    assert!(set("password", "a long password").is_err());
+    assert!(!sm.join(idn_web::SITE_PASSWORD_FILE).exists());
+    assert!(!core.settings().sitemanager.on);
+    // Its other settings change as ever; and with none hosted, its own may be switched on.
+    set("on", "false").unwrap();
+    core.set_own_site_manager(None);
+    set("on", "true").unwrap();
+    assert!(core.settings().sitemanager.on);
+}
+
 /// The Site Manager the hosting program runs beside the Node: the certificate it issues
 /// this machine is taken in and its site made active, with the Site Manager's address;
 /// one from a restored site's keys (another CA) the same way, in a slot of its own, made
@@ -1152,6 +1412,63 @@ fn the_certificate_of_the_site_manager_run_beside_it_makes_its_site_active() {
     issue("first");
     core.take_own_issued();
     assert!(sm.join(HOST_CERT).exists());
+}
+
+/// Beside a hosted Site Manager the Node's own (`[sitemanager] on`, from a site this machine
+/// ran before) is ignored: that site doesn't hold the machine, the hosted one's is made
+/// active, and only then is the certificate done with.
+#[test]
+fn an_ignored_site_manager_of_its_own_doesnt_hold_the_machine() {
+    use idn_common::sync::LockOk as _;
+    use idn_open_protocol::backup::{HOST_CA, HOST_CERT};
+    let dir = idn_common::testing::TempDir::new("idn-node-own-ignored");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.sitemanager.on = true;
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let old = core.new_slot().unwrap();
+    core.save_record(
+        &old,
+        &sites::SiteRecord {
+            id: "0123456789abcdef".into(),
+            server: site_here::OWN_SERVER.into(),
+            ..Default::default()
+        },
+    );
+    {
+        let mut held = core.settings.lock_ok();
+        held.site = Some(old.clone());
+        held.server = Some(site_here::OWN_SERVER.into());
+        held.site_lock = true;
+    }
+    assert!(core.runs_own_site_now(&core.settings()));
+    let sm = idn_common::testing::TempDir::new("idn-node-own-ignored-sm");
+    let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: sm.join("authority"),
+        passphrase: None,
+    })
+    .unwrap();
+    let (cert, _) = a
+        .enrol_approved(&core.device_key.spki(), "HOST", "app")
+        .unwrap();
+    std::fs::write(sm.join(HOST_CA), a.ca_der()).unwrap();
+    std::fs::write(sm.join(HOST_CERT), &cert).unwrap();
+    // The switch refused (that site's lock): the certificate is kept for the next pass, in
+    // one slot however often it is tried.
+    core.set_own_site_manager(Some((sm.to_path_buf(), "192.0.2.5:5959".into())));
+    core.take_own_issued();
+    assert!(!core.runs_own_site_now(&core.settings()));
+    assert_eq!(core.settings().site.as_deref(), Some(old.as_str()));
+    assert!(sm.join(HOST_CERT).exists());
+    assert_eq!(core.slots().len(), 2);
+    core.settings.lock_ok().site_lock = false;
+    core.take_own_issued();
+    let now = core.settings();
+    assert_ne!(now.site.as_deref(), Some(old.as_str()));
+    assert_eq!(now.server.as_deref(), Some("192.0.2.5:5959"));
+    assert!(!sm.join(HOST_CERT).exists());
+    assert!(core.runs_own_site_now(&now));
 }
 
 /// Two services restarted from the site one after the other, and a refused change of a

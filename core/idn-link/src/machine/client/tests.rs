@@ -250,16 +250,40 @@ fn a_command_refused_for_a_full_queue_runs_when_sent_again() {
     c.stop();
 }
 
-/// The name a join or a hello offers: the machine's files' name first, then the Node's
-/// name now (set after the link started: `set name=U4` then a token join
-/// went in under the host name), then the one the link started with; blanks skipped.
+/// The name a join or a hello offers: the Node's, a default said to be one whatever its
+/// files said at the start (a name one site gave the machine was offered to the next as set
+/// on purpose); without a Node the files', else the one the link started with; blanks
+/// skipped.
 #[test]
-fn the_name_offered_is_the_one_set_now() {
-    assert_eq!(name_to_offer(None, Some("U4"), "HOST"), "U4");
-    assert_eq!(name_to_offer(Some("Booth"), Some("U4"), "HOST"), "Booth");
-    assert_eq!(name_to_offer(Some("  "), Some(" U4 "), "HOST"), "U4");
-    assert_eq!(name_to_offer(None, Some(""), "HOST"), "HOST");
-    assert_eq!(name_to_offer(None, None, "HOST"), "HOST");
+fn the_name_offered_is_the_nodes() {
+    let node = |name: &str, set: bool| {
+        Some(MachineName {
+            name: name.into(),
+            set,
+        })
+    };
+    let offered = |node, files, started| {
+        let n = name_to_offer(node, files, started);
+        (n.name, n.set)
+    };
+    let set = |n: &str| (n.to_owned(), true);
+    assert_eq!(offered(node("U4", true), None, "HOST"), set("U4"));
+    assert_eq!(offered(node("U4", true), Some("HOST"), "HOST"), set("U4"));
+    assert_eq!(offered(node(" U4 ", true), Some("  "), "HOST"), set("U4"));
+    // The default: offered as one.
+    let default = ("HOST".to_owned(), false);
+    assert_eq!(
+        offered(node("HOST", false), Some("Stage"), "Stage"),
+        default
+    );
+    assert_eq!(offered(node("HOST", false), None, "host"), default);
+    // No Node here, or one with no name.
+    assert_eq!(offered(None, Some(" Booth "), "HOST"), set("Booth"));
+    assert_eq!(
+        offered(node("", false), Some("Booth"), "HOST"),
+        set("Booth")
+    );
+    assert_eq!(offered(None, None, "HOST"), set("HOST"));
 }
 
 /// A client with no Node around it offers the name it started with, and its status says
@@ -267,7 +291,9 @@ fn the_name_offered_is_the_one_set_now() {
 #[test]
 fn a_client_on_its_own_offers_its_start_name() {
     let (c, _dir) = client("idn-link-name-now");
-    assert_eq!(c.name_now(), "test machine");
+    assert_eq!(c.name_in("site-1").name, "test machine");
+    assert_eq!(c.name_for(&[7; 32]).name, "test machine");
+    assert_eq!(c.machine_name(), "test machine");
     assert_eq!(c.status().name, "test machine");
     c.stop();
 }
@@ -361,5 +387,92 @@ fn settings_that_come_during_the_first_hand_over_are_not_lost() {
     let wait = Duration::from_secs(20);
     assert_eq!(rx.recv_timeout(wait).unwrap(), Some(1));
     assert_eq!(rx.recv_timeout(wait).unwrap(), Some(2));
+    c.stop();
+}
+
+/// Items queued once another site is the active one, while the last site's link is still
+/// up: not sent on it (its Site Manager took them, and they were forgotten as delivered).
+#[test]
+fn items_queued_after_a_switch_dont_go_out_on_the_last_sites_link() {
+    let dir = idn_common::testing::TempDir::new("link-drain-switch");
+    let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: None,
+    })
+    .unwrap();
+    let (creds, ca) = (a.server_creds(), a.ca_der());
+    let fp: [u8; 32] = idn_common::hex::unhex(&a.ca_fingerprint())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let site = |slot: &str| LinkSite {
+        slot: slot.into(),
+        urls: vec!["ws://127.0.0.1:1/l".into()],
+        ca: a.ca_der(),
+        cert: Vec::new(),
+        crl: Vec::new(),
+        name: String::new(),
+        tags: BTreeMap::new(),
+    };
+    let (last, now) = (site("site-1"), site("site-2"));
+    let c = LinkClient::start(LinkConfig {
+        state_dir: dir.join("link"),
+        name: "test machine".into(),
+        version: "0".into(),
+        sites: Some(Arc::new(TestSites {
+            key: idn_open_protocol::trust::pki::KeyFile::load_or_create(&dir.join("device.key"))
+                .unwrap(),
+            site: Mutex::new(Some(now.clone())),
+        })),
+        settings: None,
+        carrier: None,
+    })
+    .unwrap();
+    c.send("note", b"for site 2".to_vec()).unwrap();
+    let me = c.clone();
+    runtime().block_on(async move {
+        let door = Arc::new(
+            idn_nat::door::Door::bind("127.0.0.1:0".parse().unwrap(), transport::door_limits())
+                .unwrap(),
+        );
+        let at = door.local_addr().unwrap().to_string();
+        let server = transport::QuicServer::on_door(door, creds, ca, None);
+        // A Site Manager that stores every batch.
+        tokio::spawn(async move {
+            while let Some(link) = server.accept().await {
+                tokio::spawn(async move {
+                    while let Ok((mut s, mut r)) = link.accept().await {
+                        let mut n = 0;
+                        while wire::read_item(&mut r).await.is_ok() {
+                            n += 1;
+                        }
+                        let _ =
+                            wire::write_answer(&mut s, wire::ST_OK, &vec![wire::ST_OK; n]).await;
+                    }
+                });
+            }
+        });
+        let tls = crate::tls::join_config(fp, Arc::default()).unwrap();
+        let link = transport::connect_quic(&at, tls, crate::tls::SERVER_NAME)
+            .await
+            .unwrap();
+        // The last site's link: ends without sending.
+        let e = tokio::time::timeout(Duration::from_secs(1), me.drain(&link, &last)).await;
+        assert!(e.is_ok(), "the last site's link stops sending");
+        assert_eq!(me.0.outbox.len().unwrap(), 1, "kept for the new site");
+        // The new site's: sent and forgotten.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                e = me.drain(&link, &now) => panic!("{e}"),
+                _ = async {
+                    while me.0.outbox.len().unwrap() > 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .expect("sent to the new site");
+    });
     c.stop();
 }

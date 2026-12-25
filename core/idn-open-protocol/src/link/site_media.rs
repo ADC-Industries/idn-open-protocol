@@ -20,6 +20,7 @@
 use super::{SiteConn, SiteRecv, SiteSend};
 use crate::api::AudioBlock;
 use crate::codec::{Codec, CodedAudio};
+use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -43,6 +44,43 @@ pub const MSG_META: u8 = b'M';
 pub const VERSION: u32 = 1;
 /// A refused subscription is asked for again after this.
 pub const REFUSED_WAIT: Duration = Duration::from_secs(30);
+
+/// The longest wait between sessions of the site's media that keep failing.
+const RETRY_MOST: Duration = Duration::from_secs(60);
+/// A session shorter than this counts as a failed attempt (no gateway: it closes at once).
+const HELD: Duration = Duration::from_secs(10);
+/// A session longer than this starts the waits again.
+const HELD_LONG: Duration = Duration::from_secs(60);
+/// The wait after a session that held a while.
+const RETRY_SOON: Duration = Duration::from_secs(1);
+
+/// When a lost session of the site's media is opened again, the same for every end that
+/// opens one: waits that double up to a minute, each up to a quarter shorter at random
+/// (the site's machines don't all come back in the same instant); about a second after a
+/// session that held a while, though the waits still grow until one held for a minute.
+#[derive(Debug, Clone)]
+pub struct Reconnect(Backoff);
+
+impl Reconnect {
+    /// The first wait after a session that failed: `first`.
+    pub fn new(first: Duration) -> Reconnect {
+        Reconnect(Backoff::new(first, RETRY_MOST).jitter(0.25))
+    }
+
+    /// The wait before the next try, after a session that lasted `held` (zero: it never
+    /// opened).
+    pub fn after(&mut self, held: Duration) -> Duration {
+        if held > HELD_LONG {
+            self.0.reset();
+        }
+        let grown = self.0.next();
+        if held < HELD {
+            grown
+        } else {
+            Backoff::new(RETRY_SOON, RETRY_SOON).jitter(0.25).next()
+        }
+    }
+}
 
 /// A picture as it crossed (borrowed from its message).
 #[derive(Debug, Clone, PartialEq, Eq)]

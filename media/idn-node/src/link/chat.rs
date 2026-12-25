@@ -174,6 +174,19 @@ mod imp {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        // (A panic kept inside: out of a window procedure it ends the program the Node is
+        // in. The message then counts as handled.)
+        idn_common::entry::guarded(idn_common::log::log, "the chat window", 0, || {
+            // SAFETY: the message as Windows gave it.
+            unsafe { on_message(hwnd, msg, wparam, lparam) }
+        })
+    }
+
+    /// The window procedure's work.
+    ///
+    /// # Safety
+    /// As Windows calls [`wndproc`].
+    unsafe fn on_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         // SAFETY: called by Windows for this class's windows: WM_CREATE's `lparam` is its
         // CREATESTRUCTW, whose create params are the `State` from `run`; after that GWLP_USERDATA
         // is that `State` (null before), alive for the window's life and used on this thread only.

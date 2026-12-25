@@ -22,7 +22,6 @@
 //! ```
 
 use crate::Ffmpeg;
-use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig,
@@ -32,13 +31,14 @@ use idn_open_protocol::codec::{
 };
 use idn_open_protocol::discovery::{Browser, BrowserConfig, groups_match};
 use idn_open_protocol::input::{ConnectionState, Input, InputConfig, InputEvent};
+use idn_open_protocol::link::site_media::Reconnect;
 use idn_open_protocol::link::{Handoff, LinkConfig, SITE_MEDIA, SITE_TRUST, SiteConn, SiteSend};
 use idn_open_protocol::secure::SecureConfig;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -234,12 +234,6 @@ fn log(m: &str) {
     idn_open_protocol::log::log(&format!("site link: {m}"));
 }
 
-/// `HOST (name)` → (`HOST`, `name`).
-fn split_name(full: &str) -> Option<(&str, &str)> {
-    let (host, rest) = full.split_once(" (")?;
-    Some((host, rest.strip_suffix(')')?))
-}
-
 /// The main site's end: takes the remote ends' links the Site Manager hands it (idn-node.md §N.14.2).
 pub struct Gateway {
     port: u16,
@@ -383,8 +377,8 @@ impl RemoteLink {
             std::thread::Builder::new()
                 .name("idn-site-link".into())
                 .spawn(move || {
-                    // Waits of 2 s, doubling to 60 s; `fails` paces the log.
-                    let mut backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(60));
+                    // (`fails` paces the log.)
+                    let mut reconnect = Reconnect::new(Duration::from_secs(2));
                     let mut fails = 0u32;
                     while !stop.load(Ordering::Relaxed) {
                         let r = handoff(via, &token, SITE_MEDIA).and_then(|tcp| {
@@ -406,20 +400,12 @@ impl RemoteLink {
                                 *current.lock_ok() = None;
                                 log(&format!("{why}; reconnecting"));
                                 status.lock_ok().note = format!("lost: {why}");
-                                // A link that held a while starts the back-off again;
-                                // one refused at once (no gateway) backs off.
                                 let held = started.elapsed();
                                 if held > Duration::from_secs(60) {
                                     fails = 0;
-                                    backoff.reset();
                                 }
                                 fails += 1;
-                                let grown = backoff.next();
-                                if held < Duration::from_secs(10) {
-                                    grown
-                                } else {
-                                    Duration::from_secs(1)
-                                }
+                                reconnect.after(held)
                             }
                             Err(e) => {
                                 fails += 1;
@@ -427,7 +413,7 @@ impl RemoteLink {
                                 if fails <= 3 || fails.is_multiple_of(10) {
                                     log(&format!("{addr}: {e}"));
                                 }
-                                backoff.next()
+                                reconnect.after(Duration::ZERO)
                             }
                         };
                         let until = Instant::now() + wait;
@@ -633,7 +619,25 @@ struct Offer {
     unused_since: Option<Instant>,
     /// Refused by the far end: not asked again before then.
     retry_at: Option<Instant>,
-    receiving: Arc<AtomicBool>,
+    /// Its streams coming in now (its video and its sound are one each).
+    receiving: Arc<AtomicUsize>,
+}
+
+/// One of a source's streams coming in, counted while it lives. (With a flag for them all,
+/// the first to end showed the source as no longer received.)
+struct Receiving(Arc<AtomicUsize>);
+
+impl Receiving {
+    fn new(of: &Arc<AtomicUsize>) -> Receiving {
+        of.fetch_add(1, Ordering::Relaxed);
+        Receiving(of.clone())
+    }
+}
+
+impl Drop for Receiving {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Offer {

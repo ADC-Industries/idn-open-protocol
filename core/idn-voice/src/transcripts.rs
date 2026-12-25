@@ -168,9 +168,10 @@ pub struct TranscriptJob {
     /// Handed to the transcriber.
     #[serde(skip)]
     handed: bool,
-    /// Its number in the transcriber, once handed.
+    /// The transcriber it was handed to and its number there, once handed and until it
+    /// ends: stopped there (Voice's transcriber may have changed since).
     #[serde(skip)]
-    engine: Option<u64>,
+    engine: Option<Handed>,
     /// Asked to stop.
     #[serde(skip)]
     cancel: bool,
@@ -186,12 +187,26 @@ impl TranscriptJob {
     /// Where it comes among the jobs not ended, the lowest first: those running, those
     /// waiting in the transcriber, those asked one by one, then those of calls for many.
     fn turn(&self) -> (u8, u64) {
+        let engine = self.engine.as_ref().map(|h| h.id);
         match (self.state, self.handed, self.single) {
-            (JobState::Running, ..) => (0, self.engine.unwrap_or(0)),
-            (_, true, _) => (1, self.engine.unwrap_or(u64::MAX)),
+            (JobState::Running, ..) => (0, engine.unwrap_or(0)),
+            (_, true, _) => (1, engine.unwrap_or(u64::MAX)),
             (_, _, Some(n)) => (2, n),
             _ => (3, self.job),
         }
+    }
+}
+
+/// A job's transcriber and its number there.
+#[derive(Clone)]
+struct Handed {
+    to: Arc<dyn Transcriber>,
+    id: u64,
+}
+
+impl std::fmt::Debug for Handed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Handed({})", self.id)
     }
 }
 
@@ -444,11 +459,11 @@ impl Transcripts {
                     let stop = {
                         let mut g = self.jobs.lock_ok();
                         match g.get_mut(&job) {
-                            Some(j) => {
-                                j.engine = Some(id);
-                                j.cancel && !j.state.ended()
+                            Some(j) if !j.state.ended() => {
+                                j.engine = Some(Handed { to: t.clone(), id });
+                                j.cancel
                             }
-                            None => false,
+                            _ => false,
                         }
                     };
                     // (Cancelled while it was being handed over.)
@@ -473,7 +488,7 @@ impl Transcripts {
     }
 
     fn cancel_where(&self, which: impl Fn(&TranscriptJob) -> bool) -> usize {
-        let (mut ids, mut ended, mut n) = (Vec::new(), Vec::new(), 0);
+        let (mut handed, mut ended, mut n) = (Vec::new(), Vec::new(), 0);
         {
             let mut g = self.jobs.lock_ok();
             for j in g.values_mut().filter(|j| !j.state.ended() && which(j)) {
@@ -484,15 +499,15 @@ impl Transcripts {
                     j.error = Some(CANCELLED.to_owned());
                     j.ended_ms = Some(crate::hub::now_ms());
                     ended.push(j.clone());
-                } else if let Some(id) = j.engine {
-                    ids.push(id);
+                } else if let Some(h) = &j.engine {
+                    handed.push(h.clone());
                 }
             }
         }
-        if let Some(t) = self.get() {
-            for id in ids {
-                t.cancel(id);
-            }
+        // (Each with the transcriber it was handed to: its number means nothing to another,
+        // or is another job's there.)
+        for h in handed {
+            h.to.cancel(h.id);
         }
         if let Some(h) = self.hub() {
             for j in &ended {
@@ -550,6 +565,8 @@ impl Transcripts {
             let mut g = self.jobs.lock_ok();
             let Some(j) = g.get_mut(&job) else { return };
             j.ended_ms = Some(crate::hub::now_ms());
+            // (Its transcriber let go: one replaced isn't kept by the jobs it made.)
+            j.engine = None;
             match &r {
                 Ok(t) => {
                     j.state = JobState::Done;
@@ -596,23 +613,16 @@ impl Transcripts {
 impl Drop for Transcripts {
     /// Voice let go: its jobs with the transcriber are stopped (nothing would keep them).
     fn drop(&mut self) {
-        let t = self
-            .transcriber
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let ids: Vec<u64> = self
+        let handed: Vec<Handed> = self
             .jobs
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|j| !j.state.ended())
-            .filter_map(|j| j.engine)
+            .filter_map(|j| j.engine.clone())
             .collect();
-        if let Some(t) = t {
-            for id in ids {
-                t.cancel(id);
-            }
+        for h in handed {
+            h.to.cancel(h.id);
         }
     }
 }
@@ -732,6 +742,55 @@ mod tests {
         assert_eq!(tail("ab", 3), "ab");
     }
 
+    /// A transcriber that notes the jobs it is asked to stop.
+    #[derive(Default)]
+    struct Stopped(Mutex<Vec<u64>>);
+
+    impl Stopped {
+        fn new() -> Arc<Stopped> {
+            Arc::default()
+        }
+    }
+
+    impl Transcriber for Stopped {
+        fn models(&self) -> Vec<TranscriberModel> {
+            Vec::new()
+        }
+        fn resolve(&self, language: &str, _: Option<&str>) -> Result<(String, String), String> {
+            Ok((language.to_owned(), "base.en".to_owned()))
+        }
+        fn submit(&self, _: TranscribeJob) -> Result<u64, String> {
+            Err("none taken".to_owned())
+        }
+        fn cancel(&self, id: u64) -> bool {
+            self.0.lock_ok().push(id);
+            true
+        }
+    }
+
+    /// A job is stopped with the transcriber it was handed to, not with the one that
+    /// replaced it (where its number is another job's), also when Voice is let go.
+    #[test]
+    fn a_job_is_stopped_where_it_was_handed() {
+        let (first, second) = (Stopped::new(), Stopped::new());
+        let t = Transcripts::new();
+        t.set(Some(first.clone()));
+        for (clip, id) in [(1, 7), (2, 8)] {
+            let job = t.enqueue(clip, "en", "base.en", "ann", true).job;
+            let to = first.clone();
+            let mut g = t.jobs.lock_ok();
+            let j = g.get_mut(&job).unwrap();
+            (j.handed, j.engine) = (true, Some(Handed { to, id }));
+        }
+        t.set(Some(second.clone()));
+        assert_eq!(t.cancel_clip(1, None), 1);
+        assert_eq!(*first.0.lock_ok(), [7]);
+        // (Clip 1's hasn't told its end: stopped once more with the other.)
+        drop(t);
+        assert_eq!(*first.0.lock_ok(), [7, 7, 8]);
+        assert!(second.0.lock_ok().is_empty());
+    }
+
     /// Those asked one by one come first, in the order asked; one of a call for many asked
     /// by itself moves up behind them, once.
     #[test]
@@ -756,7 +815,9 @@ mod tests {
         {
             let mut g = t.jobs.lock_ok();
             let j = g.get_mut(&1).unwrap();
-            (j.handed, j.engine, j.state) = (true, Some(1), JobState::Running);
+            let to = Stopped::new();
+            (j.handed, j.engine) = (true, Some(Handed { to, id: 1 }));
+            j.state = JobState::Running;
         }
         assert_eq!(order(), [1, 4, 5, 3, 2]);
     }

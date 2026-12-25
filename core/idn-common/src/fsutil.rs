@@ -1087,6 +1087,106 @@ pub fn safe_name(name: &str) -> bool {
         && !windows_device(name.split('.').next().unwrap_or(name))
 }
 
+/// `name` made one [`safe_name`] takes, at most `most` bytes: what Windows refuses and the
+/// separators each as `_`, no space before it, no dot or space after it, a device's name
+/// with `_` before it (`_con.mp4`). `None` when nothing safe is left: an empty name, or a
+/// hidden one, which the caller refuses or strips of its dots first.
+pub fn to_safe_name(name: &str, most: usize) -> Option<String> {
+    let mut bytes = 0;
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"/\<>:"|?*"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        // (Bytes, not characters: 200 characters of most scripts are past the 255 bytes a
+        // name may have on Linux, and the write failed.)
+        .take_while(|c| {
+            bytes += c.len_utf8();
+            bytes <= most
+        })
+        .collect();
+    // (Dots and any spaces off the end together: one pass after the other could leave a
+    // dot exposed, and the name was refused instead of cleaned.)
+    let mut s = s
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_start()
+        .to_owned();
+    if windows_device(s.split('.').next().unwrap_or(&s)) {
+        s.insert(0, '_');
+    }
+    safe_name(&s).then_some(s)
+}
+
+/// The file path `path` (a name, or `FOLDER/NAME.EXT` with `/` between folders) numbered:
+/// "NAME (n).EXT", its ending kept; the path itself for an `n` below 2. A name that begins
+/// with a dot and has no other is all stem: ".notes (2)".
+pub fn numbered_name(path: &str, n: u32) -> String {
+    if n < 2 {
+        return path.to_owned();
+    }
+    let name = path.rfind('/').map_or(0, |at| at + 1);
+    let end = match path[name..].rfind('.') {
+        Some(at) if at > 0 => name + at,
+        _ => path.len(),
+    };
+    let (stem, ext) = path.split_at(end);
+    format!("{stem} ({n}){ext}")
+}
+
+/// The first of `path`, "NAME (2).EXT", "NAME (3).EXT"… ([`numbered_name`]) that isn't
+/// `taken`: the one way a file comes in beside another of its name. Free only as `taken`
+/// saw it; where two may ask at once, `taken` takes the name itself (makes the file).
+pub fn free_name(path: &str, mut taken: impl FnMut(&str) -> bool) -> String {
+    let mut n = 1;
+    loop {
+        let candidate = numbered_name(path, n);
+        if !taken(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// [`free_name`] for a folder's name, where a dot begins no ending: "9.30 service (2)".
+pub fn free_folder_name(name: &str, mut taken: impl FnMut(&str) -> bool) -> String {
+    let mut candidate = name.to_owned();
+    let mut n = 2;
+    while taken(&candidate) {
+        candidate = format!("{name} ({n})");
+        n += 1;
+    }
+    candidate
+}
+
+/// A new folder in `root` (made if missing) named `name`, or `name (2)`, `(3)`… when that
+/// is there already or `taken`: made here, not only found free (another program may take
+/// the name meanwhile).
+pub fn new_folder(
+    root: &Path,
+    name: &str,
+    mut taken: impl FnMut(&str) -> bool,
+) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    let mut made = Ok(());
+    let name = free_folder_name(name, |n| {
+        if taken(n) {
+            return true;
+        }
+        match std::fs::create_dir(root.join(n)) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => true,
+            r => {
+                made = r;
+                false
+            }
+        }
+    });
+    made.map(|()| root.join(name))
+}
+
 /// Whether `stem` (a name before its first dot, any case) is a Windows device name:
 /// `CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`, and the `COM¹`-style forms
 /// with a superscript digit. Trailing spaces don't make it another name there (`nul .txt`).

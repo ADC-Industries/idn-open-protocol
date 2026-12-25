@@ -508,6 +508,9 @@ pub(super) fn adapt_target(
         auto_at,
         underrun_at,
         raised_ms,
+        kept_at,
+        dry,
+        spike_at,
         underran_n,
         resumed_at,
         measured,
@@ -602,29 +605,67 @@ pub(super) fn adapt_target(
         // Again after a time of calm, up to as long after the hold as the hold was (it had
         // come down once more): twice the raise and twice the hold of the last. Not within
         // the calm time: that is the same trouble, answered a step at a time.
-        let since = underrun_at.map(|t| now.duration_since(t));
-        let same = since.is_some_and(|d| d < ADAPT_CALM);
-        if !same {
-            *underran_n = match since {
-                Some(d) if d < ADAPT_MEMORY * (2u32 << *underran_n) => {
-                    (*underran_n + 1).min(ADAPT_REPEATS)
-                }
-                _ => 0,
-            };
-        }
-        let times = if same { 1 } else { 1u32 << *underran_n };
-        let step = (held / 2.0).clamp(0.5, 2.0) * f64::from(times);
+        // (Counted from the last one that was remembered: a stall is none of the path's
+        // trouble. Counted from any, a small underrun soon after a stall kept an old
+        // count and its long hold, and where it ran dry was not noted.)
+        let same = kept_at.is_some_and(|t| now.duration_since(t) < ADAPT_CALM);
         // Up to what the last seconds needed, where that is known to be more.
-        let short = jitter
-            .need_ms(now, ADAPT_RISE_S)
-            .map_or(0.0, |late| hold(late, card) - held);
-        let raise = if short <= ADAPT_SHORT_MAX_MS {
-            step.max(short)
+        let need = jitter.need_ms(now, ADAPT_RISE_S);
+        let short = need.map_or(0.0, |late| hold(late, card) - held);
+        let one = (held / 2.0).clamp(0.5, 2.0);
+        // A spike between the two sizes: a stall the first time, the path's when it
+        // comes again after a calm time.
+        let spike = short > ADAPT_SHORT_MAX_MS && short <= ADAPT_STALL_MS;
+        let since = spike_at.map(|t| now.duration_since(t));
+        let again = spike && since.is_some_and(|d| d >= ADAPT_CALM && d < ADAPT_MEMORY);
+        if spike && since.is_none_or(|d| d >= ADAPT_CALM) {
+            *spike_at = Some(now);
+        }
+        // Nothing is learnt of the path from a stall, nor before the arrivals have been
+        // measured at all (a start's first seconds: an underrun there was remembered as
+        // the path's whatever caused it, and held a start guess up for an hour).
+        let stall = need.is_none() || (short > ADAPT_SHORT_MAX_MS && !again);
+        // Nor is a level it played at for another reason than its own need (its group's
+        // target, a step down still moving in) one its path ran dry at: kept as too low,
+        // it held the whole group up long after the lane that needed it had gone.
+        let own = held - *auto_ms <= ADAPT_SHORT_MAX_MS;
+        let grown = if stall {
+            // Its step alone.
+            (held + one).min(500.0)
         } else {
-            step
+            if same {
+                // The same trouble, a step higher: dry there too.
+                if let (true, Some(d)) = (own, dry.as_mut()) {
+                    d.0 = d.0.max(held);
+                }
+            } else {
+                *underran_n = match kept_at.map(|t| now.duration_since(t)) {
+                    Some(d) if d < ADAPT_MEMORY * (2u32 << *underran_n) => {
+                        (*underran_n + 1).min(ADAPT_REPEATS)
+                    }
+                    _ => 0,
+                };
+                // Dry again where it ran dry before, or just above: that level is kept
+                // as too low for twice as long.
+                let again = match *dry {
+                    Some((at_ms, at, n))
+                        if held <= at_ms + 1.5
+                            && now.duration_since(at) < ADAPT_FLOOR * (2u32 << n) =>
+                    {
+                        (n + 1).min(ADAPT_REPEATS)
+                    }
+                    _ => 0,
+                };
+                if own {
+                    *dry = Some((held, now, again));
+                }
+            }
+            let times = if same { 1 } else { 1u32 << *underran_n };
+            let grown = (held + (one * f64::from(times)).max(short)).min(500.0);
+            *raised_ms = grown;
+            *kept_at = Some(now);
+            grown
         };
-        let grown = (held + raise).min(500.0);
-        *raised_ms = grown;
         *auto_ms = match settled_from.take() {
             Some((guess, at)) if now.duration_since(at) < Duration::from_secs(30) => {
                 // (A cut the settle asked for, not made yet, called off: it would
@@ -683,10 +724,17 @@ pub(super) fn adapt_target(
                 |t: &Option<Instant>, d: Duration| t.is_none_or(|t| now.duration_since(t) >= d);
             // (Not below where the last underrun raised it to, for a while. Held at half a
             // millisecond over where it ran dry, it was back there within a minute.)
-            let want = if calm(underrun_at, ADAPT_MEMORY * (1u32 << *underran_n)) {
+            let want = if calm(kept_at, ADAPT_MEMORY * (1u32 << *underran_n)) {
                 want
             } else {
                 want.max(*raised_ms)
+            };
+            // (Nor, for longer, to where it ran dry.)
+            let want = match *dry {
+                Some((at_ms, at, n)) if now.duration_since(at) < ADAPT_FLOOR * (1u32 << n) => {
+                    want.max(at_ms + 1.0)
+                }
+                _ => want,
             };
             // (Far above it, as often as the ramp follows at its fastest.)
             let every = if *auto_ms - want > ADAPT_FAR_MS && cfg.slew_ppm > 0.0 {

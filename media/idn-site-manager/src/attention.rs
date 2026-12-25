@@ -111,10 +111,13 @@ pub(crate) fn site_link_problem(machine: &str, l: &LinkSide) -> Option<Value> {
     ))
 }
 
-/// One machine's problems from its report (none: it isn't reporting, see `offline`).
-pub(crate) fn machine_problems(r: &NodeReport, own: &(String, String)) -> Vec<Value> {
+/// The problems of `machine` from its report (none: it isn't reporting, see `offline`).
+pub(crate) fn machine_problems(
+    machine: &str,
+    r: &NodeReport,
+    own: &(String, String),
+) -> Vec<Value> {
     let e = &r.report;
-    let machine = e.attr("name").unwrap_or("");
     let mut out = Vec::new();
     // A version this Site Manager doesn't work with.
     out.extend(version_problem(
@@ -205,13 +208,13 @@ pub(crate) fn rollup(
         // The machine list's name (one rule, `crate::machines::name_now`): offline, its
         // link record's rather than the one it was enrolled by.
         let machine = crate::machines::name_now(
-            r.and_then(|r| r.report.attr("name")),
+            r.and_then(|r| crate::machines::reported_name(&r.report)),
             record.and_then(|l| l.record["name"].as_str()),
             &d.name,
         )
         .to_owned();
         let mut problems = match (r, link) {
-            (Some(r), _) => machine_problems(r, own),
+            (Some(r), _) => machine_problems(&machine, r, own),
             // A machine connected on the link (a token join, or its LAN gone) reports
             // there: its version and its update.
             (None, Some(l)) => link_problems(&machine, l, own),

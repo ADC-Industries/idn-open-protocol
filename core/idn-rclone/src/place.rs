@@ -13,7 +13,7 @@ mod rclone;
 mod s3;
 
 pub use folder::{FolderPlace, PARTIAL};
-pub use rclone::{Calls, RclonePlace, days_from_civil, wait_unless_stopped};
+pub use rclone::{Calls, RclonePlace, wait_unless_stopped};
 pub use s3::S3Place;
 
 use crate::Remote;

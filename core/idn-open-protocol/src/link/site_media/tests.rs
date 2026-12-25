@@ -581,6 +581,28 @@ fn a_viewer_asks_a_far_side_that_answers_for_less() {
     );
 }
 
+/// Sessions that fail are tried again later each time, one that held a while soon, and
+/// one that held for more than a minute starts the waits again.
+#[test]
+fn a_lost_session_is_opened_again_later_each_time() {
+    let near = |wait: Duration, plain: u64| {
+        let plain = Duration::from_secs(plain);
+        assert!(wait <= plain && wait >= plain.mul_f64(0.74), "{wait:?}");
+    };
+    let secs = Duration::from_secs;
+    let mut r = Reconnect::new(secs(2));
+    near(r.after(Duration::ZERO), 2);
+    near(r.after(secs(9)), 4);
+    near(r.after(secs(10)), 1);
+    near(r.after(Duration::ZERO), 16);
+    near(r.after(secs(61)), 1);
+    near(r.after(Duration::ZERO), 4);
+    for _ in 0..5 {
+        r.after(Duration::ZERO);
+    }
+    near(r.after(Duration::ZERO), 60);
+}
+
 /// A far side whose hello didn't say `want` is never sent one.
 #[test]
 fn a_far_side_that_does_not_answer_is_not_asked() {

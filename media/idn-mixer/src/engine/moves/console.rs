@@ -85,12 +85,20 @@ impl Console {
     }
 
     /// The writer ended, what it had written to the disk: its recording, folder, and the
-    /// moves it kept in memory.
-    pub(super) fn moves_writer_end(&self) -> Option<(String, PathBuf, Vec<Move>)> {
+    /// moves it kept in memory. Only the recorder's (`live`) or only a touch's: `None`
+    /// when the one running is the other (a touch's end ended the writer of a recording
+    /// started meanwhile).
+    pub(super) fn moves_writer_end(&self, live: bool) -> Option<(String, PathBuf, Vec<Move>)> {
         let m = &self.shared.moves;
-        m.capturing.store(false, Ordering::Release);
-        let w = m.writer.lock_ok().take()?;
-        m.live.store(false, Ordering::Release);
+        let w = {
+            let mut slot = m.writer.lock_ok();
+            if m.live.load(Ordering::Acquire) != live {
+                return None;
+            }
+            m.capturing.store(false, Ordering::Release);
+            m.live.store(false, Ordering::Release);
+            slot.take()?
+        };
         let Writer {
             recording,
             dir,
@@ -106,11 +114,12 @@ impl Console {
     pub(in crate::engine) fn moves_recording(&self, on: bool) {
         let sh = &self.shared;
         if !on {
-            if sh.moves.live.load(Ordering::Acquire) {
-                self.moves_writer_end();
-            }
+            self.moves_writer_end(true);
             return;
         }
+        // A touch under way is written where it was made first: there is one writer (with
+        // the touch's still there, none of the recording's moves were written).
+        let _ = self.moves_record_end();
         let Some(dir) = sh.recorder.lock_ok().as_ref().map(|r| r.dir.clone()) else {
             return;
         };
@@ -162,9 +171,7 @@ impl Console {
         if let Some(t) = t {
             let _ = t.join();
         }
-        if m.live.load(Ordering::Acquire) {
-            self.moves_writer_end();
-        } else {
+        if self.moves_writer_end(true).is_none() {
             let _ = self.moves_record_end();
         }
     }
@@ -178,7 +185,7 @@ impl Console {
         let _turn = touch_turn(&self.shared);
         // (Where the hand lets go: a control set and held keeps its value to here.)
         let until = soundcheck_at(&self.shared).unwrap_or(0);
-        let Some((recording, dir, kept)) = self.moves_writer_end() else {
+        let Some((recording, dir, kept)) = self.moves_writer_end(false) else {
             return Ok(());
         };
         self.shared.moves.touched.lock_ok().clear();
@@ -443,9 +450,6 @@ impl Console {
             .clone()
             .ok_or("no recording is loaded")?;
         self.not_moving(&dir)?;
-        if self.shared.moves.live.load(Ordering::Acquire) {
-            return Err("the desk is recording: its moves are written with that recording".into());
-        }
         // (Into a mix version: written as the touch goes on, so a crash loses little;
         // each time where the version is kept then, so one moved meanwhile goes on in its
         // new place.)
@@ -468,6 +472,15 @@ impl Console {
                 .map(|_| ())
             }) as SaveKept
         });
+        // (No recording starts, nor stops, between this look and the touch's writer: a
+        // touch started as a recording did took the one writer first, and none of the
+        // recording's moves were written.)
+        let _no_start = super::super::recording::STARTING.lock_ok();
+        if self.shared.recorder.lock_ok().is_some()
+            || self.shared.moves.live.load(Ordering::Acquire)
+        {
+            return Err("the desk is recording: its moves are written with that recording".into());
+        }
         self.moves_writer_start_saving(dir, None, save);
         self.bump();
         Ok(())

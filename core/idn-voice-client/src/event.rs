@@ -1,6 +1,7 @@
 //! What the library tells the app: one [`Event`] at a time, from its own threads. Each is
 //! also JSON ([`Event::to_json`]) for the C ABI.
 
+use crate::data::Payload;
 use serde_json::{Value, json};
 
 /// The transport a connection runs on.
@@ -73,6 +74,8 @@ pub enum Event {
     /// [`Client`](crate::Client) is needed (after enrolling again, for a refused one).
     /// ([`Client::close`](crate::Client::close) sends none: no event follows it.)
     Closed { why: String },
+    /// App data the site's program pushed.
+    Data { topic: String, payload: Payload },
     /// Any other server message, whole (`members`, `presence`, `ring`, `call`, …). A
     /// `members` has `who`, `{name, key, dispatch}` for each of its names; `presence`'s
     /// `handsets` and `people` say `dispatch` (whether they have that permission).
@@ -111,6 +114,9 @@ impl Event {
                 json!({"event": "error", "what": what, "error": error})
             }
             Event::Closed { why } => json!({"event": "closed", "why": why}),
+            Event::Data { topic, payload } => {
+                json!({"event": "data", "topic": topic, "payload": payload.as_str()})
+            }
             Event::Other(m) => json!({"event": "other", "message": m}),
         }
     }

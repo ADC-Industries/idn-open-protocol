@@ -73,6 +73,9 @@ fn rig(latency_ms: u32) -> (Shared, Inner, LaneConfig, Mutex<LaneStats>) {
         scratch: PushScratch::default(),
         cut_asked: false,
         watch: Watch::new(),
+        kept_at: None,
+        dry: None,
+        spike_at: None,
         fade_left: None,
         heard_ms: 0.0,
         ever_ready: false,
@@ -242,7 +245,8 @@ fn a_lanes_lock_in_plain_words() {
         ..Default::default()
     };
     assert_eq!(now.lock_state().state(), "correcting 4.3 ppm");
-    assert_eq!(now.lock_state().why_stopped(), "");
+    // Never locked: said, not left empty.
+    assert_eq!(now.lock_state().why_stopped(), "it has not been locked yet");
     assert_eq!(
         LaneStats::default().lock_state().state(),
         "correcting 0.0 ppm"
@@ -256,7 +260,7 @@ fn a_lanes_lock_in_plain_words() {
         ("jump", "a jump in time"),
         ("measure", "the site clock came or went"),
         ("level", "the latency held changed"),
-        ("other", ""),
+        ("other", "it has not been locked yet"),
     ] {
         let l = LaneLock {
             ended: LaneLock::ended_name(name),
@@ -267,5 +271,45 @@ fn a_lanes_lock_in_plain_words() {
     let j = through.lock_state().json();
     assert_eq!(j["state"], "locked");
     assert_eq!(j["why_stopped"], "the source paused");
-    assert!(LaneStats::default().lock_state().json()["why_stopped"].is_null());
+    assert_eq!(
+        LaneStats::default().lock_state().json()["why_stopped"],
+        "it has not been locked yet"
+    );
+    // Locked and never stopped: no reason to give.
+    let first = LaneStats {
+        through: true,
+        ..Default::default()
+    };
+    assert_eq!(first.lock_state().why_stopped(), "");
+    assert!(first.lock_state().json()["why_stopped"].is_null());
+}
+
+/// Passing through as status lines say it (`LaneStats::through_line`): a lane by time that
+/// never passed through says so, one not by time has nothing to say.
+#[test]
+fn a_lane_that_never_passed_through_says_so() {
+    let st = |by_time, through, drift, ended| LaneStats {
+        by_time,
+        through,
+        calm_drift_ppm: drift,
+        through_ended: ended,
+        ..Default::default()
+    };
+    assert_eq!(st(false, false, 0.0, "").through_line(), "");
+    assert_eq!(
+        st(true, false, 0.0, "").through_line(),
+        "filtering (not passed through yet)"
+    );
+    assert_eq!(
+        st(true, false, 12.0, "").through_line(),
+        "filtering (drift 12.0 ppm, not passed through yet)"
+    );
+    assert_eq!(
+        st(true, false, 12.0, "drift").through_line(),
+        "filtering (drift 12.0 ppm, through ended: drift)"
+    );
+    assert_eq!(
+        st(true, true, 0.0, "").through_line(),
+        "through, fixed 0 ms"
+    );
 }

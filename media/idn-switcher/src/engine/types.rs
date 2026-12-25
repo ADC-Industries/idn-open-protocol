@@ -40,6 +40,10 @@ pub enum Source {
     /// A shot cut from another input (§S.21, virtual PTZ): a part of its picture, moved and
     /// zoomed smoothly with [`Switcher::virtual_view`] — several shots from one wide camera.
     Virtual { input: u32, view: View },
+    /// An input that isn't here yet, holding its place: its id is given, so scenes, tiles,
+    /// wipes and cues name it, and it shows nothing. The service's, for a saved input still
+    /// to be made (a file not there, a server that hasn't answered).
+    Waiting,
 }
 
 /// Where a virtual shot looks (§S.21): the centre `x`, `y` as fractions of the source and

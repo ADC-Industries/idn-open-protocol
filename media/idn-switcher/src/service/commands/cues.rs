@@ -185,8 +185,7 @@ impl Service {
             let v = saved.get(&name).ok_or(format!("no show {name:?}"))?;
             crate::show::Show::from_saved_or_err(v).map_err(|(e, _)| e)?
         };
-        Self::write_state_file(SHOW_FILE, &show.to_json())?;
-        *self.show.lock_ok() = crate::show::Runner::new(show);
+        self.new_show(show)?;
         self.show_errors.lock_ok().clear();
         self.forget_show_steps();
         if notes.is_empty() {
@@ -207,16 +206,22 @@ impl Service {
         if name.is_empty() {
             return Err("name: the show's".into());
         }
+        // (With the show held from the read to the write: of two saved at once, one was
+        // lost.)
+        let mut r = self.show.lock_ok();
         let mut saved = self.saved_shows();
-        if c.name == "show_save" {
-            let mut show = self.show.lock_ok().show.clone();
-            show.name = name.clone();
-            saved.insert(name, show.to_json());
-            self.show.lock_ok().show.name = show.name;
-        } else {
+        if c.name == "show_delete" {
             saved.remove(&name).ok_or(format!("no show {name:?}"))?;
+            return done(Self::write_state_file(SHOWS_FILE, &Value::Object(saved)));
         }
-        done(Self::write_state_file(SHOWS_FILE, &Value::Object(saved)))
+        let mut show = r.show.clone();
+        show.name = name.clone();
+        let v = show.to_json();
+        saved.insert(name, v.clone());
+        Self::write_state_file(SHOWS_FILE, &Value::Object(saved))?;
+        // The show has this name from now on, after a restart too.
+        r.show.name = show.name;
+        done(Self::write_state_file(SHOW_FILE, &v))
     }
 
     /// Planning Center (§S.27): the user's personal access token, kept on this
@@ -264,8 +269,7 @@ impl Service {
             v["service_type"].as_str().ok_or("service_type")?,
             v["plan"].as_str().ok_or("plan")?,
         )?;
-        Self::write_state_file(SHOW_FILE, &show.to_json())?;
-        *self.show.lock_ok() = crate::show::Runner::new(show);
+        self.new_show(show)?;
         self.show_errors.lock_ok().clear();
         self.forget_show_steps();
         Ok(json!({}))

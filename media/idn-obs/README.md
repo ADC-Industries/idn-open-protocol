@@ -11,7 +11,7 @@ host is built on the kit the same way.
 
 ## Making it your own
 
-What OBS shows and saves is in one place, `pub mod names` in `src/lib.rs`:
+What OBS shows and saves is in one place, `src/names.rs`:
 
 - `MODULE_NAME`, `MODULE_DESCRIPTION`: the module as OBS lists it;
 - `SOURCE_ID` / `SOURCE_NAME`, `SOURCE_GPU_ID` / `SOURCE_GPU_NAME`, `ROUTED_ID` /
@@ -25,7 +25,13 @@ What OBS shows and saves is in one place, `pub mod names` in `src/lib.rs`:
 
 The library file takes the crate's name (`name` in `Cargo.toml`, `libidn_obs.so`,
 `idn_obs.dll`); on Windows the loader (`media/idn-obs-loader`) names the builds it loads
-(`BUILDS`), its data folder (`idn_obs`) and repeats the module name and description.
+(`BUILDS`) and its data folder (`idn_obs`); the module name and description it takes from
+the same `src/names.rs`.
+
+Every function OBS calls runs through the guard in `src/entry.rs`: a panic in it is one
+line in OBS's log and an answer that means "nothing" (no picture, no page, "didn't
+start"), not the end of OBS. Do the same for a callback you add; a test fails for one
+without it.
 
 ## What it does
 

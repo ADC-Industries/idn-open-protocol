@@ -2,17 +2,8 @@
 //! payload's SHA-256 in `x-amz-content-sha256`, no other checksum (some stores refuse the
 //! newer ones).
 
+use idn_common::hex::hex;
 use ring::{digest, hmac};
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push(DIGITS[(b >> 4) as usize] as char);
-        s.push(DIGITS[(b & 15) as usize] as char);
-    }
-    s
-}
 
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex(digest::digest(&digest::SHA256, data).as_ref())
@@ -79,16 +70,7 @@ pub(crate) fn query(pairs: &[(&str, &str)]) -> String {
 /// Seconds since 1970 as (`YYYYMMDD`, `YYYYMMDDTHHMMSSZ`), UTC.
 pub(crate) fn stamps(unix: u64) -> (String, String) {
     let (days, rem) = (unix / 86_400, unix % 86_400);
-    // (Days to a civil date: the proleptic Gregorian calendar, eras of 400 years.)
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (y, m, d) = idn_common::epoch::civil_from_days(days as i64);
     let date = format!("{y:04}{m:02}{d:02}");
     let time = format!(
         "{date}T{:02}{:02}{:02}Z",

@@ -45,9 +45,9 @@ export function makeServer() {
       this.closedBy = 'server';
       this.onclose && this.onclose({ code: 1006, reason: '' });
     }
-    /** The text messages sent, without pings. */
+    /** The text messages sent, without pings and without their `ref` (which `sent` has). */
     texts() {
-      return this.sent.filter((m) => !m.binary && m.t !== 'ping');
+      return this.sent.filter((m) => !m.binary && m.t !== 'ping').map(({ ref, ...m }) => m);
     }
     binaries() {
       return this.sent.filter((m) => m.binary).map((m) => m.binary);

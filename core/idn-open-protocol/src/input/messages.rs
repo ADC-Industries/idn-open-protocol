@@ -324,10 +324,7 @@ impl Worker {
             self.try_upgrade();
         }
         if let Some(s) = &mut self.sync {
-            s.set_peer(
-                e.attr("x_idn_ext")
-                    .is_some_and(|l| l.split_whitespace().any(|t| t == crate::sync::TOKEN)),
-            );
+            s.set_peer(crate::ext::lists(e, crate::sync::TOKEN));
         }
         self.session.ext =
             crate::ext::Active::negotiate_with(e.attr("x_idn_ext"), self.cfg.identify);
@@ -349,47 +346,37 @@ impl Worker {
     /// The channel list, the size and the picture rate, sent again when they changed
     /// while the session started.
     fn requests_changed_while_starting(&mut self) {
-        // A channel list changed while the session started (§E.21.1).
-        if !self.session.ext.names().is_empty()
-            && self.cfg.audio_channels != self.session.channels_requested
-        {
+        if self.session.ext.names().is_empty() {
+            return;
+        }
+        // The channel list (§E.21.1).
+        if self.cfg.audio_channels != self.session.channels_requested {
             let list = self
                 .cfg
                 .audio_channels
                 .as_deref()
                 .map(crate::ext::channel_list)
                 .unwrap_or_default();
-            if let Some(s) = self.conns.get_mut(&self.active) {
-                let _ = send_text(
-                    s,
-                    kind::CONTROL,
-                    &format!(r#"<x_idn_channels list="{list}"/>"#),
-                );
-            }
+            self.ask_again(&format!(r#"<x_idn_channels list="{list}"/>"#));
             self.session.channels_requested = self.cfg.audio_channels.clone();
         }
-        // A size changed while the session started.
-        if !self.session.ext.names().is_empty() && self.cfg.max_size != self.session.size_requested
-        {
+        // The size.
+        if self.cfg.max_size != self.session.size_requested {
             let (w, h) = self.cfg.max_size.unwrap_or((0, 0));
-            if let Some(s) = self.conns.get_mut(&self.active) {
-                let _ = send_text(
-                    s,
-                    kind::CONTROL,
-                    &format!(r#"<x_idn_size width="{w}" height="{h}"/>"#),
-                );
-            }
+            self.ask_again(&format!(r#"<x_idn_size width="{w}" height="{h}"/>"#));
             self.session.size_requested = self.cfg.max_size;
         }
-        // A picture rate changed while the session started.
-        if !self.session.ext.names().is_empty()
-            && self.cfg.picture_every != self.session.every_requested
-        {
-            let xml = super::worker::every_xml(self.cfg.picture_every);
-            if let Some(s) = self.conns.get_mut(&self.active) {
-                let _ = send_text(s, kind::CONTROL, &xml);
-            }
+        // The picture rate.
+        if self.cfg.picture_every != self.session.every_requested {
+            self.ask_again(&super::worker::every_xml(self.cfg.picture_every));
             self.session.every_requested = self.cfg.picture_every;
+        }
+    }
+
+    /// A request sent to the source on the session's connection.
+    fn ask_again(&mut self, xml: &str) {
+        if let Some(s) = self.conns.get_mut(&self.active) {
+            let _ = send_text(s, kind::CONTROL, xml);
         }
     }
 
@@ -404,17 +391,12 @@ impl Worker {
             Some(m) => {
                 names.push(crate::link::TOKEN.into());
                 // One stream per frame, when both sides have it on (§E.13.1).
-                if self.cfg.frame_streams
-                    && e.attr("x_idn_ext").is_some_and(|l| {
-                        l.split_whitespace().any(|t| t == crate::link::FRAMES_TOKEN)
-                    })
-                {
+                if self.cfg.frame_streams && crate::ext::lists(e, crate::link::FRAMES_TOKEN) {
                     names.push(crate::link::FRAMES_TOKEN.into());
                 }
                 // Encrypted multicast, when this input takes multicast.
                 if self.cfg.transports.contains(&Transport::Multicast)
-                    && e.attr("x_idn_ext")
-                        .is_some_and(|l| l.split_whitespace().any(|t| t == crate::mcast::TOKEN))
+                    && crate::ext::lists(e, crate::mcast::TOKEN)
                 {
                     names.push(crate::mcast::TOKEN.into());
                 }
@@ -439,9 +421,7 @@ impl Worker {
             None => {}
         }
         // Changed regions, when both sides have it on (§E.15.1).
-        self.session.source.regions_peer = e
-            .attr("x_idn_ext")
-            .is_some_and(|l| l.split_whitespace().any(|t| t == crate::regions::TOKEN));
+        self.session.source.regions_peer = crate::ext::lists(e, crate::regions::TOKEN);
         if self.cfg.regions && self.session.source.regions_peer {
             names.push(crate::regions::TOKEN.into());
             names.sort();
@@ -452,8 +432,7 @@ impl Worker {
             .codec
             .as_ref()
             .is_some_and(|c| c.use_ != crate::codec::CodecUse::Never)
-            && e.attr("x_idn_ext")
-                .is_some_and(|l| l.split_whitespace().any(|t| t == crate::codec::TOKEN))
+            && crate::ext::lists(e, crate::codec::TOKEN)
         {
             names.push(crate::codec::TOKEN.into());
             names.sort();

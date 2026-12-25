@@ -103,7 +103,7 @@ pub(super) fn layout_of(
     }
     let ids: Vec<(u32, bool)> = inputs
         .iter()
-        .map(|(id, sl)| (*id, matches!(sl.source, Source::Scene)))
+        .map(|(id, sl)| (*id, matches!(sl.source(), Source::Scene)))
         .collect();
     crate::multiview::default_layout(&ids)
 }

@@ -244,17 +244,45 @@ impl Cache {
 }
 
 /// This machine's name, as IDN names use it (upper case, "HOST (name)"): the kernel's
-/// host name on Linux, else the `HOSTNAME` or `COMPUTERNAME` environment variable
+/// host name on Linux, the system's on another Unix (a service there has no variable of
+/// it), else the `HOSTNAME` or `COMPUTERNAME` environment variable
 /// (Windows), else "IDN".
 pub fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+        .or_else(system_hostname)
         .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()))
         .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty()))
         .map(|s| s.to_uppercase())
         .unwrap_or_else(|| "IDN".into())
+}
+
+/// `gethostname`, as [`own_name`] takes it.
+#[cfg(unix)]
+fn system_hostname() -> Option<String> {
+    let mut b = [0u8; 256];
+    // SAFETY: `b` is writable for the length given.
+    if unsafe { libc::gethostname(b.as_mut_ptr().cast(), b.len()) } != 0 {
+        return None;
+    }
+    let end = b.iter().position(|&c| c == 0)?;
+    own_name(std::str::from_utf8(&b[..end]).ok()?)
+}
+
+/// The host name `s` without a `.local` at its end (macOS gives its Bonjour name); `None`
+/// for one that names no machine (empty, or `localhost`: Android's, on every device).
+#[cfg(unix)]
+fn own_name(s: &str) -> Option<String> {
+    let s = s.trim();
+    let s = s.strip_suffix(".local").unwrap_or(s);
+    (!s.is_empty() && s != "localhost").then(|| s.to_owned())
+}
+
+#[cfg(not(unix))]
+fn system_hostname() -> Option<String> {
+    None
 }
 
 /// The browser's socket on the mDNS port (shared with the other programs on it), its
@@ -463,6 +491,20 @@ pub fn browse_until(
         }
         if !got {
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_system_name_is_taken_without_local() {
+        assert_eq!(own_name("Studio-Mac.local").as_deref(), Some("Studio-Mac"));
+        assert_eq!(own_name(" booth\n").as_deref(), Some("booth"));
+        for none in ["", " ", ".local", "localhost", "localhost.local"] {
+            assert_eq!(own_name(none), None, "{none:?}");
         }
     }
 }

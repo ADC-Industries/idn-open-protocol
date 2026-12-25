@@ -1,6 +1,7 @@
 //! Files from the library: thumbnails, preview copies, fetches, play links and recordings.
 
 use super::*;
+use idn_open_protocol::channel::{FileInfo, FileSink};
 
 impl Library {
     /// Item `id`'s thumbnail (JPEG).
@@ -40,6 +41,23 @@ impl Library {
         self.fetch_as(&format!("{FILE_PREFIX}{id}"), to, progress)
     }
 
+    /// As [`fetch`](Self::fetch), until `stop` says so (asked as the bytes come, every
+    /// 250 ms at most): an error then, what came kept for the next fetch to resume.
+    pub fn fetch_until(
+        &self,
+        id: &str,
+        to: &Path,
+        stop: &(dyn Fn() -> bool + Sync),
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> io::Result<()> {
+        let mut sink = Stoppable {
+            inner: PathSink::new(to),
+            stop,
+            asked: None,
+        };
+        self.fetch_into(&format!("{FILE_PREFIX}{id}"), &mut sink, progress)
+    }
+
     /// Fetches the file behind the channel file id `id` to `to`.
     pub(super) fn fetch_as(
         &self,
@@ -47,10 +65,18 @@ impl Library {
         to: &Path,
         progress: &mut dyn FnMut(u64, u64),
     ) -> io::Result<()> {
-        let mut sink = PathSink::new(to);
+        self.fetch_into(id, &mut PathSink::new(to), progress)
+    }
+
+    fn fetch_into(
+        &self,
+        id: &str,
+        sink: &mut dyn FileSink,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> io::Result<()> {
         match &self.way {
-            Way::Channel(c) => c.fetch(&self.host, id, &mut sink, progress).map(|_| ()),
-            Way::Streams(s) => s.fetch(id, &mut sink, progress),
+            Way::Channel(c) => c.fetch(&self.host, id, sink, progress).map(|_| ()),
+            Way::Streams(s) => s.fetch(id, sink, progress),
         }
     }
 
@@ -276,5 +302,44 @@ impl Library {
                 "that machine has no library now",
             )),
         }
+    }
+}
+
+/// A file being fetched until `stop` says so ([`Library::fetch_until`]).
+struct Stoppable<'a> {
+    inner: PathSink,
+    stop: &'a (dyn Fn() -> bool + Sync),
+    /// When `stop` was last asked.
+    asked: Option<Instant>,
+}
+
+impl FileSink for Stoppable<'_> {
+    fn held(&mut self) -> io::Result<Option<(u64, String)>> {
+        self.inner.held()
+    }
+
+    fn restart(&mut self) -> io::Result<()> {
+        self.inner.restart()
+    }
+
+    fn begin(&mut self, info: &FileInfo) -> io::Result<()> {
+        self.inner.begin(info)
+    }
+
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        if self
+            .asked
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
+        {
+            if (self.stop)() {
+                return Err(io::Error::other("the fetch was stopped"));
+            }
+            self.asked = Some(Instant::now());
+        }
+        self.inner.write(data)
+    }
+
+    fn finish(&mut self, info: &FileInfo) -> io::Result<()> {
+        self.inner.finish(info)
     }
 }

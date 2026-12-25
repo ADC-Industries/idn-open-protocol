@@ -35,7 +35,7 @@ pub const GONE_AFTER: Duration = Duration::from_secs(10);
 /// Late frames within a round (1 s) that make the compositor overloaded.
 pub const LATE_PER_ROUND: u64 = 3;
 /// Overloaded ends after this long without late frames or skipped pictures.
-pub const CALM_AFTER: Duration = Duration::from_secs(10);
+pub use idn_web::problems::CALM_AFTER;
 /// A frame rate this far (as a share) from the program's is a mismatch.
 pub const FPS_TOLERANCE: f64 = 0.15;
 
@@ -119,7 +119,9 @@ fn camera_error(i: &Value) -> Option<String> {
         .or_else(|| (c["answering"] == false).then(|| "no reply".to_owned()))
 }
 
-/// An input's format against the program's: its size or frame rate differ.
+/// An input's format against the program's: its size or frame rate differ. The size of one
+/// asked for smaller (`small`: only the multiview shows it) isn't its source's, and says
+/// nothing (a source of the program's size was told as another until it was used).
 fn format_mismatch(i: &Value, st: &Value) -> Option<Value> {
     if i["connected"] != true {
         return None;
@@ -135,7 +137,8 @@ fn format_mismatch(i: &Value, st: &Value) -> Option<Value> {
         .and_then(|a| Some(a.first()?.as_f64()? / a.get(1)?.as_f64()?.max(1.0)))?;
     let in_fps = i["fps"].as_f64().unwrap_or(0.0);
     let rate_off = in_fps > 0.0 && ((in_fps - fps).abs() / fps) > FPS_TOLERANCE;
-    ((w, h) != (cw, ch) || rate_off).then(|| {
+    let size_off = (w, h) != (cw, ch) && i["small"] != true;
+    (size_off || rate_off).then(|| {
         json!({"size": [w, h], "fps": in_fps, "program": {"size": [cw, ch], "fps": fps},
                "rate": rate_off})
     })
@@ -385,6 +388,29 @@ pub fn problems(st: &Value) -> Vec<Value> {
             ));
         }
     }
+    // A file (or a list's item) that can't be read: its last picture stays, and a looped
+    // one is opened again until it can be. (It was in the log alone.)
+    for (id, m) in st["media"].as_object().into_iter().flatten() {
+        let error = s(m, "error");
+        if m["state"] != "failed" || error.is_empty() {
+            continue;
+        }
+        let id: Value = id.parse::<u64>().map_or_else(|_| json!(id), |n| json!(n));
+        let name = st["inputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|i| i["id"] == id)
+            .map(label)
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| s(m, "path").to_owned());
+        out.push(problem(
+            "file_failed",
+            "warning",
+            &format!("{name}: {error}"),
+            json!({"input": id, "path": m["path"], "error": error}),
+        ));
+    }
     for f in st["feeds"].as_array().into_iter().flatten() {
         if f["linked"] == false {
             out.push(problem(
@@ -622,6 +648,25 @@ mod tests {
         assert!(transitions(&ok, &ok).is_empty());
     }
 
+    /// An input only the multiview shows comes at its tile's size: no mismatch of size,
+    /// until it is asked for whole and is another size; its frame rate is its own.
+    #[test]
+    fn a_tiles_size_is_no_mismatch() {
+        let small = |fps: f64| {
+            let mut s = state(None, 0, true, 640, fps);
+            s["inputs"][0]["height"] = json!(360);
+            s["inputs"][0]["small"] = json!(true);
+            s
+        };
+        let new = json!({"inputs": [], "feeds": []});
+        assert!(transitions(&new, &small(60.0)).is_empty());
+        assert!(problems(&small(60.0)).is_empty());
+        assert!(transitions(&small(60.0), &state(None, 0, true, 1920, 60.0)).is_empty());
+        let e = transitions(&small(60.0), &state(None, 0, true, 1280, 60.0));
+        assert_eq!(names(&e), ["format_mismatch"]);
+        assert_eq!(names(&transitions(&new, &small(30.0))), ["format_mismatch"]);
+    }
+
     /// Cameras not answering and desks' feeds lost, both ways.
     #[test]
     fn cameras_and_desk_links() {
@@ -665,6 +710,34 @@ mod tests {
             (&p[0]["input"], &p[0]["error"]),
             (&json!(4), &json!("device lost"))
         );
+    }
+
+    /// A file that can't be read is a problem while it lasts, by its input's label; one that
+    /// plays, has ended or waits is none.
+    #[test]
+    fn a_file_that_cant_be_read_is_a_problem() {
+        let st = |state: &str, error: &str| {
+            json!({"inputs": [{"id": 6, "label": "Loop", "source": {"file": "/v/loop.mp4"}}],
+                "media": {"6": {"path": "/v/loop.mp4", "state": state, "error": error}},
+                "feeds": []})
+        };
+        for (state, error) in [
+            ("playing", ""),
+            ("ended", ""),
+            ("waiting", ""),
+            ("failed", ""),
+        ] {
+            assert!(problems(&st(state, error)).is_empty(), "{state}");
+        }
+        let p = problems(&st("failed", "No such file or directory; opening it again"));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p[0]["problem"], "file_failed");
+        assert_eq!(
+            (&p[0]["input"], &p[0]["path"]),
+            (&json!(6), &json!("/v/loop.mp4"))
+        );
+        let text = p[0].to_string();
+        assert!(text.contains("Loop: No such file"), "{text}");
     }
 
     /// An input's picture delay cut short by the most held: a problem while it lasts, an

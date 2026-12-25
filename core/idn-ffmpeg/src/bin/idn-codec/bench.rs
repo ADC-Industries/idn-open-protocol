@@ -37,7 +37,9 @@ pub(super) fn bench_gpu_encoders() {
     let buffer = std::sync::Arc::new(hand.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("bench picture"),
         size: bytes,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }));
     let pic = idn_open_protocol::gpu::GpuPicture {
@@ -57,12 +59,18 @@ pub(super) fn bench_gpu_encoders() {
     println!("1080p, {n} pictures each, 8 Mbit/s; per picture:");
     for &(c, b) in ff.encoders().iter().chain(ff.gpu_alternatives()) {
         let one = ff.with_encoder(c, b);
-        let cfg = EncoderConfig { codec: c, ..cfg.clone() };
+        let cfg = EncoderConfig {
+            codec: c,
+            ..cfg.clone()
+        };
         let run = |direct: bool| -> Result<(f64, usize, bool), String> {
-            let mut e: Box<dyn VideoEncoder> = EncoderFactory::open(&one, &cfg).map_err(|e| e.to_string())?;
+            let mut e: Box<dyn VideoEncoder> =
+                EncoderFactory::open(&one, &cfg).map_err(|e| e.to_string())?;
+            let kept = idn_open_protocol::gpu::ReadBuffers::default();
             let (mut total, mut out, mut on_gpu) = (0.0, 0usize, true);
             for i in 0..n {
-                hand.queue.write_buffer(&buffer, 0, &frames[(i % 4) as usize]);
+                hand.queue
+                    .write_buffer(&buffer, 0, &frames[(i % 4) as usize]);
                 hand.queue.submit([]);
                 let t = std::time::Instant::now();
                 let got = if direct {
@@ -74,13 +82,20 @@ pub(super) fn bench_gpu_encoders() {
                         }
                     }
                 } else {
-                    let data = pic.read_planes(&hand).map_err(|e| e.to_string())?;
+                    let data = pic
+                        .read_planes_kept(&hand, &kept)
+                        .map_err(|e| e.to_string())?;
                     let ps: Vec<Plane> = planes
                         .iter()
                         .zip(data)
-                        .map(|(p, d)| Plane { width: p.width as usize, height: p.height as usize, data: d })
+                        .map(|(p, d)| Plane {
+                            width: p.width as usize,
+                            height: p.height as usize,
+                            data: d,
+                        })
                         .collect();
-                    e.encode(&ps, Fourcc::Shq2, i64::from(i), i == 0).map_err(|e| e.to_string())?
+                    e.encode(&ps, Fourcc::Shq2, i64::from(i), i == 0)
+                        .map_err(|e| e.to_string())?
                 };
                 total += t.elapsed().as_secs_f64();
                 out += got.iter().map(|a| a.data.len()).sum::<usize>();

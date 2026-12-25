@@ -45,9 +45,9 @@ impl Switcher {
         // one name, and a screen could get either.
         let own = &sh.cfg.name;
         let taken = |s: &State| {
-            ["Preview", "Multiview", "Monitor"]
+            EXTRA_OUTPUTS
                 .iter()
-                .any(|o| name == format!("{own} ({o})"))
+                .any(|o| name == extra_source_name(own, o))
                 || s.mixes.values().any(|m| m.name == name)
         };
         if taken(&sh.state.lock_ok()) {

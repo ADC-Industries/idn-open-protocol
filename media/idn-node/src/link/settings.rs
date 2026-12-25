@@ -650,15 +650,17 @@ pub fn set_secret(state: &Path, name: &str, value: Option<&str>) -> io::Result<(
     Ok(())
 }
 
-/// What changed that only a restart of the Node takes up: its name, the local MQTT
-/// endpoint, the outbox's limit. The name only when the one the settings give now differs
-/// from `running_name`, the one the Node runs with (a `name` written with the value it
-/// already has, or first written where the Node ran on its default, is no change);
-/// `default_name`: the one it falls back to with none set (the computer's).
+/// What changed that only a restart of the Node takes up: the local MQTT endpoint, the
+/// outbox's limit, and, for a link with no Node around it, the machine's name:
+/// `running_name`, the one it runs with (`None`: a Node holds the name, and a change of it
+/// counts at once). The name only when the one the settings give now differs from that one
+/// (a `name` written with the value it already has, or first written where the link ran on
+/// its default, is no change); `default_name`: the one it falls back to with none set (the
+/// computer's).
 pub fn restart_needed(
     started: &crate::link::modules::Settings,
     now: &crate::link::modules::Settings,
-    running_name: &str,
+    running_name: Option<&str>,
     default_name: &str,
 ) -> Vec<&'static str> {
     let named = |s: &crate::link::modules::Settings| {
@@ -669,11 +671,11 @@ pub fn restart_needed(
             .map(str::to_owned)
     };
     let mut v = Vec::new();
-    let renamed = match named(now) {
-        Some(n) => n != running_name,
+    let renamed = running_name.is_some_and(|running| match named(now) {
+        Some(n) => n != running,
         // Taken out: the default at the next start (none set before either: as it runs).
-        None => named(started).is_some() && default_name != running_name,
-    };
+        None => named(started).is_some() && default_name != running,
+    });
     if renamed {
         v.push("the machine's name");
     }

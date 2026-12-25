@@ -80,7 +80,7 @@ impl Play {
                 let period = self.vstream.as_ref().map(|s| {
                     1_000_000 * s.frame_rate.1.max(1) as i64 / s.frame_rate.0.max(1) as i64
                 });
-                period.map(|p| self.last_video_t + p)
+                period.map(|p| end_after(self.last_video_t, p, self.demux.start_us))
             })
             .filter(|end| *end > self.loop_offset);
         let Some(end) = duration else {
@@ -95,6 +95,7 @@ impl Play {
             return Ok(true);
         }
         self.demux.rewind()?;
+        self.away_waits.reset();
         self.park_retiring();
         self.coded.clear();
         self.coded_audio.clear();
@@ -163,6 +164,63 @@ impl Play {
         Ok(())
     }
 
+    /// The file couldn't be read: a looped one is opened again after a wait and starts at
+    /// `at`, what was read before still playing meanwhile and the last picture staying on
+    /// (a background on a network share stopped for good at one short outage). Any other
+    /// ends with the error.
+    pub(super) fn lost(&mut self, e: io::Error, at: i64) -> io::Result<()> {
+        if self.ctl.stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if !self.comes_back {
+            return Err(e);
+        }
+        // A start that failed on the way: the little it read isn't played.
+        if !self.clock_started {
+            self.queue.clear();
+            if let Some(dl) = self.downloads.as_mut() {
+                dl.clear();
+            }
+        }
+        if self.away.is_none() {
+            idn_open_protocol::log::log(&format!(
+                "player: {e}; the looped file is opened again until it can be read"
+            ));
+        }
+        self.away = Some(Away {
+            again: Instant::now() + self.away_waits.next(),
+            at,
+        });
+        self.ctl.status.lock_ok().state = PlayerState::Failed(format!("{e}; opening it again"));
+        Ok(())
+    }
+
+    /// Opens a file that couldn't be read again, once its wait is over ([`Play::lost`]).
+    pub(super) fn open_again(&mut self) -> io::Result<()> {
+        let Some(Away { at, .. }) = self.away.filter(|a| Instant::now() >= a.again) else {
+            return Ok(());
+        };
+        self.pass_pictures = 0;
+        // (`restart` opens it again itself for its start.)
+        let opened = match at {
+            0 => Ok(()),
+            _ => self.demux.rewind(),
+        };
+        if let Err(e) = opened.and_then(|()| self.restart(at)) {
+            return self.lost(e, at);
+        }
+        self.away = None;
+        idn_open_protocol::log::log("player: the file can be read again: playing on");
+        // Paused: show where it now is.
+        self.show_next = self.paused;
+        self.ctl.status.lock_ok().state = if self.paused {
+            PlayerState::Paused
+        } else {
+            PlayerState::Playing
+        };
+        Ok(())
+    }
+
     pub(super) fn commands(&mut self) -> io::Result<()> {
         loop {
             let Some(c) = self.ctl.cmds.lock_ok().pop_front() else {
@@ -188,10 +246,21 @@ impl Play {
                         .lock_ok()
                         .iter()
                         .any(|c| matches!(c, Cmd::Seek(_))) => {}
+                // Not there now: it starts there once it is.
+                Cmd::Seek(to) if self.away.is_some() => {
+                    if let Some(a) = self.away.as_mut() {
+                        a.at = to.as_micros() as i64;
+                    }
+                }
                 Cmd::Seek(to) => {
-                    self.restart(to.as_micros() as i64)?;
-                    // Paused: show where it now is, not stay on the old picture.
-                    self.show_next = self.paused;
+                    let at = to.as_micros() as i64;
+                    match self.restart(at) {
+                        // Paused: show where it now is, not stay on the old picture.
+                        Ok(()) => self.show_next = self.paused,
+                        // A looped file gone: it starts there once it can be read (it
+                        // started from 0).
+                        Err(e) => self.lost(e, at)?,
+                    }
                 }
                 _ => {}
             }
@@ -214,6 +283,13 @@ pub(super) fn pass_end(loop_offset: i64, start_us: i64, duration_us: Option<i64>
         .map(|d| loop_offset + start_us + d)
 }
 
+/// The end of a pass whose file says no duration, as the next pass's times are added to it:
+/// a picture's `period` after the last picture's time `last_t`, less the file's first
+/// timestamp `start_us`, which every pass's times hold already.
+pub(super) fn end_after(last_t: i64, period: i64, start_us: i64) -> i64 {
+    last_t + period - start_us
+}
+
 /// The file position (µs from its first timestamp, `start_us`) of media time `t`: a
 /// looped file's media time keeps growing across passes, its position goes round
 /// within `duration_us`.
@@ -227,7 +303,19 @@ pub(super) fn file_position(t: i64, start_us: i64, duration_us: Option<u64>, loo
 
 #[cfg(test)]
 mod tests {
-    use super::{file_position, media_time_at, pass_end};
+    use super::{end_after, file_position, media_time_at, pass_end};
+
+    #[test]
+    fn a_pass_without_a_duration_is_followed_without_a_gap() {
+        // 25 pictures of 40 ms from 1.4 s on: the last at 2.36 s.
+        let (start, period) = (1_400_000, 40_000);
+        let last = start + 24 * period;
+        let end = end_after(last, period, start);
+        assert_eq!(end, 1_000_000);
+        // The next pass's first picture comes a period after the last.
+        assert_eq!(start + end, last + period);
+        assert_eq!(end_after(end + last, period, start), 2 * end);
+    }
 
     #[test]
     fn pass_sound_ends_at_the_files_start_plus_its_duration() {

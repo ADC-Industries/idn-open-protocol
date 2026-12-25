@@ -17,13 +17,13 @@ pub(super) fn aes67(mut args: idn_open_protocol::cli::Args) {
         .next()
         .unwrap_or_else(|| args.fail("aes67: list, recv or send"));
     let mut opts = options(&mut args);
-    let (_node, iface, secure, host) = machine(&mut opts);
+    let (_node, iface, secure) = machine(&mut opts);
     idn_open_protocol::shutdown::install();
     let start = Instant::now();
     let done = |seconds: u64| seconds > 0 && start.elapsed() >= Duration::from_secs(seconds);
     match cmd.as_str() {
         "list" => list(iface, opts.seconds, opts.tsv, &done),
-        "recv" => recv(&args, opts, iface, &secure, &host, start, &done),
+        "recv" => recv(&args, opts, iface, &secure, start, &done),
         "send" => send(&args, opts, &secure, start, &done),
         other => args.fail(&format!("aes67: unknown command {other}")),
     }
@@ -119,18 +119,17 @@ fn fail(m: String) -> ! {
 }
 
 /// The machine's IDN Node (returned to be held while the command runs) and what it
-/// gives: the interface (set in `opts` where not given), the address on it, the site
-/// identity and the machine's name.
+/// gives: the interface (set in `opts` where not given), the address on it and the site
+/// identity.
 fn machine(
     opts: &mut Options,
 ) -> (
     Option<idn_open_protocol::node::Node>,
     Ipv4Addr,
     Option<SecureConfig>,
-    String,
 ) {
     // The machine's IDN Node: its site identity (a site's sources only talk to members),
-    // its machine name and interface, and the site clock (PTP) the streams are timed by.
+    // its interface, and the site clock (PTP) the streams are timed by.
     let node = (!opts.no_node)
         .then(|| idn_open_protocol::node::Node::connect("idn-audio aes67").ok())
         .flatten();
@@ -143,11 +142,7 @@ fn machine(
         .or(machine.as_ref().and_then(|m| m.interface));
     let iface = local_address(opts.interface);
     let secure = node.as_ref().map(|n| n.secure_config());
-    let host = machine
-        .and_then(|m| m.name)
-        .unwrap_or_else(idn_open_protocol::discovery::hostname)
-        .to_uppercase();
-    (node, iface, secure, host)
+    (node, iface, secure)
 }
 
 /// `aes67 list`: the streams announced (SAP) on `iface` within the time given.
@@ -210,7 +205,6 @@ fn recv(
     opts: Options,
     iface: Ipv4Addr,
     secure: &Option<SecureConfig>,
-    host: &str,
     start: Instant,
     done: &impl Fn(u64) -> bool,
 ) {
@@ -238,7 +232,7 @@ fn recv(
     );
     let mut sdp = sdp;
     let rx = loop {
-        let rx = start_receiver(&sdp, interface, jitter, low_latency, &out, host, &name);
+        let rx = start_receiver(&sdp, interface, jitter, low_latency, &out);
         let changed = watch_receiver(&rx, &listener, &sdp, &out, start, done, seconds);
         match changed {
             Some(n) => {
@@ -291,8 +285,6 @@ fn start_receiver(
     jitter: u32,
     low_latency: bool,
     out: &Arc<Output>,
-    host: &str,
-    name: &str,
 ) -> Aes67Receiver {
     let o = out.clone();
     let cfg = RecvConfig {
@@ -315,14 +307,15 @@ fn start_receiver(
     })
     .unwrap_or_else(|e| fail(format!("receiving {}:{}: {e}", sdp.group, sdp.port)));
     println!(
-        "receiving {:?} ({}:{} {} ch {} {} Hz, {} ms packets) as \"{host} ({name})\"",
+        "receiving {:?} ({}:{} {} ch {} {} Hz, {} ms packets) as \"{}\"",
         sdp.name,
         sdp.group,
         sdp.port,
         sdp.channels,
         sdp.encoding.name(),
         sdp.rate,
-        sdp.ptime_us as f64 / 1000.0
+        sdp.ptime_us as f64 / 1000.0,
+        out.name()
     );
     rx
 }

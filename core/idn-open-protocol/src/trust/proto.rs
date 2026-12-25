@@ -69,6 +69,18 @@ pub fn send(w: &mut impl std::io::Write, xml: &str) -> std::io::Result<()> {
     w.write_all(&[0])
 }
 
+/// [`send`] on a connection others go on using: one that fails may have left part of the
+/// message out (its time-out passed half-way), so the connection is shut. (Kept in use,
+/// the next message was joined to that part, and the other side couldn't read either.)
+#[doc(hidden)]
+pub fn send_or_shut(w: &mut std::net::TcpStream, xml: &str) -> std::io::Result<()> {
+    let r = send(w, xml);
+    if r.is_err() {
+        let _ = w.shutdown(std::net::Shutdown::Both);
+    }
+    r
+}
+
 /// Reads one NUL-terminated message without reading past it, so that a TLS handshake
 /// right after it is not consumed. `Ok(None)` at end of stream. Messages are capped at
 /// 1 MiB (CRLs, inside TLS).
@@ -256,14 +268,18 @@ pub fn join_proof(device_spki: &[u8], ca_spki: &[u8], fresh: &[u8], nd: &[u8]) -
 /// (a joining device's [`join_proof`]).
 pub fn join_proved(device_spki: &[u8], message: &[u8], sig: &[u8]) -> bool {
     use ring::signature::{ED25519, UnparsedPublicKey};
-    crate::trust::pki::public_from_spki(device_spki)
-        .is_some_and(|public| UnparsedPublicKey::new(&ED25519, public).verify(message, sig).is_ok())
+    crate::trust::pki::public_from_spki(device_spki).is_some_and(|public| {
+        UnparsedPublicKey::new(&ED25519, public)
+            .verify(message, sig)
+            .is_ok()
+    })
 }
 
 /// `hello` without any of the [`RELAYED_ATTRS`] its sender put in.
 pub fn unvouched(hello: &crate::xml::Element) -> crate::xml::Element {
     let mut e = hello.clone();
-    e.attrs.retain(|(k, _)| !RELAYED_ATTRS.contains(&k.as_str()));
+    e.attrs
+        .retain(|(k, _)| !RELAYED_ATTRS.contains(&k.as_str()));
     e
 }
 
@@ -330,7 +346,10 @@ mod tests {
         let from: std::net::IpAddr = "::ffff:203.0.113.7".parse().unwrap();
         let v = vouched(&sent, &key, b"cert", from).unwrap();
         assert_eq!(v.attr("version"), Some("2"));
-        assert_eq!(v.attrs.iter().filter(|(k, _)| k == "relayed_from").count(), 1);
+        assert_eq!(
+            v.attrs.iter().filter(|(k, _)| k == "relayed_from").count(),
+            1
+        );
         assert_eq!(v.attrs.iter().filter(|(k, _)| k == "relayed_n").count(), 1);
         // The address as the gateway sees it, IPv4 mapped addresses as IPv4.
         assert_eq!(v.attr("relayed_from"), Some("203.0.113.7"));
@@ -339,9 +358,17 @@ mod tests {
         assert_eq!(n.len(), 16);
         let sig = unb64(v.attr("relayed_sig").unwrap()).unwrap();
         let m = relayed_message("203.0.113.7", v.attr("relayed_at").unwrap(), &n);
-        assert!(UnparsedPublicKey::new(&ED25519, key.public).verify(&m, &sig).is_ok());
+        assert!(
+            UnparsedPublicKey::new(&ED25519, key.public)
+                .verify(&m, &sig)
+                .is_ok()
+        );
         let other = relayed_message("198.51.100.9", v.attr("relayed_at").unwrap(), &n);
-        assert!(UnparsedPublicKey::new(&ED25519, key.public).verify(&other, &sig).is_err());
+        assert!(
+            UnparsedPublicKey::new(&ED25519, key.public)
+                .verify(&other, &sig)
+                .is_err()
+        );
     }
 
     #[test]
@@ -356,6 +383,36 @@ mod tests {
         // `same` itself: empty equals empty (fixed-length MACs never are).
         assert!(same(b"", b""));
         assert!(!same(b"ab", b"abc"));
+    }
+
+    /// The other side stops reading for longer than the write time-out, then reads again:
+    /// the connection is over, no message comes joined to part of another.
+    #[test]
+    fn a_connection_ends_at_a_message_cut_off() {
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut w = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = l.accept().unwrap();
+        w.set_write_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let long = format!(r#"<idn_crl crl="{}"/>"#, "A".repeat(256 << 10));
+        let mut whole = 0;
+        while super::send_or_shut(&mut w, &long).is_ok() {
+            whole += 1;
+            assert!(whole < 1000, "a peer that reads nothing takes no more");
+        }
+        // It reads again: what was sent whole, then the end.
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let reading = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut peer, &mut got);
+            got
+        });
+        assert!(super::send_or_shut(&mut w, "<idn_directory/>").is_err());
+        let got = reading.join().unwrap();
+        assert_eq!(got.iter().filter(|b| **b == 0).count(), whole);
+        assert!(!got.ends_with(b"<idn_directory/>\0"));
     }
 
     /// EINTR in the middle of a message (a debugger's stop, a signal): read on, nothing

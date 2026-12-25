@@ -62,7 +62,7 @@ impl Enrollment {
     /// Sends on the trust session; whether it went (no session: not).
     pub(super) fn trust_send(&self, xml: &str) -> bool {
         match self.trust_writer.lock_ok().as_mut() {
-            Some(w) => proto::send(w, xml).is_ok(),
+            Some(w) => proto::send_or_shut(w, xml).is_ok(),
             None => false,
         }
     }

@@ -261,7 +261,7 @@ impl State {
         // (Argon2: a few at once, so logins sent
         // together can't take the memory.)
         let found = self.logins.check_as(r.peer, &name, || {
-            web::PasswordChecks::shared()
+            self.checks
                 .run_blocking(|| self.users.verify(&name, &pw, self.password().as_deref()))
         });
         match found {

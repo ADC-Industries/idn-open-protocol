@@ -8,7 +8,6 @@
 //! quick change of feed keeps it); reconnected with a back-off of 1 s doubling to 60 s.
 //! The player takes what it hands on as it takes an input's events.
 
-use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 use idn_link::direct::{Direct, asker};
 use idn_link::machine::client::LinkClient;
@@ -16,7 +15,9 @@ use idn_link::stream::Class;
 use idn_open_protocol::input::{
     AudioHeader, AudioIn, CompressedVideo, ConnectionState, InputEvent, InputStats, VideoHeader,
 };
-use idn_open_protocol::link::site_media::{Ask, CatalogueEntry, Viewer, ViewerEvent, ViewerVideo};
+use idn_open_protocol::link::site_media::{
+    Ask, CatalogueEntry, Reconnect, Viewer, ViewerEvent, ViewerVideo,
+};
 use idn_open_protocol::link::{SITE_MEDIA, SiteConn};
 use idn_open_protocol::secure::SecureConfig;
 use std::collections::VecDeque;
@@ -29,8 +30,7 @@ use std::time::{Duration, Instant};
 const LIMIT_MBPS: f64 = 40.0;
 /// The session stays this long after the last feed let go.
 const LINGER: Duration = Duration::from_secs(10);
-/// A session shorter than this counts as a failed attempt (no gateway: it closes at once).
-const HELD: Duration = Duration::from_secs(10);
+
 /// Events waiting for the player at most (it takes them every few ms).
 const QUEUE: usize = 256;
 
@@ -256,8 +256,7 @@ impl Inner {
 
     /// The session's thread: connected while a feed is wanted, then ends.
     fn run(self: Arc<Self>) {
-        // The waits between sessions that keep failing: 1 s, doubling, up to a minute.
-        let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(60));
+        let mut reconnect = Reconnect::new(Duration::from_secs(1));
         loop {
             let Some(w) = self.wanted() else {
                 // (Under the lock: a watch meanwhile finds it running, or starts another.)
@@ -275,9 +274,6 @@ impl Inner {
             let started = Instant::now();
             let r = self.session();
             let held = started.elapsed();
-            if held > Duration::from_secs(60) {
-                backoff.reset();
-            }
             let why = match r {
                 // Let go: nobody wants a feed.
                 Ok(None) => continue,
@@ -290,13 +286,7 @@ impl Inner {
                 Err(e) => e,
             };
             idn_open_protocol::log::log(&format!("off-site: {why}"));
-            // (A session that ran a while is tried again soon; the waits still grow.)
-            let grown = backoff.next();
-            let wait = if held >= HELD {
-                Duration::from_secs(1)
-            } else {
-                grown
-            };
+            let wait = reconnect.after(held);
             if let Some(now) = self.wanted() {
                 now.feed.retries.fetch_add(1, Ordering::Relaxed);
                 now.feed.lost(why);

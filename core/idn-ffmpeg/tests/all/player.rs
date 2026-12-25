@@ -929,3 +929,63 @@ fn a_10_bit_file_plays_in_10_bits() {
         assert_eq!(exact, 20, "every 10-bit level");
     }
 }
+
+/// A looped file that can't be opened at its end (its network share went away) plays on
+/// once it is back; it ended the player for good.
+#[test]
+fn a_looped_file_comes_back_after_an_outage() {
+    let d = dir("outage");
+    let (path, gone) = (d.path().join("tone.wav"), d.path().join("gone.wav"));
+    // 0.3 s of 48 kHz mono, 16 bits.
+    let samples = 14_400u32;
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // channels
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&96_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(samples * 2).to_le_bytes());
+    for i in 0..samples {
+        let x = if i / 50 % 2 == 0 { 8000i16 } else { -8000 };
+        wav.extend_from_slice(&x.to_le_bytes());
+    }
+    std::fs::write(&path, &wav).unwrap();
+    let p = publisher();
+    let player = FilePlayer::open(
+        &p,
+        OutputConfig {
+            port: free_port(),
+            ..OutputConfig::new("Outage")
+        },
+        &path,
+        Arc::new(Ffmpeg::probe()),
+        PlayerConfig {
+            looped: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    std::fs::rename(&path, &gone).unwrap();
+    idn_common::testing::wait_for("the file missed", Duration::from_secs(10), || {
+        matches!(player.status().state, PlayerState::Failed(_))
+    });
+    std::fs::rename(&gone, &path).unwrap();
+    idn_common::testing::wait_for("the file played again", Duration::from_secs(10), || {
+        player.status().state == PlayerState::Playing
+    });
+    // Its sound too, not the word alone.
+    let rx = input(player.output().port(), None);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !matches!(
+        rx.recv(Duration::from_millis(100)),
+        Some(InputEvent::Audio(_))
+    ) {
+        assert!(Instant::now() < end, "no sound after the file came back");
+    }
+}

@@ -22,7 +22,15 @@
 //! user closed the window), `{"event": "param", "chain", "index", "param", "value"}` (a
 //! parameter moved in the plugin's own window), `{"event": "stuck", "chain"}` (it missed a
 //! block: left out until it answers) and `{"event": "running", "chain"}` (it answers
-//! again), `{"event": "failed", "chain", "error"}` (its audio thread ended: left out).
+//! again), `{"event": "failed", "chain", "error"}` (its audio thread ended: left out),
+//! `{"event": "plugin_failed", "chain", "index", "error"}` (that plugin asked to be
+//! restarted and couldn't be started again: the chain plays on without it, its latency not
+//! counted) and `{"event": "plugin_running", "chain", "index"}` (a later restart of it
+//! worked: it plays again).
+//!
+//! A plugin that asks to be restarted (its latency or ports changed) is stopped and
+//! started by the host, its chain playing on without it meanwhile; `latency` then answers
+//! the new one. What it asks while it is being started is met by that start.
 //!
 //! Audio: a block number, then per chain its number, channel count, frame count and the
 //! samples, planar f32. Kind 2 carries it on the pipe; kind 3 says where it is in the

@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 mod api;
+mod app_data;
 mod dead;
 mod files;
 mod remote;
@@ -237,6 +238,9 @@ fn handler(method: &str, name: &str) -> Option<MethodRouter<App>> {
         ("PUT", "remote_access") => put(remote_access_put),
         ("GET", "reach") => get(reach),
         ("GET", "voice") => get(voice_info),
+        ("GET", "voice_sessions") => get(app_data::sessions),
+        ("POST", "voice_data") => post(app_data::push),
+        ("POST", "voice_data_answer") => post(app_data::answer),
         ("GET", "modules") => get(modules),
         ("PUT", "modules") => put(module_put),
         ("DELETE", "modules") => delete(module_delete),

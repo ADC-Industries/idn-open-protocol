@@ -66,10 +66,6 @@ fn messages_round_trip() {
     {
         assert!((got - want).abs() < 1e-6, "{got} vs {want}");
     }
-    assert_eq!(
-        split_name("CAMPUS-B (Camera 1 (wide))"),
-        Some(("CAMPUS-B", "Camera 1 (wide)"))
-    );
 }
 
 fn no_site() -> SecureConfig {
@@ -368,6 +364,13 @@ fn a_refused_source_is_in_the_status() {
     );
     assert_eq!(st.sending, vec!["A (b)".to_owned()]);
     assert!(!stop.load(Ordering::Relaxed), "its sound goes on");
+    // Received while either of its streams (its video, its sound) comes in.
+    let stream = |s: &Session| Receiving::new(&s.offers.lock_ok()["A (b)"].receiving);
+    let (video, sound) = (stream(&s), stream(&s));
+    drop(sound);
+    assert_eq!(s.status().receiving, vec!["A (b)".to_owned()]);
+    drop(video);
+    assert!(s.status().receiving.is_empty());
     // The far side won't send its own: asked again later, ours goes on.
     s.control(&json!({"t": "refused", "source": "A (b)", "why": "the link is full"}));
     assert_eq!(asked(&s), (false, true));

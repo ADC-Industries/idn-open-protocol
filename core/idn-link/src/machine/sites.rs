@@ -54,6 +54,17 @@ impl LinkSite {
     }
 }
 
+/// A machine's name and where it comes from: a name set on purpose (by a person, or by the
+/// site when it named the machine) is the machine's at its Site Manager too; a default (the
+/// computer's name) never takes the place of the one the machine has there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineName {
+    /// The name.
+    pub name: String,
+    /// Set on purpose, not the computer's name for want of one.
+    pub set: bool,
+}
+
 /// What a token join brought (idn-site-manager.md §SM.4.4): written into a slot by [`SiteStore::join`].
 #[derive(Debug, Clone)]
 pub struct Joined {
@@ -65,8 +76,11 @@ pub struct Joined {
     pub crl: Vec<u8>,
     /// The link's addresses (the token's).
     pub urls: Vec<String>,
-    /// This machine's name as the site gave it.
+    /// This machine's name at the site, as its answer gave it.
     pub name: String,
+    /// That name is the site's own for the machine (its token's, or the one it knew the
+    /// machine by); `false`: the one the machine offered, come back.
+    pub name_given: bool,
     /// The site's name, when its answer gave one.
     pub site_name: Option<String>,
     /// The tags the site gave this machine.
@@ -164,12 +178,29 @@ pub trait SiteStore: Send + Sync {
     fn node_status(&self) -> Option<serde_json::Value> {
         None
     }
-    /// The Node's name now (a rename while the link runs: `idn-node set name=…` before a
-    /// join), offered at a join and at each hello; `None` (or empty): the name the link
-    /// started with (its `LinkConfig`'s `name`).
+    /// Whether the program hosting the Node runs a Site Manager beside it, in the same
+    /// process: its broker has the MQTT port then.
+    fn site_manager_beside(&self) -> bool {
+        false
+    }
+    /// The Node's name now, in its active site (a rename while the link runs counts at
+    /// once); `None` (or empty): no Node holds the name here, and it is the one in the
+    /// machine's own files, else the one the link started with (its `LinkConfig`'s
+    /// `name`), taken as set on purpose.
     /// Never blocks on more than the Node's settings in memory.
-    fn machine_name(&self) -> Option<String> {
+    fn machine_name(&self) -> Option<MachineName> {
         None
+    }
+    /// The machine's name in the site kept in `slot`, offered at each hello there: one a
+    /// site gave the machine is that site's only, whichever is active now.
+    fn machine_name_in(&self, _slot: &str) -> Option<MachineName> {
+        self.machine_name()
+    }
+    /// The machine's name for the site whose CA has the fingerprint `ca_fingerprint`,
+    /// offered as it joins there by token: the one a person set, or that site gave it
+    /// before; never one another site gave it.
+    fn machine_name_for(&self, _ca_fingerprint: &[u8; 32]) -> Option<MachineName> {
+        self.machine_name()
     }
     /// Joins a site with a join code from its Site Manager (§N.11.8): the Node's own
     /// join. Refused where no Node holds the site here.

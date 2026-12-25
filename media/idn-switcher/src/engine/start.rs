@@ -101,7 +101,10 @@ fn open_outputs(cfg: &SwitcherConfig, publisher: &Publisher) -> io::Result<Outpu
     program_out.set_frame_rate(cfg.fps);
     let program_hdr = hdr.then(|| hdr_sender::HdrSender::new(program_out.clone(), cfg.hdr));
     let preview_out = if cfg.preview_output {
-        let o = Output::new(publisher, output_config(&format!("{} (Preview)", cfg.name)))?;
+        let o = Output::new(
+            publisher,
+            output_config(&extra_source_name(&cfg.name, PREVIEW_OUTPUT)),
+        )?;
         o.set_frame_rate(cfg.fps);
         Some(o)
     } else {
@@ -110,7 +113,7 @@ fn open_outputs(cfg: &SwitcherConfig, publisher: &Publisher) -> io::Result<Outpu
     let multiview_out = if cfg.multiview_output {
         let o = Output::new(
             publisher,
-            OutputConfig::new(&format!("{} (Multiview)", cfg.name)),
+            OutputConfig::new(&extra_source_name(&cfg.name, MULTIVIEW_OUTPUT)),
         )?;
         o.set_frame_rate(multiview_rate(cfg.fps));
         Some(Arc::new(o))
@@ -118,7 +121,10 @@ fn open_outputs(cfg: &SwitcherConfig, publisher: &Publisher) -> io::Result<Outpu
         None
     };
     // The monitor's sound on the network (§S.25), for a desk's headphones.
-    let monitor_net = Output::new(publisher, output_config(&format!("{} (Monitor)", cfg.name)))?;
+    let monitor_net = Output::new(
+        publisher,
+        output_config(&extra_source_name(&cfg.name, MONITOR_OUTPUT)),
+    )?;
     Ok(Outputs {
         program_out,
         program_hdr,

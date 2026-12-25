@@ -8,11 +8,14 @@
 //! - the **link component's API**: a route under `/api` ([`LinkDoor`]), whose handlers
 //!   (`link/http`) read their own request shapes.
 //!
-//! The rows are in commands.rs, by group. Not in the table, each with an access of its own:
-//! signing in, the site CA's certificate, the schema, the metrics, a machine's package and
-//! where Voice is, on the LAN API (requests.rs), the state and the push channel
-//! (`idn_web::engine`); the sockets of the link component's API and a machine's display API
-//! passed on (`link/http`).
+//! The rows are in commands.rs, by group. The link component reads its routes from a table of
+//! their own ([`LINK_ROWS`]), made from the rows as this is compiled: an application that
+//! carries the link component alone holds no command and no read.
+//!
+//! Not in the table, each with an access of its own: signing in, the site CA's certificate,
+//! the schema, the metrics, a machine's package and where Voice is, on the LAN API
+//! (requests.rs), the state and the push channel (`idn_web::engine`); the sockets of the link
+//! component's API and a machine's display API passed on (`link/http`).
 
 use crate::State;
 use crate::site_api::ApiError;
@@ -100,8 +103,10 @@ impl Ask<'_> {
     }
 }
 
-/// Every operation, by group.
-static OPS: &[&[Op]] = &[
+/// Every operation, by group, with what does it: code that goes through it (`all`,
+/// `command_named`, `read_named`) links every command and every read, so the link component
+/// (`crate::link`) never does.
+const OPS: &[&[Op]] = &[
     crate::commands::STORAGE,
     crate::commands::BACKUPS,
     crate::commands::PEOPLE,
@@ -112,6 +117,43 @@ static OPS: &[&[Op]] = &[
     crate::commands::SITE,
     crate::commands::MESSAGES,
 ];
+
+/// How many operations are on the link component's API.
+const LINKED: usize = {
+    let (mut n, mut group) = (0, 0);
+    while group < OPS.len() {
+        let mut k = 0;
+        while k < OPS[group].len() {
+            if !OPS[group][k].links.is_empty() {
+                n += 1;
+            }
+            k += 1;
+        }
+        group += 1;
+    }
+    n
+};
+
+/// The operations on the link component's API, each one's name and routes, copied out of
+/// [`OPS`] at compile time: it refers to none of what does them (reading the routes from the
+/// rows linked every command into an application that can run none of them).
+static LINK_ROWS: [(&str, &[LinkDoor]); LINKED] = {
+    let mut rows: [(&str, &[LinkDoor]); LINKED] = [("", &[]); LINKED];
+    let (mut n, mut group) = (0, 0);
+    while group < OPS.len() {
+        let mut k = 0;
+        while k < OPS[group].len() {
+            let op = &OPS[group][k];
+            if !op.links.is_empty() {
+                rows[n] = (op.name, op.links);
+                n += 1;
+            }
+            k += 1;
+        }
+        group += 1;
+    }
+    rows
+};
 
 /// The command `name`, done by `run` for `needs` and above.
 pub(crate) const fn command(name: &'static str, needs: Role, run: Run) -> Op {
@@ -199,9 +241,11 @@ pub(crate) fn read_named(path: &str) -> Option<&'static Read> {
         .find(|r| r.path == path)
 }
 
-/// Every route of the link component's API in the table, with its operation's name.
+/// Every route of the link component's API, with its operation's name ([`LINK_ROWS`]).
 pub(crate) fn link_doors() -> impl Iterator<Item = (&'static str, &'static LinkDoor)> {
-    all().flat_map(|o| o.links.iter().map(move |d| (o.name, d)))
+    LINK_ROWS
+        .iter()
+        .flat_map(|(name, links)| links.iter().map(move |d| (*name, d)))
 }
 
 /// The least role for the operation `name` by `method` on the link component's API (one not
@@ -447,6 +491,13 @@ mod tests {
             "POST /api/screen/{session}/stop",
             Role::Viewer,
         ),
+        ("voice_sessions", "GET /api/voice/sessions", Role::Admin),
+        ("voice_data", "POST /api/voice/data", Role::Admin),
+        (
+            "voice_data_answer",
+            "POST /api/voice/data/{request}/answer",
+            Role::Admin,
+        ),
     ];
 
     /// Every operation is on each of its doors, for the role it has there, and on no other.
@@ -473,6 +524,19 @@ mod tests {
             assert!(d.2 == *role, "{name}: {route}");
         }
         assert_eq!(link_doors().count(), LINK.len());
+    }
+
+    /// The link component's own table has every row's routes, in the rows' order.
+    #[test]
+    fn the_link_components_table_is_the_rows() {
+        let rows: Vec<_> = all()
+            .flat_map(|o| o.links.iter().map(move |d| (o.name, d.0, d.1)))
+            .collect();
+        let doors: Vec<_> = link_doors().map(|(n, d)| (n, d.0, d.1)).collect();
+        assert_eq!(doors, rows);
+        let roles = all().flat_map(|o| o.links).map(|d| d.2);
+        assert!(link_doors().map(|(_, d)| d.2).eq(roles));
+        assert!(LINK_ROWS.iter().all(|(_, links)| !links.is_empty()));
     }
 
     /// The changes listed (`crate::users::POST_PATHS`, as the status gives them) are the

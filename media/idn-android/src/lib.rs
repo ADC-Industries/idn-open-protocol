@@ -127,18 +127,10 @@ impl Config {
             .name
             .trim()
             .chars()
-            .map(|c| {
-                if c.is_alphanumeric() {
-                    c.to_ascii_uppercase()
-                } else {
-                    '-'
-                }
-            })
+            .map(|c| if c.is_alphanumeric() { c } else { '-' })
             .collect();
-        format!(
-            "{} (Display)",
-            if host.is_empty() { "ANDROID" } else { &host }
-        )
+        let host = if host.is_empty() { "ANDROID" } else { &host };
+        idn_open_protocol::discovery::full_name(host, "Display")
     }
 }
 

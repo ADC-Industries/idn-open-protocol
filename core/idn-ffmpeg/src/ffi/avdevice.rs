@@ -171,6 +171,9 @@ pub struct FileDecoder {
     device: bool,
     /// Packets refused in a row by [`FileDecoder::send_or_skip`].
     refused: crate::failures::FailureRun,
+    /// Pictures (or sound) it couldn't decode since the last that came out
+    /// ([`FileDecoder::receive_or_skip`]).
+    undecoded: crate::failures::FailureRun,
     /// A frame has come out (a hardware decoder that refuses before one can't take the
     /// stream: its caller falls back to software).
     produced: bool,
@@ -224,6 +227,7 @@ impl FileDecoder {
             hardware: false,
             device: device.is_some(),
             refused: Default::default(),
+            undecoded: Default::default(),
             produced: false,
         };
         // SAFETY: `ctx` just allocated and not open; `s.params` are valid parameters (copied
@@ -360,6 +364,48 @@ impl FileDecoder {
             }
             Ok(Some((FrameRef(self.frame.0), ts)))
         }
+    }
+
+    /// [`receive`](Self::receive) where a frame that can't be decoded (a damaged one: with
+    /// frame threads its error comes out here, not from the packet's `send`) costs that
+    /// frame only, by [`send_or_skip`](Self::send_or_skip)'s rule. (It ended a live feed's
+    /// connection, or a whole conversion, once near its end.)
+    pub fn receive_or_skip(&mut self) -> io::Result<Option<(FrameRef, Option<i64>)>> {
+        loop {
+            match self.receive() {
+                Ok(f) => return Ok(self.came_out(f)),
+                Err(e) => self.skip_undecoded(e)?,
+            }
+        }
+    }
+
+    /// [`receive_owned`](Self::receive_owned), as [`receive_or_skip`](Self::receive_or_skip).
+    pub fn receive_owned_or_skip(&mut self) -> io::Result<Option<(Frame, Option<i64>, bool)>> {
+        loop {
+            match self.receive_owned() {
+                Ok(f) => return Ok(self.came_out(f)),
+                Err(e) => self.skip_undecoded(e)?,
+            }
+        }
+    }
+
+    /// `f`, given out: the frames that failed before one are forgotten.
+    fn came_out<T>(&mut self, f: Option<T>) -> Option<T> {
+        if f.is_some() {
+            self.undecoded.ok();
+        }
+        f
+    }
+
+    /// A frame that failed with `e` skipped, or the error that ends the decoding.
+    fn skip_undecoded(&mut self, e: io::Error) -> io::Result<()> {
+        if self.device && !self.produced {
+            return Err(e);
+        }
+        if self.undecoded.failed(&e)? {
+            idn_open_protocol::log::log(&format!("decode: a frame skipped ({e})"));
+        }
+        Ok(())
     }
 
     /// Forgets everything queued (after a seek).

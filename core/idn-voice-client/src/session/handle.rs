@@ -325,6 +325,8 @@ impl Shared {
         self.learn_latency(&v);
         self.learn_channels(&v["channels"]);
         self.jitter_settings(&v["link"], &v["channels"]);
+        self.data_feature(&v["features"]);
+        self.data_limits(&v["link"], true);
         out.hello = true;
         self.emit(Event::Hello { resumed, hello: v });
         if let Some(driver) = driver_changed {
@@ -353,6 +355,7 @@ impl Shared {
                     }
                 }
                 self.site_jitter(&v["link"]);
+                self.data_limits(&v["link"], false);
                 out.hello = true;
                 out.quic_offered = v["link"]["quic"].is_object();
             }
@@ -448,6 +451,14 @@ impl Shared {
             }
             "message" => self.emit(Event::Message(v["message"].clone())),
             "sos" | "sos_sent" | "sos_ack" => self.emit(Event::Sos(v)),
+            "data" | "data_answer" | "data_part" => self.on_data(&v),
+            // What is on for this session changed.
+            "features" => {
+                self.data_feature(&v);
+                self.emit(Event::Other(v));
+            }
+            // (A request's: told to the one who asked.)
+            "error" if self.on_data_error(&v) => {}
             "error" => {
                 let what = v["what"].as_str().map(str::to_owned);
                 if what.as_deref() == Some("talk") {
@@ -492,6 +503,7 @@ impl Shared {
                     // The site's jitter start (lower in `low` and `datagram`): for every
                     // stream, a call's and a talk to a person's (channel 0) too.
                     self.site_jitter(&v["link"]);
+                    self.data_limits(&v["link"], false);
                     out.quic_offered = v["link"]["quic"].is_object();
                 }
                 if v["channels"].is_array() {

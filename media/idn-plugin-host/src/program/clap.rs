@@ -33,12 +33,15 @@ struct Requests {
     resize: Mutex<Option<(u32, u32)>>,
     closed: AtomicBool,
     callback: AtomicBool,
+    restart: AtomicBool,
 }
 
 struct Shared(Arc<Requests>);
 
 impl<'a> SharedHandler<'a> for Shared {
-    fn request_restart(&self) {}
+    fn request_restart(&self) {
+        self.0.restart.store(true, Ordering::Relaxed);
+    }
     fn request_process(&self) {}
     fn request_callback(&self) {
         self.0.callback.store(true, Ordering::Relaxed);
@@ -152,15 +155,20 @@ pub fn describe(path: &str) -> Result<Vec<(String, String, String)>, String> {
 
 type Queue = Arc<Mutex<Vec<(u32, f64)>>>;
 
+/// Where a plugin's audio side comes back, stopped.
+type Back = Receiver<StoppedPluginAudioProcessor<Handlers>>;
+
 pub struct Clap {
     // The instance before the entry: dropped first.
     instance: PluginInstance<Handlers>,
     /// The audio side until the chain takes it.
     audio: Option<ClapProcessor>,
-    /// The audio side, stopped, back for deactivation.
-    stopped: Receiver<StoppedPluginAudioProcessor<Handlers>>,
+    /// The audio side, stopped, back for deactivation (`None`: not active, its last start
+    /// having failed).
+    stopped: Option<Back>,
     _entry: PluginEntry,
     name: String,
+    setup: Setup,
     to_audio: ToAudio,
     edits: Queue,
     requests: Arc<Requests>,
@@ -175,8 +183,10 @@ pub struct ClapProcessor {
     chans: usize,
     in_ports: AudioPorts,
     out_ports: AudioPorts,
-    inbuf: Vec<Vec<f32>>,
-    outbuf: Vec<Vec<f32>>,
+    /// By port and channel, every port the plugin declares: the main one first, the
+    /// others silent (their outputs not taken).
+    inbuf: Vec<Vec<Vec<f32>>>,
+    outbuf: Vec<Vec<Vec<f32>>>,
     events: EventBuffer,
     out_events: EventBuffer,
     from_main: ToAudio,
@@ -215,27 +225,73 @@ pub fn open(
         &host_info(),
     )
     .map_err(|e| format!("{e:?}"))?;
-    // The main ports' sizes (a mono plugin on a stereo strip, or the reverse).
+    let (to_audio, edits): (ToAudio, Queue) = (ToAudio::default(), Arc::default());
+    let setup = Setup {
+        channels,
+        rate,
+        block,
+    };
+    let (audio, stopped) = start(&mut instance, setup, &to_audio, &edits, &requests)?;
+    Ok(Box::new(Clap {
+        instance,
+        audio: Some(audio),
+        stopped: Some(stopped),
+        _entry: entry,
+        name,
+        setup,
+        to_audio,
+        edits,
+        requests,
+        gui: false,
+    }))
+}
+
+/// What a plugin is started with.
+#[derive(Clone, Copy)]
+struct Setup {
+    channels: usize,
+    rate: f64,
+    block: usize,
+}
+
+/// `instance`, not started, started as its ports are now: its audio side, and where that
+/// comes back once stopped. A restart it asks for meanwhile (`requests`) is met by this
+/// start: its latency is read after it. (Kept, a plugin that asks each time it is started
+/// was stopped and started every second for ever.)
+fn start(
+    instance: &mut PluginInstance<Handlers>,
+    setup: Setup,
+    to_audio: &ToAudio,
+    edits: &Queue,
+    requests: &Requests,
+) -> Result<(ClapProcessor, Back), String> {
+    let Setup {
+        channels,
+        rate,
+        block,
+    } = setup;
+    // Every port's size, the main one first (a mono plugin on a stereo strip, or the
+    // reverse). All are handed over at each block: a plugin with a sidechain given only
+    // its main input may refuse to run, or read a port that isn't there.
     let (ins, outs) = {
         let h = instance.plugin_handle();
         match h.get_extension::<PluginAudioPorts>() {
             Some(ap) => {
                 let mut buf = AudioPortInfoBuffer::new();
-                let mut main = |input: bool| {
-                    (ap.count(&h, input) > 0)
-                        .then(|| {
-                            ap.get(&h, 0, input, &mut buf)
-                                .map(|p| p.channel_count as usize)
+                let mut sizes = |input: bool| -> Vec<usize> {
+                    (0..ap.count(&h, input).max(1))
+                        .map(|i| {
+                            ap.get(&h, i, input, &mut buf)
+                                .map_or(channels, |p| p.channel_count as usize)
+                                .max(1)
                         })
-                        .flatten()
-                        .unwrap_or(channels)
+                        .collect()
                 };
-                (main(true), main(false))
+                (sizes(true), sizes(false))
             }
-            None => (channels, channels),
+            None => (vec![channels.max(1)], vec![channels.max(1)]),
         }
     };
-    let (ins, outs) = (ins.max(1), outs.max(1));
     let stopped = instance
         .activate(
             |_, _| (),
@@ -250,15 +306,14 @@ pub fn open(
         .start_processing()
         .map_err(|_| "start processing failed".to_owned())?;
     let (back, stopped) = channel();
-    let (to_audio, edits): (ToAudio, Queue) = (ToAudio::default(), Arc::default());
     let audio = ClapProcessor {
         processor: Some(processor),
         back,
         chans: channels,
-        in_ports: AudioPorts::with_capacity(ins, 1),
-        out_ports: AudioPorts::with_capacity(outs, 1),
-        inbuf: vec![vec![0.0; block]; ins],
-        outbuf: vec![vec![0.0; block]; outs],
+        in_ports: AudioPorts::with_capacity(ins.iter().sum(), ins.len()),
+        out_ports: AudioPorts::with_capacity(outs.iter().sum(), outs.len()),
+        inbuf: crate::program::port_buffers(&ins, block),
+        outbuf: crate::program::port_buffers(&outs, block),
         events: EventBuffer::new(),
         out_events: EventBuffer::new(),
         from_main: to_audio.clone(),
@@ -266,17 +321,8 @@ pub fn open(
         pending: Vec::new(),
         steady: 0,
     };
-    Ok(Box::new(Clap {
-        instance,
-        audio: Some(audio),
-        stopped,
-        _entry: entry,
-        name,
-        to_audio,
-        edits,
-        requests,
-        gui: false,
-    }))
+    requests.restart.store(false, Ordering::Relaxed);
+    Ok((audio, stopped))
 }
 
 impl Drop for ClapProcessor {
@@ -293,7 +339,9 @@ impl Drop for Clap {
         self.close_editor();
         // An audio side never handed over stops here.
         drop(self.audio.take());
-        if let Ok(p) = self.stopped.recv_timeout(Duration::from_secs(2)) {
+        if let Some(back) = &self.stopped
+            && let Ok(p) = back.recv_timeout(Duration::from_secs(2))
+        {
             self.instance.deactivate(p);
         }
     }
@@ -378,6 +426,31 @@ impl Plugin for Clap {
             self.instance.call_on_main_thread_callback();
         }
         std::mem::take(&mut *self.edits.lock_ok())
+    }
+
+    fn take_restart(&mut self) -> bool {
+        self.requests.restart.swap(false, Ordering::Relaxed)
+    }
+
+    fn restart(&mut self) -> Result<Box<dyn Processor>, String> {
+        drop(self.audio.take());
+        // (Not active after a start that failed: nothing to wait for then.)
+        if let Some(back) = &self.stopped {
+            let p = back
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|_| "its processing didn't stop")?;
+            self.instance.deactivate(p);
+            self.stopped = None;
+        }
+        let (audio, stopped) = start(
+            &mut self.instance,
+            self.setup,
+            &self.to_audio,
+            &self.edits,
+            &self.requests,
+        )?;
+        self.stopped = Some(stopped);
+        Ok(Box::new(audio))
     }
 
     fn has_editor(&mut self) -> bool {
@@ -491,8 +564,9 @@ impl Processor for ClapProcessor {
         let Some(proc) = self.processor.as_mut() else {
             return;
         };
-        let frames = frames.min(self.inbuf.first().map_or(0, Vec::len));
-        crate::program::copy_in(io, self.chans, &mut self.inbuf, frames);
+        let frames = frames.min(self.inbuf[0].first().map_or(0, Vec::len));
+        crate::program::copy_in(io, self.chans, &mut self.inbuf[0], frames);
+        crate::program::silence_others(&mut self.inbuf, frames);
         // Changes from the main thread; never waits for it.
         self.from_main.take_into(&mut self.pending);
         self.events.clear();
@@ -505,20 +579,25 @@ impl Processor for ClapProcessor {
             ));
         }
         self.out_events.clear();
-        let input = self.in_ports.with_input_buffers([AudioPortBuffer {
-            latency: 0,
-            channels: AudioPortBufferType::f32_input_only(
-                self.inbuf
-                    .iter_mut()
-                    .map(|b| InputChannel::variable(&mut b[..frames])),
-            ),
-        }]);
-        let mut output = self.out_ports.with_output_buffers([AudioPortBuffer {
-            latency: 0,
-            channels: AudioPortBufferType::f32_output_only(
-                self.outbuf.iter_mut().map(|b| &mut b[..frames]),
-            ),
-        }]);
+        let input = self
+            .in_ports
+            .with_input_buffers(self.inbuf.iter_mut().map(|port| {
+                AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_input_only(
+                        port.iter_mut()
+                            .map(move |b| InputChannel::variable(&mut b[..frames])),
+                    ),
+                }
+            }));
+        let mut output = self
+            .out_ports
+            .with_output_buffers(self.outbuf.iter_mut().map(|port| AudioPortBuffer {
+                latency: 0,
+                channels: AudioPortBufferType::f32_output_only(
+                    port.iter_mut().map(move |b| &mut b[..frames]),
+                ),
+            }));
         let ok = proc
             .process(
                 &input,
@@ -545,6 +624,6 @@ impl Processor for ClapProcessor {
         if !ok {
             return; // passed on unchanged
         }
-        crate::program::copy_out(&self.outbuf, io, self.chans, frames);
+        crate::program::copy_out(&self.outbuf[0], io, self.chans, frames);
     }
 }

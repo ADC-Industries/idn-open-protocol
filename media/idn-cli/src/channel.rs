@@ -175,7 +175,7 @@ pub fn main() -> io::Result<()> {
         args.fail("--trust-dir is needed (the channel works between enrolled devices only)");
     }
     let host = idn_open_protocol::discovery::hostname();
-    let name = name.unwrap_or_else(|| format!("{host} (channel)"));
+    let name = name.unwrap_or_else(|| idn_open_protocol::discovery::full_name(&host, "channel"));
     let enrollment = secure
         .config_with(&args, server.as_deref(), &name, DeviceRole::App)
         .and_then(|c| c.site)

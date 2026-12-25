@@ -79,18 +79,6 @@ fn has_desktop() -> bool {
     std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
-/// The machine's name for the link: `name` in its module settings, else `fallback` (the
-/// Node's name), else the computer's.
-pub fn machine_name(state: &Path, fallback: Option<String>) -> String {
-    crate::link::modules::load(state)
-        .settings
-        .name
-        .map(|n| n.trim().to_owned())
-        .filter(|n| !n.is_empty())
-        .or(fallback)
-        .unwrap_or_else(default_machine_name)
-}
-
 /// The machine's name with none set: the computer's.
 pub fn default_machine_name() -> String {
     sysinfo::System::host_name()
@@ -98,8 +86,16 @@ pub fn default_machine_name() -> String {
         .unwrap_or_else(|| "machine".into())
 }
 
-/// What [`start`] runs, once it has started; everything stops when it is dropped.
-pub struct Running(Arc<std::sync::Mutex<Slot>>);
+/// How long a [`Running`] dropped waits for a start still under way.
+const START_ENDS: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What [`start`] runs, once it has started; everything stops when it is dropped, a start
+/// still under way too (waited for, at most [`START_ENDS`]).
+pub struct Running {
+    slot: Arc<std::sync::Mutex<Slot>>,
+    /// The start's thread.
+    starting: Option<std::thread::JoinHandle<()>>,
+}
 
 /// The link's parts once started, and whether the Node stopped meanwhile.
 #[derive(Default)]
@@ -133,19 +129,20 @@ impl Started {
 impl Running {
     /// The link in-process, for the program hosting the Node (idn-link.md §L.9.1).
     pub fn handle(&self) -> crate::link::handle::LinkHandle {
-        crate::link::handle::LinkHandle(Arc::downgrade(&self.0))
+        crate::link::handle::LinkHandle(Arc::downgrade(&self.slot))
     }
 
     /// The link client, once started.
     pub fn client(&self) -> Option<LinkClient> {
-        self.0.lock_ok().started.as_ref().map(|s| s.node.clone())
+        self.slot.lock_ok().started.as_ref().map(|s| s.node.clone())
     }
 
     /// Closes the link to the Site Manager now, properly ([`LinkClient::stop`]): the first
     /// thing a stopping Node does, so the machine is offline there at once even if the
     /// rest of the stop takes a while. The modules and the local API stop when this is
-    /// dropped.
+    /// dropped. A start still under way gives up from here on.
     pub fn close_link(&self) {
+        self.slot.lock_ok().stopped = true;
         if let Some(c) = self.client() {
             c.stop();
         }
@@ -153,7 +150,7 @@ impl Running {
 
     /// The modules, once started.
     pub fn supervisor(&self) -> Option<Arc<Supervisor>> {
-        self.0
+        self.slot
             .lock_ok()
             .started
             .as_ref()
@@ -164,7 +161,7 @@ impl Running {
     /// Node's status: reached through the slot, so the Node's core keeps no module alive;
     /// empty while the modules aren't running.
     pub fn sql_reader(&self) -> SqlStates {
-        let weak = Arc::downgrade(&self.0);
+        let weak = Arc::downgrade(&self.slot);
         Arc::new(move || {
             let Some(slot) = weak.upgrade() else {
                 return BTreeMap::new();
@@ -186,11 +183,29 @@ impl Drop for Running {
     fn drop(&mut self) {
         // (Stopped outside the lock; a start still under way stops what it made.)
         let started = {
-            let mut g = self.0.lock_ok();
+            let mut g = self.slot.lock_ok();
             g.stopped = true;
             g.started.take()
         };
         drop(started);
+        // Waited for: a Node started again at once on the same folder found its outbox
+        // still open, and ran without its link until the next start.
+        let Some(t) = self.starting.take() else {
+            return;
+        };
+        let end = std::time::Instant::now() + START_ENDS;
+        while !t.is_finished() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if t.is_finished() {
+            let _ = t.join();
+        } else {
+            say(&format!(
+                "its start still runs {} s after the stop (a slow disk?): it ends by itself; a \
+                 Node started on this folder before then runs without its link",
+                START_ENDS.as_secs()
+            ));
+        }
     }
 }
 
@@ -264,13 +279,14 @@ pub fn start(
         }));
     }
     let (to, state) = (slot.clone(), state.to_owned());
-    std::thread::Builder::new()
+    let starting = std::thread::Builder::new()
         .name("idn-link-start".into())
         .spawn(move || {
-            let r = start_now(&state, sites, name, listen, service, cloud);
+            let stopped = || to.lock_ok().stopped;
+            let r = start_now(&state, sites, name, listen, service, cloud, &stopped);
             let mut g = to.lock_ok();
             match r {
-                Ok(s) if !g.stopped => g.started = Some(s),
+                Ok(Some(s)) if !g.stopped => g.started = Some(s),
                 // The Node stopped meanwhile: stopped again at once (outside the lock).
                 Ok(s) => {
                     drop(g);
@@ -279,10 +295,14 @@ pub fn start(
                 Err(e) => say(&format!("not started, the Node runs on without it: {e}")),
             }
         })?;
-    Ok(Running(slot))
+    Ok(Running {
+        slot,
+        starting: Some(starting),
+    })
 }
 
-/// [`start`]'s work.
+/// [`start`]'s work; `None` when `stopped` said, between two steps, that the Node stopped
+/// meanwhile (what was started is stopped again).
 fn start_now(
     state: &Path,
     sites: Arc<dyn SiteStore>,
@@ -290,10 +310,15 @@ fn start_now(
     listen: Option<SocketAddr>,
     service: bool,
     cloud: Arc<CloudCopy>,
-) -> io::Result<Started> {
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<Option<Started>> {
+    if stopped() {
+        return Ok(None);
+    }
     let node = LinkClient::start(LinkConfig {
         state_dir: state.to_owned(),
-        name: machine_name(state, name),
+        // (The Node's, not its settings file's: the store says it at each hello.)
+        name: name.unwrap_or_else(default_machine_name),
         version: env!("CARGO_PKG_VERSION").into(),
         sites: Some(sites.clone()),
         settings: Some(crate::link::modules::load(state).settings),
@@ -302,6 +327,15 @@ fn start_now(
             Arc::new(move || crate::update::managed_by(&state).map(|m| m.product))
         }),
     })?;
+    let give_up = |node: &LinkClient| {
+        node.stop();
+        node.close_outbox();
+        node.let_go();
+    };
+    if stopped() {
+        give_up(&node);
+        return Ok(None);
+    }
     // The local MQTT endpoint first, before the modules: a message the Site Manager kept
     // while the Node was stopped comes as soon as the link connects and waits for it, and
     // the modules' start (every module a `module on node` turned on: SQL, remote
@@ -321,7 +355,10 @@ fn start_now(
                 let at = mqtt
                     .loopback
                     .as_deref()
-                    .unwrap_or(crate::link::bridge::default_loopback(state));
+                    .unwrap_or(crate::link::bridge::default_loopback(
+                        state,
+                        sites.site_manager_beside(),
+                    ));
                 // Another port than the one taken (it said 1885 when 1885 was taken).
                 let instead = match crate::link::bridge::other_loopback(at) {
                     Some(p) => format!("set [mqtt] loopback = \"127.0.0.1:{p}\" (free now)"),
@@ -338,6 +375,10 @@ fn start_now(
     } else {
         // (Off as read now: nothing is held for an endpoint that won't start.)
         node.no_downlink();
+    }
+    if stopped() {
+        give_up(&node);
+        return Ok(None);
     }
     // The modules, restarted when their settings change; their commands taken first, the
     // rest to the local API.
@@ -359,7 +400,7 @@ fn start_now(
         let taking = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let commands = crate::link::modules::dispatch_hosted(&node, sup.clone(), taking.clone());
         say("no local API: the program hosting the Node uses the link in-process");
-        return Ok(Started {
+        return Ok(Some(Started {
             node,
             supervisor: sup,
             api_stop: None,
@@ -369,7 +410,7 @@ fn start_now(
             })),
             #[cfg(windows)]
             _desktop: None,
-        });
+        }));
     };
     let commands = crate::link::modules::dispatch(&node, sup.clone());
     // The programs' token: one that is there but can't be read is never replaced on its
@@ -412,18 +453,18 @@ fn start_now(
     // As a Windows service, the desktop worker on the interactive desktop so remote
     // support can see and drive it (it reaches the local API on `listen`).
     #[cfg(windows)]
-    let desktop =
-        service.then(|| start_desktop_worker(state, listen, sup.remote().launches().clone()));
+    let desktop = (service && !stopped())
+        .then(|| start_desktop_worker(state, listen, sup.remote().launches().clone()));
     #[cfg(not(windows))]
     let _ = service;
-    Ok(Started {
+    Ok(Some(Started {
         node,
         supervisor: sup,
         api_stop,
         host_commands: None,
         #[cfg(windows)]
         _desktop: desktop,
-    })
+    }))
 }
 
 /// The local API on `listen` until `stop`: a port that can't be had now (another program
@@ -636,6 +677,34 @@ mod tests {
             ..hosted
         };
         assert_eq!(super::leftover_worker_match(&odd), None);
+    }
+
+    /// A link stopped while it starts is gone from its folder once the stop returns: the
+    /// next one opens the outbox at once (it found it still open, and wasn't started).
+    #[test]
+    fn a_link_stopped_while_it_starts_lets_its_folder_go() {
+        use crate::link::client::{LinkClient, LinkConfig};
+        use std::sync::Arc;
+        let d = idn_common::testing::TempDir::new("idn-node-link-start-stop");
+        for ms in [0, 1, 5, 20, 100] {
+            let sites = Arc::new(crate::link::sites::Standalone::open(d.path()).unwrap());
+            let cloud = crate::cloud::CloudCopy::new(d.path());
+            let r = super::start(d.path(), sites, Some("PC".into()), None, false, cloud).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            drop(r);
+            let again = LinkClient::start(LinkConfig {
+                state_dir: d.to_path_buf(),
+                name: "PC".into(),
+                version: "0".into(),
+                sites: None,
+                settings: None,
+                carrier: None,
+            })
+            .unwrap_or_else(|e| panic!("stopped after {ms} ms: {e}"));
+            again.stop();
+            again.close_outbox();
+            again.let_go();
+        }
     }
 
     /// The local API listens on loopback only.

@@ -271,10 +271,7 @@ impl SecureConfig {
         ours: &crate::control::Element,
         peer: &crate::control::Element,
     ) -> Option<Creds> {
-        let lists = |e: &crate::control::Element, t: &str| {
-            e.attr("x_idn_ext")
-                .is_some_and(|l| l.split_whitespace().any(|x| x == t))
-        };
+        use crate::ext::lists;
         if let Some(site) = &self.site
             && lists(ours, "secure/2")
             && lists(peer, "secure/2")

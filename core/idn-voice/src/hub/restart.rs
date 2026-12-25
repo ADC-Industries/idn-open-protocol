@@ -132,7 +132,7 @@ impl Hub {
     }
 
     /// The site's settings read again while they couldn't be; read, they are taken up.
-    pub(crate) fn read_settings_again(&self) {
+    pub fn read_settings_again(&self) {
         let _admin = self.admin.lock_ok();
         if self.settings_error().is_none() {
             return;
@@ -144,7 +144,14 @@ impl Hub {
     }
 
     /// The settings read after all. (Under `admin`.)
-    fn settings_found(&self, s: Settings) {
+    fn settings_found(&self, mut s: Settings) {
+        // (What Voice was started with while they couldn't be read counts now.)
+        if let Some(given) = self.settings().start_options
+            && s.start_with(given)
+            && let Err(e) = self.store.put_settings(&s)
+        {
+            self.log(&format!("what Voice was started with isn't kept: {e}"));
+        }
         self.apply_settings(s);
         *self.settings_error.lock_ok() = None;
         self.log("the site's settings are read now");

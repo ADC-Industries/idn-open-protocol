@@ -69,7 +69,7 @@ impl Session {
             offered: offers.keys().cloned().collect(),
             receiving: offers
                 .iter()
-                .filter(|(_, o)| o.receiving.load(Ordering::Relaxed))
+                .filter(|(_, o)| o.receiving.load(Ordering::Relaxed) > 0)
                 .map(|(n, _)| n.clone())
                 .collect(),
             loss_pct: self.adapt.lock_ok().2,

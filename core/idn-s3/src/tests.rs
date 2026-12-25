@@ -185,17 +185,17 @@ fn a_listing_gives_times_tags_and_folders() {
 
 #[test]
 fn times_are_read_as_the_store_writes_them() {
-    assert_eq!(iso_time("2009-10-12T17:50:30.000Z"), Some(1_255_369_830));
-    assert_eq!(iso_time("2009-10-12T17:50:30Z"), Some(1_255_369_830));
-    assert_eq!(iso_time("2009-10-12T19:50:30+02:00"), Some(1_255_369_830));
-    assert_eq!(iso_time("2009-10-12T12:50:30-0500"), Some(1_255_369_830));
-    assert_eq!(iso_time("2000-02-29T23:59:59Z"), Some(951_868_799));
-    assert_eq!(iso_time("1970-01-01T00:00:00Z"), Some(0));
-    assert_eq!(iso_time("1969-12-31T23:59:59Z"), None);
-    assert_eq!(iso_time("2009-13-12T17:50:30Z"), None);
-    assert_eq!(iso_time("2009-10-12T17:50:30"), None);
-    assert_eq!(iso_time("yesterday"), None);
-    assert_eq!(iso_time(""), None);
+    assert_eq!(rfc3339("2009-10-12T17:50:30.000Z"), Some(1_255_369_830));
+    assert_eq!(rfc3339("2009-10-12T17:50:30Z"), Some(1_255_369_830));
+    assert_eq!(rfc3339("2009-10-12T19:50:30+02:00"), Some(1_255_369_830));
+    assert_eq!(rfc3339("2009-10-12T12:50:30-0500"), Some(1_255_369_830));
+    assert_eq!(rfc3339("2000-02-29T23:59:59Z"), Some(951_868_799));
+    assert_eq!(rfc3339("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(rfc3339("1969-12-31T23:59:59Z"), None);
+    assert_eq!(rfc3339("2009-13-12T17:50:30Z"), None);
+    assert_eq!(rfc3339("2009-10-12T17:50:30"), None);
+    assert_eq!(rfc3339("yesterday"), None);
+    assert_eq!(rfc3339(""), None);
     assert_eq!(
         http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
         Some(784_111_777)
@@ -210,7 +210,7 @@ fn times_are_read_as_the_store_writes_them() {
     // (The same calendar as the signing's dates, turned the other way.)
     let (date, _) = sign::stamps(1_797_811_200);
     assert_eq!(date, "20261221");
-    assert_eq!(iso_time("2026-12-21T00:00:00Z"), Some(1_797_811_200));
+    assert_eq!(rfc3339("2026-12-21T00:00:00Z"), Some(1_797_811_200));
 }
 
 #[test]

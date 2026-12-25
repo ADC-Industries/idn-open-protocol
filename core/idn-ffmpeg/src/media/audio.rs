@@ -266,7 +266,7 @@ impl AudioReader {
             }
         }
         let mut any = false;
-        while let Some((f, ts)) = self.dec.receive()? {
+        while let Some((f, ts)) = self.dec.receive_or_skip()? {
             any = true;
             let mut skip = 0;
             if self.at.is_none() {

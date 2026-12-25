@@ -174,8 +174,9 @@ pub struct LaneStats {
 
 impl LaneStats {
     /// Passing through, as status lines say it (`IDN_LANE_THROUGH`): `through, fixed N
-    /// ms` while it does; otherwise the drift last measured and why it last stopped, if
-    /// either is known; empty with neither.
+    /// ms` while it does; otherwise the drift last measured, and why it last stopped or that
+    /// it hasn't passed through yet. Empty for a lane not by time with neither known (only
+    /// a lane by time passes through).
     pub fn through_line(&self) -> String {
         if self.through {
             return format!("through, fixed {:.0} ms", self.through_fixed_ms);
@@ -186,6 +187,9 @@ impl LaneStats {
         }
         if !self.through_ended.is_empty() {
             s.push(format!("through ended: {}", self.through_ended));
+        } else if self.by_time || !s.is_empty() {
+            // (Only the drift was said: it read as if the reason had been lost.)
+            s.push("not passed through yet".to_owned());
         }
         if s.is_empty() {
             String::new()
@@ -280,8 +284,9 @@ impl LaneLock {
         }
     }
 
-    /// Why passing through last stopped, in words (kept while it is locked again); ""
-    /// if it never has.
+    /// Why passing through last stopped, in words (kept while it is locked again); for a
+    /// lane that was never locked, that it wasn't yet; "" while it is locked for the first
+    /// time (it never stopped).
     pub fn why_stopped(&self) -> &'static str {
         match self.ended {
             "pause" => "the source paused",
@@ -289,12 +294,13 @@ impl LaneLock {
             "drift" => "the clocks drifted",
             "measure" => "the site clock came or went",
             "level" => "the latency held changed",
+            _ if !self.through => "it has not been locked yet",
             _ => "",
         }
     }
 
-    /// As JSON for a page: `{"state", "detail", "why_stopped"}` (`why_stopped` null if it
-    /// never stopped).
+    /// As JSON for a page: `{"state", "detail", "why_stopped"}` (`why_stopped` null while
+    /// it is locked and never stopped).
     pub fn json(&self) -> serde_json::Value {
         let why = self.why_stopped();
         serde_json::json!({
@@ -594,8 +600,18 @@ struct Inner {
     auto_at: Option<Instant>,
     underrun_at: Option<Instant>,
     /// The target the last underrun raised it to: not brought back below it for
-    /// [`ADAPT_MEMORY`], doubled for each time in `underran_n`.
+    /// [`ADAPT_MEMORY`], doubled for each time in `underran_n`. From the path's underruns
+    /// only, not a stall's ([`ADAPT_SHORT_MAX_MS`]): `kept_at` is when the last of those
+    /// was.
     raised_ms: f64,
+    kept_at: Option<Instant>,
+    /// Where it last ran dry after a calm time, when, and how many times running it has
+    /// run dry there again: for [`ADAPT_FLOOR`] (doubled for each of those times) it
+    /// comes down to 1 ms above it at the lowest.
+    dry: Option<(f64, Instant, u32)>,
+    /// When it last ran dry short by more than [`ADAPT_SHORT_MAX_MS`] but no more than
+    /// [`ADAPT_STALL_MS`]: once is a stall, again within [`ADAPT_MEMORY`] is the path.
+    spike_at: Option<Instant>,
     /// How many times running it ran dry again soon after the last (0 to
     /// [`ADAPT_REPEATS`]): each doubles the raise and the time it is held for.
     underran_n: u32,
@@ -646,7 +662,8 @@ const ADAPT_CALM: Duration = Duration::from_secs(2);
 /// at 1 ms every 5 s it took 12 minutes to come back.)
 const ADAPT_FAR_MS: f64 = 10.0;
 /// Adapting: how long the target an underrun raised is held (a path calm but for a spike a
-/// minute otherwise came back down and underran again each minute).
+/// minute otherwise came back down and underran again each minute; a spike larger than
+/// [`ADAPT_SHORT_MAX_MS`] is held from its second time within this long).
 #[cfg(not(test))]
 const ADAPT_MEMORY: Duration = Duration::from_secs(600);
 #[cfg(test)]
@@ -659,7 +676,21 @@ const ADAPT_UNDERRUN_STEP: Duration = Duration::from_millis(500);
 const ADAPT_REPEATS: u32 = 2;
 /// Adapting: the largest shortfall an underrun makes good at once, ms. A larger one is a
 /// stall: a little more latency wouldn't have covered it, and it grows by its step alone.
+/// It says nothing of what the path needs either, so it is not remembered: neither the
+/// level nor the count. (Remembered, a lane stalled while it still came down from its
+/// start guess held that guess for 40 minutes.)
 const ADAPT_SHORT_MAX_MS: f64 = 8.0;
+/// Adapting: a shortfall up to this, ms, that comes again within [`ADAPT_MEMORY`] is the
+/// path's after all (a block 15 ms late once a minute): made good in full and remembered
+/// from its second time. (Taken for a stall each time, such a lane ran dry every minute
+/// for good.) A larger one is a stall however often it comes: the size of a step in the
+/// arrivals.
+const ADAPT_STALL_MS: f64 = 20.0;
+/// Adapting: how long the level it ran dry at is kept as too low, after the hold of
+/// [`ADAPT_MEMORY`]. (Forgotten with the hold, a lane whose measured need was 1 ms under
+/// what its machine holds came back down to it and ran dry there every quarter of an
+/// hour.)
+const ADAPT_FLOOR: Duration = Duration::from_secs(ADAPT_MEMORY.as_secs() * 6);
 
 /// How much of its source a new lane hears before it first plays (what is older than its
 /// start needs goes unheard): a route's first blocks come unevenly (a few, then a gap of
@@ -884,6 +915,9 @@ impl Lane {
                 auto_at: None,
                 underrun_at: None,
                 raised_ms: 0.0,
+                kept_at: None,
+                dry: None,
+                spike_at: None,
                 underran_n: 0,
                 resumed_at: None,
                 measured: false,
@@ -1033,6 +1067,12 @@ impl Lane {
                     }
                     inner.jitter.reset();
                     inner.auto_at = Some(Instant::now());
+                    // (What it learnt of its underruns before is of another time too.)
+                    inner.raised_ms = 0.0;
+                    inner.kept_at = None;
+                    inner.dry = None;
+                    inner.spike_at = None;
+                    inner.underran_n = 0;
                     self.stats.lock_ok().adaptive = true;
                 } else {
                     self.set_latency(self.own.latency_ms);

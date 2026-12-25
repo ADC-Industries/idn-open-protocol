@@ -101,10 +101,9 @@ impl OutputSide {
     pub fn start(&self, cfg: &OutputSettings, fmt: OutputFormat) -> Result<Arc<Output>, String> {
         self.preview.store(cfg.preview, Ordering::Relaxed);
         crate::apply_threads(cfg.threads);
-        let full_name = format!(
-            "{} ({})",
-            idn_open_protocol::discovery::hostname(),
-            cfg.name
+        let full_name = idn_open_protocol::discovery::full_name(
+            &idn_open_protocol::discovery::hostname(),
+            &cfg.name,
         );
         let net = crate::net_config(
             &cfg.net,

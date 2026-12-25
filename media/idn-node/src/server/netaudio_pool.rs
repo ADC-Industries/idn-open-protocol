@@ -205,9 +205,11 @@ struct PoolWork<'a> {
 }
 
 impl NodeCore {
-    /// The device's IDN source, as IDN receivers route it.
-    pub(super) fn aoip_source() -> String {
-        format!("{} ({AOIP_NAME})", idn_open_protocol::discovery::hostname())
+    /// The device's IDN source, as IDN receivers route it: under the machine's name, as
+    /// the device publishes it (the host's name, on a machine named otherwise, was a
+    /// source that isn't there).
+    pub(super) fn aoip_source(&self) -> String {
+        idn_open_protocol::discovery::full_name(&self.settings().name, AOIP_NAME)
     }
 
     /// The pool's table for the report (`<pool source in out>` with its entries), while the
@@ -216,7 +218,7 @@ impl NodeCore {
         let s = self.settings();
         Pool::load(&self.site_file(FILE))
             .element()
-            .with_attr("source", &Self::aoip_source())
+            .with_attr("source", &self.aoip_source())
             .with_attr("in", &s.netaudio.channels.unwrap_or(64).to_string())
             .with_attr("out", &s.netaudio.channels.unwrap_or(64).to_string())
     }
@@ -368,7 +370,7 @@ impl NodeCore {
         Ok(vec![
             ("did".into(), format!("{channel}@{src_name} on input {k}")),
             ("k".into(), k.to_string()),
-            ("source".into(), Self::aoip_source()),
+            ("source".into(), self.aoip_source()),
         ])
     }
 

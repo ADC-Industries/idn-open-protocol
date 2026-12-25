@@ -116,11 +116,10 @@ pub fn in_place(routes: &[Route], tx: &str, pair: [u16; 2]) -> bool {
     })
 }
 
-/// A source's name without its machine: `HOST (Switcher (Monitor))` → `Switcher (Monitor)`.
+/// A source's name without its machine: `HOST (Switcher Monitor)` → `Switcher Monitor`;
+/// anything else (an address) as it is.
 pub fn short_name(tx: &str) -> &str {
-    tx.split_once(" (")
-        .and_then(|(_, n)| n.strip_suffix(')'))
-        .unwrap_or(tx)
+    idn_open_protocol::discovery::split_full_name(tx).map_or(tx, |(_, name)| name)
 }
 
 #[cfg(test)]
@@ -197,8 +196,8 @@ mod tests {
 
     #[test]
     fn routes_and_names() {
-        let ch = routes_for("Mixer", "PC (Switcher (Monitor))", [62, 63], true);
-        assert_eq!(ch[0].to, Some(("PC (Switcher (Monitor))".into(), 0)));
+        let ch = routes_for("Mixer", "PC (Switcher Monitor)", [62, 63], true);
+        assert_eq!(ch[0].to, Some(("PC (Switcher Monitor)".into(), 0)));
         assert_eq!((ch[1].ch, ch[1].to.as_ref().unwrap().1), (63, 1));
         assert!(
             routes_for("Mixer", "x", [0, 1], false)
@@ -208,8 +207,9 @@ mod tests {
         let routes = vec![r(62, "PC (Switcher)", 0), r(63, "PC (Switcher)", 1)];
         assert!(in_place(&routes, "PC (Switcher)", [62, 63]));
         assert!(!in_place(&routes, "PC (Switcher)", [60, 61]));
-        assert_eq!(short_name("PC (Switcher (Monitor))"), "Switcher (Monitor)");
+        assert_eq!(short_name("PC (Switcher Monitor)"), "Switcher Monitor");
         assert_eq!(short_name("PC (Lobby)"), "Lobby");
+        assert_eq!(short_name("PC (Lobby (left))"), "Lobby (left)");
         assert_eq!(short_name("odd"), "odd");
     }
 }

@@ -17,7 +17,7 @@ pub(super) fn start_link_part(
     match &cfg.link {
         Some(l) => match start_link(
             l,
-            &cfg.dir,
+            (cfg.dir.as_path(), cfg.node_endpoint()),
             a,
             cfg.api_port.is_some(),
             (store, backend),
@@ -207,6 +207,7 @@ pub(super) fn start_voice(
             .map(|l| l.sm.broker().clone())
             .or_else(|| api.and_then(|p| p.state.mqtt.as_ref().map(|m| m.broker().clone()))),
         notices: link.map(|l| crate::link::http::voice::notices(&l.sm)),
+        data: link.map(|l| l.sm.data_host()),
         backend: Some(backend.clone()),
         caller,
         sessions: api.map(|p| Arc::downgrade(&p.state)),
@@ -217,9 +218,11 @@ pub(super) fn start_voice(
         door: link.and_then(|l| l.sm.door()),
         door_site: link.and_then(|l| l.sm.door_site_name()),
         door_addrs: link.map(|l| crate::link::http::voice::door_addrs(&l.sm)),
-        log_name: link.and_then(|l| l.sm.log_name()),
+        log_name: cfg.log_name(),
+        node: cfg.node_endpoint(),
         recordings: recordings.store.clone(),
         transcripts: recordings.transcripts.clone(),
+        options: cfg.voice_options(),
         public_urls: link.map(|l| {
             let w = l.sm.downgrade();
             Arc::new(move || w.upgrade().map(|sm| sm.public_urls()).unwrap_or_default())
@@ -287,7 +290,7 @@ pub(super) fn serve_link_part(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start_link(
     l: &LinkComponent,
-    dir: &std::path::Path,
+    (dir, node): (&std::path::Path, Option<String>),
     a: &Authority,
     api: bool,
     (store, backend): (&idn_store::Store, &idn_store::Backend),
@@ -299,6 +302,7 @@ pub(super) fn start_link(
     let rt = idn_common::runtime::build("idn-site-link", None)?;
     let mut c = l.server.clone();
     c.data_dir = dir.to_owned();
+    c.node = node;
     c.listen.discovery = Some(discovery);
     if api {
         c.listen.mqtt = None;

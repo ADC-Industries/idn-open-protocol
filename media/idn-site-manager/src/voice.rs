@@ -13,6 +13,7 @@ use crate::link::server::{RecordingsLocation, RecordingsStore};
 use crate::users::{Role, Users};
 use axum::http::HeaderMap;
 use idn_authority::Authority;
+use idn_common::code::{Code, Refusal};
 use idn_voice::{Host, LoginRefused, User, Voice, VoiceConfig};
 use idn_web::{Logins, TrustedProxies};
 use std::path::PathBuf;
@@ -44,6 +45,9 @@ pub(crate) struct Parts {
     /// notices (an application's endpoint has no broker it reads); `None`: the broker
     /// alone.
     pub notices: Option<Notices>,
+    /// The program app data goes to and comes from (the link component's event stream);
+    /// `None`: nobody listens.
+    pub data: Option<Arc<dyn idn_voice::data::DataHost>>,
     /// Where the site's store is kept: Voice's beside it (`voice/voice.redb`, or the
     /// schema `SCHEMA__voice`, idn-store.md §ST.8).
     pub backend: Option<idn_store::Backend>,
@@ -81,8 +85,12 @@ pub(crate) struct Parts {
     /// one process; `None`: no prefix. Voice's own lines take it too
     /// ([`VoiceConfig::log_name`]).
     pub log_name: Option<String>,
+    /// The Node's endpoint for the programs of its channels ([`VoiceConfig::node`]).
+    pub node: Option<String>,
     /// Where its recordings are kept ([`crate::link::server::VoiceRecordings`]).
     pub recordings: RecordingsStore,
+    /// What it is started with: voice, messaging or both (neither: it isn't run).
+    pub options: idn_voice::model::StartOptions,
     /// How transcripts of them are made ([`crate::link::server::VoiceTranscripts`]).
     pub transcripts: crate::link::server::VoiceTranscripts,
 }
@@ -214,10 +222,11 @@ impl Host for SiteHost {
             name
         };
         // The Site Manager's limits (per address and per name): a guess through Voice
-        // counts as one through the API does.
+        // counts as one through the API does. (Its turn is Voice's. A check that fails to
+        // run is taken back here and answered `TooMany`, so Voice's own count is too.)
         let site = self.site_hash();
         let (n, r) = self.0.logins.check_as(from, shown, || {
-            self.0.users.verify(name, password, site.as_deref())
+            idn_web::limits::caught(|| self.0.users.verify(name, password, site.as_deref()))
         })?;
         Ok(user(&n, r))
     }
@@ -235,7 +244,7 @@ impl Host for SiteHost {
     }
 
     fn is_program(&self, h: &HeaderMap) -> bool {
-        // The API key's user (`api`) and a named key's (`key:…`) are no site accounts:
+        // The API key's user (`key:link`) and a named key's (`key:ID`) are no site accounts:
         // their sessions aren't signed out for missing from the users.
         self.caller(h)
             .is_some_and(|(_, n)| self.0.users.role(&n).is_none())
@@ -285,15 +294,140 @@ pub(crate) struct Running {
 impl Drop for Running {
     /// Its recordings finished first, whoever else still holds its hub (its routes in an
     /// HTTP server that stops later): the state folder's files are sent to the store a last
-    /// time once this is dropped.
+    /// time once this is dropped. The program is told nothing more: this may be dropped in a
+    /// call to it.
     fn drop(&mut self) {
         if let Some(v) = &self.voice {
+            v.clear_data_host();
             v.hub.finish_recordings();
         }
     }
 }
 
+/// What is switched on for the site in IDN Voice (its settings `voice_on`, `messaging_on`
+/// and `data_on`), as `GET /api/voice` and the health tell it. (The napi binding's
+/// `VoiceFeatures`, held to its index.d.ts by `crate::dts`.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+pub struct VoiceFeatures {
+    /// Talks, calls, feeds and recordings.
+    pub voice: bool,
+    /// Text messages.
+    pub messaging: bool,
+    /// App data: requests of people's sessions to the site's program, and its pushes.
+    pub data: bool,
+}
+
+impl VoiceFeatures {
+    fn of(s: &idn_voice::model::Settings) -> VoiceFeatures {
+        VoiceFeatures {
+            voice: s.voice_on,
+            messaging: s.messaging_on,
+            data: s.data_on,
+        }
+    }
+}
+
+/// The site's switches of the running Voice `v` changed, one not given left as it is;
+/// what is on now. As a change of the settings over HTTP: one edit at a time, refused while
+/// the site's own settings can't be read, audited (`voice.settings`, by `by`), the channels'
+/// programs following. `not_running` without a Voice. On a thread that may wait.
+pub(crate) fn set_features(
+    v: Option<Voice>,
+    voice: Option<bool>,
+    messaging: Option<bool>,
+    data: Option<bool>,
+    by: &str,
+) -> Result<VoiceFeatures, Refusal> {
+    use idn_common::sync::LockOk as _;
+    let v = v.ok_or_else(not_running)?;
+    let hub = &v.hub;
+    let now = {
+        let _edit = hub.edits.lock_ok();
+        hub.read_settings_again();
+        let mut s = hub.settings();
+        let was = VoiceFeatures::of(&s);
+        if voice.is_none() && messaging.is_none() && data.is_none() {
+            return Ok(was);
+        }
+        // (A save now would replace them all with the defaults.)
+        if hub.settings_error().is_some() {
+            return Err(Code::Conflict.why(
+                "the site's Voice settings can't be read now, so none is changed (Voice's \
+                 GET /api/settings says why)",
+            ));
+        }
+        s.voice_on = voice.unwrap_or(s.voice_on);
+        s.messaging_on = messaging.unwrap_or(s.messaging_on);
+        s.data_on = data.unwrap_or(s.data_on);
+        let now = VoiceFeatures::of(&s);
+        if now == was {
+            return Ok(was);
+        }
+        let told = s.public();
+        hub.put_settings(s)?;
+        hub.host.audit(by, "voice.settings", told);
+        now
+    };
+    // (Not waited for: a program stopped says goodbye first.)
+    std::thread::spawn(move || v.sync_feeds());
+    Ok(now)
+}
+
+/// Why nothing can be asked of a Voice that isn't there.
+pub(crate) fn not_running() -> Refusal {
+    Code::NotRunning.why("IDN Voice isn't running here")
+}
+
+/// One of Voice's sessions ([`Handle::voice_sessions`](crate::host::Handle::voice_sessions);
+/// the napi binding's `VoiceSession`, held to its index.d.ts by `crate::dts`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+pub struct VoiceSession {
+    /// The person's key.
+    pub key: String,
+    /// The session's number while Voice runs.
+    pub session: u64,
+    pub name: String,
+    /// `false`: its connection is gone and it may still resume.
+    pub connected: bool,
+}
+
+/// App data pushed by the running Voice `v` ([`Voice::send_data`]).
+pub(crate) fn send_data(
+    v: Option<Voice>,
+    keys: &[String],
+    topic: &str,
+    payload: &str,
+) -> Result<usize, Refusal> {
+    v.ok_or_else(not_running)?.send_data(keys, topic, payload)
+}
+
+/// The sessions of the running Voice `v`.
+pub(crate) fn sessions(v: Option<Voice>) -> Result<Vec<VoiceSession>, Refusal> {
+    let all = v.ok_or_else(not_running)?.data_sessions();
+    Ok(all
+        .into_iter()
+        .map(|(who, connected)| VoiceSession {
+            key: who.key,
+            session: who.session,
+            name: who.name,
+            connected,
+        })
+        .collect())
+}
+
 impl Running {
+    /// The Voice that runs, for a change of it ([`set_features`]) or its app data.
+    pub(crate) fn voice(&self) -> Option<Voice> {
+        self.voice.clone()
+    }
+
+    /// App data handed to nobody from now on: Voice stops.
+    pub(crate) fn data_off(&self) {
+        if let Some(v) = &self.voice {
+            v.set_data_host(None);
+        }
+    }
+
     /// Its routes (the API and the WebSocket), to mount at `/voice` on the HTTP port.
     pub(crate) fn router(&self) -> Option<axum::Router> {
         self.voice.as_ref().map(Voice::router)
@@ -323,6 +457,11 @@ pub(crate) struct Found {
 }
 
 impl Found {
+    /// The site's Voice settings now; `None`: Voice stopped.
+    pub(crate) fn settings(&self) -> Option<idn_voice::model::Settings> {
+        self.hub.upgrade().map(|h| h.settings())
+    }
+
     /// Where its recordings are kept and how sending them is going; `None`: Voice
     /// stopped.
     pub(crate) fn recordings(&self) -> Option<idn_voice::ClipStatus> {
@@ -378,6 +517,7 @@ impl Found {
     pub(crate) fn health(&self) -> Option<crate::link::server::sidecar::VoiceHealth> {
         self.hub.upgrade().map(|h| {
             crate::link::server::sidecar::VoiceHealth::of(
+                VoiceFeatures::of(&h.settings()),
                 &h.store.write_status(),
                 h.settings_error().is_some(),
                 h.set_aside(),
@@ -392,7 +532,8 @@ impl Found {
 /// or unusable) and, on the link component's HTTP port where Voice is at `/voice`, by
 /// origin `reached` (`https://hub.example.com`, [`reached_origin`]).
 /// `{"enabled": true, "urls": [base addresses], "https", "cert_sha256", "link": {port,
-/// addrs, cert_sha256}, "latency", "talkback": [channel names]}`: `urls` the address it
+/// addrs, cert_sha256}, "features": {voice, messaging, data}, "latency", "talkback": [channel
+/// names]}`: `features` what is on for the site, `urls` the address it
 /// came by first (`reached` + `/voice`, only when that is HTTPS or loopback: a phone
 /// sends its token to the first address, and plain HTTP on the network would carry it in
 /// the clear; else Voice's HTTPS port at `host`), then the configured ones, as handset
@@ -451,7 +592,9 @@ pub(crate) fn info(
             out["link"]["server_name"] = json!(name);
         }
     }
-    out["latency"] = json!(hub.settings().latency.as_str());
+    let settings = hub.settings();
+    out["features"] = json!(VoiceFeatures::of(&settings));
+    out["latency"] = json!(settings.latency.as_str());
     let mut channels = hub.channels();
     channels.sort_by_key(|c| c.id);
     out["talkback"] = json!(
@@ -529,8 +672,12 @@ fn with_port(host: &str, port: u16) -> String {
     }
 }
 
-/// Starts Voice; `None` if it can't (logged).
+/// Starts Voice; `None` if it can't (logged), or has neither voice nor messaging to run
+/// with ([`Parts::options`]).
 pub(crate) fn start(parts: Parts) -> Option<Running> {
+    if !parts.options.runs() {
+        return None;
+    }
     let name = parts.log_name.clone();
     match start_inner(parts) {
         Ok(r) => Some(r),
@@ -550,6 +697,8 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
     let parts_door = parts.door.take();
     let (transcripts, state_dir) = (parts.transcripts.clone(), parts.dir.clone());
     let sends = parts.recordings.location().is_some();
+    let options = parts.options;
+    let data = parts.data.take();
     // The name handsets send to Voice's QUIC: the site's (idn-link.md §L.4.1), told on a
     // door of its own too; on a shared door the one Voice's connections are picked by.
     let link_name = match (
@@ -563,6 +712,7 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
     let rt = idn_common::runtime::build("idn-voice", Some(VOICE_WORKERS))?;
     let mut cfg = VoiceConfig::new(parts.dir.join("voice"));
     cfg.log_name = parts.log_name.clone();
+    cfg.node = parts.node.clone();
     let name = parts.log_name.clone();
     let say = move |msg: &str| crate::link::server::log_as(name.as_deref(), msg);
     std::fs::create_dir_all(&cfg.dir)?;
@@ -627,6 +777,14 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
         let _g = rt.enter();
         Voice::start_with_store(cfg, kv, Arc::new(SiteHost(parts, Default::default())))?
     };
+    v.set_data_host(data);
+    // Before anyone reaches it. (Not kept: it runs on with the switches as they were.)
+    if let Err(e) = v.start_options(options) {
+        say(&format!(
+            "site manager: Voice runs with its switches as they were (what it was started \
+             with isn't kept: {e})"
+        ));
+    }
     #[cfg(feature = "transcripts")]
     match transcriber(&transcripts, &state_dir) {
         Ok(t) => v.set_transcriber(Some(t)),

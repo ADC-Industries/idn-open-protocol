@@ -164,7 +164,13 @@ mod windows {
         match control {
             SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
                 if let Some(stop) = take(&STOP) {
-                    stop();
+                    // (A panic kept inside, as the body's below.)
+                    crate::entry::guarded(
+                        crate::log::log_or_stderr,
+                        "the service's stop",
+                        (),
+                        stop,
+                    );
                 }
                 NO_ERROR
             }

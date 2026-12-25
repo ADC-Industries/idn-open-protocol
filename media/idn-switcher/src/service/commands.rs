@@ -102,12 +102,26 @@ impl Service {
 
     /// `add_input` with `x`, an input as `sources.json` keeps it: under its uid.
     pub(super) fn add_saved_input(&self, x: &Value) -> Result<Value, String> {
-        self.cmd_add_input(&Call {
+        self.cmd_add_input(&self.call_of_saved(x))
+    }
+
+    /// As [`add_saved_input`](Self::add_saved_input), of a file input whose `file` is open.
+    #[cfg(feature = "ffmpeg")]
+    pub(super) fn add_saved_file(
+        &self,
+        x: &Value,
+        file: super::media::OpenFile,
+    ) -> Result<Value, String> {
+        self.add_open_file(&self.call_of_saved(x), file)
+    }
+
+    fn call_of_saved<'a>(&'a self, x: &'a Value) -> Call<'a> {
+        Call {
             name: "add_input",
             v: x,
             sw: &self.sw,
             uid: super::saved::uid_in(x),
-        })
+        }
     }
 
     /// Sets an input's `field`, one of the settings kept for each input, by a command: a

@@ -53,7 +53,8 @@ codes! {
     NotFound = "not_found",
     /// Something in the request is missing or wrong.
     BadRequest = "bad_request",
-    /// The machine isn't online or connected, or runs no Node.
+    /// The machine isn't online or connected, or runs no Node. From a Voice client: it isn't
+    /// connected to Voice, or that link was lost before an answer.
     MachineOffline = "machine_offline",
     /// The machine answered, and said no.
     MachineRefused = "machine_refused",
@@ -87,6 +88,8 @@ codes! {
     NoRoom = "no_room",
     /// The program or part asked isn't started, is starting or is stopping.
     NotRunning = "not_running",
+    /// The site has switched this off: for all of it, for that channel, or for the caller.
+    TurnedOff = "turned_off",
     /// This build, system or older machine can't do it.
     Unsupported = "unsupported",
     /// Something outside failed: a storage place, a service, a router, a database, a
@@ -128,6 +131,7 @@ impl Code {
             | Code::NotAllowed
             | Code::NeedsApproval
             | Code::SiteLocked
+            | Code::TurnedOff
             | Code::CodeWrong
             | Code::CodeUsed
             | Code::CodeExpired
@@ -408,7 +412,7 @@ mod tests {
         }
         words.sort_unstable();
         words.dedup();
-        assert_eq!(words.len(), 28);
+        assert_eq!(words.len(), 29);
         assert_eq!("denied".parse::<Code>(), Err(UnknownCode));
         assert!(serde_json::from_str::<Code>("\"Internal\"").is_err());
         assert_eq!(Code::FfmpegNotFound.as_str(), crate::ffmpeg::NOT_FOUND);

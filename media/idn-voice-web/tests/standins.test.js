@@ -304,11 +304,12 @@ test('the client and the backend together: unlock, hear, talk', async (t) => {
   const server = makeServer();
   const voice = new VoiceClient({ url: 'wss://h/voice/ws', WebSocket: server.WebSocket, audioOptions: { workletUrl: 'w.js' } });
   t.after(() => voice.close());
-  assert.ok(voice.audio instanceof BrowserAudio, 'the browser backend by default');
+  assert.equal(voice.audio, null, 'no sound before the server says voice is on');
   const p = voice.connect();
   server.last.open();
   server.last.recv(hello());
   await p;
+  assert.ok(voice.audio instanceof BrowserAudio, 'the browser backend by default');
   assert.deepEqual(voice.capabilities, { talk: true, listen: true });
   await voice.unlockAudio();
   assert.equal(voice.audioState, 'running');

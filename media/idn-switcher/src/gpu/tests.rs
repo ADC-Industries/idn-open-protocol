@@ -932,3 +932,34 @@ fn the_hdr_program_in_420_is_p216_averaged_down() {
         g.out_chroma = OutChroma::S422;
     }
 }
+
+#[test]
+fn planes_lie_one_after_another_on_whole_words() {
+    // 6x3: 18 bytes of luma, 9 of each chroma, each start on 4 bytes.
+    let mut f = Frame::black(6, 3);
+    assert_eq!(layout_of(&f, false), ([0, 20, 32, 44], 44));
+    let at: Vec<_> = upload::planes_at(&f, [0, 20, 32, 44])
+        .map(|(at, d)| (at, d.len()))
+        .collect();
+    assert_eq!(at, [(0, 18), (20, 9), (32, 9)]);
+    // Alpha has its place after them; an empty plane (a placeholder's) isn't written.
+    f.a = Some(vec![255; 18]);
+    assert_eq!(layout_of(&f, false), ([0, 20, 32, 44], 64));
+    assert_eq!(upload::planes_at(&f, [0, 20, 32, 44]).count(), 4);
+    f.a = Some(Vec::new());
+    assert_eq!(upload::planes_at(&f, [0, 20, 32, 44]).count(), 3);
+}
+
+#[test]
+fn the_queue_is_given_whole_words() {
+    assert_eq!(upload::whole_words(&[]), (&[][..], None));
+    assert_eq!(
+        upload::whole_words(&[1, 2, 3, 4]),
+        (&[1, 2, 3, 4][..], None)
+    );
+    assert_eq!(
+        upload::whole_words(&[1, 2, 3, 4, 5]),
+        (&[1, 2, 3, 4][..], Some([5, 0, 0, 0]))
+    );
+    assert_eq!(upload::whole_words(&[7, 8]), (&[][..], Some([7, 8, 0, 0])));
+}

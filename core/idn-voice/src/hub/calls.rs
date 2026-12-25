@@ -1,32 +1,35 @@
 //! Calls: ringing, answering, hanging up.
 
 use super::*;
+use crate::model::Feature;
 use idn_voice_audio::reason;
 
 impl Hub {
     // ---- calls
 
-    pub fn call(&self, id: Sid, user: &str) -> Result<u64, String> {
+    pub fn call(&self, id: Sid, user: &str) -> Result<u64, Refusal> {
         let mut st = self.st.lock_ok();
         let Some(me) = st.sessions.get(&id) else {
-            return Err("gone".into());
+            return Err(gone());
         };
         if !me.who.user {
-            return Err("guests can't call".into());
+            return Err(Code::NotAllowed.why("guests can't call"));
         }
+        Self::need(&st, &me.who, None, Feature::Voice)?;
         if me.who.answers_to(user) {
             return Err("that's you".into());
         }
         // Whom the caller's assignment lets it call (the site's program's).
         if !people::reaches(&st, &me.who, me.who.direct.call_to, user) {
-            return Err("not allowed to call them".into());
+            return Err(Code::NotAllowed.why("not allowed to call them"));
         }
+        Self::need_voice_of(&st, user)?;
         let Some(me) = st.sessions.get_mut(&id) else {
-            return Err("gone".into());
+            return Err(gone());
         };
         // Each call rings the callee and is audited: [`CALLS_PER_MINUTE`] at most.
         if !me.calls.allow(Some(CALLS_PER_MINUTE)) {
-            return Err("too many calls: wait a minute".into());
+            return Err(Code::TooMany.why("too many calls: wait a minute"));
         }
         // (People by their key: a site user's name, a handset's `driver:…`, §V.13.3.)
         let from = me.who.key().to_owned();
@@ -34,11 +37,11 @@ impl Hub {
         let theirs: Vec<Sid> = st
             .sessions
             .iter()
-            .filter(|(_, s)| s.who.answers_to(user))
+            .filter(|(_, s)| s.who.answers_to(user) && s.features.voice)
             .map(|(i, _)| *i)
             .collect();
         if theirs.is_empty() {
-            return Err(format!("{user} isn't on"));
+            return Err(Code::Conflict.why(format!("{user} isn't on")));
         }
         let cid = st.next_call;
         st.next_call += 1;
@@ -69,21 +72,25 @@ impl Hub {
         Ok(cid)
     }
 
-    pub fn answer(&self, id: Sid, cid: u64, accept: bool) -> Result<(), String> {
+    pub fn answer(&self, id: Sid, cid: u64, accept: bool) -> Result<(), Refusal> {
         let mut st = self.st.lock_ok();
         let Some(me) = st.sessions.get(&id).map(|s| s.who.clone()) else {
-            return Err("gone".into());
+            return Err(gone());
         };
         let Some(c) = st.calls.get_mut(&cid) else {
-            return Err("no such call".into());
+            return Err(Code::NotFound.why("no such call"));
         };
         if !me.answers_to(&c.b_name) || c.b.is_some() {
-            return Err("not your call".into());
+            return Err(Code::NotAllowed.why("not your call"));
         }
         if !accept {
             self.end_call_locked(&mut st, cid, "declined");
             return Ok(());
         }
+        Self::need(&st, &me, None, Feature::Voice)?;
+        let Some(c) = st.calls.get_mut(&cid) else {
+            return Err(Code::NotFound.why("no such call"));
+        };
         c.b = Some(id);
         let (a, b_name) = (c.a, c.b_name.clone());
         let a_name = st

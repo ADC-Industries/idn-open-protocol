@@ -26,6 +26,8 @@
 //! ends, saying so, instead of failing each file left.
 
 use crate::own::Filter;
+use idn_common::backoff::Backoff;
+use idn_common::fsutil::{free_name, numbered_name};
 use idn_rclone::path::{self, join, under};
 use idn_rclone::place::{
     Entry, Place, Trouble, folder_on_its_way, on_its_way, replaced_by, stopped as cut, trouble,
@@ -821,40 +823,16 @@ pub fn room_for(target: &Path, need: u64, keep: u64) -> Result<(), String> {
     }
 }
 
-/// `NAME (n).EXT` for `rel`, the first such name (from 2) that no file here has.
+/// `rel` itself, else the first "NAME (n).EXT" for it (from 2), that no file here has.
 pub(crate) fn beside(target: &Path, rel: &str) -> String {
-    let (dir, name) = match rel.rsplit_once('/') {
-        Some((d, n)) => (d, n),
-        None => ("", rel),
-    };
-    // (A name that begins with a dot and has no other is all stem: `.notes (2)`.)
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
-        _ => (name, String::new()),
-    };
-    let mut n = 2u32;
-    loop {
-        let candidate = join(dir, &format!("{stem} ({n}){ext}"));
-        if !under(target, &candidate).exists() {
-            return candidate;
-        }
-        n += 1;
-    }
+    free_name(rel, |c| under(target, c).exists())
 }
 
 /// Whether the copy's file `v` for `rel` already came in beside the one here in an
 /// earlier merge: one of its "NAME (n).EXT" is that file ([`Compared::same`]).
 fn came_beside(compared: &Compared, target: &Path, rel: &str, v: &Version) -> io::Result<bool> {
-    let (dir, name) = match rel.rsplit_once('/') {
-        Some((d, n)) => (d, n),
-        None => ("", rel),
-    };
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
-        _ => (name, String::new()),
-    };
     for n in 2..100u32 {
-        let at = under(target, &join(dir, &format!("{stem} ({n}){ext}")));
+        let at = under(target, &numbered_name(rel, n));
         let Ok(m) = std::fs::metadata(&at) else {
             break;
         };
@@ -1014,16 +992,15 @@ fn once_more(
 ) -> Result<(), Miss> {
     let mut cut_off = matches!(trouble(&e), Trouble::NotReached | Trouble::NotMounted);
     let began = Instant::now();
-    let mut wait = patience.first;
+    let mut waits = Backoff::new(patience.first, patience.most);
     while let Err(gone) = copy_there(place, base) {
         cut_off = true;
         if began.elapsed() >= patience.total {
             return Err(Miss::Gone(gone));
         }
-        if !pause(wait, stopped) {
+        if !pause(waits.next(), stopped) {
             return Err(Miss::Stopped);
         }
-        wait = (wait * 2).min(patience.most);
     }
     if !cut_off || *tries >= FETCH_TRIES {
         return Err(Miss::File(e));
@@ -1100,8 +1077,8 @@ pub trait Host {
     fn aside(&self, path: &str, coming: bool) -> io::Result<()>;
 
     /// The place the copy's file comes in at when `path` is taken by another one here
-    /// (merging): [`beside`], or a library's own rule, which also knows the places of
-    /// items whose files aren't in the folder.
+    /// (merging), `path` itself when it isn't: [`beside`], or a library's own rule, which
+    /// also knows the places of items whose files aren't in the folder.
     fn free(&self, path: &str) -> String;
 
     /// Whether `need` bytes more may come into the folder: asked before anything is
@@ -1241,18 +1218,7 @@ fn free_among(host: &dyn Host, path: &str, taken: &HashSet<String>) -> String {
     if !taken.contains(&first) {
         return first;
     }
-    let (dir, name) = match path.rsplit_once('/') {
-        Some((d, n)) => (format!("{d}/"), n),
-        None => (String::new(), path),
-    };
-    let (stem, ext) = match name.rfind('.') {
-        Some(at) if at > 0 => name.split_at(at),
-        _ => (name, ""),
-    };
-    (2..)
-        .map(|n| format!("{dir}{stem} ({n}){ext}"))
-        .find(|c| !taken.contains(c) && host.free(c) == *c)
-        .unwrap_or(first)
+    free_name(path, |c| taken.contains(c) || host.free(c) != c)
 }
 
 /// How often at most a [`Host`] is told how much of a file is here ([`Host::arriving`]).

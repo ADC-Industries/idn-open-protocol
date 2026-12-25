@@ -10,7 +10,7 @@ use crate::frame::Sampling;
 /// graphic, or neither (a colour, a scene, a shot or delay: what they show is looked at
 /// itself).
 fn live_of(id: u32, slot: &Slot) -> Option<Live> {
-    match &slot.source {
+    match slot.source() {
         Source::Network(_) => Some(Live::Video(
             id,
             Native::from_code(slot.status.chroma_in.load(Ordering::Relaxed)),

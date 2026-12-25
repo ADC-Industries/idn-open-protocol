@@ -3,7 +3,7 @@
 
 use super::handsets::handset_id;
 use super::{Hub, now_ms};
-use crate::model::{Driver, Handset};
+use crate::model::{Driver, Handset, Switches, SwitchesGiven};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 
@@ -11,7 +11,9 @@ impl Hub {
     /// The site's program assigns `driver` to handset `key` (its id or name), or clears it
     /// (`None`: off shift). A driver is on one handset at a time: assigned here, taken off
     /// any other, in one step under the records' lock. Audited, with the channels whose
-    /// Password or Auth gate it passes.
+    /// Password or Auth gate it passes. Switches given with the driver are theirs once the
+    /// assignment is stored; `Err` too when those alone can't be kept (the driver is on the
+    /// handset all the same).
     pub fn assign_driver(
         &self,
         key: &str,
@@ -19,9 +21,11 @@ impl Hub {
         by: &str,
     ) -> Result<Value, String> {
         let mut driver = driver;
+        let mut switches = SwitchesGiven::default();
         if let Some(d) = &mut driver {
             d.check(self.settings().max_channels)?;
             d.tidy(now_ms());
+            switches = d.take_switches();
         }
         let (h, before, moved) = {
             let mut hs = self.hs.lock_ok();
@@ -48,6 +52,14 @@ impl Hub {
             }
             hs.insert(id, h.clone());
             (h, before, moved)
+        };
+        // (Stored, and before any session follows it: a refused assignment changes no switch.
+        // Not kept, the assignment is followed first, then said.)
+        let switched = match &driver {
+            Some(d) if !switches.is_empty() => {
+                self.set_switches(&format!("driver:{}", d.id), switches, by)
+            }
+            _ => Ok(Switches::default()),
         };
         for o in &moved {
             self.host.audit(
@@ -80,6 +92,7 @@ impl Hub {
             ),
         }
         self.handset_follow(&h.id);
+        switched.map_err(|e| format!("the driver is assigned, their switches aren't kept: {e}"))?;
         Ok(json!({
             "handset": h.public(now_ms()),
             "channels": found,

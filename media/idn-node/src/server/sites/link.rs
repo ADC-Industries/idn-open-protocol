@@ -27,6 +27,10 @@ impl crate::link::sites::SiteStore for NodeCore {
         crate::link::sites::read_slot(&self.slot_dir(&slot), &slot, pushed)
     }
 
+    fn site_manager_beside(&self) -> bool {
+        self.has_hosted_site_manager()
+    }
+
     fn join(&self, j: &crate::link::sites::Joined) -> io::Result<String> {
         self.join_by_token(j)
     }
@@ -112,11 +116,25 @@ impl crate::link::sites::SiteStore for NodeCore {
         Some(f())
     }
 
-    /// The Node's name now: one set after the link started (`idn-node set name=U4` before
-    /// `idn-node join --token …`) is the one a token join offers (it
-    /// joined under the host name). Empty: the link's own.
-    fn machine_name(&self) -> Option<String> {
-        Some(self.settings().name).filter(|n| !n.trim().is_empty())
+    /// The Node's name now, in its active site: one set after the link started counts at
+    /// once. Empty: the link's own.
+    fn machine_name(&self) -> Option<crate::link::sites::MachineName> {
+        machine_name_of(self.settings())
+    }
+
+    fn machine_name_in(&self, slot: &str) -> Option<crate::link::sites::MachineName> {
+        self.name_in_site(Some(slot))
+    }
+
+    /// (Joined before: its slot may hold the name that site gave. A person's name set
+    /// before the join, `idn-node set name=U4` then `idn-node join --token …`, is the one
+    /// offered.)
+    fn machine_name_for(
+        &self,
+        ca_fingerprint: &[u8; 32],
+    ) -> Option<crate::link::sites::MachineName> {
+        let slot = self.slot_of_ca(&idn_common::hex::hex(ca_fingerprint));
+        self.name_in_site(slot.as_deref())
     }
 
     fn join_by_code(&self, code: &str) -> io::Result<()> {
@@ -168,7 +186,45 @@ impl crate::link::sites::SiteStore for NodeCore {
     }
 }
 
+/// The name of settings `s` with where it comes from; `None` for an empty one.
+fn machine_name_of(s: Settings) -> Option<crate::link::sites::MachineName> {
+    Some(crate::link::sites::MachineName {
+        name: s.name,
+        set: s.name_set,
+    })
+    .filter(|n| !n.name.trim().is_empty())
+}
+
 impl NodeCore {
+    /// The machine's name in the site kept in `slot` (`None`: a site it has none for): the
+    /// one that site gave it, else the machine's own, set by a person or the default; never
+    /// one another site gave it (offered to the next site as set on purpose, the active
+    /// site's name for the machine took the place of the one the token named it).
+    fn name_in_site(&self, slot: Option<&str>) -> Option<crate::link::sites::MachineName> {
+        let now = self.settings();
+        if slot.is_some() && slot == now.site.as_deref() {
+            return machine_name_of(now);
+        }
+        if let Some(name) = slot.and_then(|s| self.record(s).given_name()) {
+            return Some(crate::link::sites::MachineName { name, set: true });
+        }
+        // (The settings in force hold the machine's own, but where the active site gave
+        // it one.)
+        let given = now
+            .site
+            .as_deref()
+            .is_some_and(|s| self.record(s).given_name().is_some());
+        machine_name_of(if given { self.own_settings() } else { now })
+    }
+
+    /// The slot of the remembered site whose CA has the fingerprint `ca_hex` (its SPKI's
+    /// SHA-256, hex: a token's).
+    fn slot_of_ca(&self, ca_hex: &str) -> Option<String> {
+        let id = ca_hex.get(..16).unwrap_or(ca_hex).to_ascii_lowercase();
+        // (A record's id comes from its CA when not noted yet: `record`.)
+        self.slots().into_iter().find(|x| self.record(x).id == id)
+    }
+
     /// Hands settings the Site Manager pushed over the trust connection (or `{}`: the
     /// site's are gone) to the link's modules, as the link's are; `false` while the
     /// link's modules aren't running.
@@ -198,9 +254,7 @@ impl NodeCore {
     /// spends it and enrols the machine at once); [`Self::join_by_token`] checks again
     /// under the settings lock.
     pub(crate) fn room_for_site(&self, ca_hex: &str) -> io::Result<()> {
-        let id = ca_hex.get(..16).unwrap_or(ca_hex).to_ascii_lowercase();
-        // (A record's id comes from its CA when not noted yet: `record`.)
-        let known = self.slots().into_iter().any(|x| self.record(&x).id == id);
+        let known = self.slot_of_ca(ca_hex).is_some();
         let max = self.settings().sites.max;
         if known || self.joined_count() < max as usize {
             return Ok(());
@@ -266,8 +320,40 @@ impl NodeCore {
                 )
             }))
         })?;
+        // (Only a name the site gave: the machine's own default come back is no name to
+        // keep, it goes on following the computer's.)
+        if j.name_given {
+            self.take_site_name(&slot, &j.name);
+        }
         let _ = self.events.send(self.identity().to_xml());
         Ok(slot)
+    }
+
+    /// The name site `slot` gave this machine at a token join, taken where the Node has none
+    /// set on purpose, and kept as that site's as a name its Site Manager sets is: the
+    /// machine has one name, here and at the site. (It went by the token's name until its
+    /// first hello, and by its host name from then on.)
+    fn take_site_name(&self, slot: &str, name: &str) {
+        let name = name.trim();
+        let _one_at_a_time = self.changing.lock_ok();
+        let s = self.settings();
+        // (One that is the computer's name too is taken: the machine's from then on, not its
+        // default.)
+        if s.site.as_deref() != Some(slot) || s.name_set || name.is_empty() {
+            return;
+        }
+        let c = Change {
+            name: Some(name.to_owned()),
+            from_site: true,
+            ..Default::default()
+        };
+        match self.set_held(c) {
+            Ok(()) => {
+                self.keep_pushed(&Element::new("idn_node_set").with_attr("name", name));
+                self.log(&format!("sites: this machine is {name:?} at its site"));
+            }
+            Err(e) => self.log(&format!("sites: the name the site gave, {name:?}: {e}")),
+        }
     }
 
     /// The active site is reached by the link only (a token join: no server on the LAN).

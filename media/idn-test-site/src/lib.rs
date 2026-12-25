@@ -171,7 +171,11 @@ impl Builder {
             password: Some(idn_open_protocol::random::token_hex(16)),
             restored: false,
             host: None,
+            node: None,
             voice: false,
+            messaging: None,
+            programs_dir: None,
+            log_name: None,
             link: self
                 .http_api
                 .then(|| idn_site_manager::host::LinkComponent {

@@ -189,19 +189,22 @@ async fn serve(
     }
     let hello = json!({
         "t": "hello", "sid": 7,
+        "features": {"voice": true, "messaging": true, "data": true},
         "me": {"name": "Handset Truck 9", "key": "handset:h1", "user": true,
                "handset": {"id": "h1", "name": "Truck 9"}, "driver": null},
         "channels": [{"id": 3, "name": "Crew", "jitter_start_ms": 60, "jitter_max_ms": 2000}],
         "joined": [{"channel": 3, "may_talk": true}],
         "link": {"ping_s": 2, "idle_timeout_s": 30, "resume_s": 120,
                  "jitter_start_ms": 60, "jitter_max_ms": 2000, "quic": quic,
-                 "link_connect_ms": 2000, "link_retry_s": 60, "link_keepalive_ms": 5000},
+                 "link_connect_ms": 2000, "link_retry_s": 60, "link_keepalive_ms": 5000,
+                 "data_max_bytes": 32768},
         "resume": "fake-token",
         "resumed": auth["resume"].is_string(),
     });
     if !write(&mut send, 0, hello.to_string().as_bytes()).await {
         return;
     }
+    tokio::spawn(serve_data(conn.clone()));
     let mut seq = 0u32;
     while let Some((kind, b)) = read(&mut recv).await {
         if mute.load(Ordering::SeqCst) {
@@ -212,6 +215,9 @@ async fn serve(
                 let v: Value = serde_json::from_slice(&b).unwrap();
                 let reply = match (v["t"].as_str(), v["on"].as_bool()) {
                     (Some("ping"), _) => json!({"t": "pong"}),
+                    (Some("data"), _) => {
+                        json!({"t": "data_answer", "id": v["id"], "status": "commands"})
+                    }
                     (Some("talk"), Some(true)) => json!({"t": "talking", "on": true, "n": v["n"]}),
                     (Some("talk"), _) => json!({"t": "talking", "on": false, "why": "released"}),
                     _ => continue,
@@ -233,6 +239,29 @@ async fn serve(
         };
         if !ok {
             break;
+        }
+    }
+}
+
+/// The app data's stream: each request answered with its own payload, a push after it; a
+/// request on the topic `end` ends the stream.
+async fn serve_data(conn: quinn::Connection) {
+    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+        return;
+    };
+    if read(&mut recv).await != Some((0, br#"{"t":"data_stream"}"#.to_vec())) {
+        return;
+    }
+    while let Some((0, b)) = read(&mut recv).await {
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        if v["topic"] == "end" {
+            return;
+        }
+        let answer = json!({"t": "data_answer", "id": v["id"], "status": "stream",
+                            "payload": v["payload"]});
+        let push = json!({"t": "data", "topic": "pushed", "payload": "p"});
+        for m in [answer, push] {
+            write(&mut send, 0, m.to_string().as_bytes()).await;
         }
     }
 }
@@ -335,5 +364,43 @@ fn a_path_that_dies_without_a_word_is_left_in_seconds_not_at_the_idle_timeout() 
     });
     let (_, resumed, _) = ev.hello(j);
     assert!(resumed);
+    c.close();
+}
+
+/// App data goes on a stream of its own; once the server ends that, on the commands'.
+#[test]
+fn app_data_has_its_own_stream_and_falls_back_to_the_commands() {
+    let rt = runtime();
+    let f = fake(&rt);
+    let (c, ev) = client(
+        &json!({"credential": "idnv1.h1.secret"}),
+        json!({"link": [f.addr.to_string()], "link_cert_sha256": f.pin, "transport": "quic"}),
+    );
+    ev.hello(0);
+    assert!(c.data_on());
+    let ask = |topic: &str, payload: &str, within: Duration| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        c.request_data(topic, payload, None, within, move |r| {
+            let _ = tx.send(r);
+        });
+        rx.recv_timeout(S5).expect("told how it ended")
+    };
+    let long = "grüße ".repeat(4_000);
+    let a = ask("orders", &long, S5).unwrap();
+    assert_eq!(a.status, "stream");
+    assert_eq!(a.payload.unwrap().as_str(), long);
+    ev.wait(
+        "push",
+        0,
+        S5,
+        |e| matches!(e, Event::Data { topic, payload } if topic == "pushed" && payload.as_str() == "p"),
+    );
+    // Lost with the stream: it ends at its time, and isn't sent again.
+    let e = ask("end", "", Duration::from_millis(500)).unwrap_err();
+    assert_eq!(e.code, idn_voice_client::Code::Timeout);
+    let a = ask("orders", "x", S5).unwrap();
+    assert_eq!((a.status.as_str(), a.payload), ("commands", None));
+    // By `send_json` it would be sent again after a drop: refused.
+    assert!(c.send_json(r#"{"t": "data", "id": 1}"#).is_err());
     c.close();
 }

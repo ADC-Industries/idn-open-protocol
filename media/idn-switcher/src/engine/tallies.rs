@@ -2,6 +2,18 @@
 
 use super::*;
 
+impl SlotLink {
+    /// Whether its pictures may be smaller than its source's own: a network input asked for
+    /// at its tile's size, or whole only just now.
+    pub(super) fn small(&self) -> bool {
+        self.input_cfg.get().is_some()
+            && self
+                .whole_since
+                .lock_ok()
+                .is_none_or(|t| t.elapsed() < WHOLE_SETTLES)
+    }
+}
+
 /// Tally to the sources, the size each is wanted at, and which inputs are in use (§S.3),
 /// all from this frame's [`Usage`]: in a scene on program, preview or a mix (hidden layers
 /// too: shown, they are ready at once), on the multiview while it is drawn, a stinger's
@@ -24,7 +36,7 @@ pub(super) fn tally(inputs: &BTreeMap<u32, Arc<Slot>>, usage: &Usage) {
         let input = slot.link.input.lock_ok().clone();
         let Some(input) = input else {
             // Not a network input: in use or not is all there is to say.
-            if slot.link.input_cfg.is_none() {
+            if slot.link.input_cfg.get().is_none() {
                 slot.link.active.store(used, Ordering::Relaxed);
             }
             continue;
@@ -44,6 +56,7 @@ pub(super) fn tally(inputs: &BTreeMap<u32, Arc<Slot>>, usage: &Usage) {
             input.set_tally(program, preview);
             if told.is_none_or(|t| t.2 != size) {
                 input.set_max_size(size);
+                *slot.link.whole_since.lock_ok() = size.is_none().then(Instant::now);
             }
             *told = Some(now);
         }

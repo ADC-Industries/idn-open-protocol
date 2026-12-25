@@ -2,6 +2,7 @@
 //! uptime and the temperatures Android's thermal zones give, named from the one list in
 //! `idn_open_protocol::node::report::health` that the Node uses too.
 
+use idn_common::machine::CpuUse;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -12,18 +13,13 @@ pub use idn_open_protocol::node::report::health::{
     CPU_PERCENT, MEMORY_AVAILABLE, MEMORY_TOTAL, UPTIME, temperature as temperature_name,
 };
 
-/// The readings now. `cpu` holds the last `/proc/stat` totals between calls (for the
-/// percentage over the interval).
-pub fn read(cpu: &mut Option<(u64, u64)>) -> Vec<Reading> {
+/// The readings now. `cpu` is kept between calls (for the percentage over the interval).
+pub fn read(cpu: &mut CpuUse) -> Vec<Reading> {
     let mut out = Vec::new();
-    if let Some((busy, total)) = proc_stat()
-        && let Some((b0, t0)) = cpu.replace((busy, total))
-        && total > t0
-    {
-        let pct = (busy.saturating_sub(b0)) as f64 * 100.0 / (total - t0) as f64;
+    if let Some(pct) = cpu.percent() {
         out.push((CPU_PERCENT.into(), json!((pct * 10.0).round() / 10.0)));
     }
-    if let Some((avail, total)) = meminfo() {
+    if let Some((total, avail)) = idn_common::machine::memory() {
         out.push((MEMORY_AVAILABLE.into(), json!(avail)));
         out.push((MEMORY_TOTAL.into(), json!(total)));
     }
@@ -32,45 +28,6 @@ pub fn read(cpu: &mut Option<(u64, u64)>) -> Vec<Reading> {
         out.push((temperature_name(&zone), json!(c)));
     }
     out
-}
-
-/// Busy and total jiffies from the first line of `/proc/stat`.
-fn proc_stat() -> Option<(u64, u64)> {
-    let s = std::fs::read_to_string("/proc/stat").ok()?;
-    parse_stat(s.lines().next()?)
-}
-
-fn parse_stat(line: &str) -> Option<(u64, u64)> {
-    let mut it = line.split_whitespace();
-    if it.next()? != "cpu" {
-        return None;
-    }
-    let v: Vec<u64> = it.filter_map(|x| x.parse().ok()).collect();
-    if v.len() < 4 {
-        return None;
-    }
-    let total: u64 = v.iter().sum();
-    // Idle and I/O wait are not busy.
-    let idle = v[3] + v.get(4).copied().unwrap_or(0);
-    Some((total - idle, total))
-}
-
-/// Available and total memory, in bytes.
-fn meminfo() -> Option<(u64, u64)> {
-    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-    parse_meminfo(&s)
-}
-
-fn parse_meminfo(s: &str) -> Option<(u64, u64)> {
-    let kb = |key: &str| -> Option<u64> {
-        s.lines()
-            .find(|l| l.starts_with(key))?
-            .split_whitespace()
-            .nth(1)?
-            .parse::<u64>()
-            .ok()
-    };
-    Some((kb("MemAvailable:")? * 1024, kb("MemTotal:")? * 1024))
 }
 
 /// Each thermal zone's type (as the kernel names it) and temperature in °C (zones report
@@ -111,17 +68,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cpu_and_memory_lines_are_read() {
-        assert_eq!(
-            parse_stat("cpu  100 0 50 800 50 0 0 0 0 0"),
-            Some((150, 1000))
-        );
-        assert_eq!(parse_stat("intr 1 2 3"), None);
-        let m = "MemTotal:        2000000 kB\nMemFree: 1 kB\nMemAvailable:    500000 kB\n";
-        assert_eq!(parse_meminfo(m), Some((512_000_000, 2_048_000_000)));
-    }
-
-    #[test]
     fn thermal_zones_are_named_by_their_type_in_degrees() {
         let d = std::env::temp_dir().join(format!("idn-thermal-{}", std::process::id()));
         for (z, t, v) in [
@@ -150,7 +96,7 @@ mod tests {
             temperature_name("soc-thermal"),
             "health/temperature/soc_thermal_c"
         );
-        let mut cpu = None;
+        let mut cpu = CpuUse::new();
         read(&mut cpu);
         for (name, _) in read(&mut cpu) {
             assert!(

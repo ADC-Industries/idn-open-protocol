@@ -3,13 +3,17 @@
 //! direction is frames of a u32 little-endian length (of what follows), a kind byte (0:
 //! the WebSocket's JSON, 1: its binary sound message) and the payload. The first frame
 //! is the client's `auth`; then it is the WebSocket's session (`session.rs`), the same in
-//! every way. In the site's `datagram` latency mode sound may also go as QUIC datagrams,
-//! each exactly one binary sound message (no length), both ways.
+//! every way. After `hello` the client may open a second stream, for app data alone
+//! (`data_streams`). In the site's `datagram` latency mode sound may also go as QUIC
+//! datagrams, each exactly one binary sound message (no length), both ways.
 
 use crate::Voice;
+use crate::data::{DataQueue, MAX_ENCODED};
+use crate::hub::{Hub, Sid};
 use crate::session::{Reader, Writer};
+use idn_common::code::{Code, Refusal};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::io;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -28,7 +32,7 @@ pub(crate) const PROTOCOL: u32 = 2;
 pub(crate) const AUTH_WITHIN: Duration = Duration::from_secs(10);
 /// What a client may send ahead of Voice's reading on the whole connection, and what
 /// Voice holds unacknowledged (a slow client's backlog stays in Voice's own queue, which
-/// drops what is too old, not in QUIC's). Its one stream holds at most the door's stream
+/// drops what is too old, not in QUIC's). A stream holds at most the door's stream
 /// window; this bounds the total.
 pub const RECEIVE_WINDOW: u64 = 256 << 10;
 pub const SEND_WINDOW: u64 = 256 << 10;
@@ -248,13 +252,13 @@ impl Voice {
             // renews counts there), so asked once.
             site: name.routed(),
             tls_changes: Some(idn_nat::door::TlsChanges::new()),
-            // One stream both ways (no one-way streams), bytes ahead each way, and the
+            // One stream both ways and one more for app data (no one-way streams), bytes ahead each way, and the
             // site's idle timeout (`idle_timeout_s`: roaming handsets stay silent longer
             // than the door's own allows; the handsets keep alive at `link_keepalive_ms`).
             limits: {
                 let hub = Arc::downgrade(&self.hub);
                 Box::new(move || idn_nat::door::Limits {
-                    bi_streams: 1,
+                    bi_streams: 2,
                     uni_streams: 0,
                     receive_window: RECEIVE_WINDOW,
                     send_window: SEND_WINDOW,
@@ -358,13 +362,13 @@ impl Voice {
         };
         let auth = match crate::http::people::auth_message(auth) {
             Ok(a) => a,
-            Err(why) => return refuse(&conn, &mut send, why).await,
+            Err(why) => return refuse(&conn, &mut send, &why).await,
         };
         if !self.hub.settings().link {
             return refuse(
                 &conn,
                 &mut send,
-                "QUIC is off on this site: use the WebSocket",
+                &Code::NotRunning.why("QUIC is off on this site: use the WebSocket"),
             )
             .await;
         }
@@ -394,9 +398,102 @@ impl Voice {
     }
 }
 
+/// App data is written to its stream in parts of this many bytes, each given its time
+/// on the path before the next ([`write_paced`]).
+const DATA_PART: usize = 16 << 10;
+
+/// Session `sid`'s app data stream (§V.14): the client's second, its first frame
+/// `{"t": "data_stream"}`; then `data` from it, and its answers and the pushes to it,
+/// behind the first stream's commands and sound. Ended, or its frames wrong, it alone is
+/// closed, app data goes on the first stream again, and the client may open another. Runs
+/// until the connection ends.
+pub(crate) async fn data_streams(
+    hub: Arc<Hub>,
+    conn: quinn::Connection,
+    sid: Sid,
+    generation: u64,
+    data: Arc<DataQueue>,
+) {
+    /// The queue's stream, for as long as it is open.
+    struct Open<'a>(&'a DataQueue);
+    impl Drop for Open<'_> {
+        fn drop(&mut self) {
+            self.0.set_stream(false);
+        }
+    }
+    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+        let first = tokio::time::timeout(AUTH_WITHIN, read_data(&mut recv)).await;
+        if !matches!(first, Ok(Some(v)) if v["t"] == "data_stream") {
+            let _ = send.reset(PROTOCOL.into());
+            let _ = recv.stop(PROTOCOL.into());
+            continue;
+        }
+        let _ = send.set_priority(-1);
+        data.set_stream(true);
+        let _open = Open(&data);
+        let taken = async {
+            while let Some(v) = read_data(&mut recv).await {
+                if !hub.is_current(sid, generation) {
+                    return;
+                }
+                if v["t"] == "data" {
+                    hub.data_request(sid, &v);
+                }
+            }
+        };
+        let sent = async {
+            loop {
+                let Some(m) = data.take(true) else {
+                    data.stream_ready.notified().await;
+                    continue;
+                };
+                let Ok(f) = frame(KIND_JSON, m.text.as_bytes()) else {
+                    continue;
+                };
+                if write_paced(&conn, &mut send, &f).await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            _ = taken => {}
+            _ = sent => {}
+        }
+    }
+}
+
+/// The next JSON on a data stream (`null` for what isn't any); `None` once it has ended or
+/// a frame is wrong. (Longer frames than the first stream's are read: a payload too long
+/// is answered so, with its request's id.)
+async fn read_data(r: &mut quinn::RecvStream) -> Option<Value> {
+    let max = MAX_ENCODED + 1;
+    let (kind, p) = idn_voice_audio::link::read_frame(r, max).await.ok()??;
+    if kind != KIND_JSON {
+        return Some(Value::Null);
+    }
+    Some(serde_json::from_slice(&p).unwrap_or_default())
+}
+
+/// Writes `f` no faster than the path takes it: the connection's streams share one bound
+/// on what is sent and not yet acknowledged, and app data filling it would hold sound up
+/// whatever the streams' priorities.
+async fn write_paced(
+    conn: &quinn::Connection,
+    send: &mut quinn::SendStream,
+    f: &[u8],
+) -> Result<(), quinn::WriteError> {
+    for part in f.chunks(DATA_PART) {
+        send.write_all(part).await?;
+        let window = conn.stats().path.cwnd.max(1) as f64;
+        let takes = conn.rtt().as_secs_f64() * part.len() as f64 / window;
+        tokio::time::sleep(Duration::from_secs_f64(takes.min(1.0))).await;
+    }
+    Ok(())
+}
+
 /// An `error` frame, then the connection closed.
-async fn refuse(conn: &quinn::Connection, send: &mut quinn::SendStream, why: &str) {
-    let e = json!({"t": "error", "what": "auth", "error": why});
+async fn refuse(conn: &quinn::Connection, send: &mut quinn::SendStream, why: &Refusal) {
+    let e = crate::session::err("auth", why);
     let f = frame(KIND_JSON, e.to_string().as_bytes()).unwrap_or_default();
     if tokio::time::timeout(LINGER, send.write_all(&f))
         .await
@@ -406,5 +503,5 @@ async fn refuse(conn: &quinn::Connection, send: &mut quinn::SendStream, why: &st
         // The client closes once it has read it: a close from here first could lose it.
         let _ = tokio::time::timeout(LINGER, conn.closed()).await;
     }
-    conn.close(REFUSED.into(), why.as_bytes());
+    conn.close(REFUSED.into(), why.text.as_bytes());
 }

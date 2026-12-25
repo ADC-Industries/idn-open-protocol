@@ -366,12 +366,11 @@ pub(crate) const UPDATES: &[Op] = &[
 ];
 
 /// Audio routes: the matrix with the network's devices, what a click on a cell of it means,
-/// a machine's routes and a receiver's latency (idn-routing.md), the routing presets (N3),
-/// the network's Dante-compatible devices as each machine's idn-aoip read them (roadmap
-/// R.32, idn-aoip-controller.md) and changes to them.
+/// a machine's routes and a receiver's latency, the routing presets, the network's
+/// Dante-compatible devices as each machine's idn-aoip read them and changes to them.
 pub(crate) const ROUTING: &[Op] = &[
     no_command("matrix").read_at("matrix", Role::Viewer, |s, _| {
-        fresh(crate::matrix::build(&s.authority.node_reports(), &s.ds_sources()).to_string())
+        fresh(crate::matrix::build(&s.named_reports(), &s.ds_sources()).to_string())
     }),
     // (The matrix's meters, §A.15: the levels of every machine with transmitters, asked of
     // each at once, 0.4 s at most, `{"tx": {name: [dB, …]}}`; a transmitter's name holds its
@@ -381,7 +380,7 @@ pub(crate) const ROUTING: &[Op] = &[
     }),
     // (Each transmitter's receivers, §A.16: the matrix's `received_by`, by itself.)
     no_command("audio_receivers").read_at("audio_receivers", Role::Viewer, |s, _| {
-        let m = crate::matrix::build(&s.authority.node_reports(), &s.ds_sources());
+        let m = crate::matrix::build(&s.named_reports(), &s.ds_sources());
         fresh(crate::matrix::receivers_of_outputs(&m).to_string())
     }),
     command("route", Role::Operator, |s, a| {
@@ -402,7 +401,7 @@ pub(crate) const ROUTING: &[Op] = &[
         false => Role::Operator,
     }),
     no_command("network-devices").read_at("network-devices", Role::Viewer, |s, _| {
-        fresh(netaudio::devices_json(&s.authority.node_reports()).to_string())
+        fresh(netaudio::devices_json(&s.named_reports()).to_string())
     }),
     // (One device's settings as it says them now, its choices and the ops offered for it,
     // K.14: asked of a machine's Node.)
@@ -469,7 +468,8 @@ pub(crate) const SITE: &[Op] = &[
 
 /// Messages, files and remote support, the link component's alone: the
 /// inbox and requests, dead letters, commands held for a machine, what waits to go down to
-/// one, large files (idn-link.md §L.9.2), screen sessions (§SM.10).
+/// one, large files (idn-link.md §L.9.2), screen sessions (§SM.10), app data on Voice's
+/// connection (an application's endpoint's, sidecar §SC.3.4).
 pub(crate) const MESSAGES: &[Op] = &[
     no_command("inbox").on_link(&[LinkDoor("GET", "/api/inbox", Role::Operator)]),
     no_command("inbox_done").on_link(&[LinkDoor("POST", "/api/inbox/{seq}/done", Role::Admin)]),
@@ -527,6 +527,14 @@ pub(crate) const MESSAGES: &[Op] = &[
         "POST",
         "/api/screen/{session}/stop",
         Role::Viewer,
+    )]),
+    // (The site's program speaking: an administrator's, as its API key is.)
+    no_command("voice_sessions").on_link(&[LinkDoor("GET", "/api/voice/sessions", Role::Admin)]),
+    no_command("voice_data").on_link(&[LinkDoor("POST", "/api/voice/data", Role::Admin)]),
+    no_command("voice_data_answer").on_link(&[LinkDoor(
+        "POST",
+        "/api/voice/data/{request}/answer",
+        Role::Admin,
     )]),
 ];
 
@@ -849,7 +857,7 @@ impl State {
     /// made through the command it maps to: `{"ok": true, "did": path, "body"}`, or `{"ok":
     /// true, "did": "nothing", "why"}` when it is so already.
     fn route_cell(&self, a: &Ask<'_>) -> Result<Value, ApiError> {
-        let m = crate::matrix::build(&self.authority.node_reports(), &self.ds_sources());
+        let m = crate::matrix::build(&self.named_reports(), &self.ds_sources());
         match crate::matrix::cell_action(&m, a.body).map_err(not_done)? {
             crate::matrix::CellAction::Nothing(why) => {
                 Ok(json!({"ok": true, "did": "nothing", "why": why}))

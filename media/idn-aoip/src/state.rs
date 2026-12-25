@@ -108,14 +108,9 @@ pub fn origin(d: &Device) -> idn_open_protocol::node::routing::AudioOrigin {
 /// Saved state onto `d` (what fits: more channels saved than it has are left out).
 /// Subscriptions come back unresolved (§7.1).
 pub fn apply(d: &mut Device, v: &Value) {
-    // Sixteen hex digits (16 bytes with a multi-byte character were cut
-    // inside it, a panic at every start).
-    if let Some(id) = v["device_id"]
-        .as_str()
-        .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        && let Some(bytes) = (0..8)
-            .map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).ok())
-            .collect::<Option<Vec<u8>>>()
+    // Sixteen hex digits.
+    if let Some(id) = v["device_id"].as_str()
+        && let Some(bytes) = idn_common::hex::unhex(id).filter(|b| b.len() == 8)
         && bytes.iter().any(|&b| b != 0)
     {
         d.identity.device_id.copy_from_slice(&bytes);

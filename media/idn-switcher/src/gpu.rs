@@ -18,6 +18,7 @@ mod setup;
 pub(crate) use setup::GpuSeed;
 mod program_out;
 mod upload;
+pub(crate) use upload::{PictureUpload, Way, layout_of, write_planes};
 
 /// Layers: program, preview, and a transition's material (a luma wipe's pattern or a
 /// stinger's clip). Global layers (§S.5) are drawn into the scenes, not here.
@@ -171,9 +172,6 @@ impl Mapped {
     }
 }
 
-/// A picture on the GPU to copy into its region: its buffer and its planes' copies.
-type GpuJob = (Arc<wgpu::Buffer>, [idn_open_protocol::gpu::PlaneJob; 3]);
-
 /// A frame submitted and not yet read out: which readback buffer, its size.
 struct Pending {
     index: usize,
@@ -221,18 +219,9 @@ pub struct Gpu {
     unified: bool,
     /// This frame's copies from staging to the pictures.
     copies: Vec<(u64, u64)>,
-    /// Pictures that came as coefficients, reconstructed here (perf queue 2b): the
-    /// pipeline, the buffer their words go up in, and this frame's words, jobs (each
-    /// plane's) and regions to clear first.
-    recon: crate::idct::Recon,
-    /// This frame's pictures as coefficients, on their way up.
-    coefs: crate::idct::Upload,
-    recon_jobs: Vec<crate::idct::PlaneJob>,
-    /// Pictures kept on the GPU (§E.27): this frame's copies of them into their regions,
-    /// and the pipeline that copies (4:2:0 chroma rows doubled into the regions' 4:2:2).
-    gpu_jobs: Vec<GpuJob>,
-    plane_copy: idn_open_protocol::gpu::PlaneCopy,
-    clears: Vec<(u64, u64)>,
+    /// This frame's pictures that came as coefficients or are kept on the GPU (§E.27), on
+    /// their way into their regions.
+    ways: PictureUpload,
     /// Which staging and readback buffers the next frame uses.
     next: usize,
     /// The readback buffer the frame last read out is in, while it stays there (one
@@ -310,7 +299,7 @@ pub struct Gpu {
     raw_lift: Option<Arc<Frame>>,
 }
 
-fn round4(n: usize) -> usize {
+pub(crate) fn round4(n: usize) -> usize {
     n.div_ceil(4) * 4
 }
 
@@ -321,16 +310,18 @@ fn wait_mapped(device: &wgpu::Device, m: &Mapped) -> Result<(), String> {
     m.wait(device, None)
 }
 
-/// A program shrunk by [`Gpu::program_small_on_gpu`] (`w` × `h`), read back, as 4:2:2
-/// (a 4:2:0 program's small picture has its chroma rows written twice here).
+/// A program shrunk by [`Gpu::program_small_on_gpu`] (`w` × `h`), read back through
+/// `kept`, as 4:2:2 (a 4:2:0 program's small picture has its chroma rows written twice
+/// here).
 pub fn read_small(
     small: &idn_open_protocol::gpu::GpuPicture,
     hand: &idn_open_protocol::gpu::GpuHandIn,
     w: usize,
     h: usize,
+    kept: &idn_open_protocol::gpu::ReadBuffers,
 ) -> Option<Frame> {
     let half = small.planes.get(1).is_some_and(|c| (c.height as usize) < h);
-    let mut p = small.read_planes(hand).ok()?.into_iter();
+    let mut p = small.read_planes_kept(hand, kept).ok()?.into_iter();
     let s = if half { Sampling::S420 } else { Sampling::S422 };
     let f = Frame::from_planes(w, h, s, p.next()?, p.next()?, p.next()?);
     Some(f.into_422())
@@ -379,27 +370,17 @@ impl Gpu {
 
     /// A drawer of scenes on this compositor's device (§S.12, stage 1e).
     pub fn scene_drawer(&self) -> crate::gpu_scene::SceneGpu {
-        crate::gpu_scene::SceneGpu::new(
-            self.device.clone(),
-            self.queue.clone(),
-            self.recon.precision,
-            self.errors.clone(),
-        )
+        crate::gpu_scene::SceneGpu::new(self.hand_in(), self.ways.sibling(), self.errors.clone())
     }
 
     /// A runner of inputs' filters on this compositor's device (§S.23).
     pub fn filter_gpu(&self) -> crate::gpu_filter::FilterGpu {
-        crate::gpu_filter::FilterGpu::new(
-            self.device.clone(),
-            self.queue.clone(),
-            self.recon.precision,
-            self.errors.clone(),
-        )
+        crate::gpu_filter::FilterGpu::new(self.hand_in(), self.ways.sibling(), self.errors.clone())
     }
 
     /// Whether pictures reconstructed here are as the CPU's (f64) or within a step.
     pub fn precision(&self) -> crate::idct::Precision {
-        self.recon.precision
+        self.ways.precision()
     }
 
     /// Makes the frame.
@@ -662,32 +643,9 @@ impl Gpu {
                 enc.copy_buffer_to_buffer(&self.staging[i].buffer, at, &self.pics, at, size);
             }
         }
-        // Pictures that came as coefficients: reconstructed into their regions first.
-        if !self.coefs.is_empty() {
-            // Packed into a mapped staging buffer and copied up ahead of this frame's
-            // work (an earlier submission on the queue).
-            let hand = self.hand_in();
-            let (coef_buf, jobs) = self.coefs.upload(&hand).map_err(|e| {
-                // Too large for its buffers: that frame alone.
-                if e.kind() == std::io::ErrorKind::FileTooLarge {
-                    format!("{}{e}", crate::TOO_LARGE)
-                } else {
-                    format!("GPU: {e}")
-                }
-            })?;
-            self.recon_jobs = jobs;
-            for &(at, size) in &self.clears {
-                enc.clear_buffer(pics, at, Some(size));
-            }
-            self.recon
-                .record(&self.device, &mut enc, coef_buf, pics, &self.recon_jobs);
-        }
-        // Pictures kept on the GPU: copied into their regions there.
-        for (src, jobs) in &self.gpu_jobs {
-            self.plane_copy
-                .encode(&self.device, &mut enc, src, pics, jobs)
-                .map_err(|e| e.to_string())?;
-        }
+        // Pictures that came as coefficients or are kept on the GPU: into their regions
+        // first.
+        self.ways.record(&mut enc, pics)?;
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("compose"),

@@ -2,11 +2,38 @@
 
 use super::*;
 
+/// How long a login lasts when nothing says.
+const LOGIN_HOURS: u64 = 12;
+
+/// How long a login to a panel (or an API session, or Voice's page) lasts, the same in
+/// every program: `IDN_LOGIN_HOURS`, 1 to 720, else 12. Read once.
+pub fn login_life() -> Duration {
+    static LIFE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *LIFE.get_or_init(|| {
+        let v = idn_common::switches::value("IDN_LOGIN_HOURS");
+        login_life_of(v.as_deref()).unwrap_or_else(|| {
+            idn_open_protocol::log::log(&format!(
+                "IDN_LOGIN_HOURS is not a number of hours, 1 to 720: {LOGIN_HOURS} used"
+            ));
+            Duration::from_secs(LOGIN_HOURS * 3600)
+        })
+    })
+}
+
+/// [`login_life`] as the switch's value says; `None` when it can't be used.
+pub(crate) fn login_life_of(v: Option<&str>) -> Option<Duration> {
+    let hours = match v {
+        Some(v) => v.trim().parse().ok().filter(|h| (1..=720).contains(h))?,
+        None => LOGIN_HOURS,
+    };
+    Some(Duration::from_secs(hours * 3600))
+}
+
 /// One-time tokens one program issues and another takes, with a key they share: the IDN
 /// Node's panel opening IDN Data's. A token is good once, for 60 s:
 /// `time.nonce.mac`, the MAC an HMAC-SHA256 of the time and nonce.
 pub struct HandOff {
-    key: ring::hmac::Key,
+    key: ::ring::hmac::Key,
     raw: [u8; 32],
     used: Mutex<Vec<(String, u64)>>,
 }
@@ -20,7 +47,7 @@ impl HandOff {
 
     pub fn from_key(raw: [u8; 32]) -> Self {
         HandOff {
-            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &raw),
+            key: ::ring::hmac::Key::new(::ring::hmac::HMAC_SHA256, &raw),
             raw,
             used: Mutex::new(Vec::new()),
         }
@@ -40,8 +67,8 @@ impl HandOff {
         idn_common::epoch::secs()
     }
 
-    fn mac(&self, t: u64, nonce: &str) -> ring::hmac::Tag {
-        ring::hmac::sign(&self.key, format!("idn-handoff\0{t}.{nonce}").as_bytes())
+    fn mac(&self, t: u64, nonce: &str) -> ::ring::hmac::Tag {
+        ::ring::hmac::sign(&self.key, format!("idn-handoff\0{t}.{nonce}").as_bytes())
     }
 
     pub fn issue(&self) -> String {
@@ -70,7 +97,7 @@ impl HandOff {
         let Some(mac) = idn_common::hex::unhex(mac) else {
             return false;
         };
-        if ring::hmac::verify(
+        if ::ring::hmac::verify(
             &self.key,
             format!("idn-handoff\0{t}.{nonce}").as_bytes(),
             &mac,
@@ -240,6 +267,8 @@ pub struct PasswordGate {
     hash: Option<String>,
     sessions: Arc<Sessions>,
     logins: Logins,
+    /// This gate's password checks running at once.
+    checks: PasswordChecks,
     /// The cookie's name, and the header every change must carry (`X-IDN-…: 1`).
     cookie: &'static str,
     header: &'static str,
@@ -270,6 +299,7 @@ impl PasswordGate {
             hash: Some(hash_password(password)?),
             sessions: Arc::new(Sessions::new(ttl)),
             logins: Logins::default(),
+            checks: PasswordChecks::default(),
             cookie,
             header,
             tokens: None,
@@ -282,6 +312,7 @@ impl PasswordGate {
             hash: None,
             sessions: Arc::new(Sessions::new(Duration::from_secs(1))),
             logins: Logins::default(),
+            checks: PasswordChecks::default(),
             cookie,
             header,
             tokens: Some(check),
@@ -374,11 +405,13 @@ impl PasswordGate {
                     // overlapping wrong passwords were all let through); a right one
                     // takes its own back. Counted per name too, as the name "" (the one
                     // LAN password is one account): guesses spread over many addresses
-                    // can't pass the name's limit. (A few Argon2 checks at a time in the
-                    // whole process: each takes ~19 MiB.)
+                    // can't pass the name's limit. (A few Argon2 checks at a time: each
+                    // takes ~19 MiB.)
                     let right = self.logins.check_as(r.peer, "", || {
-                        self.hash.as_deref().is_some_and(|h| {
-                            PasswordChecks::shared().run_blocking(|| verify_password(h, &pw))
+                        self.checks.run_blocking(|| {
+                            self.hash
+                                .as_deref()
+                                .is_some_and(|h| verify_password(h, &pw))
                         })
                     });
                     match right {
@@ -510,6 +543,37 @@ mod gate_limit_tests {
         assert_eq!(login("10.0.0.4", "open sesame"), "429 Too Many Requests");
         assert_eq!(login("10.0.0.1", "open sesame"), "200 OK");
         assert_eq!(login("::ffff:127.0.0.1", "open sesame"), "200 OK");
+    }
+
+    #[test]
+    fn a_login_with_no_turn_in_time_is_too_many_and_not_counted() {
+        let mut g = PasswordGate::new("open sesame", Duration::from_secs(60), "c", "X-T").unwrap();
+        g.checks = PasswordChecks::new(1).with_wait(Duration::from_millis(20));
+        g.logins = Logins::new(LoginLimits {
+            per_address: 1,
+            ..LoginLimits::default()
+        });
+        let mut r = Request {
+            method: "POST".into(),
+            path: "/api/v1/login".into(),
+            query: String::new(),
+            headers: std::collections::HashMap::new(),
+            body: br#"{"password":"open sesame"}"#.to_vec(),
+            peer: "10.0.0.1".parse().unwrap(),
+            tls: true,
+        };
+        r.headers.insert("x-t".into(), "1".into());
+        // The one turn taken while two tries come: the second isn't held to the first.
+        g.checks
+            .run_blocking(|| {
+                for _ in 0..2 {
+                    let a = g.handle(&r, &|_| {}).unwrap();
+                    assert_eq!(a.status, "429 Too Many Requests");
+                }
+            })
+            .unwrap();
+        assert!(g.logins.allowed(r.peer), "not counted as a wrong password");
+        assert_eq!(g.handle(&r, &|_| {}).unwrap().status, "200 OK");
     }
 }
 

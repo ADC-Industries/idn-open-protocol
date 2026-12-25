@@ -95,6 +95,7 @@ impl Hub {
                 "person": who.person.as_ref().map(|p| json!({"id": p.id, "name": who.name})),
                 "talk_default": people::talk_default_id(st, who),
             },
+            "features": Self::features(st, who),
             "channels": Self::channel_list(st, who),
             "joined": joined,
             "users": if who.user { Self::presence(st) } else { Vec::new() },
@@ -138,18 +139,26 @@ impl Hub {
 
     // ---- settings
 
-    pub fn set_user_settings(&self, id: Sid, s: UserSettings) -> Result<(), String> {
-        let who = self.who(id).ok_or("gone")?;
+    /// A user's own choice of who may talk to them straight away.
+    pub fn set_instant_from(&self, id: Sid, from: InstantFrom) -> Result<(), Refusal> {
+        let who = self.who(id).ok_or_else(gone)?;
         if !who.user {
-            return Err("guests have no settings".into());
+            return Err(Code::NotAllowed.why("guests have no settings"));
         }
         // (Fixed by the site's program with the assignment.)
         if who.direct.instant_from.is_some() {
-            return Err("set by your organisation".into());
+            return Err(Code::NotAllowed.why("set by your organisation"));
         }
-        self.store
-            .put_user_settings(who.key(), &s)
-            .map_err(|e| e.to_string())
+        // (Their switches are in the same record: read and written as one change.)
+        let _admin = self.admin.lock_ok();
+        // (Not read: refused, or the write would erase the switches.)
+        let kept = self.store.try_user_settings(who.key())?.switches;
+        let own = UserSettings {
+            instant_from: from,
+            switches: Self::switches_now(&self.st.lock_ok(), who.key(), kept),
+        };
+        self.store.put_user_settings(who.key(), &own)?;
+        Ok(())
     }
 
     pub fn status(&self) -> Value {
@@ -169,6 +178,7 @@ impl Hub {
             "frames_dropped": st.frames_dropped,
             "datagrams_dropped": self.datagrams_dropped(),
             "stream_sound_dropped": self.stream_sounds_dropped(),
+            "data_dropped": self.data.dropped.load(Ordering::Relaxed),
             "frame_bytes": self.budget.used(),
             "budget_dropped": self.budget.dropped.load(std::sync::atomic::Ordering::Relaxed),
             "sos": st.alerts.values().map(sos::Alert::json).collect::<Vec<_>>(),

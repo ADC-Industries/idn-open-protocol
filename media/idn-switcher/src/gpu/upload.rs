@@ -1,25 +1,247 @@
-//! Pictures into the compositor's regions: each written once while it is shown (held), lifted for an HDR program, the program's own picture put up.
+//! Pictures into a buffer on the GPU, one way for the compositor, the scenes and the filters
+//! ([`PictureUpload`]); and into the compositor's regions: each written once while it is shown
+//! (held), lifted for an HDR program, the program's own picture put up.
 
 use super::*;
+use crate::idct::{Precision, Recon, Upload, most_bytes, words_len};
+use idn_open_protocol::gpu::{GpuHandIn, PlaneAt, PlaneCopy, PlaneJob};
 
-impl Gpu {
-    /// A picture's planes' offsets within its region, and the bytes it takes; `half`: its
-    /// chroma kept at 4:2:0 there ([`kept_420`]).
-    pub(super) fn layout_of(pic: &Frame, half: bool) -> ([usize; 4], usize) {
-        // (A picture as coefficients has no planes yet: its sizes from its dimensions.)
-        let (w, h) = (pic.width, pic.height);
-        let ch = if half { h.div_ceil(2) } else { h };
-        // (Nor one kept on the GPU.)
-        let coefs = pic.deferred();
-        let len = |v: &[u8], n: usize| if coefs { n } else { v.len() };
-        let (ly, lc) = (
-            round4(len(pic.y(), w * h)),
-            round4(len(pic.cb(), Frame::chroma_width(w) * ch)),
-        );
-        let la = pic.a.as_ref().map_or(0, |a| round4(len(&a[..], w * h)));
-        ([0, ly, ly + lc, ly + 2 * lc], ly + 2 * lc + la)
+/// A picture's planes' offsets within its place in a buffer, and the bytes it takes;
+/// `half`: its chroma kept at 4:2:0 there ([`kept_420`]).
+pub(crate) fn layout_of(pic: &Frame, half: bool) -> ([usize; 4], usize) {
+    // (A picture as coefficients, or kept on the GPU, has no planes here: its sizes from
+    // its dimensions.)
+    let (w, h) = (pic.width, pic.height);
+    let ch = if half { h.div_ceil(2) } else { h };
+    let coefs = pic.deferred();
+    let len = |v: &[u8], n: usize| if coefs { n } else { v.len() };
+    let (ly, lc) = (
+        round4(len(pic.y(), w * h)),
+        round4(len(pic.cb(), Frame::chroma_width(w) * ch)),
+    );
+    let la = pic.a.as_ref().map_or(0, |a| round4(len(&a[..], w * h)));
+    ([0, ly, ly + lc, ly + 2 * lc], ly + 2 * lc + la)
+}
+
+/// `pic`'s planes that have samples here, each with its offset of `offs`.
+pub(crate) fn planes_at(pic: &Frame, offs: [usize; 4]) -> impl Iterator<Item = (usize, &[u8])> {
+    [
+        Some(pic.y()),
+        Some(pic.cb()),
+        Some(pic.cr()),
+        pic.a.as_deref(),
+    ]
+    .into_iter()
+    .zip(offs)
+    .filter_map(|(plane, at)| Some((at, plane.filter(|p| !p.is_empty())?)))
+}
+
+/// `data` as the queue takes it: its whole words, and its last bytes as one more word (the
+/// rest of it 0), if there are any.
+pub(super) fn whole_words(data: &[u8]) -> (&[u8], Option<[u8; 4]>) {
+    let (whole, rest) = data.split_at(data.len() & !3);
+    let tail = (!rest.is_empty()).then(|| {
+        let mut tail = [0u8; 4];
+        tail[..rest.len()].copy_from_slice(rest);
+        tail
+    });
+    (whole, tail)
+}
+
+/// `pic`'s planes written into `buffer` through the queue, its place there from byte
+/// `base`, each plane at its offset of `offs`.
+pub(crate) fn write_planes(
+    queue: &wgpu::Queue,
+    buffer: &wgpu::Buffer,
+    base: usize,
+    offs: [usize; 4],
+    pic: &Frame,
+) {
+    for (at, data) in planes_at(pic, offs) {
+        let at = (base + at) as u64;
+        let (whole, tail) = whole_words(data);
+        if !whole.is_empty() {
+            queue.write_buffer(buffer, at, whole);
+        }
+        if let Some(tail) = tail {
+            queue.write_buffer(buffer, at + whole.len() as u64, &tail);
+        }
+    }
+}
+
+/// How a picture given to [`PictureUpload::add`] gets to its place.
+pub(crate) enum Way {
+    /// Made or copied there on the GPU ([`PictureUpload::record`]).
+    OnGpu,
+    /// Its planes written there by the caller: its own, or these (it is on the GPU and
+    /// can't be copied there: read back).
+    Planes(Option<Arc<Frame>>),
+}
+
+/// Pictures on their way into a buffer of pictures on the GPU, however each came: SpeedHQ
+/// coefficients reconstructed there, one kept on the GPU (§E.27) copied there, planes
+/// written by the caller. Its buffers are kept with their device.
+pub(crate) struct PictureUpload {
+    hand: GpuHandIn,
+    /// The pipelines, shared with those made from this one ([`sibling`](Self::sibling)).
+    recon: Arc<Recon>,
+    plane_copy: Arc<PlaneCopy>,
+    /// Pictures as coefficients, and their places to clear first.
+    coefs: Upload,
+    clears: Vec<(u64, u64)>,
+    /// Pictures kept on the GPU: each one's buffer and its planes' copies.
+    copies: Vec<(Arc<wgpu::Buffer>, [PlaneJob; 3])>,
+}
+
+impl PictureUpload {
+    pub(crate) fn new(hand: GpuHandIn, precision: Precision) -> PictureUpload {
+        let recon = Arc::new(Recon::new(&hand.device, precision));
+        let plane_copy = Arc::new(PlaneCopy::new(&hand.device));
+        PictureUpload::with(hand, recon, plane_copy)
     }
 
+    fn with(hand: GpuHandIn, recon: Arc<Recon>, plane_copy: Arc<PlaneCopy>) -> PictureUpload {
+        PictureUpload {
+            hand,
+            recon,
+            plane_copy,
+            coefs: Upload::default(),
+            clears: Vec::new(),
+            copies: Vec::new(),
+        }
+    }
+
+    /// Another on the same device and pipelines, with buffers of its own.
+    pub(crate) fn sibling(&self) -> PictureUpload {
+        PictureUpload::with(
+            self.hand.clone(),
+            self.recon.clone(),
+            self.plane_copy.clone(),
+        )
+    }
+
+    /// The arithmetic coefficients are reconstructed in.
+    pub(crate) fn precision(&self) -> Precision {
+        self.recon.precision
+    }
+
+    /// `Err` where the coefficients of `pics` together (one `what`'s) are past the GPU's
+    /// buffers: asked before anything of that frame changes (refused only as they go up, a
+    /// staging buffer was left unmapped and the next frame failed the GPU for good).
+    pub(crate) fn fit<'a>(
+        &self,
+        pics: impl IntoIterator<Item = &'a Arc<Frame>>,
+        what: &str,
+    ) -> Result<(), String> {
+        let words: usize = pics
+            .into_iter()
+            .filter_map(|p| p.coefs.as_ref())
+            .map(|c| words_len(c))
+            .sum();
+        if (words as u64) * 4 > most_bytes(&self.hand.device) {
+            return Err(format!(
+                "{}{} MB of coefficients in one {what}",
+                crate::TOO_LARGE,
+                (words * 4) >> 20
+            ));
+        }
+        Ok(())
+    }
+
+    /// None for the next frame.
+    pub(crate) fn clear(&mut self) {
+        self.coefs.clear();
+        self.clears.clear();
+        self.copies.clear();
+    }
+
+    /// `p`, its place in the buffer from byte `base` laid out as `offs` and `size` say
+    /// ([`layout_of`]; `half` as there).
+    pub(crate) fn add(
+        &mut self,
+        p: &Frame,
+        base: usize,
+        (offs, size): ([usize; 4], usize),
+        half: bool,
+    ) -> Way {
+        if let Some(g) = &p.gpu {
+            // Y as it is, Cb and Cr each row (4:2:2) or each row twice (4:2:0; once where
+            // kept so). Rows not whole words can't be copied so: read back instead.
+            let (w, cw) = (p.width, Frame::chroma_width(p.width));
+            if !w.is_multiple_of(4) || !cw.is_multiple_of(4) {
+                let mut s = p.pixels();
+                // (Its HDR marker goes with it: else lifted as SDR.)
+                s.hdr16 = p.hdr16.clone();
+                return Way::Planes(Some(Arc::new(s)));
+            }
+            let from = &g.picture.planes;
+            let job = |k: usize, width: usize| PlaneJob {
+                from: from[k],
+                to: PlaneAt {
+                    offset: (base + offs[k]) as u64,
+                    row_bytes: width as u32,
+                    width: width as u32,
+                    height: if half && k > 0 {
+                        from[k].height
+                    } else {
+                        p.height as u32
+                    },
+                },
+                double_rows: !half && (from[k].height as usize) < p.height,
+            };
+            self.copies.push((
+                g.picture.buffer.clone(),
+                [job(0, w), job(1, cw), job(2, cw)],
+            ));
+            return Way::OnGpu;
+        }
+        let Some(c) = &p.coefs else {
+            return Way::Planes(None);
+        };
+        // Reconstructed into its place on the GPU, cleared first (packed when recorded,
+        // straight into staging). 4:2:0 (NDI's pictures above 1080p): its chroma rows each
+        // serve two of the place's 4:2:2 rows (once where kept 4:2:0).
+        let doubled =
+            (c.fourcc == idn_open_protocol::shq::Fourcc::Shq0 && !half).then_some(p.height as u32);
+        self.coefs
+            .add(c.clone(), offs.map(|o| (base + o) as u32), doubled);
+        self.clears.push((base as u64, round4(size) as u64));
+        Way::OnGpu
+    }
+
+    /// The pictures added, recorded into `pics`: the coefficients go up packed into a
+    /// mapped staging buffer (an earlier submission on the queue) and are reconstructed,
+    /// those on the GPU are copied.
+    pub(crate) fn record(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        pics: &wgpu::Buffer,
+    ) -> Result<(), String> {
+        let device = &self.hand.device;
+        if !self.coefs.is_empty() {
+            let (coefs, jobs) = self.coefs.upload(&self.hand).map_err(|e| {
+                // Too large for its buffers: that frame alone.
+                if e.kind() == std::io::ErrorKind::FileTooLarge {
+                    format!("{}{e}", crate::TOO_LARGE)
+                } else {
+                    format!("GPU: {e}")
+                }
+            })?;
+            for &(at, size) in &self.clears {
+                enc.clear_buffer(pics, at, Some(size));
+            }
+            self.recon.record(device, enc, coefs, pics, &jobs);
+        }
+        for (src, jobs) in &self.copies {
+            self.plane_copy
+                .encode(device, enc, src, pics, jobs)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+impl Gpu {
     /// Writes the scene's pictures for upload (each once, however many layers show it;
     /// those already up stay); each picture's planes' offsets, in the scene's order. In a
     /// frame composed in 4:2:0 (`s420`), 4:2:0 pictures on the GPU or as coefficients go
@@ -29,30 +251,12 @@ impl Gpu {
         pics: &[&Arc<Frame>],
         s420: bool,
     ) -> Result<Vec<[u32; 4]>, String> {
-        // Coefficients past the GPU's buffers: refused before anything here changes (a bug
-        // run: refused at the submission, a staging buffer was left unmapped and the
-        // next frame failed the GPU for good). (All of this frame's counted: at most more
-        // than will go up.)
-        let words: usize = pics
-            .iter()
-            .filter_map(|p| p.coefs.as_ref())
-            .map(|c| idn_open_protocol::shq::gpu_idct::words_len(c))
-            .sum();
-        let limits = self.device.limits();
-        let most = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size);
-        if (words as u64) * 4 > most {
-            return Err(format!(
-                "{}{} MB of coefficients in one frame",
-                crate::TOO_LARGE,
-                (words * 4) >> 20
-            ));
-        }
+        // (All of this frame's coefficients counted: at most more than will go up.)
+        self.ways.fit(pics.iter().copied(), "frame")?;
         // A region big enough for the largest picture; growing it starts afresh.
         let need = pics
             .iter()
-            .map(|p| Gpu::layout_of(p, kept_420(p, s420)).1)
+            .map(|p| layout_of(p, kept_420(p, s420)).1)
             .max()
             .unwrap_or(4);
         // Regions made for the other chroma: every picture up again (a 4:2:0 picture's
@@ -118,10 +322,7 @@ impl Gpu {
             }
         };
         self.copies.clear();
-        self.coefs.clear();
-        self.recon_jobs.clear();
-        self.gpu_jobs.clear();
-        self.clears.clear();
+        self.ways.clear();
         let set = if self.unified { self.next } else { 0 };
         let held = &mut self.held[set];
         let held_raw = &mut self.held_raw[set];
@@ -145,7 +346,7 @@ impl Gpu {
             }
         }
         let mut out = Vec::with_capacity(pics.len());
-        for p in pics {
+        for &p in pics {
             let r = match held
                 .iter()
                 .position(|h| h.as_ref().is_some_and(|h| Arc::ptr_eq(h, p)))
@@ -157,70 +358,22 @@ impl Gpu {
                         .expect("a region for each layer");
                     keep[r] = true;
                     let half = kept_420(p, s420);
-                    let (offs, size) = Gpu::layout_of(p, half);
+                    let (offs, size) = layout_of(p, half);
                     let base = r * self.region;
-                    // Kept on the GPU (§E.27): copied into its region there, Y as it is,
-                    // Cb and Cr each row (4:2:2) or each row twice (4:2:0; once in a
-                    // frame composed in 4:2:0). Rows not whole words can't be copied so:
-                    // read back instead (below).
-                    let (w, cw) = (p.width, Frame::chroma_width(p.width));
                     // The region holds the picture as it came, not its read-back samples
                     // (else never found held: read back and uploaded each frame, a still
                     // too).
                     let came = p;
-                    let samples;
-                    let p = match &p.gpu {
-                        Some(g) if w.is_multiple_of(4) && cw.is_multiple_of(4) => {
-                            use idn_open_protocol::gpu::{PlaneAt, PlaneJob};
-                            let at = &g.picture.planes;
-                            let job = |k: usize, width: usize| PlaneJob {
-                                from: at[k],
-                                to: PlaneAt {
-                                    offset: (base + offs[k]) as u64,
-                                    row_bytes: width as u32,
-                                    width: width as u32,
-                                    height: if half && k > 0 {
-                                        at[k].height
-                                    } else {
-                                        p.height as u32
-                                    },
-                                },
-                                double_rows: !half && (at[k].height as usize) < p.height,
-                            };
-                            self.gpu_jobs.push((
-                                g.picture.buffer.clone(),
-                                [job(0, w), job(1, cw), job(2, cw)],
-                            ));
+                    let read = match self.ways.add(p, base, (offs, size), half) {
+                        Way::OnGpu => {
                             lift(&mut lifts, base, offs, p);
-                            held[r] = Some((*p).clone());
+                            held[r] = Some(Arc::clone(came));
                             out.push(offs.map(|o| (base + o) as u32));
                             continue;
                         }
-                        Some(_) => {
-                            let mut s = p.pixels();
-                            // (Its HDR marker goes with it: else lifted as SDR.)
-                            s.hdr16 = p.hdr16.clone();
-                            samples = Arc::new(s);
-                            &samples
-                        }
-                        None => p,
+                        Way::Planes(read) => read,
                     };
-                    if let Some(c) = &p.coefs {
-                        // Reconstructed into its region on the GPU (cleared first).
-                        // (Packed at the frame's submission, straight into staging.)
-                        let dst = offs.map(|o| (base + o) as u32);
-                        // 4:2:0 (NDI's pictures above 1080p): its chroma rows each
-                        // serve two of the region's 4:2:2 rows (once in a frame composed
-                        // in 4:2:0).
-                        let doubled = (c.fourcc == idn_open_protocol::shq::Fourcc::Shq0 && !half)
-                            .then_some(p.height as u32);
-                        self.coefs.add(c.clone(), dst, doubled);
-                        self.clears.push((base as u64, round4(size) as u64));
-                        lift(&mut lifts, base, offs, p);
-                        held[r] = Some(Arc::clone(came));
-                        out.push(offs.map(|o| (base + o) as u32));
-                        continue;
-                    }
+                    let p = read.as_ref().unwrap_or(p);
                     let st = &self.staging[self.next];
                     wait_mapped(&self.device, st)?;
                     {
@@ -229,14 +382,8 @@ impl Gpu {
                             .slice(base as u64..(base + size) as u64)
                             .get_mapped_range_mut()
                             .map_err(|e| format!("GPU: {e}"))?;
-                        for (k, data) in [Some(p.y()), Some(p.cb()), Some(p.cr()), p.a.as_deref()]
-                            .into_iter()
-                            .enumerate()
-                        {
-                            if let Some(data) = data {
-                                view.slice(offs[k]..offs[k] + data.len())
-                                    .copy_from_slice(data);
-                            }
+                        for (at, data) in planes_at(p, offs) {
+                            view.slice(at..at + data.len()).copy_from_slice(data);
                         }
                     }
                     self.copies.push((base as u64, size as u64));
@@ -248,11 +395,7 @@ impl Gpu {
             // (A held region was laid out as now: regions are made again when the chroma
             // changes.)
             let half = kept_420(p, s420);
-            out.push(
-                Gpu::layout_of(p, half)
-                    .0
-                    .map(|o| (r * self.region + o) as u32),
-            );
+            out.push(layout_of(p, half).0.map(|o| (r * self.region + o) as u32));
         }
         drop(lift);
         for (h, was) in held.iter().zip(held_raw.iter_mut()) {
@@ -270,11 +413,7 @@ impl Gpu {
     /// as the picture has it. `None` where its rows aren't whole words (copies to the GPU
     /// go in words), or it has alpha or coefficients. Written only when it is another
     /// picture than the last one.
-    pub fn upload_program(
-        &mut self,
-        f: &Arc<Frame>,
-    ) -> Option<(&wgpu::Buffer, [idn_open_protocol::gpu::PlaneAt; 3])> {
-        use idn_open_protocol::gpu::PlaneAt;
+    pub fn upload_program(&mut self, f: &Arc<Frame>) -> Option<(&wgpu::Buffer, [PlaneAt; 3])> {
         let (w, h) = (f.width, f.height);
         let cw = Frame::chroma_width(w);
         if f.a.is_some()
@@ -320,6 +459,6 @@ impl Gpu {
     /// Whether a picture fits the GPU's regions as it is (else give it fitted to the
     /// program: a picture over 2160p with alpha, or 8K, was refused).
     pub fn fits(pic: &Frame) -> bool {
-        Gpu::layout_of(pic, false).1 <= REGION_BYTES
+        layout_of(pic, false).1 <= REGION_BYTES
     }
 }

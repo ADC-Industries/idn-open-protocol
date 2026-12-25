@@ -13,6 +13,10 @@ pub struct Config {
     /// Managers in one process (an application's endpoints) can be told apart; `None`:
     /// none.
     pub log_name: Option<String>,
+    /// The endpoint of this machine's IDN Node for the site media gateway it runs (its
+    /// `IDN_NODE`), when it isn't where programs look by themselves: a Node in the same
+    /// program, on an endpoint of its own. `None`: as this program's environment says.
+    pub node: Option<String>,
     /// The door: UDP for QUIC links ([`Door::None`]: WebSocket only).
     pub door: Door,
     /// What else it listens on, and the addresses it gives out.

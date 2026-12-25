@@ -355,6 +355,14 @@ fn pinned(trust: &Trust, provider: Arc<rustls::crypto::CryptoProvider>) -> Resul
 mod tests {
     use super::*;
 
+    /// The desk's ports are the ones of the list every program takes its own from (this
+    /// crate doesn't depend on it, to stay small in a phone's app).
+    #[test]
+    fn the_desks_ports_are_the_lists() {
+        assert_eq!(DESK_PORT, idn_common::ports::DESK);
+        assert_eq!(DESK_LAN_PORT, idn_common::ports::DESK_LAN);
+    }
+
     #[test]
     fn hosts_and_ports() {
         assert_eq!(

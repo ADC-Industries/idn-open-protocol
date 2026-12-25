@@ -1,6 +1,7 @@
 //! Starting a membership and joining: typed codes, confirmation, the join loop's thread.
 
 use super::*;
+use idn_common::backoff::Backoff;
 
 impl Enrollment {
     /// Loads (or creates) this device's identity and starts talking to the authority in
@@ -224,7 +225,15 @@ const CODE_LIMITED_MOST: Duration = Duration::from_secs(24 * 3600);
 /// takes effect without restarting it: within 15 s).
 const REFUSED_RETRY: Duration = Duration::from_secs(15);
 
+/// The longest wait before an enrolled device connects again after its connection to the
+/// authority ended, and how much of it is random: one to three seconds.
+const RECONNECT: Duration = Duration::from_secs(3);
+const RECONNECT_JITTER: f64 = 2.0 / 3.0;
+
 fn run(weak: std::sync::Weak<Enrollment>, server: SocketAddr) {
+    // (Every machine of a site came back the same two seconds after its Site Manager
+    // started again, all in one instant.)
+    let mut reconnect = Backoff::new(RECONNECT, RECONNECT).jitter(RECONNECT_JITTER);
     loop {
         let Some(e) = weak.upgrade() else { return };
         if e.stop.load(Ordering::Relaxed) {
@@ -253,7 +262,7 @@ fn run(weak: std::sync::Weak<Enrollment>, server: SocketAddr) {
                 if let Err(x) = r {
                     crate::log::log(&format!("trust: authority: {x}"));
                 }
-                Duration::from_secs(2)
+                reconnect.next()
             }
             // Not enrolled yet: a certificate in this membership's folder looked for
             // first. One the Node replaced (a settings change while a join waited) may have

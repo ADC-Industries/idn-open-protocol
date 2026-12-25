@@ -116,7 +116,10 @@ The machine's settings are one document in the state folder, `/var/lib/idn-node/
 Change it with `idn-node set`, `idn-node module …` or the local API, which check it as the
 Node reads it; edit it by hand only while the Node is stopped (the Node writes it whole,
 comments are not kept, and one that isn't TOML is set aside as `node.toml.bad-…` and the
-Node starts on its defaults). A `node.xml` from an earlier build is not read.
+Node starts on its defaults). A `node.xml` from an earlier build is not read. `name` is in
+it only when the machine was given one (by a person, or by its active site): with none, the
+machine goes by its computer's name, also once that changes. A name written there, the
+computer's own too, counts as given.
 
 ## 3. The per-user helper, `idn-session`
 

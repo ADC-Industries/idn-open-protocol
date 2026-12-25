@@ -85,7 +85,9 @@ programs_dir, place, … })`, then the services it names run from IDN's programs
   `{"session"}`, sent as `X-IDN-Session` (or `?session=` for a WebSocket); on the
   network a caller shows a **site token** (below), or, on a machine not in a site, logs in
   with `POST /api/v1/login {"password"}` (the Site Manager also `{"user", "password"}`)
-  and keeps its cookie (12 hours).
+  and keeps its cookie (12 hours, or `IDN_LOGIN_HOURS`). Each program part checks four
+  passwords at once; a login that gets no turn within 10 s, or whose check
+  fails to run, is answered 429 (`too_many`) and not counted as a wrong password.
 - **Certificates (TLS on the network ports):** on a machine in a site, the network ports
   (Node LAN API 29201, switcher 29211, desk 29215 / 29220, IDN Data 29221, display
   service 29223) present the machine's certificate signed by the **site CA**, with the CA
@@ -132,7 +134,7 @@ the Node refuses" (§6).
 | `site_locked` | The machine is locked by its site: change it at the Site Manager |
 | `not_found` | No such request, code, user, machine, file, release or page |
 | `bad_request` | Something in the request is missing or wrong |
-| `machine_offline` | The machine isn't online or connected, or runs no Node |
+| `machine_offline` | The machine isn't online or connected, or runs no Node; from a Voice client library, it isn't connected to Voice or the link was lost before an answer |
 | `machine_refused` | The machine answered, and said no |
 | `timeout` | No answer in time |
 | `code_wrong` | A join or link code, a PIN or a token's proof doesn't match |
@@ -149,6 +151,7 @@ the Node refuses" (§6).
 | `too_large` | Over a size limit |
 | `no_room` | The store is full |
 | `not_running` | The program or part asked isn't started, is starting or is stopping |
+| `turned_off` | The site has switched this off (IDN Voice: voice, messaging or app data), for all of it, for that channel, or for the caller |
 | `unsupported` | This build, system or older machine can't do it |
 | `outside_failed` | Something outside failed: a storage place, a DNS or tunnel service, a router, a database, a driver |
 | `archived` | The file is in the archive: restore it first |
@@ -223,7 +226,7 @@ log (through the Node; the same event about the same thing once a minute at most
 | switcher | `recovered` | input, label |
 | switcher | `gone` | input, source (`over` when listed again); with no source listed at all, only for inputs not connected |
 | switcher | `renamed` | input, source, to |
-| switcher | `format_mismatch` | input, label, size, fps, program {size, fps}, rate |
+| switcher | `format_mismatch` | input, label, size, fps, program {size, fps}, rate; the size of an input received smaller (`inputs[].small`) is not looked at |
 | switcher | `camera_unreachable` | input, label, error (`over`) |
 | switcher | `desk_link_lost`, `desk_link` | output, desk |
 | switcher | `overloaded` | part (`compositor`, `encoder`), frame_ms, late_frames (`over`) |
@@ -291,11 +294,16 @@ log (through the Node; the same event about the same thing once a minute at most
 `problems` per engine: switcher `lost`, `format_mismatch`, `camera_unreachable`,
 `desk_link_lost`, `gone`, `renamed`, `overloaded`, `stream_auth_expired`,
 `stream_failed`, `setting_not_restored` (`{input, label, setting, error}`: a saved setting
-that couldn't be given back; a problem only, no event), `input_not_restored` (`{label, uid,
-error}`: a saved input that couldn't be made at the start or from a setup, kept in the saved
-inputs and tried again every 30 s, and once the Node is there; a problem only), `gpu_read_failed` (`{input, error}`,
+that couldn't be given back; a problem only, no event), `input_not_restored` (`{input, label,
+uid, error}`: a saved input that isn't here yet, at the start or from a setup: a file not there,
+or a network address or the site's library that hasn't answered, which neither waits for. It is
+among the inputs with its id and place, its `source` `{"waiting": why}`, so what names it
+stays; kept in the saved inputs and tried again every 30 s, and once the Node is there, a
+long fetch or a silent server holding up none of the others; a problem only), `gpu_read_failed` (`{input, error}`,
 the input's `read_back_error`: its pictures, kept on the GPU, can't be read back from there and
-the last one read stays; a problem only); display `lost`/`gave_up`, `screen_failed`, `card_lost`; desk `lost`, `failover`,
+the last one read stays; a problem only), `file_failed` (`{input, path, error}`: a file, or a list's item, that
+can't be read; its last picture stays and a looped one is opened again until it can be, the same
+error as the input's entry in `media`; a problem only); display `lost`/`gave_up`, `screen_failed`, `card_lost`; desk `lost`, `failover`,
 `plugin_failed`, `recorder_failed`, `disk_low`, `x32_unreachable`, `card_lost`,
 `clock_device_missing`, `overloaded` (with `for_s`); Node (`status.problems`) as its events above; Site Manager
 `status.attention` (below).
@@ -512,7 +520,7 @@ The OBS model (spec §S.3, §S.5, §S.7, §S.12):
 - **Multiview.** `multiview_layout {tiles}` sets a layout: tiles `{kind: program|preview|
   input|scene|mix, id, rect: [x, y, w, h] (fractions), label, tally}` in drawing order, at
   most 128; `tiles: null` the default (preview and program on top, every input and scene
-  below, growing). `multiview {output}` sends it as `NAME (Multiview)` or stops, at run
+  below, growing). `multiview {output}` sends it as `NAME Multiview` or stops, at run
   time. Scenes are drawn at their tile's size. State `multiview {tiles, output, custom}`.
   Kept (`multiview.json`).
 
@@ -630,8 +638,10 @@ State, for drawing the desk without knowing its layout:
   (the samples pass through untouched; `detail` says how many ms were adjusted) or
   `correcting N ppm` (the drift measured, resampled); `why_stopped`: why passing through
   last stopped (`the source paused`, `a jump in time`, `the clocks drifted`, `the site
-  clock came or went`, `the latency held changed`), null if it never has. The figures behind it: `through`,
-  `through_fixed_ms`, `calm_drift_ppm`, `through_ended`, `correction_ppm`.
+  clock came or went`, `the latency held changed`), `it has not been locked yet` for a lane
+  that never was, null while it is locked for the first time. The figures behind it:
+  `through`, `through_fixed_ms`, `calm_drift_ppm`, `through_ended` (empty if it never
+  ended), `correction_ppm`.
 - What each of those lanes' latency follows, beside `lock`: `adaptive`, `target_ms`,
   `jitter_ms` (how late its blocks arrive) and `card_late_ms` (how late the consumer's
   callbacks run), both the latest of the last 30 s. `target_ms` comes down to what the two
@@ -1382,8 +1392,9 @@ frequency for `persist_ms`, and growing; music, speech and noise are not.
 ## 5. The Site Manager
 
 Library: `idn_site_manager::host::start(Config { dir, passphrase, discovery_port,
-api_port, announce, open_new_site, password, restored, host, voice }, |line| …)` →
-`Handle`. `voice`: IDN Voice beside the API (on its port + 1); the crate's `voice`
+api_port, announce, open_new_site, password, restored, host, voice,
+messaging, link }, |line| …)` → `Handle`. `voice`, `messaging`: IDN Voice beside the API (on
+its port + 1), with voice, text messages or both (HOSTING.md, "Voice and messaging"); the crate's `voice`
 feature (on by default) builds it in, and `default-features = false` leaves it out with
 its WebRTC stack (str0m, aws-lc-sys and the cmake it needs). The site password
 (`Config::password`, `Handle::set_password`) needs 8 characters, as users' passwords do;
@@ -2282,8 +2293,9 @@ What a UI needs worked out, served (the page's logic once):
 - `GET voice` (idn-site-manager.md §SM.12; the link API's `GET /api/voice` for Bearer
   callers; both also for a valid `app:voice` token): where phones find Voice, `{enabled:
   true, urls: [base addresses], https: "https://HOST:29203", cert_sha256, link: {port,
-  addrs, cert_sha256}, latency: "standard"|"low"|"datagram", talkback: [channel names]}`
-  (`urls` the address the request came by first when it is HTTPS or loopback, then the
+  addrs, cert_sha256}, features: {voice, messaging, data}, latency: "standard"|"low"|"datagram",
+  talkback: [channel names]}`
+  (`features` what is on for the site; `urls` the address the request came by first when it is HTTPS or loopback, then the
   configured public ones;
   `HOST` as the request reached the Site Manager, a DNS name or a dialable IP address,
   else the machine's name; `https` and `link` only where served), `{enabled: false}`
@@ -2298,7 +2310,11 @@ What a UI needs worked out, served (the page's logic once):
 - `GET machines` (= `status.machines`, and the link API's `GET /api/machines`): every
   machine of the site once, however it is connected: `{fingerprint, name, enrolled_as,
   kind, admin, revoked, online, connections, version, compat, node, link, health,
-  node_values, down_waiting, attention}`. `connections`: `trust` (the LAN trust connection), `link`;
+  node_values, down_waiting, attention}`. `name`: the machine's one name in every list and
+  event: the name it joined by, until one is set on purpose (on the machine or here); a
+  token used later, and the computer's name a Node without a name of its own offers
+  (`name_default` in its report), don't change it. `enrolled_as`: the label it was enrolled
+  under (a token's name). `connections`: `trust` (the LAN trust connection), `link`;
   `node`: its Node's last report (null without one); `link`: its record on the link
   (`topic`, `tags`, `version`, `carrier`, `enrolled_ms`, `last_seen_ms`, `left`, `online`
   with its transport, `rtt_ms` and `bandwidth` (see "Link bandwidth" below); null without
@@ -2802,6 +2818,54 @@ like) and no keep-alive of IDN's own. Chat is `POST /api/machines/{fp}/chat {tex
 (operators); the station's replies are the audit's `chat` records under the user
 `station`. The whole protocol, with the defaults, is idn-site-manager.md §SM.10.8.
 
+### App data on Voice's connection (idn-site-manager-sidecar.md §SC.3.4)
+
+For an application that reads its endpoint's event stream over HTTP (`GET /api/stream`): a
+person's app asks it something (`voice.data`), and it answers, pushes and lists the sessions
+by these routes on the same port. They do what the Node.js binding's `answerData`, `sendData`
+and `voiceSessions` do, with the same limits and refusals. An administrator's: the API key, or
+a named key or access token with that role. The stream itself takes no answers.
+
+| Route | Body | Answer |
+|---|---|---|
+| `POST /api/voice/data/{request}/answer` | `{status, payload?}` | 204: handed on, not that it arrived |
+| `POST /api/voice/data` | `{keys: [person keys], topic, payload}` | `{sessions}`: how many connected sessions it was handed to; 0 is no error |
+| `GET /api/voice/sessions` | | `[{key, session, name, connected}]`: `connected` false while it may still resume |
+
+The stream's notice, its answer, a push, and the list:
+
+```
+← {"msg": "voice", "type": "voice.data", "body": {"request": 7, "id": "r-1",
+     "from": {"key": "person:U17", "session": 3, "name": "Ann"},
+     "topic": "orders/list", "payload": "{\"day\":\"today\"}"}}
+
+POST /api/voice/data/7/answer   {"status": "ok", "payload": "[881, 882]"}
+→ 204
+
+POST /api/voice/data   {"keys": ["person:U17"], "topic": "orders/changed", "payload": "{\"order\":881}"}
+→ {"sessions": 1}
+
+GET /api/voice/sessions
+→ [{"key": "person:U17", "session": 3, "name": "Ann", "connected": true}]
+```
+
+`{request}` is the notice's `request`, not the app's `id`. `status`: 1 to 32 of `a-z 0-9 _`;
+`topic`: 1 to 64 of `A-Z a-z 0-9 . _ / -`; `payload`: a text, at most `data_max_bytes` (16384)
+of UTF-8.
+
+| Refused | |
+|---|---|
+| 400 `bad_request` | the status word, the topic, or a `{request}` that is no number (a body with a field missing or of the wrong kind: 422) |
+| 403 `turned_off` | a push while the site has app data off |
+| 404 `not_found` | the request isn't waiting: unknown, answered already, or later than `data_timeout_s` (10 s) |
+| 409 `unsupported` | not an application's endpoint: a program that runs a whole Site Manager calls its `Handle` |
+| 413 `too_large` | the payload is over `data_max_bytes` |
+| 503 `not_running` | IDN Voice isn't running here |
+
+After 400, 413 and 422 the request still waits for its answer. Each endpoint has its own key,
+people and request numbers: one tenant's key reaches no other tenant's. None of the three is
+audited, and no payload is logged.
+
 ## 6. The Node
 
 Every IDN program is a Node client: `Node::connect(app)` (the machine's) or
@@ -3237,6 +3301,9 @@ Where the calls are:
    for another `from` is refused. A call that is wrong in itself (no such location, no
    passphrase, machines joined) is refused at once; what goes wrong after is in `error`, and
    then the storage locations are as they were before. `restore/sources {do: "stop"}` ends it.
+   A staged site that the next start did not put in place (a machine joined in between,
+   or it was staged over a week ago) is in `unused` of the same answer: `{at, reason, kept}`,
+   `reason` `machines_joined`, `too_old` or `failed`; `null` otherwise.
    With `restart: true`, restart the Site Manager: it is the lost one's site from then on, as
    after `POST /api/v1/restore`.
    - **With a recovery file nothing has to be typed again**: all its locations are kept here
@@ -3370,7 +3437,7 @@ if let Some(endpoint) = host::running_node() {
   HTTP API (`panel_port`, `Some(0)`: any free port), `programs_dir` for IDN's programs,
   `product` (and `release_key`) for the product's releases: the Site Manager offers this
   machine that product's signed releases (`managed_by`, source `host`) and
-  `host::on_host_release` installs them. Without the API, `panel_token` is refused (`not_running`) and the status reports
+  `host::on_host_release` installs them (called again, the new one takes its place). Without the API, `panel_token` is refused (`not_running`) and the status reports
   `panel_port` 0 and no LAN API, so the Site Manager offers no link to it.
 - **The link in-process** (idn-link.md §L.9.1): `Config::hosted` runs the link to the Site
   Manager and the modules (`link: true`) with no local API (`local_api: None`): no port on
@@ -3560,7 +3627,14 @@ membership of the test's own. Several sites run side by side in one process.
   sign-in, the certificate's fingerprint to pin), drivers put on handsets by the site's
   program, SOS, resume after a dropped link, and every WebSocket message with its
   fields: [VOICE-CLIENT.md](VOICE-CLIENT.md). Every Voice timing is a site setting
-  (`POST /voice/api/settings`, only the fields to change).
+  (`POST /voice/api/settings`, only the fields to change). Voice and text messages can each
+  be switched off, for the site too while it runs (`voice_on`, `messaging_on` there;
+  `Handle::set_voice_features`, the Node.js binding's `setFeatures`). App data (`data_on`,
+  the same calls) goes between a person's app and the program that embeds the Site Manager:
+  its notices (`voice.data`, `voice.session`) come on the event stream of an endpoint, or of
+  a whole Site Manager's link component, and the program uses `answerData`, `sendData` and
+  `voiceSessions`, or an endpoint's three HTTP routes (§5, "App data on Voice's connection").
+  At most once, nothing stored ([HOSTING.md](HOSTING.md), "App data on Voice's connection").
 
 ## 8. MQTT
 

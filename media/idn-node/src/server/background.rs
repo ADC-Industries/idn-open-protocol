@@ -88,7 +88,9 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
     let mut sent_mark_said = false;
     // Remembered sites (§N.43): the active one's record kept up to date every 2 s, and the
     // auto-switch's next look at the network and since when the active site is out of reach.
-    let mut settled = Instant::now() - Duration::from_secs(10);
+    // (Not a time before now: on a machine just started there is none, and the loop's
+    // thread ended there.)
+    let mut settled: Option<Instant> = None;
     let mut next_switch_look = Instant::now();
     let mut unreachable: Option<Instant> = None;
     // The membership the report went to: a new one (a site switched to, §N.43) is sent
@@ -111,8 +113,8 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
         }
         // The site's file channel, once enrolled (§N.25).
         core.ensure_channel();
-        if settled.elapsed() >= Duration::from_secs(2) {
-            settled = Instant::now();
+        if settled.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+            settled = Some(Instant::now());
             core.settle_site();
             core.auto_switch_turn(&mut next_switch_look, &mut unreachable);
         }
@@ -382,6 +384,7 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
         }
         // (The automatic protocol's choice, idn-clock.md §C.8.)
         core.clock_auto_tick();
+        core.clock_interface_tick();
         let id = core.identity();
         let state = format!(
             "{} {}",
@@ -396,9 +399,11 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
         if x != last_id {
             // The machine's rate and video settings to senders and receivers in this
             // process (a host's, the Node's own routers), as programs elsewhere hear them
-            // from the identity.
-            idn_open_protocol::node::rate::set_here(&id);
-            idn_open_protocol::node::video::set_here(&id);
+            // from the identity. (Not once it is stopping: its end clears them.)
+            if !core.stop.load(Ordering::Relaxed) {
+                idn_open_protocol::node::rate::set_here(&id);
+                idn_open_protocol::node::video::set_here(&id);
+            }
             let _ = core.events.send(x.clone());
             last_id = x;
         }

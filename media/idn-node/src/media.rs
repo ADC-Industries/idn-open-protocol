@@ -103,22 +103,10 @@ pub fn place(dir: &Path, name: &str) -> PathBuf {
 /// As [`place`], passing over the paths `busy` says are taken (by another transfer coming
 /// in under that name).
 fn place_with(dir: &Path, name: &str, busy: &dyn Fn(&Path) -> bool) -> PathBuf {
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
-        _ => (name, ""),
-    };
-    let mut k = 1;
-    loop {
-        let candidate = if k == 1 {
-            dir.join(name)
-        } else {
-            dir.join(format!("{stem} ({k}){ext}"))
-        };
-        if !candidate.exists() && !busy(&candidate) {
-            return candidate;
-        }
-        k += 1;
-    }
+    dir.join(idn_common::fsutil::free_name(name, |n| {
+        let candidate = dir.join(n);
+        candidate.exists() || busy(&candidate)
+    }))
 }
 
 /// Where a file named `name` (made safe) goes in `dir`, `replace`: over a finished plain

@@ -409,6 +409,60 @@ async fn a_handset_signs_in_and_talks_over_the_link() {
     drop(h);
 }
 
+/// App data on a stream of its own: requests, answers, errors and pushes go there while it
+/// is open, a payload too long is refused without breaking anything, and the first stream
+/// has them once it is closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn app_data_has_its_own_stream() {
+    let (addr, v, _told) = server().await;
+    let _link = serve_link(&v);
+    v.set_data_host(Some(Arc::new(crate::data::Program::default())));
+    let ann = login(addr, "ann").await;
+    let (cred, at, pin) = provision(addr, &ann, "Truck 8").await;
+    let mut c = LinkClient::open(at, &pin, json!({"t": "auth", "credential": cred}))
+        .await
+        .unwrap();
+    let key = c.hello["me"]["key"].as_str().unwrap().to_owned();
+    // Not open yet: on the first stream.
+    c.send(json!({"t": "data", "id": 1, "topic": "echo", "payload": "a"}))
+        .await;
+    assert_eq!(c.wait("data_answer").await["payload"], "a");
+
+    let (mut send, mut recv) = c.conn.open_bi().await.unwrap();
+    let ask = |v: Value| frame(0, v.to_string().as_bytes());
+    async fn read(r: &mut quinn::RecvStream) -> Option<Value> {
+        let next = idn_voice_audio::link::read_frame(r, 1 << 20);
+        let (_, p) = tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .expect("in time")
+            .ok()??;
+        serde_json::from_slice(&p).ok()
+    }
+    let long = "x".repeat(12_000);
+    let request = json!({"t": "data", "id": "b", "topic": "echo", "payload": long});
+    send.write_all(&ask(json!({"t": "data_stream"})))
+        .await
+        .unwrap();
+    send.write_all(&ask(request)).await.unwrap();
+    let a = read(&mut recv).await.unwrap();
+    assert_eq!((&a["t"], &a["id"]), (&json!("data_answer"), &json!("b")));
+    assert_eq!(a["payload"], long.as_str(), "whole, not in pieces");
+    let much = json!({"t": "data", "id": 3, "topic": "echo", "payload": "x".repeat(100_000)});
+    send.write_all(&ask(much)).await.unwrap();
+    let e = read(&mut recv).await.unwrap();
+    assert_eq!((&e["code"], &e["ref"]), (&json!("too_large"), &json!(3)));
+    assert_eq!(v.send_data(std::slice::from_ref(&key), "t", "p"), Ok(1));
+    assert_eq!(read(&mut recv).await.unwrap()["t"], "data");
+    c.send(json!({"t": "ping"})).await;
+    c.wait("pong").await;
+    assert!(!c.held.iter().any(|m| m["t"] == "data"));
+
+    send.finish().unwrap();
+    assert!(read(&mut recv).await.is_none());
+    assert_eq!(v.send_data(&[key], "t", "again"), Ok(1));
+    assert_eq!(c.wait("data").await["payload"], "again");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_link_resumes_over_quic_with_what_it_has() {
     let (addr, v, _told) = server().await;

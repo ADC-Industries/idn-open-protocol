@@ -95,6 +95,23 @@ test('credential: an error answer rejects connect() with its text and nothing is
   voice.close();
 });
 
+test("a fault of the server's own before hello is tried again", async () => {
+  const server = makeServer();
+  const voice = client(server);
+  const p = voice.connect();
+  server.last.open();
+  server.last.recv(hello());
+  await p;
+  server.last.drop();
+  const ws = await server.next();
+  ws.open();
+  ws.recv({ t: 'error', what: 'auth', error: "your settings can't be read now; try again", code: 'internal' });
+  const again = await server.next();
+  again.open();
+  again.recv(hello());
+  await until(() => voice.state === 'online');
+});
+
 test('credential: never sent over plain ws:// to another machine', () => {
   const server = makeServer();
   assert.throws(() => client(server, { url: 'ws://192.168.1.5:8080/voice/ws', signIn: { credential: 'x' } }), /plain/);

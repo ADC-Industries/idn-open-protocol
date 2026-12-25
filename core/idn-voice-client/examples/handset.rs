@@ -245,6 +245,9 @@ fn on_event(sh: &Mutex<Shared>, e: Event) {
             s.closed = true;
             format!("closed for good: {why}")
         }
+        Event::Data { topic, payload } => {
+            format!("app data on {topic}: {} bytes", payload.as_str().len())
+        }
         Event::Other(m) => format!("{}: {}", m["t"].as_str().unwrap_or("other"), short(&m)),
     };
     drop(s);

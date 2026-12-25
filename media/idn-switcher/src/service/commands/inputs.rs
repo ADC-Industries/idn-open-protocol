@@ -50,7 +50,9 @@ impl Service {
     #[cfg(feature = "ffmpeg")]
     fn add_list_input(&self, c: &Call<'_>) -> Result<Value, String> {
         let (sw, v) = (c.sw, c.v);
-        let (addr, made, player) = self.media.open_list(&v["list"])?;
+        let made = list_made(&v["list"], &self.media.files)?;
+        let items = list_items(&made, &self.media.files)?;
+        let (addr, made, player) = self.media.play_list(&v["list"], made, items)?;
         let label = v["label"].as_str().unwrap_or("List");
         let i = sw
             .add_input_as(label, Source::Network(addr), &c.uid())
@@ -96,8 +98,8 @@ impl Service {
     fn set_list_items(&self, i: u32, v: &Value) -> Result<Value, String> {
         // Resolved (library files fetched) before the lists are locked: the lock held
         // through a download froze the state and its long poll.
-        let mut new = list_made(v, &self.media)?;
-        let items = list_items(&new, &self.media)?;
+        let mut new = list_made(v, &self.media.files)?;
+        let items = list_items(&new, &self.media.files)?;
         {
             let mut lists = self.media.lists.lock_ok();
             let (made, p) = lists.get_mut(&i).ok_or("not a list")?;
@@ -112,11 +114,23 @@ impl Service {
     /// A file as an input: a video or sound played, or a picture held.
     #[cfg(feature = "ffmpeg")]
     fn add_file_input(&self, c: &Call<'_>) -> Result<Value, String> {
+        let name = c.v["file"].as_str().unwrap_or_default();
+        let file = self.media.files.open_file(name)?;
+        self.add_open_file(c, file)
+    }
+
+    /// As [`add_file_input`](Self::add_file_input), its `file` open.
+    #[cfg(feature = "ffmpeg")]
+    pub(super) fn add_open_file(
+        &self,
+        c: &Call<'_>,
+        file: super::super::media::OpenFile,
+    ) -> Result<Value, String> {
+        use super::super::media::OpenFile;
         let (sw, v) = (c.sw, c.v);
         // The name as given is what the setup keeps (a relative or library name
         // goes with the show to another machine); the file it points to is played.
         let path = v["file"].as_str().unwrap_or_default();
-        let file = self.media.resolve(path)?;
         let label = v["label"].as_str().map(str::to_owned).unwrap_or_else(|| {
             // (An address as a stream's: its host and last part, never its login or key.)
             if path.contains("://") {
@@ -126,21 +140,23 @@ impl Service {
                 .file_name()
                 .map_or(path.into(), |n| n.to_string_lossy().into_owned())
         });
-        // A picture: decoded once and held (not played as a one-frame video).
-        if is_picture(&file) {
-            let frame = Arc::new(load_picture(&file).map_err(|e| format!("{path}: {e}"))?);
-            let source = Source::Still {
-                path: path.to_owned(),
-                frame,
-            };
-            let i = sw
-                .add_input_as(&label, source, &c.uid())
-                .map_err(|e| e.to_string())?;
-            return Ok(json!({"id": i}));
-        }
+        let file = match file {
+            // A picture: decoded once and held (not played as a one-frame video).
+            OpenFile::Picture(frame) => {
+                let source = Source::Still {
+                    path: path.to_owned(),
+                    frame,
+                };
+                let i = sw
+                    .add_input_as(&label, source, &c.uid())
+                    .map_err(|e| e.to_string())?;
+                return Ok(json!({"id": i}));
+            }
+            OpenFile::Played(file) => *file,
+        };
         let (addr, player) = self
             .media
-            .open(&file, v["loop"].as_bool().unwrap_or(false))?;
+            .play(file, v["loop"].as_bool().unwrap_or(false))?;
         let i = sw
             .add_input_as(&label, Source::Network(addr), &c.uid())
             .map_err(|e| e.to_string())?;
@@ -204,7 +220,7 @@ impl Service {
         } else if v["title"].is_object() {
             Source::Title
         } else if v["slideshow"].is_object() {
-            Source::Slideshow(slideshow_from_json(&v["slideshow"], &self.media)?)
+            Source::Slideshow(slideshow_from_json(&v["slideshow"], &self.media.files)?)
         } else if v["ptz"].is_object() {
             Source::Ptz {
                 // (Out of range is an error, not another input.)
@@ -249,6 +265,7 @@ impl Service {
                 Source::Colour(_) => v["colour"].as_str().unwrap_or("Colour").to_owned(),
                 Source::Still { path, .. } => hide_password(path),
                 Source::Feed => "Feed".to_owned(),
+                Source::Waiting => "Input".to_owned(),
                 Source::Delay { input, .. } => format!("Delay of {input}"),
                 Source::Scene => "Scene".to_owned(),
                 Source::Title => "Title".to_owned(),
@@ -370,6 +387,8 @@ impl Service {
     pub(super) fn cmd_remove_input(&self, c: &Call<'_>) -> Result<Value, String> {
         let sw = c.sw;
         let i = c.id("id")?;
+        // (One still to be made: first, so a try under way knows it is gone.)
+        self.unrestored.lock_ok().retain(|u| u.id != i);
         let r = sw.remove_input(i);
         // Taken out, then dropped with no lock held: a stream input's drop joins
         // its supervisor, and every client's state waited on the lock meanwhile.

@@ -166,7 +166,7 @@ impl Feeds {
             let token = idn_open_protocol::random::token_hex(20);
             let (keeper, missing) = match (&self.cfg.codec, &self.cfg.feed_url) {
                 (Some(exe), Some(url)) => {
-                    let spec = ChildSpec::new(exe)
+                    let mut spec = ChildSpec::new(exe)
                         .args(args.iter().cloned())
                         .args(["--url".to_owned(), url.clone()])
                         .env("IDN_VOICE_FEED_TOKEN", &token)
@@ -174,6 +174,9 @@ impl Feeds {
                         // talkers, so the desk stops naming anyone) and ends.
                         .stdin_goodbye(FEED_GOODBYE)
                         .log_as(&format!("voice: {name}"));
+                    if let Some(node) = &self.cfg.node {
+                        spec = spec.env("IDN_NODE", node);
+                    }
                     (Some(Keeper::start(spec)), None)
                 }
                 _ => (None, Some("needs idn-codec on this machine".to_owned())),
@@ -217,5 +220,37 @@ mod tests {
             Vec::new()
         });
         assert!(held);
+    }
+
+    /// The Node the programs use is the one Voice was told of.
+    #[cfg(unix)]
+    #[test]
+    fn its_programs_are_told_the_node() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = idn_common::testing::TempDir::new("voice-feed-node");
+        // A stand-in for idn-codec: writes which Node it was given, then waits.
+        let (exe, said) = (dir.join("idn-codec"), dir.join("said"));
+        let script = format!(
+            "#!/bin/sh\necho \"$IDN_NODE\" > '{}'\nexec sleep 30\n",
+            said.display()
+        );
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = VoiceConfig::new(dir.join("voice"));
+        cfg.codec = Some(exe);
+        cfg.feed_url = Some("ws://127.0.0.1:9/voice/ws".into());
+        cfg.node = Some("/run/of-its-own/node.sock".into());
+        let f = Feeds::new(Arc::new(cfg));
+        let channel: Channel = serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "Desk", "kind": "walkie", "half_duplex": false, "limit_s": 0,
+            "access": "open", "talk_source": "FOH (Desk)",
+        }))
+        .unwrap();
+        f.sync(|| vec![channel]);
+        let told = || std::fs::read_to_string(&said).unwrap_or_default();
+        let ok = idn_common::testing::wait_until(Duration::from_secs(10), || {
+            told().trim() == "/run/of-its-own/node.sock"
+        });
+        assert!(ok, "{:?}", told());
     }
 }

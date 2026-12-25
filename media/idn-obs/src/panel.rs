@@ -15,6 +15,7 @@
 //!   when it is refused. It needs the header `X-IDN-OBS: 1`, which no web page elsewhere
 //!   can send (403 without).
 
+use crate::entry::guarded;
 use crate::{ffi, log, names};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::Output;
@@ -30,36 +31,99 @@ use std::sync::{Arc, Mutex, Weak};
 /// one if a second OBS has it).
 const PORT: u16 = idn_common::ports::OBS_PANEL;
 
-/// The output OBS made for us.
-struct Obj(*mut ffi::obs_output_t);
-// SAFETY: libobs outputs are reference counted and may be used from any thread; this
-// one is only started and stopped on OBS's UI thread (`obs_queue_task`).
-unsafe impl Send for Obj {}
+/// Which of the two outputs: OBS's program, or its preview. Both are made, started,
+/// stopped and told of in the same way; what differs is here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Which {
+    Program,
+    Preview,
+}
 
-/// The preview's output and the view that renders the preview scene for it.
-struct PreviewObj {
+impl Which {
+    const ALL: [Which; 2] = [Which::Program, Which::Preview];
+
+    fn of(preview: bool) -> Which {
+        if preview {
+            Which::Preview
+        } else {
+            Which::Program
+        }
+    }
+
+    fn is_preview(self) -> bool {
+        self == Which::Preview
+    }
+
+    /// Its on/off setting.
+    fn enabled_key(self) -> &'static str {
+        match self {
+            Which::Program => "enabled",
+            Which::Preview => "preview_enabled",
+        }
+    }
+
+    /// Whether `settings` have it on.
+    fn enabled(self, settings: &Value) -> bool {
+        settings[self.enabled_key()] == true
+    }
+
+    /// Its name in OBS.
+    fn name(self) -> &'static CStr {
+        match self {
+            Which::Program => names::OUTPUT_NAME,
+            Which::Preview => names::PREVIEW_OUTPUT_NAME,
+        }
+    }
+
+    /// What is said when it didn't start and OBS has no reason.
+    fn not_started(self) -> &'static str {
+        match self {
+            Which::Program => "the output didn't start (see OBS's log)",
+            Which::Preview => "the preview's output didn't start (see OBS's log)",
+        }
+    }
+}
+
+/// An output OBS made for us, and for the preview the view that renders the preview scene
+/// for it (null for the program's).
+struct Running {
     out: *mut ffi::obs_output_t,
     view: *mut ffi::obs_view_t,
 }
-// SAFETY: as `Obj`; the view too is only made, changed and destroyed on OBS's UI thread.
-unsafe impl Send for PreviewObj {}
+// SAFETY: libobs outputs are reference counted and may be used from any thread; this one
+// is only started and stopped, and its view only made, changed and destroyed, on OBS's UI
+// thread (`obs_queue_task`).
+unsafe impl Send for Running {}
+
+/// One of the outputs, as it is now.
+#[derive(Default)]
+struct Side {
+    running: Option<Running>,
+    /// The running output's library side (receivers), from `output.rs`.
+    live: Weak<Output>,
+    error: Option<String>,
+}
 
 #[derive(Default)]
 struct State {
     /// The settings as saved: the output's (`name`, `quality`, `encoding`,
-    /// `video_threads`, `use_node`, `passphrase`, `server`, `trust_dir`) and `enabled`.
+    /// `video_threads`, `use_node`, `passphrase`, `server`, `trust_dir`), `enabled`, and
+    /// the preview's `preview_enabled` and `preview_name`.
     settings: Value,
-    output: Option<Obj>,
-    /// The running output's library side (receivers), from `output.rs`.
-    live: Weak<Output>,
-    error: Option<String>,
-    /// The same for the preview's output (`preview_enabled`, `preview_name`).
-    preview: Option<PreviewObj>,
-    live_preview: Weak<Output>,
-    preview_error: Option<String>,
+    program: Side,
+    preview: Side,
     /// The local API's address (`http://127.0.0.1:PORT/api/v1/`), empty when it couldn't
     /// start.
     api: String,
+}
+
+impl State {
+    fn side(&mut self, which: Which) -> &mut Side {
+        match which {
+            Which::Program => &mut self.program,
+            Which::Preview => &mut self.preview,
+        }
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -104,14 +168,10 @@ fn save(settings: &Value) {
 /// or stopped or failed.
 pub(crate) fn note(preview: bool, live: Option<&Arc<Output>>, error: Option<String>) {
     if let Some(s) = STATE.lock_ok().as_mut() {
-        let (l, e) = if preview {
-            (&mut s.live_preview, &mut s.preview_error)
-        } else {
-            (&mut s.live, &mut s.error)
-        };
-        *l = live.map(Arc::downgrade).unwrap_or_default();
+        let side = s.side(Which::of(preview));
+        side.live = live.map(Arc::downgrade).unwrap_or_default();
         if error.is_some() || live.is_some() {
-            *e = error;
+            side.error = error;
         }
     }
 }
@@ -161,30 +221,32 @@ pub(crate) fn start() {
     unsafe { ffi::obs_frontend_add_event_callback(Some(on_event), std::ptr::null_mut()) };
 }
 
-/// At unload: the output stopped and let go.
+/// At unload: the outputs stopped and let go.
 pub(crate) fn stop() {
     STOP.store(true, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: the callback and data added in `start`.
     unsafe { ffi::obs_frontend_remove_event_callback(Some(on_event), std::ptr::null_mut()) };
-    stop_output();
-    stop_preview();
+    Which::ALL.into_iter().for_each(stop_output);
 }
 
 unsafe extern "C" fn on_event(event: ffi::obs_frontend_event, _: *mut c_void) {
+    guarded("IDN Output: frontend event", (), || frontend_event(event));
+}
+
+/// What the outputs do at one of the frontend's events (on OBS's UI thread).
+fn frontend_event(event: ffi::obs_frontend_event) {
     match event {
         // Started with OBS when it was on.
         ffi::obs_frontend_event_OBS_FRONTEND_EVENT_FINISHED_LOADING => {
-            let (on, preview) = STATE.lock_ok().as_ref().map_or((false, false), |s| {
-                (
-                    s.settings["enabled"] == true,
-                    s.settings["preview_enabled"] == true,
-                )
-            });
-            if on {
-                start_output();
-            }
-            if preview {
-                start_preview();
+            let on = STATE
+                .lock_ok()
+                .as_ref()
+                .map(|s| Which::ALL.map(|w| w.enabled(&s.settings)))
+                .unwrap_or_default();
+            for (which, on) in Which::ALL.into_iter().zip(on) {
+                if on {
+                    start_output(which);
+                }
             }
         }
         // The preview follows the preview scene (the current scene outside studio mode).
@@ -193,8 +255,7 @@ unsafe extern "C" fn on_event(event: ffi::obs_frontend_event, _: *mut c_void) {
         | ffi::obs_frontend_event_OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED
         | ffi::obs_frontend_event_OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED => retarget_preview(),
         ffi::obs_frontend_event_OBS_FRONTEND_EVENT_EXIT => {
-            stop_output();
-            stop_preview();
+            Which::ALL.into_iter().for_each(stop_output);
         }
         _ => {}
     }
@@ -217,56 +278,119 @@ unsafe fn why_not(out: *mut ffi::obs_output_t, general: &str) -> String {
     if why.is_empty() { general.into() } else { why }
 }
 
-/// Starts the output with the saved settings (on OBS's UI thread).
-fn start_output() {
-    let mut st = STATE.lock_ok();
-    let Some(s) = st.as_mut() else { return };
-    if s.output.is_some() {
-        return;
-    }
-    let settings = output_page::for_output(&s.settings, false);
-    let Ok(text) = CString::new(settings.to_string()) else {
-        return;
-    };
-    // SAFETY: on OBS's UI thread; the data is released once the output has its own, the
-    // output is checked non-null and then either kept or released once, and its error text
-    // is copied while it lives.
+/// Makes output `which` with `settings` (JSON), not started yet (on OBS's UI thread). The
+/// preview's is given a view of the preview scene, rendered at OBS's output size and rate,
+/// and OBS's sound.
+fn make_output(which: Which, settings: &CStr) -> Result<Running, String> {
+    // SAFETY: on OBS's UI thread; the view is ours, the scene is released after the view
+    // takes its own reference, the data once the output has its own, and every pointer is
+    // checked before use and let go once on each path.
     unsafe {
-        let data = ffi::obs_data_create_from_json(text.as_ptr());
+        let mut view = std::ptr::null_mut();
+        let mut video = std::ptr::null_mut();
+        if which.is_preview() {
+            view = ffi::obs_view_create();
+            show_preview_scene(view);
+            video = ffi::obs_view_add(view);
+            if video.is_null() {
+                ffi::obs_view_destroy(view);
+                return Err("OBS couldn't render the preview".into());
+            }
+        }
+        let data = ffi::obs_data_create_from_json(settings.as_ptr());
         let out = ffi::obs_output_create(
             names::OUTPUT_ID.as_ptr(),
-            names::OUTPUT_NAME.as_ptr(),
+            which.name().as_ptr(),
             data,
             std::ptr::null_mut(),
         );
         ffi::obs_data_release(data);
         if out.is_null() {
-            s.error = Some("OBS couldn't make the output".into());
-            return;
+            let_view_go(view);
+            return Err("OBS couldn't make the output".into());
         }
-        s.error = None;
-        drop(st);
-        let ok = ffi::obs_output_start(out);
-        let mut st = STATE.lock_ok();
-        let Some(s) = st.as_mut() else { return };
-        if ok {
-            s.output = Some(Obj(out));
-        } else {
-            s.error = Some(why_not(out, "the output didn't start (see OBS's log)"));
-            ffi::obs_output_release(out);
+        if !video.is_null() {
+            ffi::obs_output_set_media(out, video, ffi::obs_get_audio());
+        }
+        Ok(Running { out, view })
+    }
+}
+
+/// Takes a view of ours off OBS's rendering and destroys it; nothing for null.
+///
+/// # Safety
+/// `view` is null, or ours, added with `obs_view_add` and not let go yet; on OBS's UI
+/// thread.
+unsafe fn let_view_go(view: *mut ffi::obs_view_t) {
+    if view.is_null() {
+        return;
+    }
+    // SAFETY: the caller's view, not used again.
+    unsafe {
+        ffi::obs_view_remove(view);
+        ffi::obs_view_set_source(view, 0, std::ptr::null_mut());
+        ffi::obs_view_destroy(view);
+    }
+}
+
+impl Running {
+    /// Released, with its view (on OBS's UI thread; stopped first if it was started).
+    fn let_go(self) {
+        // SAFETY: our reference and our view, consumed here, so let go once.
+        unsafe {
+            ffi::obs_output_release(self.out);
+            let_view_go(self.view);
         }
     }
 }
 
-/// Stops the output and lets it go (on OBS's UI thread).
-fn stop_output() {
-    let out = STATE.lock_ok().as_mut().and_then(|s| s.output.take());
-    if let Some(Obj(out)) = out {
-        // SAFETY: our reference, taken out of the state, so stopped and released once.
-        unsafe {
-            ffi::obs_output_stop(out);
-            ffi::obs_output_release(out);
+/// Starts output `which` with the saved settings (on OBS's UI thread); nothing when it
+/// runs.
+fn start_output(which: Which) {
+    let settings = {
+        let mut st = STATE.lock_ok();
+        let Some(s) = st.as_mut() else { return };
+        if s.side(which).running.is_some() {
+            return;
         }
+        output_page::for_output(&s.settings, which.is_preview()).to_string()
+    };
+    let Ok(settings) = CString::new(settings) else {
+        return;
+    };
+    let started = make_output(which, &settings).and_then(|r| {
+        if let Some(s) = STATE.lock_ok().as_mut() {
+            s.side(which).error = None;
+        }
+        // (The state let go: `note` takes it while the output starts.)
+        // SAFETY: the output just made, held until `let_go`.
+        if unsafe { ffi::obs_output_start(r.out) } {
+            return Ok(r);
+        }
+        // SAFETY: as above.
+        let why = unsafe { why_not(r.out, which.not_started()) };
+        r.let_go();
+        Err(why)
+    });
+    let mut st = STATE.lock_ok();
+    let Some(s) = st.as_mut() else { return };
+    let side = s.side(which);
+    match started {
+        Ok(r) => side.running = Some(r),
+        Err(e) => side.error = Some(e),
+    }
+}
+
+/// Stops output `which` and lets it go (on OBS's UI thread); nothing when it doesn't run.
+fn stop_output(which: Which) {
+    let running = STATE
+        .lock_ok()
+        .as_mut()
+        .and_then(|s| s.side(which).running.take());
+    if let Some(r) = running {
+        // SAFETY: our reference, taken out of the state, so stopped once.
+        unsafe { ffi::obs_output_stop(r.out) };
+        r.let_go();
     }
 }
 
@@ -284,80 +408,18 @@ fn preview_scene() -> *mut ffi::obs_source_t {
     }
 }
 
-/// Starts the preview's output: a view of the preview scene, rendered at OBS's output
-/// size and rate, as a second IDN output with OBS's sound (on OBS's UI thread).
-fn start_preview() {
-    let mut st = STATE.lock_ok();
-    let Some(s) = st.as_mut() else { return };
-    if s.preview.is_some() {
-        return;
-    }
-    let settings = output_page::for_output(&s.settings, true);
-    let Ok(text) = CString::new(settings.to_string()) else {
-        return;
-    };
-    // SAFETY: on OBS's UI thread; the view is ours, the scene is released after the view
-    // takes its own reference, and every pointer is checked before use and let go once on
-    // each path.
+/// Points `view` at the scene now in preview.
+///
+/// # Safety
+/// `view` is ours; on OBS's UI thread.
+unsafe fn show_preview_scene(view: *mut ffi::obs_view_t) {
+    let scene = preview_scene();
+    // SAFETY: the caller's view; the scene is released after the view takes its own
+    // reference.
     unsafe {
-        let view = ffi::obs_view_create();
-        let scene = preview_scene();
         ffi::obs_view_set_source(view, 0, scene);
         if !scene.is_null() {
             ffi::obs_source_release(scene);
-        }
-        let video = ffi::obs_view_add(view);
-        if video.is_null() {
-            ffi::obs_view_destroy(view);
-            s.preview_error = Some("OBS couldn't render the preview".into());
-            return;
-        }
-        let data = ffi::obs_data_create_from_json(text.as_ptr());
-        let out = ffi::obs_output_create(
-            names::OUTPUT_ID.as_ptr(),
-            names::PREVIEW_OUTPUT_NAME.as_ptr(),
-            data,
-            std::ptr::null_mut(),
-        );
-        ffi::obs_data_release(data);
-        if out.is_null() {
-            ffi::obs_view_remove(view);
-            ffi::obs_view_destroy(view);
-            s.preview_error = Some("OBS couldn't make the output".into());
-            return;
-        }
-        ffi::obs_output_set_media(out, video, ffi::obs_get_audio());
-        s.preview_error = None;
-        drop(st);
-        let ok = ffi::obs_output_start(out);
-        let mut st = STATE.lock_ok();
-        let Some(s) = st.as_mut() else { return };
-        if ok {
-            s.preview = Some(PreviewObj { out, view });
-        } else {
-            s.preview_error = Some(why_not(
-                out,
-                "the preview's output didn't start (see OBS's log)",
-            ));
-            ffi::obs_output_release(out);
-            ffi::obs_view_remove(view);
-            ffi::obs_view_destroy(view);
-        }
-    }
-}
-
-/// Stops the preview's output and its view (on OBS's UI thread).
-fn stop_preview() {
-    let p = STATE.lock_ok().as_mut().and_then(|s| s.preview.take());
-    if let Some(p) = p {
-        // SAFETY: our output and view, taken out of the state, so stopped, released and
-        // destroyed once.
-        unsafe {
-            ffi::obs_output_stop(p.out);
-            ffi::obs_output_release(p.out);
-            ffi::obs_view_remove(p.view);
-            ffi::obs_view_set_source(p.view, 0, std::ptr::null_mut());
-            ffi::obs_view_destroy(p.view);
         }
     }
 }
@@ -365,65 +427,50 @@ fn stop_preview() {
 /// Points the preview's view at the scene now in preview (on OBS's UI thread).
 fn retarget_preview() {
     let st = STATE.lock_ok();
-    let Some(view) = st.as_ref().and_then(|s| s.preview.as_ref()).map(|p| p.view) else {
+    let Some(r) = st.as_ref().and_then(|s| s.preview.running.as_ref()) else {
         return;
     };
-    // SAFETY: the view stays ours while the state lock is held; the scene is released after
-    // the view takes its own reference.
-    unsafe {
-        let scene = preview_scene();
-        ffi::obs_view_set_source(view, 0, scene);
-        if !scene.is_null() {
-            ffi::obs_source_release(scene);
-        }
-    }
+    // SAFETY: the view stays ours while the state lock is held.
+    unsafe { show_preview_scene(r.view) };
 }
 
-/// What to do on OBS's UI thread.
+/// What to do with an output on OBS's UI thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
     Start,
     Stop,
     Restart,
-    StartPreview,
-    StopPreview,
-    RestartPreview,
 }
 
 unsafe extern "C" fn run_op(param: *mut c_void) {
-    // SAFETY: the `Box<Op>` from `on_ui`; OBS runs each task once.
-    let op = unsafe { Box::from_raw(param as *mut Op) };
-    run(*op);
+    // SAFETY: the `Box<(Which, Op)>` from `on_ui`; OBS runs each task once.
+    let task = unsafe { Box::from_raw(param as *mut (Which, Op)) };
+    guarded("IDN Output: UI task", (), || run(task.0, task.1));
 }
 
-/// Runs `op` (on OBS's UI thread), unless the plugin is stopping.
-fn run(op: Op) {
+/// Runs `op` on output `which` (on OBS's UI thread), unless the plugin is stopping.
+fn run(which: Which, op: Op) {
     if STOP.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     match op {
-        Op::Start => start_output(),
-        Op::Stop => stop_output(),
+        Op::Start => start_output(which),
+        Op::Stop => stop_output(which),
         Op::Restart => {
-            stop_output();
-            start_output();
-        }
-        Op::StartPreview => start_preview(),
-        Op::StopPreview => stop_preview(),
-        Op::RestartPreview => {
-            stop_preview();
-            start_preview();
+            stop_output(which);
+            start_output(which);
         }
     }
 }
 
 /// Runs `op` on OBS's UI thread and waits for it: at once when called there.
-fn on_ui(op: Op) {
+fn on_ui(which: Which, op: Op) {
     // SAFETY: a plain libobs query about the calling thread.
     if unsafe { ffi::obs_in_task_thread(ffi::obs_task_type_OBS_TASK_UI) } {
-        run(op);
+        run(which, op);
         return;
     }
-    let p = Box::into_raw(Box::new(op)) as *mut c_void;
+    let p = Box::into_raw(Box::new((which, op))) as *mut c_void;
     // SAFETY: the box goes to `run_op`, which takes it back; not on OBS's UI thread (seen
     // above), so waiting for it can't wait on itself.
     unsafe { ffi::obs_queue_task(ffi::obs_task_type_OBS_TASK_UI, Some(run_op), p, true) };
@@ -450,55 +497,42 @@ pub fn state() -> Value {
     let mut settings = s.settings.clone();
     let has_pass = output_page::has_passphrase(&settings);
     settings["passphrase"] = json!("");
-    let (running, frames, dropped) = match &s.output {
+    let mut v = side_state(&s.program);
+    v["preview"] = side_state(&s.preview);
+    v["settings"] = settings;
+    v["passphrase_set"] = json!(has_pass);
+    v["api"] = json!(s.api);
+    v
+}
+
+/// How one output does: its part of [`state`].
+fn side_state(side: &Side) -> Value {
+    let (running, frames, dropped) = match &side.running {
         // SAFETY: the output stays ours while the state lock is held (`stop_output` takes
         // it out under the lock first); these libobs getters may be called from any thread.
-        Some(Obj(o)) => unsafe {
+        Some(r) => unsafe {
             (
-                ffi::obs_output_active(*o),
-                ffi::obs_output_get_total_frames(*o),
-                ffi::obs_output_get_frames_dropped(*o),
+                ffi::obs_output_active(r.out),
+                ffi::obs_output_get_total_frames(r.out),
+                ffi::obs_output_get_frames_dropped(r.out),
             )
         },
         None => (false, 0, 0),
     };
-    let live = s.live.upgrade();
-    let (p_running, p_frames, p_dropped) = match &s.preview {
-        // SAFETY: as above, for the preview's output.
-        Some(p) => unsafe {
-            (
-                ffi::obs_output_active(p.out),
-                ffi::obs_output_get_total_frames(p.out),
-                ffi::obs_output_get_frames_dropped(p.out),
-            )
-        },
-        None => (false, 0, 0),
-    };
-    let live_preview = s.live_preview.upgrade();
+    let live = side.live.upgrade();
     json!({
-        "preview": {
-            "running": p_running,
-            "full_name": live_preview.as_ref().map(|o| o.name().to_owned()),
-            "receivers": live_preview.as_ref().map_or(0, |o| o.receivers()),
-            "frames": p_frames,
-            "dropped": p_dropped,
-            "error": s.preview_error,
-        },
-        "settings": settings,
-        "passphrase_set": has_pass,
         "running": running,
         "full_name": live.as_ref().map(|o| o.name().to_owned()),
         "receivers": live.as_ref().map_or(0, |o| o.receivers()),
         "frames": frames,
         "dropped": dropped,
-        "error": s.error,
-        "api": s.api,
+        "error": side.error,
     })
 }
 
-/// A change (checked by the kit), saved. Says whether the program's and the preview's
-/// outputs need starting again.
-fn apply(v: &Value) -> Result<(Value, bool, bool), String> {
+/// A change (checked by the kit), saved. Says for each output (as [`Which::ALL`] lists
+/// them) what is to be done with it, if anything.
+fn apply(v: &Value) -> Result<[Option<Op>; 2], String> {
     let mut st = STATE.lock_ok();
     let s = st.as_mut().ok_or("not ready")?;
     let before = s.settings.clone();
@@ -514,11 +548,24 @@ fn apply(v: &Value) -> Result<(Value, bool, bool), String> {
     {
         idn_common::fsutil::remove_set_asides(&f);
     }
-    // A running output takes new settings by starting again.
-    let changed = |preview| {
-        output_page::for_output(&before, preview) != output_page::for_output(&s.settings, preview)
-    };
-    Ok((s.settings.clone(), changed(false), changed(true)))
+    Ok(Which::ALL.map(|which| {
+        // A running output takes new settings by starting again.
+        let of = |settings| output_page::for_output(settings, which.is_preview());
+        let changed = of(&before) != of(&s.settings);
+        let running = s.side(which).running.is_some();
+        what_to_do(which.enabled(&s.settings), running, changed)
+    }))
+}
+
+/// What an output needs after a change: whether it is `on` in the settings, whether it is
+/// `running`, and whether what it runs with `changed`.
+fn what_to_do(on: bool, running: bool, changed: bool) -> Option<Op> {
+    match (on, running) {
+        (true, false) => Some(Op::Start),
+        (false, true) => Some(Op::Stop),
+        (true, true) if changed => Some(Op::Restart),
+        _ => None,
+    }
 }
 
 /// Changes the outputs' settings, as `POST /api/v1/settings` does: `patch` is a JSON
@@ -533,21 +580,10 @@ fn apply(v: &Value) -> Result<(Value, bool, bool), String> {
 /// there; from another thread this waits for it). Before the frontend has loaded: an
 /// error ("not ready").
 pub fn change_settings(patch: &Value) -> Result<Value, String> {
-    let (settings, changed, changed_preview) = apply(patch)?;
-    let (running, preview_running) = STATE.lock_ok().as_ref().map_or((false, false), |s| {
-        (s.output.is_some(), s.preview.is_some())
-    });
-    match (settings["enabled"] == true, running) {
-        (true, false) => on_ui(Op::Start),
-        (false, true) => on_ui(Op::Stop),
-        (true, true) if changed => on_ui(Op::Restart),
-        _ => {}
-    }
-    match (settings["preview_enabled"] == true, preview_running) {
-        (true, false) => on_ui(Op::StartPreview),
-        (false, true) => on_ui(Op::StopPreview),
-        (true, true) if changed_preview => on_ui(Op::RestartPreview),
-        _ => {}
+    for (which, op) in Which::ALL.into_iter().zip(apply(patch)?) {
+        if let Some(op) = op {
+            on_ui(which, op);
+        }
     }
     Ok(state())
 }
@@ -579,5 +615,40 @@ fn handle(r: Request) -> Response {
             }
         }
         _ => err("404 Not Found", "no such page"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A change starts, stops or restarts an output only when it must.
+    #[test]
+    fn an_output_follows_its_settings() {
+        assert_eq!(what_to_do(true, false, false), Some(Op::Start));
+        assert_eq!(what_to_do(false, true, true), Some(Op::Stop));
+        assert_eq!(what_to_do(true, true, true), Some(Op::Restart));
+        assert_eq!(what_to_do(true, true, false), None);
+        assert_eq!(what_to_do(false, false, true), None);
+    }
+
+    /// Each output reads its own switch.
+    #[test]
+    fn each_output_has_its_own_switch() {
+        let settings = json!({"enabled": true, "preview_enabled": false});
+        assert_eq!(Which::ALL.map(|w| w.enabled(&settings)), [true, false]);
+        assert!(!Which::Preview.enabled(&json!({})));
+    }
+
+    /// One output's fault is its own, and the state has the same fields for both.
+    #[test]
+    fn the_outputs_are_told_apart() {
+        let mut s = State::default();
+        s.side(Which::of(true)).error = Some("why".into());
+        assert_eq!(side_state(&s.program)["error"], Value::Null);
+        assert_eq!(side_state(&s.preview)["error"], "why");
+        for key in ["running", "full_name", "receivers", "frames", "dropped"] {
+            assert!(side_state(&s.program).get(key).is_some(), "{key}");
+        }
     }
 }

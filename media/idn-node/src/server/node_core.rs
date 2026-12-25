@@ -113,6 +113,7 @@ impl NodeCore {
             routes: Mutex::new(RouteTable::load(&site_files.join("routes.xml"))),
             clock: Mutex::new((None, (0, 0), None)),
             clock_auto: Mutex::new((false, std::time::Instant::now())),
+            clock_joined: Mutex::default(),
             offsets: Mutex::default(),
             node_services: Mutex::new(BTreeMap::new()),
             alerts: alerts.clone(),

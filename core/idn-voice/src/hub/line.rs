@@ -66,10 +66,12 @@ pub(super) fn conversation(
     who: &Who,
     channel: u32,
     to: Option<&str>,
-) -> Result<Option<Conversation>, String> {
+) -> Result<Option<Conversation>, Refusal> {
     if !is_line(st, channel) {
         return match to {
-            Some(_) => Err("one member of a channel: in a dispatch line only".into()),
+            Some(_) => {
+                Err(Code::BadRequest.why("one member of a channel: in a dispatch line only"))
+            }
             None => Ok(None),
         };
     }
@@ -78,19 +80,23 @@ pub(super) fn conversation(
             return Ok(None);
         };
         let name = driver_in(st, channel, key)
-            .ok_or_else(|| format!("{key} is not a driver in this line"))?;
+            .ok_or_else(|| Code::NotFound.why(format!("{key} is not a driver in this line")))?;
         return Ok(Some(Conversation {
             key: key.to_owned(),
             name: name.to_owned(),
         }));
     }
     if to.is_some() {
-        return Err("talking to one driver in a dispatch line is for dispatch".into());
+        return Err(
+            Code::NotAllowed.why("talking to one driver in a dispatch line is for dispatch")
+        );
     }
     // (A program, a guest, or a site user named like a handset's key: nobody's
     // conversation is theirs, and it is never made another's.)
     if !who.answers_to(who.key()) {
-        return Err("a dispatch line is for signed-in drivers and dispatchers".into());
+        return Err(
+            Code::NotAllowed.why("a dispatch line is for signed-in drivers and dispatchers")
+        );
     }
     Ok(Some(Conversation {
         key: who.key().to_owned(),
@@ -377,7 +383,7 @@ mod tests {
     #[test]
     fn one_driver_is_named_by_dispatch_in_a_line_only() {
         let y = Yard::new();
-        let start = |id: Sid, t: Target| y.h.talk_start(id, t, 0).unwrap_err();
+        let start = |id: Sid, t: Target| y.h.talk_start(id, t, 0).unwrap_err().text;
         assert!(start(y.dan.id, y.to("eve")).contains("for dispatch"));
         assert!(start(y.dan.id, y.to("dan")).contains("for dispatch"));
         assert!(start(y.bob.id, y.to("fay")).contains("not a driver"));
@@ -411,7 +417,7 @@ mod tests {
         let (dan, eve, bob, cat) = (y.dan.id, y.eve.id, y.bob.id, y.cat.id);
         y.h.talk_start(bob, y.to("dan"), 0).unwrap();
         y.quiet();
-        assert_eq!(y.h.talk_start(dan, y.all(), 0).unwrap_err(), "busy");
+        assert_eq!(y.h.talk_start(dan, y.all(), 0).unwrap_err().text, "busy");
         let busy = y.dan.told("busy");
         assert_eq!(busy[0]["by"], "bob");
         assert_eq!(busy[0]["conversation"], "dan");
@@ -431,7 +437,10 @@ mod tests {
         let mut s = y.h.settings();
         s.dispatch_waits_for_dispatch = true;
         y.h.put_settings(s).unwrap();
-        assert_eq!(y.h.talk_start(bob, y.to("dan"), 0).unwrap_err(), "busy");
+        assert_eq!(
+            y.h.talk_start(bob, y.to("dan"), 0).unwrap_err().text,
+            "busy"
+        );
         // Announcements and all-calls wait for nobody and cut nobody off.
         y.h.talk_start(bob, y.all(), 0).unwrap();
         assert!(y.talking(eve) && y.talking(cat));

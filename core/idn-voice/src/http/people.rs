@@ -14,6 +14,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use idn_common::code::{Code, Refusal};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
@@ -131,10 +132,10 @@ pub(crate) struct SignIn {
 
 /// A connection's first message, if it is an `auth` (§12): the one way in for a
 /// connection that signs in by its first message.
-pub(crate) fn auth_message(first: Option<Value>) -> Result<Value, &'static str> {
+pub(crate) fn auth_message(first: Option<Value>) -> Result<Value, Refusal> {
     first
         .filter(|a| a["t"] == "auth")
-        .ok_or("the first frame is auth")
+        .ok_or_else(|| Code::BadRequest.why("the first frame is auth"))
 }
 
 /// Who an `auth` message signs in: its `credential` taken as the WebSocket's Bearer is
@@ -143,7 +144,7 @@ pub(crate) fn auth_message(first: Option<Value>) -> Result<Value, &'static str> 
 /// HTTPS (the link's QUIC, this server's TLS, a trusted tunnel's) or the site takes such
 /// credentials over plain HTTP: a credential that crosses HTTPS only is refused
 /// otherwise.
-pub(crate) async fn sign_in(v: &Voice, auth: &Value, https: bool) -> Result<SignIn, String> {
+pub(crate) async fn sign_in(v: &Voice, auth: &Value, https: bool) -> Result<SignIn, Refusal> {
     let credential = auth["credential"]
         .as_str()
         .unwrap_or_default()
@@ -152,9 +153,10 @@ pub(crate) async fn sign_in(v: &Voice, auth: &Value, https: bool) -> Result<Sign
     let v2 = v.clone();
     let (kind, who) = tokio::task::spawn_blocking(move || identify(&v2, &credential))
         .await
-        .unwrap_or(Err(super::NOT_OURS))?;
+        .unwrap_or(Err(super::NOT_OURS))
+        .map_err(|why| Code::NotSignedIn.why(why))?;
     if kind.needs_https() && !https {
-        return Err(https_only(v));
+        return Err(Code::NotAllowed.why(https_only(v)));
     }
     let resume = auth["resume"]
         .as_str()

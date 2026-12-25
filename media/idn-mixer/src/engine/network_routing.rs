@@ -143,12 +143,10 @@ impl Console {
         Ok(())
     }
 
-    /// Whether `tx` names this desk's transmitter: by itself, or with this machine's
-    /// name (`HOST (Mixer)`; any machine's desk called "Mixer" passed before).
+    /// Whether `tx` is this desk's transmitter: its full name, `HOST (Mixer)`, in any case
+    /// (another machine's desk called "Mixer" isn't).
     fn is_desks_transmitter(&self, tx: &str) -> bool {
-        let own = self.shared.out.name();
-        let host = idn_open_protocol::discovery::hostname().to_uppercase();
-        !tx.is_empty() && (tx == own || tx.eq_ignore_ascii_case(&format!("{host} ({own})")))
+        tx.eq_ignore_ascii_case(self.shared.out.name())
     }
 
     /// A receiver's routes on this machine: (channel, transmitter).

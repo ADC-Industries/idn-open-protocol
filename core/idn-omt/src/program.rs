@@ -85,10 +85,7 @@ pub fn main() {
         }
         Some("recv") => {
             let src = source.unwrap_or_else(|| fail(USAGE));
-            let own = src
-                .split_once('(')
-                .map_or(src.as_str(), |(_, n)| n.trim_end_matches(')'))
-                .to_owned();
+            let own = own_name(&src).to_owned();
             recv(
                 &src,
                 &name.unwrap_or(format!("OMT {own}")),
@@ -98,10 +95,7 @@ pub fn main() {
         }
         Some("send") => {
             let src = source.unwrap_or_else(|| fail(USAGE));
-            let own = src
-                .split_once('(')
-                .map_or(src.as_str(), |(_, n)| n.trim_end_matches(')'))
-                .to_owned();
+            let own = own_name(&src).to_owned();
             send(&src, &name.unwrap_or(own), quality, node.as_ref(), until);
         }
         _ => {
@@ -109,6 +103,12 @@ pub fn main() {
             std::process::exit(2)
         }
     }
+}
+
+/// The name part of source `src` (`HOST (name)`), or `src` itself (an address).
+fn own_name(src: &str) -> &str {
+    let src = src.trim();
+    idn_open_protocol::discovery::split_full_name(src).map_or(src, |(_, name)| name)
 }
 
 /// An OMT source as an IDN source, until `until`.

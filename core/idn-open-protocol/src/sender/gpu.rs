@@ -136,21 +136,41 @@ impl Sender {
     /// [`use_gpu`](Self::use_gpu) (planes `from`, `STORAGE`): receivers on this machine on
     /// the same GPU take it from there (§E.27). `src` is copied before this returns.
     #[cfg(feature = "gpu")]
-    pub fn send_gpu(&self, mut f: MediaFrame, src: &wgpu::Buffer, from: &[crate::gpu::PlaneAt]) {
-        // This process's taps on the GPU (a recorder, an input) get a copy there: the
-        // application's buffer holds the next picture by the time they use it.
-        // And for receivers whose SpeedHQ is encoded there (§E.27).
-        if f.gpu.is_none()
-            && (self.gpu_taps_wanting()
-                || (self.shq_sessions() && crate::node::video::shq_on_gpu_allowed())
-                || self.codec_gpu_sessions())
-        {
+    pub fn send_gpu(&self, f: MediaFrame, src: &wgpu::Buffer, from: &[crate::gpu::PlaneAt]) {
+        self.send_from_gpu(f, src, from, None);
+    }
+
+    /// Whether something of this output takes its pictures on the GPU other than from the
+    /// rings: this process's taps there (a recorder, an input), receivers whose SpeedHQ is
+    /// encoded there (§E.27; while `shq` says so) or whose codec is.
+    #[cfg(feature = "gpu")]
+    fn gpu_takers(&self, shq: fn() -> bool) -> bool {
+        self.gpu_taps_wanting() || (self.shq_sessions() && shq()) || self.codec_gpu_sessions()
+    }
+
+    /// [`send_gpu`](Self::send_gpu), and [`send_gpu_filled`](Self::send_gpu_filled) with
+    /// `fill`.
+    #[cfg(feature = "gpu")]
+    fn send_from_gpu(
+        &self,
+        mut f: MediaFrame,
+        src: &wgpu::Buffer,
+        from: &[crate::gpu::PlaneAt],
+        fill: Option<&mut crate::machine::PlaneFill>,
+    ) {
+        // What takes it on the GPU here gets a copy there: the application's buffer holds
+        // the next picture by the time it is used.
+        if f.gpu.is_none() && self.gpu_takers(crate::node::video::shq_on_gpu_allowed) {
             f.gpu = self.gpu_copy(src, from);
         }
         let f = self.numbered(f);
+        // The GPU ring first: the picture ring's header says where it is there.
         self.cache
             .machine
             .gpu_picture(&self.cache.gpu, &f, src, from);
+        if let Some(fill) = fill {
+            self.ring_filled(&f, fill);
+        }
         self.dispatch(f);
     }
 
@@ -172,10 +192,7 @@ impl Sender {
             return false;
         }
         // (Receivers whose SpeedHQ this output encodes: encoded there, §E.27.)
-        if self.gpu_taps_wanting()
-            || (self.shq_sessions() && crate::node::video::shq_on_gpu_wanted())
-            || self.codec_gpu_sessions()
-        {
+        if self.gpu_takers(crate::node::video::shq_on_gpu_wanted) {
             return true;
         }
         if !self.on_this_machine() {
@@ -191,24 +208,11 @@ impl Sender {
     #[cfg(feature = "gpu")]
     pub fn send_gpu_filled(
         &self,
-        mut f: MediaFrame,
+        f: MediaFrame,
         src: &wgpu::Buffer,
         from: &[crate::gpu::PlaneAt],
         fill: &mut crate::machine::PlaneFill,
     ) {
-        if f.gpu.is_none()
-            && (self.gpu_taps_wanting()
-                || (self.shq_sessions() && crate::node::video::shq_on_gpu_allowed())
-                || self.codec_gpu_sessions())
-        {
-            f.gpu = self.gpu_copy(src, from);
-        }
-        let f = self.numbered(f);
-        // The GPU ring first: the picture ring's header says where it is there.
-        self.cache
-            .machine
-            .gpu_picture(&self.cache.gpu, &f, src, from);
-        self.ring_filled(&f, fill);
-        self.dispatch(f);
+        self.send_from_gpu(f, src, from, Some(fill));
     }
 }

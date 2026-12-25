@@ -102,7 +102,8 @@ pub async fn mark_restored(store: endpoint::StoreOptions) -> napi::Result<()> {
 
 /// IDN's programs folder for the whole process, where Voice looks for `idn-codec` (its
 /// channels as sources, its IEM feeds) when an endpoint's Voice starts; unless set, the
-/// folder of the process's executable (Node.js's). Once: `false` when it was set already.
+/// folder of the process's executable (Node.js's). Once: `false` when another is set
+/// already, which stays.
 #[napi]
 pub fn set_programs_dir(dir: String) -> napi::Result<bool> {
     if dir.trim().is_empty() {

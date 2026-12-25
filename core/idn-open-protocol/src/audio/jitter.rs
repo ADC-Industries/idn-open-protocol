@@ -15,6 +15,19 @@ use std::time::{Duration, Instant};
 const BASE: Duration = Duration::from_secs(2);
 /// How long the lateness is kept, per second.
 const KEEP: usize = 120;
+/// A block that comes this much later, ms, than the one before it may be the first of a
+/// step: the source stalled and left the stalled sound out, so every block after it comes
+/// as late until the earliest arrival has moved on. (Only a jump from one block to the
+/// next: a delay that builds up over many blocks is the path's, and counts in full.
+/// Taken for a step at its first block 20 ms late, a queue that built up to 60 ms was
+/// measured as 20.) Such a step is counted once, in its first block: the blocks that stay
+/// at its level are set against it. (Counted in each, one stall was late in two seconds
+/// running, which is what a path that is late again and again looks like: the latency
+/// went up by the whole stall.) A block that comes back by half of this ends it: that
+/// was a late block, not a step, and the ones after it count in full.
+const STEP_MS: f64 = 20.0;
+/// How long a step is held: until the earliest arrival is one from after it.
+const STEP_HOLD: Duration = Duration::from_millis(2100);
 
 /// One lane's arrivals.
 #[derive(Debug, Default)]
@@ -27,6 +40,10 @@ pub(crate) struct Jitter {
     base: VecDeque<(Instant, f64)>,
     /// Per second since `start`: the largest lateness, newest last.
     seconds: VecDeque<(u64, f64)>,
+    /// The last step, while it is held: when it came and the offset it went to.
+    step: Option<(Instant, f64)>,
+    /// The offset of the block before this one.
+    prev: Option<f64>,
 }
 
 impl Jitter {
@@ -53,6 +70,27 @@ impl Jitter {
         }
         self.base.push_back((now, offset));
         let late = offset - self.base.front().map_or(offset, |(_, o)| *o);
+        // (The first block of all has none before it: no jump.)
+        let jumped = self
+            .prev
+            .replace(offset)
+            .is_some_and(|p| offset - p >= STEP_MS);
+        let late = match self.step {
+            Some((at, level))
+                if now.duration_since(at) <= STEP_HOLD && offset > level - STEP_MS / 2.0 =>
+            {
+                // (One step more on top of it: counted once as well. Without a jump,
+                // what it climbs above the step's level is the path's.)
+                if jumped {
+                    self.step = Some((now, offset));
+                }
+                (offset - level).max(0.0)
+            }
+            _ => {
+                self.step = (jumped && late >= STEP_MS).then_some((now, offset));
+                late
+            }
+        };
         let sec = now.duration_since(start).as_secs();
         match self.seconds.back_mut() {
             Some((s, m)) if *s == sec => *m = m.max(late),
@@ -163,6 +201,67 @@ mod tests {
         assert!((j.nth_ms(now, 30, 3, 2).unwrap() - 7.0).abs() < 1e-6);
         assert!(j.nth_ms(now, 30, 3, 3).unwrap() < 0.01);
         assert!(j.nth_ms(ms(10.0), 30, 3, 1).is_none());
+    }
+
+    /// A source that stalls for 120 ms and leaves that sound out: every block after it
+    /// comes 120 ms after its place. Late once, in the stall's second, not in the two
+    /// seconds after it too. Blocks late again and again, each followed by ones on time,
+    /// count every time.
+    #[test]
+    fn a_lasting_step_is_late_once() {
+        let t0 = Instant::now();
+        let ms = |m: f64| t0 + Duration::from_secs_f64(m / 1000.0);
+        let mut j = Jitter::default();
+        for k in 0..5000u32 {
+            // (The stall straddles no second: 2.9 s to 3.02 s.)
+            let at = f64::from(k) * 2.0 + if k >= 1450 { 120.0 } else { 0.0 };
+            let late = j.arrive(ms(at), 2.0);
+            match k {
+                1450 => assert!((late - 120.0).abs() < 1e-6, "{late}"),
+                _ => assert!(late.abs() < 1e-6, "k={k}: {late}"),
+            }
+        }
+        let now = ms(10_119.0);
+        assert!((j.nth_ms(now, 30, 3, 1).unwrap() - 120.0).abs() < 1e-6);
+        assert!(j.nth_ms(now, 30, 3, 2).unwrap() < 0.01);
+        // A second stall on top of the first, half a second later: what it adds.
+        let mut j = Jitter::default();
+        for k in 0..5000u32 {
+            let at = f64::from(k) * 2.0
+                + if k >= 1450 { 120.0 } else { 0.0 }
+                + if k >= 1700 { 50.0 } else { 0.0 };
+            let late = j.arrive(ms(at), 2.0);
+            if k == 1700 {
+                assert!((late - 50.0).abs() < 1e-6, "{late}");
+            }
+        }
+        // A rough path: every 50th block 30 ms late, the others on time.
+        let mut j = Jitter::default();
+        for k in 0..5000u32 {
+            let at = f64::from(k) * 2.0 + if k % 50 == 49 { 30.0 } else { 0.0 };
+            let late = j.arrive(ms(at), 2.0);
+            if k % 50 == 49 {
+                assert!((late - 30.0).abs() < 1e-6, "k={k}: {late}");
+            }
+        }
+        assert!((j.nth_ms(ms(10_029.0), 30, 3, 2).unwrap() - 30.0).abs() < 1e-6);
+    }
+
+    /// A delay that builds up block by block (a queue filling on the way) and drains
+    /// again is no step: it counts in full, however far it goes.
+    #[test]
+    fn a_delay_that_builds_up_counts_in_full() {
+        let t0 = Instant::now();
+        let ms = |m: f64| t0 + Duration::from_secs_f64(m / 1000.0);
+        let mut j = Jitter::default();
+        let mut worst = 0.0f64;
+        for k in 0..3000u32 {
+            // From 3 s: 1.2 ms more with each of 50 blocks, then back as fast.
+            let n = f64::from(k.saturating_sub(1500).min(100));
+            let delay = 1.2 * if n <= 50.0 { n } else { 100.0 - n };
+            worst = worst.max(j.arrive(ms(f64::from(k) * 2.0 + delay), 2.0));
+        }
+        assert!((worst - 60.0).abs() < 1e-6, "{worst}");
     }
 
     /// A sender's clock 100 ppm fast (its blocks come a little early, steadily): no

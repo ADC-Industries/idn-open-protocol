@@ -437,6 +437,6 @@ struct Enrolled<'a> {
 impl Enrolled<'_> {
     /// A message to the device.
     fn send(&self, xml: &str) -> io::Result<()> {
-        proto::send(&mut *self.w.lock_ok(), xml)
+        proto::send_or_shut(&mut self.w.lock_ok(), xml)
     }
 }

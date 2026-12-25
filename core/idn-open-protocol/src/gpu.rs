@@ -25,6 +25,7 @@ mod copy;
 mod external;
 mod host;
 mod picture;
+mod pipeline;
 mod pool;
 mod ring;
 mod scale;
@@ -38,6 +39,9 @@ pub use copy::*;
 pub use external::{dmabuf_modifiers, exportable_buffer, imports_dmabuf};
 pub use host::{import_host, request_device};
 pub use picture::*;
+pub use pipeline::{
+    Bind, bind_layout, compute_layout, compute_pipeline, compute_pipelines, render_pipeline, shader,
+};
 pub use pool::{
     AdapterOpts, Buffers, ErrorSlot, Software, Staging, adapter, adapter_name, block_on,
     catch_errors, instance, instance_descriptor, open_device, open_on, with_idn_defaults,

@@ -154,7 +154,8 @@ pub struct RouteLock {
     pub state: String,
     #[serde(default)]
     pub detail: String,
-    /// Why it last stopped passing straight through (`None`: it never did).
+    /// Why it last stopped passing straight through, or that it hasn't been locked yet
+    /// (`None`: locked, and it never stopped).
     #[serde(default)]
     pub why_stopped: Option<String>,
 }

@@ -15,7 +15,7 @@
 
 #![cfg(windows)]
 
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -27,6 +27,17 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
     LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
 };
+
+/// The names this file and the plugin share: the plugin's own source, compiled here too.
+#[path = "../../idn-obs/src/names.rs"]
+#[allow(dead_code)] // (the loader needs a few of them)
+mod names;
+use names::exports;
+
+/// The guard at the functions OBS calls: `idn_common`'s source, compiled here for the
+/// same reason as [`wide`] is written out.
+#[path = "../../../core/idn-common/src/entry.rs"]
+mod entry;
 
 /// The plugin's builds, newest first: the FFmpeg library that marks OBS's FFmpeg, and the
 /// plugin built against it.
@@ -196,13 +207,13 @@ fn open() -> Result<Plugin, String> {
             ),
         );
     }
-    let sym = |name: &str| {
-        let c = CString::new(name).expect("no NUL");
-        // SAFETY: a loaded module and a NUL-ended name.
-        unsafe { GetProcAddress(module, c.as_ptr().cast()) }
-    };
-    let need = |name: &str| {
-        sym(name).ok_or_else(|| format!("IDN plugin: {} has no {name}", path.display()))
+    // SAFETY: a loaded module and a NUL-ended name.
+    let sym = |name: &CStr| unsafe { GetProcAddress(module, name.as_ptr().cast()) };
+    let need = |name: &CStr| {
+        sym(name).ok_or_else(|| {
+            let name = name.to_string_lossy();
+            format!("IDN plugin: {} has no {name}", path.display())
+        })
     };
     // SAFETY: the plugin's exports have these signatures (media/idn-obs/src/lib.rs).
     unsafe {
@@ -210,21 +221,21 @@ fn open() -> Result<Plugin, String> {
             set_pointer: std::mem::transmute::<
                 unsafe extern "system" fn() -> isize,
                 unsafe extern "C" fn(*mut c_void),
-            >(need("obs_module_set_pointer")?),
+            >(need(exports::SET_POINTER)?),
             ver: std::mem::transmute::<
                 unsafe extern "system" fn() -> isize,
                 unsafe extern "C" fn() -> u32,
-            >(need("obs_module_ver")?),
+            >(need(exports::VER)?),
             load: std::mem::transmute::<
                 unsafe extern "system" fn() -> isize,
                 unsafe extern "C" fn() -> bool,
-            >(need("obs_module_load")?),
-            post_load: sym("obs_module_post_load").map(|f| {
+            >(need(exports::LOAD)?),
+            post_load: sym(exports::POST_LOAD).map(|f| {
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn()>(
                     f,
                 )
             }),
-            unload: sym("obs_module_unload").map(|f| {
+            unload: sym(exports::UNLOAD).map(|f| {
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn()>(
                     f,
                 )
@@ -252,15 +263,28 @@ fn log(level: i32, text: &str) {
     unsafe { blog(level, c"%s".as_ptr(), text.as_ptr()) };
 }
 
+/// Runs a module function's work; `safe` is the answer when it panics (a line in OBS's
+/// log, not the end of OBS).
+fn guarded<R>(name: &'static str, safe: R, f: impl FnOnce() -> R) -> R {
+    entry::guarded(
+        |m| log(LOG_ERROR, &format!("IDN plugin: {m}")),
+        name,
+        safe,
+        f,
+    )
+}
+
 // The pointer is OBS's, passed on as it came; nothing here reads through it.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_set_pointer(module: *mut c_void) {
     MODULE.store(module, Ordering::Relaxed);
-    if let Ok(p) = plugin() {
-        // SAFETY: the plugin's export; OBS's module pointer, as OBS hands it.
-        unsafe { (p.set_pointer)(module) };
-    }
+    guarded("obs_module_set_pointer", (), || {
+        if let Ok(p) = plugin() {
+            // SAFETY: the plugin's export; OBS's module pointer, as OBS hands it.
+            unsafe { (p.set_pointer)(module) };
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -270,54 +294,58 @@ pub extern "C" fn obs_current_module() -> *mut c_void {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_ver() -> u32 {
-    match plugin() {
+    guarded("obs_module_ver", API_VER, || match plugin() {
         // SAFETY: the plugin's export.
         Ok(p) => unsafe { (p.ver)() },
         Err(_) => API_VER,
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_name() -> *const c_char {
-    c"IDN Open Protocol".as_ptr()
+    names::MODULE_NAME.as_ptr()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_description() -> *const c_char {
-    c"IDN sources and outputs (NDI-Compatible network video) on the IDN Open Protocol".as_ptr()
+    names::MODULE_DESCRIPTION.as_ptr()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_load() -> bool {
-    match plugin() {
+    guarded("obs_module_load", false, || match plugin() {
         // SAFETY: the plugin's export, called once, as OBS calls it.
         Ok(p) => unsafe { (p.load)() },
         Err(e) => {
             log(LOG_ERROR, e);
             false
         }
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_post_load() {
-    if let Ok(Plugin {
-        post_load: Some(f), ..
-    }) = plugin()
-    {
-        // SAFETY: the plugin's export.
-        unsafe { f() };
-    }
+    guarded("obs_module_post_load", (), || {
+        if let Ok(Plugin {
+            post_load: Some(f), ..
+        }) = plugin()
+        {
+            // SAFETY: the plugin's export.
+            unsafe { f() };
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_unload() {
-    if let Ok(Plugin {
-        unload: Some(f), ..
-    }) = plugin()
-    {
-        // SAFETY: the plugin's export. The plugin stays loaded (its threads may outlive
-        // OBS's unload; it pins itself).
-        unsafe { f() };
-    }
+    guarded("obs_module_unload", (), || {
+        if let Ok(Plugin {
+            unload: Some(f), ..
+        }) = plugin()
+        {
+            // SAFETY: the plugin's export. The plugin stays loaded (its threads may outlive
+            // OBS's unload; it pins itself).
+            unsafe { f() };
+        }
+    });
 }

@@ -39,6 +39,8 @@
 //!   lines and machine links held until the application applies its revocations;
 //!   `IDN_QUIC` defaults to `[::]:29206` here.
 //! - `IDN_VOICE`: `off`: no IDN Voice at `/voice` (off with `IDN_SIDECAR`, else on).
+//! - `IDN_MESSAGING`: text messages in IDN Voice (unset: as `IDN_VOICE`); `on` with
+//!   `IDN_VOICE` off: Voice runs with messages alone.
 //! - `IDN_SITE_PASSWORD`: sets the site password at each start (8+ characters; the
 //!   example's placeholder is refused): the administrator `admin`'s, for the LAN API and
 //!   signing in to IDN Voice at `/voice` (§SM.3); also `admin-password`.
@@ -488,9 +490,10 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
     let sidecar_options = SidecarOptions {
         revocations_first: on_off("IDN_REVOCATIONS_FIRST", true),
         voice: config.voice.value,
+        messaging: config.messaging.value,
         voice_https: None,
     };
-    let voice = sidecar_options.voice;
+    let voice = sidecar_options.voice_options().runs();
     let sm = SiteManager::start(
         Config {
             data_dir: data.clone(),
@@ -1025,6 +1028,7 @@ mod tenants {
             endpoint: Some(SidecarOptions {
                 revocations_first: e.revocations_first,
                 voice: false,
+                messaging: None,
                 voice_https: None,
             }),
             // The tenant's own, never `IDN_SNAPSHOT_DIR` (shared by every tenant).

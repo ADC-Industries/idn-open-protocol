@@ -122,10 +122,11 @@ pub(super) struct Queued {
 /// No site time.
 pub(super) const NO_TIME: i64 = i64::MIN;
 
-/// A file's name from a channel's, of `max` bytes at most: what a file system takes
-/// everywhere.
+/// A file's name from a channel's, of `max` bytes at most: letters, digits and
+/// ` -_.()`, made one every system takes ([`idn_common::fsutil::to_safe_name`]); empty
+/// when nothing is left.
 pub(super) fn file_safe(s: &str, max: usize) -> String {
-    let mut t: String = s
+    let t: String = s
         .chars()
         .map(|c| {
             if c.is_alphanumeric() || " -_.()".contains(c) {
@@ -135,32 +136,7 @@ pub(super) fn file_safe(s: &str, max: usize) -> String {
             }
         })
         .collect();
-    t = t.trim().trim_matches('.').to_owned();
-    while t.len() > max {
-        t.pop();
-    }
-    // (Nor ending in a space or a dot where it was cut.)
-    t.trim_end_matches([' ', '.']).to_owned()
-}
-
-/// A new folder for a recording under `root`, named `base`, or `base (2)`, `(3)`… when
-/// that is taken there or in one of `others`.
-fn new_folder(root: &Path, base: &str, others: &[PathBuf]) -> io::Result<PathBuf> {
-    std::fs::create_dir_all(root)?;
-    let mut name = base.to_owned();
-    let mut k = 2;
-    loop {
-        if !others.iter().any(|o| o.join(&name).exists()) {
-            let dir = root.join(&name);
-            // (Made here, not only found free: another desk may take the name meanwhile.)
-            match std::fs::create_dir(&dir) {
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                r => return r.map(|()| dir),
-            }
-        }
-        name = format!("{base} ({k})");
-        k += 1;
-    }
+    idn_common::fsutil::to_safe_name(t.trim_matches([' ', '.']), max).unwrap_or_default()
 }
 
 impl Recorder {
@@ -195,7 +171,10 @@ impl Recorder {
             .map(|n| file_safe(n, FOLDER_MAX))
             .filter(|n| !n.is_empty())
             .unwrap_or(stamp);
-        let dir = new_folder(root, &base, &setup.others)?;
+        let others = &setup.others;
+        let dir = idn_common::fsutil::new_folder(root, &base, |n| {
+            others.iter().any(|o| o.join(n).exists())
+        })?;
         Recorder::start_in(dir.clone(), tracks, rate, block, setup).inspect_err(|_| {
             making(&dir, false);
             let _ = std::fs::remove_dir_all(&dir);

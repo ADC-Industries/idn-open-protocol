@@ -67,7 +67,7 @@ pub async fn signing_in(
     .flatten();
     let signed = match crate::http::people::auth_message(first) {
         Ok(auth) => crate::http::people::sign_in(&voice, &auth, https).await,
-        Err(why) => Err(why.to_owned()),
+        Err(why) => Err(why),
     };
     match signed {
         Ok(s) => {
@@ -78,7 +78,7 @@ pub async fn signing_in(
         }
         Err(why) => {
             // Told, then closed; the client closes once it has read it (a while at most).
-            let e = serde_json::json!({"t": "error", "what": "auth", "error": why});
+            let e = crate::session::err("auth", &why);
             let linger = std::time::Duration::from_secs(2);
             let _ = tokio::time::timeout(linger, async {
                 socket.send(Message::Text(e.to_string().into())).await?;

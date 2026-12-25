@@ -9,7 +9,7 @@
 use crate::d3d12_gpu::{device_of, frame_layout};
 use crate::ffi;
 use crate::gpu_convert::err;
-use idn_open_protocol::gpu::{GpuHandIn, GpuPicture};
+use idn_open_protocol::gpu::{Bind, GpuHandIn, GpuPicture, compute_pipeline};
 use std::io;
 use std::mem::ManuallyDrop;
 use wgpu::hal::api::Dx12;
@@ -153,49 +153,12 @@ impl D3d12Writer {
             .map(|q| q.as_raw().clone())
             .ok_or_else(|| err("the application's queue isn't on Direct3D 12"))?;
         let d = &hand.device;
-        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("into the encoder (D3D12)"),
-            source: wgpu::ShaderSource::Wgsl(super::shader(NV12_WGSL).into()),
-        });
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        };
-        let storage = |read_only| wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        };
-        let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("into the encoder (D3D12)"),
-            entries: &[
-                entry(0, storage(true)),
-                entry(1, storage(false)),
-                entry(
-                    2,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
-            ],
-        });
-        let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("into the encoder (D3D12)"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("into the encoder (D3D12)"),
-            layout: Some(&pl),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let (pipeline, layout) = compute_pipeline(
+            d,
+            "into the encoder (D3D12)",
+            super::shader(NV12_WGSL),
+            &[Bind::Read, Bind::Write, Bind::Uniform],
+        );
         let params = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("into the encoder (D3D12)"),
             size: 64,

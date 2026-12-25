@@ -346,22 +346,14 @@ impl Streams {
                     e.alerted = "";
                     out.push(("ok", format!("{name}: back to normal")));
                 }
-                // A recording's disk: 5 GB or 5% left, a warning; 1 GB, an error.
+                // A recording's disk.
                 if let Some(dir) = recording_dir(&d.target)
                     && !matches!(d.state, idn_ffmpeg::gateway::State::Failed(_))
                     && let Some((free, total)) =
                         idn_open_protocol::diag::free_space_seen(&dir, DISK_LOOK)
                 {
                     let gb = free as f64 / 1e9;
-                    let disk = if free < 1_000_000_000 {
-                        "error"
-                    } else if free < 5_000_000_000 || free < total / 20 {
-                        "warning"
-                    } else if free > 10_000_000_000 && free > total / 10 {
-                        ""
-                    } else {
-                        e.disk // in between: as it was
-                    };
+                    let disk = idn_web::problems::disk_level(free, total, e.disk);
                     if disk != e.disk {
                         e.disk = disk;
                         if !disk.is_empty() {

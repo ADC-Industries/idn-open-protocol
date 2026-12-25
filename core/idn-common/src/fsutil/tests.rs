@@ -52,6 +52,64 @@ fn names_safe_on_every_system() {
 }
 
 #[test]
+fn a_name_is_made_safe_and_short() {
+    use super::to_safe_name as to;
+    for (name, safe) in [
+        ("Easter.mp4", Some("Easter.mp4")),
+        ("Sun: 9/12?", Some("Sun_ 9_12_")),
+        ("  take. . ", Some("take")),
+        ("con.mp4", Some("_con.mp4")),
+        ("a\tb", Some("a_b")),
+        ("", None),
+        (" .. ", None),
+        (".hidden", None),
+    ] {
+        assert_eq!(to(name, 200).as_deref(), safe, "{name:?}");
+    }
+    assert_eq!(to(&"é".repeat(150), 200).unwrap().len(), 200);
+    assert_eq!(to(&"é".repeat(150), 201).unwrap().len(), 200);
+    // (Cut at a space: none is left at the end.)
+    assert_eq!(to("abc def", 4).as_deref(), Some("abc"));
+}
+
+#[test]
+fn a_free_name_is_numbered_from_two() {
+    use super::{free_folder_name, free_name, new_folder, numbered_name};
+    for (path, second) in [
+        ("a.wav", "a (2).wav"),
+        ("x.y/a.tar.gz", "x.y/a.tar (2).gz"),
+        ("x.y/plain", "x.y/plain (2)"),
+        (".notes", ".notes (2)"),
+        ("x/.notes", "x/.notes (2)"),
+    ] {
+        assert_eq!(numbered_name(path, 1), path);
+        assert_eq!(numbered_name(path, 2), second);
+        assert_eq!(free_name(path, |_| false), path);
+        assert_eq!(free_name(path, |c| c == path), second);
+    }
+    let there = ["a.wav", "a (2).wav", "a (3).wav"];
+    assert_eq!(free_name("a.wav", |c| there.contains(&c)), "a (4).wav");
+    let there = ["9.30 service", "9.30 service (2)"];
+    assert_eq!(
+        free_folder_name("9.30 service", |c| there.contains(&c)),
+        "9.30 service (3)"
+    );
+    let d = crate::testing::TempDir::new("fsutil-new-folder");
+    let root = d.join("made/too");
+    assert_eq!(
+        new_folder(&root, "9.30", |_| false).unwrap(),
+        root.join("9.30")
+    );
+    let third = new_folder(&root, "9.30", |n| n == "9.30 (2)").unwrap();
+    assert_eq!(third, root.join("9.30 (3)"));
+    assert!(third.is_dir() && !root.join("9.30 (2)").exists());
+    // One that can't be made is said, not tried under ever new names.
+    std::fs::write(d.join("file"), b"x").unwrap();
+    assert!(new_folder(&d.join("file"), "a", |_| false).is_err());
+    assert!(new_folder(&root, "no/such", |_| false).is_err());
+}
+
+#[test]
 fn paths_inside_folders() {
     use super::{dir_inside, file_inside, new_file_inside};
     let root = crate::testing::TempDir::new("fsutil-inside");

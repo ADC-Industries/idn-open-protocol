@@ -148,6 +148,29 @@ pub fn pack_to(c: &CoefPicture, words: &mut [u32], dst: [u32; 4]) -> Vec<PlaneJo
     jobs
 }
 
+/// The most bytes one buffer of a picture's coefficients or samples may hold on `device`:
+/// its limits, or less with `IDN_SHQ_GPU_MOST_MB` (for trying the per-picture fallback on
+/// a GPU that takes larger ones). Every check of such a buffer asks here: a picture passed
+/// by one and refused by the next would be refused halfway.
+pub fn most_bytes(device: &wgpu::Device) -> u64 {
+    let limits = device.limits();
+    let most = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size);
+    at_most(
+        most,
+        crate::switches::value("IDN_SHQ_GPU_MOST_MB").as_deref(),
+    )
+}
+
+/// `most`, or `mb` megabytes where that is a number and less.
+fn at_most(most: u64, mb: Option<&str>) -> u64 {
+    match mb.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(mb) => most.min(mb.saturating_mul(1 << 20)),
+        None => most,
+    }
+}
+
 /// A frame's pictures as coefficients on their way to the GPU: added with where their
 /// samples go, then packed straight into a mapped staging buffer and copied up at once
 /// (packed into memory zeroed for them and then copied again, a 4K camera's 13 MB was
@@ -203,10 +226,7 @@ impl Upload {
         // Within the GPU's limits, as the samples' buffer is (a dense picture
         // past them raised a validation error, and the input left the GPU for good): that
         // picture only refused, its own kind.
-        let limits = hand.device.limits();
-        let most = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size);
+        let most = most_bytes(&hand.device);
         if bytes > most {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::FileTooLarge,
@@ -291,52 +311,15 @@ impl Recon {
             "{enable}{}",
             include_str!("gpu_idct.wgsl").replace("SCALAR", scalar)
         );
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("idct"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("idct"),
-            entries: &[
-                // Each job at its own offset in one buffer ([`Recon::record`]).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(JOB_BYTES),
-                    },
-                    count: None,
-                },
-                entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
-                entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
-                entry(3, wgpu::BufferBindingType::Storage { read_only: false }),
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("idct"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("idct"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        use crate::gpu::Bind;
+        let binds = [
+            // Each job at its own offset in one buffer ([`Recon::record`]).
+            Bind::UniformAt(JOB_BYTES),
+            Bind::Read,
+            Bind::Read,
+            Bind::Write,
+        ];
+        let (pipeline, layout) = crate::gpu::compute_pipeline(device, "idct", source, &binds);
         // The CPU's basis, exactly (or rounded to f32).
         let table = idct_basis();
         let bytes: Vec<u8> = match precision {

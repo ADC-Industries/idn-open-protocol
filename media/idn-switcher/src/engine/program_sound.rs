@@ -380,7 +380,7 @@ pub(super) fn sound_of(
             }
             return;
         }
-        match inputs.get(&id).map(|s| &s.source) {
+        match inputs.get(&id).map(|s| s.source()) {
             Some(Source::Ptz { camera, .. }) | Some(Source::Virtual { input: camera, .. }) => {
                 walk(*camera, gain, depth + 1, scenes, inputs, out)
             }

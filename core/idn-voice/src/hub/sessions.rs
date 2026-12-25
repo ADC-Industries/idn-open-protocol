@@ -1,6 +1,7 @@
 //! Sessions: connecting, resuming, disconnecting, and a session's identity.
 
 use super::*;
+use crate::data::SessionEvent;
 use idn_voice_audio::reason;
 
 impl Hub {
@@ -8,16 +9,24 @@ impl Hub {
 
     /// A session connected: its number, after the `hello` is queued, and the queue its
     /// WebSocket's sound comes through. Refused (why): a handset whose credential stopped
-    /// being its own since it was checked (revoked, enrolled again), or a guest past the
-    /// site's `guests_per_address` or `guests_all`.
+    /// being its own since it was checked (revoked, enrolled again), a guest past the
+    /// site's `guests_per_address` or `guests_all`; or, with [`Code::Internal`], a person
+    /// whose settings can't be read now: what is switched off for them isn't known. (They
+    /// were let in with everything on.)
     pub fn connect(
         &self,
-        who: Who,
+        mut who: Who,
         tx: tokio::sync::mpsc::UnboundedSender<Out>,
-    ) -> Result<(Sid, Arc<FrameQueue>), String> {
+    ) -> Result<(Sid, Arc<FrameQueue>), Refusal> {
         let dispatch = self.dispatch(&who);
         let settings = if who.user {
-            self.store.user_settings(who.key())
+            self.store.try_user_settings(who.key()).map_err(|e| {
+                crate::log_as(
+                    self.log_name.as_deref(),
+                    &format!("voice: a session refused, its settings can't be read: {e}"),
+                );
+                Code::Internal.why("your settings can't be read now; try again")
+            })?
         } else {
             UserSettings::default()
         };
@@ -50,12 +59,16 @@ impl Hub {
         if let Some(from) = who.guest_from {
             Self::guest_room(&st, from)?;
         }
+        if who.answers_to(who.key()) {
+            who.switches = Self::switches_now(&st, who.key(), settings.switches);
+        }
         let id = st.next_sid;
         st.next_sid = st.next_sid.wrapping_add(1).max(1);
         let frames = Arc::new(FrameQueue::new(self.budget.clone()));
         let resume = who.handset.as_ref().map(|_| signin::resume_token());
         let s = Session {
             who: who.clone(),
+            features: Self::features(&st, &who),
             tx,
             frames: frames.clone(),
             conn: 0,
@@ -69,6 +82,8 @@ impl Hub {
             sent: Default::default(),
             talks: Default::default(),
             calls: Default::default(),
+            asked: Default::default(),
+            data: Default::default(),
         };
         let mut hello = Self::hello(&st, id, &who, &settings, dispatch);
         if let Some(r) = resume {
@@ -83,6 +98,7 @@ impl Hub {
             }
         }
         st.sessions.insert(id, s);
+        self.data_event(SessionEvent::Started, id, &who);
         if who.user && who.feed.is_none() {
             Self::presence_changed(&mut st);
         }
@@ -167,11 +183,11 @@ impl Hub {
         for c in calls {
             self.end_call_locked(st, c, "hung up");
         }
-        let was_user = st
-            .sessions
-            .remove(&id)
-            .is_some_and(|s| s.who.user && s.who.feed.is_none());
-        if was_user {
+        let Some(s) = st.sessions.remove(&id) else {
+            return;
+        };
+        self.data_event(SessionEvent::Ended, id, &s.who);
+        if s.who.user && s.who.feed.is_none() {
             Self::presence_changed(st);
         }
     }

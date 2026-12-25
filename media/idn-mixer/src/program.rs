@@ -10,7 +10,6 @@ use idn_web::{self as web, Handler, PasswordGate, Request, Response, serve};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 const USAGE: &str = "\
 usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port N] [--latency MS] [--block 32|64|128|256] [--rate 44100|48000|96000] [--no-node]
@@ -98,8 +97,6 @@ usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port
   Its failures (sources lost, a backup input taking over, plugins, the recorder, the X32,
   the sound card, the DSP over its time, IEM phones dropped) are typed events on the push
   channel and in the Site Manager's log; GET /api/v1/events/recent lists the newest.";
-
-const SESSION: Duration = Duration::from_secs(12 * 3600);
 
 /// Where snapshots and the network API's certificate are kept. A desk in a network audio
 /// device's channels (the Node's network desk) keeps its own, beside the session desk's
@@ -597,7 +594,7 @@ fn network_front(console: &Console, lan_password: Option<String>, no_lan: bool) 
         (Some(p), t) => {
             let g = PasswordGate::new(
                 &p,
-                SESSION,
+                web::login_life(),
                 web::guard::DESK.session(),
                 web::guard::DESK.header,
             )

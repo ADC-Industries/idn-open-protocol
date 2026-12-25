@@ -397,12 +397,22 @@ impl Group {
         (w, h): (usize, usize),
     ) -> bool {
         let wanted = self.bitrate.load(Ordering::Relaxed);
-        // A 10-bit encoder takes only 16-bit planes: a picture without them (the source
-        // stopped sending them) opens an 8-bit one, or every picture from here on was
-        // dropped.
-        if st.enc.open_is_hdr() && st.venc.is_some() && f.precise.is_none() {
-            log("gateway: pictures without 16-bit planes: the encoder opened again in 8 bits");
-            st.venc = None;
+        // A 10-bit encoder takes only 16-bit planes: with pictures without them (the source
+        // stopped sending them) an 8-bit one, and back once they come again.
+        let ten_bits = !self.sdr_only && self.hdr.lock_ok().is_some();
+        if st.venc.is_some() {
+            match st.enc.depth(f.precise.is_some(), ten_bits) {
+                Depth::Keep => {}
+                Depth::Drop => return false,
+                Depth::Reopen => {
+                    log(if st.enc.open_is_hdr() {
+                        "gateway: pictures without 16-bit planes: the encoder opened again in 8 bits"
+                    } else {
+                        "gateway: 16-bit pictures again: the encoder opened again in 10 bits"
+                    });
+                    st.venc = None;
+                }
+            }
         }
         // Only the bit rate changed (an adaptive stream): a new encoder, the same stream.
         let rate_only = st
@@ -666,7 +676,7 @@ impl Group {
                     (Some(pic), Some(hand))
                         if f.planes.first().is_some_and(|p| p.data.is_empty()) =>
                     {
-                        match read_back(f, pic, hand) {
+                        match read_back(f, pic, hand, &st.down) {
                             Ok(r) => Arc::new(r),
                             Err(e) => {
                                 log(&format!("gateway: reading a picture back: {e}"));
@@ -841,6 +851,9 @@ struct EncodeState {
     scaler16: Option<Scaler>,
     scaled: Option<Frame>,
     scaler: Option<Scaler>,
+    /// Read-back buffers, for pictures on the GPU the encoder can't take there.
+    #[cfg(feature = "gpu")]
+    down: idn_open_protocol::gpu::ReadBuffers,
     tracks: usize,
     /// The second and later tracks' encoders, fed in step with the first.
     extra: Vec<AacEncoder>,
@@ -858,6 +871,13 @@ struct EncodeState {
 /// Encode errors in a row (or failures of any kind in a row) that move the video on: 10
 /// bits to 8, the GPU's encoder to the CPU's, the destinations shown as retrying.
 const ERRORS_IN_A_ROW: u32 = 3;
+
+/// Pictures in a row without 16-bit planes that a 10-bit encoder leaves out before it gives
+/// way to an 8-bit one: a recording goes on in a new part then.
+const PLAIN_LEFT_OUT: u32 = 5;
+
+/// Pictures in a row with 16-bit planes that bring the 10-bit encoder back.
+const DEEP_AGAIN: u32 = 30;
 
 /// The wait before a video encoder that failed is opened again.
 const ENCODER_RETRY: Duration = Duration::from_secs(1);
@@ -892,6 +912,18 @@ struct Encoding {
     open_is_hdr: bool,
     /// Opens and 8-bit encodes failed since a picture last came out.
     failures: u32,
+    /// Pictures in a row of the other depth than the encoder open.
+    other_depth: u32,
+}
+
+/// What a picture's depth means for the encoder open ([`Encoding::depth`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Depth {
+    Keep,
+    /// The picture is left out.
+    Drop,
+    /// The encoder is opened again, in the picture's depth.
+    Reopen,
 }
 
 /// The 10-bit path of an HDR output.
@@ -925,7 +957,35 @@ impl Encoding {
             eight_bit: EightBit::NotOpened,
             open_is_hdr: false,
             failures: 0,
+            other_depth: 0,
         }
+    }
+
+    /// The next picture has 16-bit planes or not (`deep`), on an output that is encoded in
+    /// 10 bits when they are there (`ten_bits`). A few without them are left out of a
+    /// 10-bit stream; more change it to 8 bits, until a second or so of them came again.
+    /// (One such picture made the rest of an HDR recording SDR.)
+    fn depth(&mut self, deep: bool, ten_bits: bool) -> Depth {
+        let other = if self.open_is_hdr {
+            !deep
+        } else {
+            deep && ten_bits && self.ten_bit_allowed()
+        };
+        if !other {
+            self.other_depth = 0;
+            return Depth::Keep;
+        }
+        self.other_depth += 1;
+        let (most, meanwhile) = if self.open_is_hdr {
+            (PLAIN_LEFT_OUT, Depth::Drop)
+        } else {
+            (DEEP_AGAIN - 1, Depth::Keep)
+        };
+        if self.other_depth <= most {
+            return meanwhile;
+        }
+        self.other_depth = 0;
+        Depth::Reopen
     }
 
     /// Whether an HDR output's 16-bit pictures may still open a 10-bit encoder.
@@ -1081,6 +1141,8 @@ impl EncodeState {
             scaler16: None,
             scaled: None,
             scaler: None,
+            #[cfg(feature = "gpu")]
+            down: Default::default(),
             tracks,
             extra: Vec::new(),
             aenc: None,

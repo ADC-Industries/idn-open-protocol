@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
+const { pipeline } = require('node:stream');
 
 /** linux-x64-musl, linux-arm64-gnu, … : the addon's file for this process. */
 function platformTag() {
@@ -194,10 +195,11 @@ const OPTIONS = {
   EndpointOptions: [
     'dataDir', 'publicUrls', 'link', 'quic', 'quicPublic', 'stun', 'revocationsFirst',
     'snapshotDirs', 'workerThreads', 'maxBlockingThreads', 'store', 'trustProxy', 'name', 'voice',
-    'inbox', 'files', 'linkLimits', 'voiceRecordings', 'storageFolders', 'storageRawRclone',
+    'messaging', 'inbox', 'files', 'linkLimits', 'voiceRecordings', 'storageFolders', 'storageRawRclone',
   ],
   StoreOptions: ['url', 'schema', 'ca', 'migrate', 'key', 'keyOld'],
   DoorOptions: ['quicPublic', 'stun', 'handshakesPerSite', 'handshakes'],
+  FeaturesChange: ['voice', 'messaging', 'data'],
 };
 
 /** Refuses an option of `given` that `kind` doesn't have, naming it after `at`. */
@@ -216,6 +218,8 @@ class Endpoint {
   #info = null;
   // The application's sockets handed over (handleUpgrade) and not yet closed.
   #handed = new Set();
+  // The application's responses being answered (handleRequest) and not yet closed.
+  #answering = new Set();
 
   /** Makes the endpoint; `start()` runs it. `Endpoint.open()` does both. */
   constructor(options) {
@@ -630,15 +634,38 @@ class Endpoint {
     return this.request('GET', `/api/audit${query({ after, n })}`);
   }
 
-  // ---- IDN Voice (option `voice`; idn-site-manager.md §SM.12)
+  // ---- IDN Voice (options `voice`, `messaging`; idn-site-manager.md §SM.12)
 
   /**
-   * Where phones find Voice: { enabled, urls, latency, talkback }, and `link` (its QUIC on
+   * Where phones find Voice: { enabled, urls, features, latency, talkback }, and `link` (its QUIC on
    * the `quic` port, or on the shared door with `quic: 'shared'`; `link.server_name` the
    * TLS server name to send there) with `quic` set; { enabled: false } when it doesn't run.
    */
   voiceInfo() {
     return this.request('GET', '/api/voice');
+  }
+  /**
+   * { voice?, messaging?, data? }: the site's switches while Voice runs, one left out as it is.
+   * Resolves to { voice, messaging, data } as they are now; `not_running` when Voice doesn't run.
+   */
+  async setFeatures(change) {
+    known('FeaturesChange', change);
+    return later(() => this.#native.setFeatures(change));
+  }
+  /**
+   * The answer to a `voice.data` notice (its body's `request`), once; `not_found` when it
+   * came too late or was answered already.
+   */
+  answerData(request, status, payload) {
+    return later(() => this.#native.answerData(request, status, payload));
+  }
+  /** `payload` to every session of the people `keys` connected now → { sessions }. */
+  sendData(keys, topic, payload) {
+    return later(() => this.#native.sendData(keys, topic, payload));
+  }
+  /** Voice's sessions now: [{ key, session, name, connected }]. */
+  voiceSessions() {
+    return later(() => this.#native.voiceSessions());
   }
 
   // ---- the machines' link from the application's own HTTP server
@@ -745,6 +772,8 @@ class Endpoint {
    */
   handleRequest(req, res) {
     const { host, port } = this.linkAddress;
+    this.#answering.add(res);
+    res.once('close', () => this.#answering.delete(res));
     if (!port) {
       res.writeHead(503, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: 'the endpoint is not running', code: 'not_running' }));
@@ -768,7 +797,9 @@ class Endpoint {
         if (!HOP_BY_HOP.has(name)) back[name] = value;
       }
       res.writeHead(answer.statusCode, back);
-      answer.pipe(res);
+      // An answer cut in the middle (the endpoint closing) cuts the client's too: it
+      // waited for the rest, and the application's server for it.
+      pipeline(answer, res, () => {});
     });
     upstream.on('error', () => {
       if (!res.headersSent) {
@@ -790,12 +821,15 @@ class Endpoint {
    * (`engine`, `server`) too when one of them ran past its 4 s and was cut, or (`files`)
    * the state folder's last changes didn't all reach the `store`. The sockets
    * handed over (handleUpgrade) are closed by then: each is ended, what was still buffered
-   * for its client written (1 s at most), and destroyed, so the application's HTTP server
-   * can close at once whatever the clients do.
+   * for its client written (1 s at most), and destroyed; so are the responses of
+   * handleRequest(), one whose answer isn't whole cut. The application's HTTP server can
+   * close at once whatever the clients do.
    */
   async close() {
     const answer = await later(() => this.#native.close());
-    await Promise.all([...this.#handed].map(endNow));
+    // (What the engine's end did to its answers is seen first.)
+    await new Promise((seen) => setImmediate(seen));
+    await Promise.all([...[...this.#handed].map(endNow), ...[...this.#answering].map(endAnswer)]);
     return answer;
   }
 }
@@ -826,6 +860,25 @@ function endNow(socket) {
       socket.once('finish', cut);
       socket.end();
     }
+  });
+}
+
+/**
+ * Ends the response `res`: one whole already is written out (as long as endNow waits), then
+ * cut; one that isn't is cut at once, never ended as if it were whole.
+ */
+function endAnswer(res) {
+  return new Promise((done) => {
+    if (res.destroyed || res.writableFinished) {
+      done();
+      return;
+    }
+    const late = setTimeout(() => res.destroy(), CLOSE_FLUSH_MS);
+    res.once('close', () => {
+      clearTimeout(late);
+      done();
+    });
+    if (!res.writableEnded) res.destroy();
   });
 }
 

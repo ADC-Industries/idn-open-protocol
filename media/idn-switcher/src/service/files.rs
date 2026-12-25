@@ -224,16 +224,13 @@ fn free_name(p: std::path::PathBuf) -> NewFile {
             made: true,
         };
     }
-    let stem = p
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let ext = p
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
+    // (An end to it: in a folder that takes no file, no name is ever taken.)
     (2..10_000)
-        .map(|n| p.with_file_name(format!("{stem} ({n}){ext}")))
+        .map(|n| p.with_file_name(idn_common::fsutil::numbered_name(&name, n)))
         .find(|c| take(c))
         .map(|path| NewFile { path, made: true })
         .unwrap_or_else(|| NewFile {
@@ -287,7 +284,7 @@ pub(super) fn load_title_picture(path: &str) -> Result<crate::title::Picture, St
 #[cfg(feature = "ffmpeg")]
 pub(super) fn list_items(
     made: &Value,
-    media: &Media,
+    files: &MediaFiles,
 ) -> Result<Vec<idn_ffmpeg::player::ListItem>, String> {
     made["items"]
         .as_array()
@@ -296,7 +293,7 @@ pub(super) fn list_items(
         .map(|i| {
             Ok(idn_ffmpeg::player::ListItem {
                 // A relative or library name: the file it points to (§S.18).
-                path: media.resolve(i["path"].as_str().unwrap_or_default())?,
+                path: files.resolve(i["path"].as_str().unwrap_or_default())?,
                 seconds: i["seconds"].as_f64().unwrap_or(5.0) as f32,
                 id: i["id"].as_u64(),
             })
@@ -320,7 +317,7 @@ pub(super) fn number_items(made: &mut Value, playing: &[idn_ffmpeg::player::List
 /// A list as kept, from the API's JSON: its items each `{"path", "seconds"}`, with the `id`
 /// it was given with (paths, or such items; a folder's videos, sound files and pictures by
 /// name, read now; `from`: files separated by `|`, or a folder), `loop`, `shuffle`.
-pub(super) fn list_made(v: &Value, media: &Media) -> Result<Value, String> {
+pub(super) fn list_made(v: &Value, media: &MediaFiles) -> Result<Value, String> {
     let secs = v["seconds"].as_f64().unwrap_or(5.0).clamp(0.1, 3600.0);
     let mut items: Vec<Value> = v["items"]
         .as_array()
@@ -404,11 +401,11 @@ pub(super) fn list_made(v: &Value, media: &Media) -> Result<Value, String> {
 
 /// A slideshow from the API's JSON: `pictures` (files) or `folder` (its pictures, by name)
 /// or `from` (files separated by `|`, or a folder), `every` and `fade` seconds, `loop`,
-/// `shuffle`. Names are read as a file input's ([`Media::resolve`]: a name without a
+/// `shuffle`. Names are read as a file input's ([`MediaFiles::resolve`]: a name without a
 /// folder of its own in the media folder, no "..", a full path only inside the allowed
 /// folders), and kept so (a folder's pictures by
 /// `FOLDER/NAME` when the folder was named inside the media folder), as lists keep theirs.
-pub(super) fn slideshow_from_json(v: &Value, media: &Media) -> Result<Slideshow, String> {
+pub(super) fn slideshow_from_json(v: &Value, media: &MediaFiles) -> Result<Slideshow, String> {
     let mut pictures: Vec<String> = v["pictures"]
         .as_array()
         .into_iter()

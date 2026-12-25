@@ -20,6 +20,8 @@ use super::{
 };
 use crate::path::{is_path, join, split};
 use crate::{Rclone, Remote, rc};
+use idn_common::backoff::Backoff;
+use idn_common::epoch::rfc3339;
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{self, Read};
@@ -238,9 +240,9 @@ impl<'a> RclonePlace<'a> {
                 .r
                 .call("core/stats-delete", &json!({ "group": group.as_str() }));
         };
-        let mut wait = LOOK_FIRST;
+        let mut waits = Backoff::new(LOOK_FIRST, LOOK_MOST);
         loop {
-            let looked = if wait_unless_stopped(wait, stop) {
+            let looked = if wait_unless_stopped(waits.next(), stop) {
                 look(&group)
             } else {
                 Err(stopped())
@@ -249,7 +251,7 @@ impl<'a> RclonePlace<'a> {
                 let _ = self.r.call("job/stop", &json!({ "jobid": id }));
                 return Err(e);
             }
-            wait = (wait * 2).min(LOOK_MOST);
+
             let s = self
                 .r
                 .call("job/status", &json!({ "jobid": id }))
@@ -590,69 +592,6 @@ pub fn wait_unless_stopped(d: Duration, stop: &AtomicBool) -> bool {
         }
         std::thread::sleep(left.min(STOP_STEP));
     }
-}
-
-/// Days from 1970-01-01 to `y-m-d` (proleptic Gregorian; negative before).
-pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// The number `s` holds when it is exactly `len` ASCII digits.
-fn digits(s: &str, len: usize) -> Option<i64> {
-    if s.len() == len && s.bytes().all(|b| b.is_ascii_digit()) {
-        s.parse().ok()
-    } else {
-        None
-    }
-}
-
-/// An RFC 3339 time as rclone gives a file's (`2026-12-21T10:00:00.123456789+01:00`; `Z`
-/// or an offset `+hh:mm`, `-hh:mm`, a fraction of a second or none) in seconds since
-/// 1970, the fraction dropped; `None` when not understood or before 1970.
-fn rfc3339(s: &str) -> Option<u64> {
-    let (date, rest) = s.trim().split_once(['T', 't', ' '])?;
-    let mut d = date.split('-');
-    let y = digits(d.next()?, 4)?;
-    let mo = digits(d.next()?, 2)?;
-    let day = digits(d.next()?, 2)?;
-    if d.next().is_some() || !(1..=12).contains(&mo) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let (clock, offset) = match rest.strip_suffix(['Z', 'z']) {
-        Some(c) => (c, 0),
-        None => {
-            let at = rest.rfind(['+', '-'])?;
-            let (c, zone) = rest.split_at(at);
-            let (zh, zm) = zone[1..].split_once(':')?;
-            let (zh, zm) = (digits(zh, 2)?, digits(zm, 2)?);
-            if zh > 23 || zm > 59 {
-                return None;
-            }
-            let sign = if zone.starts_with('-') { -1 } else { 1 };
-            (c, sign * (zh * 3600 + zm * 60))
-        }
-    };
-    let whole = match clock.split_once('.') {
-        Some((w, frac)) if !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) => w,
-        Some(_) => return None,
-        None => clock,
-    };
-    let mut c = whole.split(':');
-    let h = digits(c.next()?, 2)?;
-    let mi = digits(c.next()?, 2)?;
-    // (60: a leap second.)
-    let sec = digits(c.next()?, 2)?;
-    if c.next().is_some() || h > 23 || mi > 59 || sec > 60 {
-        return None;
-    }
-    let days = days_from_civil(y, mo, day);
-    u64::try_from(days * 86_400 + h * 3600 + mi * 60 + sec - offset).ok()
 }
 
 /// The path of an entry of rclone's `operations/list` answer.
@@ -1121,28 +1060,10 @@ mod tests {
         Ok(out)
     }
 
+    /// The stand-in's times are read back as they were given.
     #[test]
     fn times_as_rclone_writes_them() {
-        assert_eq!(rfc3339("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(rfc3339("2030-01-02T00:00:00Z"), Some(JAN2));
-        assert_eq!(rfc3339("2030-01-02T01:00:00.123456789+01:00"), Some(JAN2));
-        assert_eq!(rfc3339("2030-01-01T19:30:00-04:30"), Some(JAN2));
-        assert_eq!(rfc3339("2030-01-02t00:00:05.5z"), Some(JAN2 + 5));
         assert_eq!(rfc3339(&rfc3339_east(JAN2 + 7)), Some(JAN2 + 7));
-        // Not understood, or before 1970.
-        for bad in [
-            "",
-            "2030-01-02",
-            "2030-01-02T00:00:00",
-            "2030-13-02T00:00:00Z",
-            "2030-01-02T24:00:00Z",
-            "2030-01-02T00:00:00.Z",
-            "2030-01-02T00:00:00+0100",
-            "+030-01-02T00:00:00Z",
-            "1969-12-31T23:59:59Z",
-        ] {
-            assert_eq!(rfc3339(bad), None, "{bad}");
-        }
     }
 
     #[test]

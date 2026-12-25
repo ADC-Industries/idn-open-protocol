@@ -652,7 +652,8 @@ fn a_target_that_ran_dry_is_held_above_it() {
     let held = l.inner.auto_ms;
     l.run(15_500); // of 16 s
     assert!(near(l.inner.auto_ms, held), "{} ms", l.inner.auto_ms);
-    l.run(20_000);
+    // (And the level it ran dry at twice is too low for 48 s from then.)
+    l.run(45_000);
     let low = l.inner.auto_ms;
     assert!(low < 4.0, "down to its need again: {low} ms");
     let more = l.dry(0);
@@ -694,6 +695,130 @@ fn an_underrun_raises_by_what_was_short() {
         "{} ms",
         l.inner.auto_ms
     );
+}
+
+/// A stall teaches nothing of the path: its step, and the level is not held (a lane
+/// stalled on its way down from a start guess held the guess for the longest hold). A
+/// second stall is a first step again.
+#[test]
+fn a_stall_is_not_remembered() {
+    let mut l = Fed::new(54.0);
+    l.run(1500);
+    l.dry(100);
+    assert!((l.inner.auto_ms - 56.0).abs() < 0.01, "{}", l.inner.auto_ms);
+    assert!(l.inner.kept_at.is_none() && l.inner.dry.is_none());
+    // (Held 2 s after any underrun, then down: well inside the 4 s a level is kept.)
+    l.run(3500);
+    assert!(l.inner.auto_ms < 54.0, "{} ms", l.inner.auto_ms);
+    let was = l.inner.auto_ms;
+    l.dry(100);
+    assert!((l.inner.auto_ms - was - 2.0).abs() < 0.01);
+    assert!(l.inner.kept_at.is_none() && l.inner.dry.is_none());
+}
+
+/// A small underrun soon after a stall is a first one: counted from the last underrun
+/// that was remembered, not from the stall (an old count came back with its long hold,
+/// and where it ran dry was not noted).
+#[test]
+fn a_stall_brings_no_old_count_back() {
+    let mut l = Fed::new(20.0);
+    l.run(1500);
+    l.dry(0);
+    l.run(3000);
+    l.dry(0);
+    assert_eq!(l.inner.underran_n, 1);
+    // Long after: all of it forgotten, but the count is only looked at again when it
+    // runs dry.
+    l.run(60_000);
+    l.dry(100);
+    assert_eq!(l.inner.underran_n, 1);
+    l.run(1500);
+    let at = l.inner.auto_ms;
+    let more = l.dry(0);
+    assert!(
+        (more - (at / 2.0).clamp(0.5, 2.0)).abs() < 1e-6,
+        "{more} ms"
+    );
+    assert_eq!(l.inner.underran_n, 0);
+    assert_eq!(l.inner.dry.map(|d| (d.0, d.2)), Some((at, 0)));
+}
+
+/// Dry before the arrivals have been measured at all (a start's first seconds): a step,
+/// and nothing remembered, whatever caused it.
+#[test]
+fn an_underrun_before_any_measure_is_not_remembered() {
+    let mut l = Fed::new(54.0);
+    l.run(400);
+    assert!((l.dry(0) - 2.0).abs() < 1e-6);
+    assert!(l.inner.kept_at.is_none() && l.inner.dry.is_none());
+    assert_eq!(l.inner.raised_ms, 0.0);
+}
+
+/// A spike too large to be made good at once is a stall the first time; again after a
+/// calm time it is the path's: made good in full and held. (A stall each time, a lane
+/// with a block 12 ms late once a minute ran dry every minute for good.)
+#[test]
+fn a_spike_that_comes_again_is_the_paths() {
+    let mut l = Fed::new(4.0);
+    l.run(1500);
+    assert!((l.dry(12) - 2.0).abs() < 1e-6);
+    assert!(l.inner.kept_at.is_none());
+    l.run(3000);
+    l.dry(12);
+    // (12 ms, a fifth more and 0.5 ms.)
+    assert!(l.inner.auto_ms >= 14.9 - 0.01, "{} ms", l.inner.auto_ms);
+    assert!(l.inner.kept_at.is_some());
+    // A real stall is one however often it comes.
+    let mut l = Fed::new(4.0);
+    l.run(1500);
+    l.dry(100);
+    l.run(3000);
+    l.dry(100);
+    assert!(l.inner.kept_at.is_none() && l.inner.auto_ms < 9.0);
+}
+
+/// Dry again at once, a step higher: that level is too low as well, and the one it comes
+/// down to is above it.
+#[test]
+fn the_highest_level_it_ran_dry_at_is_kept() {
+    let mut l = Fed::new(20.0);
+    l.run(1500);
+    l.dry(0);
+    l.run(600);
+    l.dry(0);
+    assert_eq!(l.inner.dry.map(|d| d.0), Some(22.0));
+    // A lane playing at its group's target, far above its own: not its path's level.
+    let mut l = Fed::new(4.0);
+    l.shared.sync.publish(77, 40.0, l.t0);
+    l.run(1500);
+    l.dry(0);
+    assert!(l.inner.dry.is_none());
+}
+
+/// Where it ran dry is too low for long after the hold is over: it comes down to 1 ms
+/// above, not to its measured need, until that is forgotten too. Dry there again, twice
+/// as long.
+#[test]
+fn where_it_ran_dry_is_kept_as_too_low() {
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let mut l = Fed::new(20.0);
+    l.run(1500);
+    assert!(near(l.dry(0), 2.0));
+    // (In tests: held 4 s, too low for 24 s.)
+    l.run(10_000);
+    assert!(near(l.inner.auto_ms, 21.0), "{} ms", l.inner.auto_ms);
+    l.run(12_000);
+    assert!(near(l.inner.auto_ms, 21.0), "{} ms", l.inner.auto_ms);
+    l.run(8000);
+    assert!(l.inner.auto_ms < 20.0, "{} ms", l.inner.auto_ms);
+    // Dry at that level or near it once more, within twice the time: 48 s now.
+    l.inner.auto_ms = 20.5;
+    l.dry(0);
+    assert_eq!(l.inner.dry.map(|d| d.2), Some(1));
+    l.run(40_000);
+    assert!(near(l.inner.auto_ms, 21.5), "{} ms", l.inner.auto_ms);
+    l.run(12_000);
+    assert!(l.inner.auto_ms < 20.0, "{} ms", l.inner.auto_ms);
 }
 
 /// A target far above the need (a stall raised it by 130 ms) comes down four times as fast

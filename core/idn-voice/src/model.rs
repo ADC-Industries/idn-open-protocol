@@ -2,7 +2,8 @@
 //! a user's own settings (§V.5) and the voice settings of the site.
 
 use idn_voice_audio::hello as H;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 
 /// The kind of a channel (§V.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,9 +134,127 @@ pub struct Channel {
     /// each driver's conversation, not in the whole line.
     #[serde(default)]
     pub dispatch_line: bool,
+    /// Voice in it: off, nobody talks or listens there and its programs don't run; its
+    /// members stay, for its texts.
+    #[serde(default = "yes")]
+    pub voice: bool,
+    /// Text messages in it: off, none is sent or read there; those kept stay kept.
+    #[serde(default = "yes")]
+    pub messaging: bool,
+}
+
+/// What a site switches on and off (the hub asks wherever either starts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    Voice,
+    Messaging,
+}
+
+impl Feature {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Feature::Voice => "voice",
+            Feature::Messaging => "messaging",
+        }
+    }
+}
+
+/// A role's or a person's switches: each on, off, or left to the level above (`None`: a
+/// person's to their roles, a role's to nobody: on).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Switches {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messaging: Option<bool>,
+}
+
+impl Switches {
+    pub fn is_empty(&self) -> bool {
+        *self == Switches::default()
+    }
+
+    pub fn get(&self, what: Feature) -> Option<bool> {
+        match what {
+            Feature::Voice => self.voice,
+            Feature::Messaging => self.messaging,
+        }
+    }
+
+    /// Those given changed, the others kept.
+    pub fn change(&mut self, given: SwitchesGiven) {
+        if let Some(v) = given.voice {
+            self.voice = v;
+        }
+        if let Some(m) = given.messaging {
+            self.messaging = m;
+        }
+    }
+}
+
+/// A change of someone's switches: `true` or `false` sets one, `null` leaves it to their
+/// roles, one left out stays as it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchesGiven {
+    #[serde(default, deserialize_with = "nullable")]
+    pub voice: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub messaging: Option<Option<bool>>,
+}
+
+impl SwitchesGiven {
+    pub fn is_empty(&self) -> bool {
+        *self == SwitchesGiven::default()
+    }
+}
+
+/// A switch that was given, `null` included; left out: `None` (by `default`).
+fn nullable<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<bool>>, D::Error> {
+    Option::<bool>::deserialize(d).map(Some)
+}
+
+/// What is on for someone, whatever the channel: as `hello` and `features` tell it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Features {
+    pub voice: bool,
+    pub messaging: bool,
+    /// App data ([`crate::data`]): the site's switch alone.
+    pub data: bool,
+}
+
+/// What the program that runs Voice starts it with ([`crate::Voice::start_options`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartOptions {
+    #[serde(default)]
+    pub voice: bool,
+    /// Left out: as `voice`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messaging: Option<bool>,
+}
+
+impl StartOptions {
+    /// Whether messaging is asked for.
+    pub fn messaging(&self) -> bool {
+        self.messaging.unwrap_or(self.voice)
+    }
+
+    /// Whether Voice runs at all with these: one of the two is on.
+    pub fn runs(&self) -> bool {
+        self.voice || self.messaging()
+    }
 }
 
 impl Channel {
+    /// Whether `what` is on in it.
+    pub fn on(&self, what: Feature) -> bool {
+        match what {
+            Feature::Voice => self.voice,
+            Feature::Messaging => self.messaging,
+        }
+    }
+
     pub fn is_iem(&self) -> bool {
         matches!(self.kind, Kind::Iem { .. })
     }
@@ -209,6 +328,10 @@ impl Latency {
 pub struct UserSettings {
     #[serde(default)]
     pub instant_from: InstantFrom,
+    /// Their own switches, set by the site's program: kept with their settings, never
+    /// told or taken as one of them.
+    #[serde(default, skip_serializing_if = "Switches::is_empty")]
+    pub switches: Switches,
 }
 
 /// The site's Voice settings (administrators; the Site Manager's API key). Every timing and
@@ -216,6 +339,40 @@ pub struct UserSettings {
 /// ([`Settings::check`]); a field left out of a change keeps its value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
+    /// Voice on this site: off, no talk, call, in-ear feed or replay; people stay signed
+    /// in and in their channels, and SOS works. Default on.
+    #[serde(default = "yes")]
+    pub voice_on: bool,
+    /// Text messages on this site: off, none is sent or read; those kept stay kept.
+    /// Default on.
+    #[serde(default = "yes")]
+    pub messaging_on: bool,
+    /// Voice and messaging by role: `{ROLE: {"voice", "messaging"}}`, each `true`, `false`
+    /// or left out. A role without a rule leaves both on; of several with one, a single
+    /// "on" is enough; a person's own switch goes before their roles'.
+    #[serde(default)]
+    pub role_switches: BTreeMap<String, Switches>,
+    /// App data between the site's program and people's sessions ([`crate::data`]): works
+    /// with voice and messaging both off. Default on.
+    #[serde(default = "yes")]
+    pub data_on: bool,
+    /// An app data payload's size at most, either way, bytes. 1024–32768, default 16384.
+    #[serde(default = "d_data_max")]
+    pub data_max_bytes: u32,
+    /// App data requests a session may send a minute. 10–6000, default 600.
+    #[serde(default = "d_data_per_min")]
+    pub data_per_min: u32,
+    /// The site's program has this long to answer one, seconds. 1–60, default 10.
+    #[serde(default = "ten")]
+    pub data_timeout_s: u32,
+    /// App data longer than this goes over a WebSocket in pieces of this size, sound and
+    /// other messages between them, bytes. 1024–16384, default 4096.
+    #[serde(default = "d_data_piece")]
+    pub data_piece_bytes: u32,
+    /// What Voice was started with last ([`Settings::start_with`]). No setting: neither
+    /// told nor taken as one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_options: Option<StartOptions>,
     /// Days recordings and messages are kept (0: until deleted).
     #[serde(default = "thirty")]
     pub keep_days: u32,
@@ -395,6 +552,15 @@ fn thirty() -> u32 {
 fn ten() -> u32 {
     10
 }
+fn d_data_max() -> u32 {
+    16_384
+}
+fn d_data_per_min() -> u32 {
+    600
+}
+fn d_data_piece() -> u32 {
+    4096
+}
 fn d_max_channels() -> u32 {
     100
 }
@@ -519,6 +685,13 @@ impl Settings {
                 Err(format!("{name}: {lo} to {hi}"))
             }
         };
+        if !self.role_switches.keys().all(|r| valid_name(r)) {
+            return Err("role_switches: a role's name: 1 to 64 characters".to_owned());
+        }
+        within("data_max_bytes", self.data_max_bytes, 1024, 32_768)?;
+        within("data_per_min", self.data_per_min, 10, 6000)?;
+        within("data_timeout_s", self.data_timeout_s, 1, 60)?;
+        within("data_piece_bytes", self.data_piece_bytes, 1024, 16_384)?;
         within("max_channels", self.max_channels, 1, 2000)?;
         within("resume_s", self.resume_s, 0, 3600)?;
         within("store_forward_s", self.store_forward_s, 0, 300)?;
@@ -595,6 +768,39 @@ impl Settings {
         Ok(())
     }
 
+    /// Whether `what` is on for the site.
+    pub fn on(&self, what: Feature) -> bool {
+        match what {
+            Feature::Voice => self.voice_on,
+            Feature::Messaging => self.messaging_on,
+        }
+    }
+
+    /// The settings as they are told: without what Voice was started with.
+    pub fn public(&self) -> serde_json::Value {
+        let mut v = serde_json::json!(self);
+        if let Some(o) = v.as_object_mut() {
+            o.remove("start_options");
+        }
+        v
+    }
+
+    /// Voice starts with `given`: each option that differs from the last start's sets its
+    /// switch, at the first start both do; one given again changes nothing, so a switch
+    /// changed while Voice ran stays as it is over a restart. An option is compared by what
+    /// it comes to: messaging left out and messaging given as voice is are the same.
+    /// Whether anything changed.
+    pub fn start_with(&mut self, given: StartOptions) -> bool {
+        let last = self.start_options.replace(given);
+        if last.is_none_or(|l| l.voice != given.voice) {
+            self.voice_on = given.voice;
+        }
+        if last.is_none_or(|l| l.messaging() != given.messaging()) {
+            self.messaging_on = given.messaging();
+        }
+        last != Some(given)
+    }
+
     /// A channel's latency mode: its own, else the site's.
     pub fn latency_of(&self, c: &Channel) -> Latency {
         c.latency.unwrap_or(self.latency)
@@ -619,7 +825,8 @@ impl Settings {
         own.unwrap_or(self.jitter_max_ms).max(start)
     }
 
-    /// What clients are told in `hello` to keep their link and play sound with.
+    /// What clients are told in `hello` to keep their link and play sound with, and how
+    /// much app data they may send.
     pub fn link(&self) -> serde_json::Value {
         serde_json::json!({
             (H::PING_S.name): self.ping_s,
@@ -630,6 +837,8 @@ impl Settings {
             (H::LINK_CONNECT_MS.name): self.link_connect_ms,
             (H::LINK_RETRY_S.name): self.link_retry_s,
             (H::LINK_KEEPALIVE_MS.name): self.link_keepalive_ms,
+            "data_max_bytes": self.data_max_bytes,
+            "data_piece_bytes": self.data_piece_bytes,
         })
     }
 }
@@ -806,6 +1015,12 @@ pub struct Driver {
     /// Who may talk to them directly, and whom they may talk to and call.
     #[serde(default, skip_serializing_if = "DirectRules::is_empty")]
     pub direct: DirectRules,
+    /// Their own switches, given with the assignment ([`SwitchesGiven`]): taken out of it
+    /// and kept with their settings, so they hold beyond it.
+    #[serde(default, deserialize_with = "nullable", skip_serializing)]
+    pub voice: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "nullable", skip_serializing)]
+    pub messaging: Option<Option<bool>>,
     /// When assigned.
     #[serde(default)]
     pub since_ms: i64,
@@ -839,6 +1054,14 @@ impl Driver {
             return Err(format!("{what} talk_default: a channel's name"));
         }
         Ok(())
+    }
+
+    /// The switches given with it, taken out.
+    pub fn take_switches(&mut self) -> SwitchesGiven {
+        SwitchesGiven {
+            voice: self.voice.take(),
+            messaging: self.messaging.take(),
+        }
     }
 
     /// Trimmed, its channels named once each (the first of a name, any case), and
@@ -1039,6 +1262,8 @@ mod tests {
             latency: Some(Latency::Low),
             talkback: false,
             dispatch_line: false,
+            voice: true,
+            messaging: false,
         };
         let j = serde_json::to_string(&c).unwrap();
         let back: Channel = serde_json::from_str(&j).unwrap();
@@ -1052,6 +1277,66 @@ mod tests {
         assert!(iem.is_iem() && iem.record);
         assert_eq!(iem.store_forward_s, None);
         assert!(!iem.talkback && !iem.dispatch_line);
+        assert!(iem.voice && iem.messaging);
+    }
+
+    /// A start's options count where they differ from the last start's: the four ways to
+    /// give them first, then a switch changed live kept until its option changes.
+    #[test]
+    fn a_start_option_given_again_leaves_the_switch_alone() {
+        let first = |voice, messaging| {
+            let mut s = Settings::default();
+            assert!(s.start_with(StartOptions { voice, messaging }));
+            (s.voice_on, s.messaging_on)
+        };
+        assert_eq!(first(true, None), (true, true));
+        assert_eq!(first(false, Some(true)), (false, true));
+        assert_eq!(first(true, Some(false)), (true, false));
+        assert_eq!(first(true, Some(true)), (true, true));
+        let runs = |voice, messaging| StartOptions { voice, messaging }.runs();
+        assert!(!runs(false, None) && !runs(false, Some(false)));
+        assert!(runs(true, Some(false)) && runs(false, Some(true)));
+
+        let both = StartOptions {
+            voice: true,
+            messaging: None,
+        };
+        let mut s = Settings::default();
+        s.start_with(both);
+        s.voice_on = false;
+        let kept = serde_json::to_string(&s).unwrap();
+        let mut s: Settings = serde_json::from_str(&kept).unwrap();
+        assert!(!s.start_with(both), "the same again");
+        assert!(!s.voice_on && s.messaging_on);
+        // Only the option that changed sets its switch.
+        assert!(s.start_with(StartOptions {
+            voice: true,
+            messaging: Some(false),
+        }));
+        assert!(!s.voice_on && !s.messaging_on);
+        assert!(s.public().get("start_options").is_none());
+    }
+
+    /// A change of switches: given, `null`, left out, and a misspelt one refused. Those in
+    /// an assignment are read there and never written with it.
+    #[test]
+    fn switches_are_set_cleared_or_kept() {
+        let given = |v| serde_json::from_value::<SwitchesGiven>(v);
+        let mut s = Switches::default();
+        s.change(given(serde_json::json!({"voice": false, "messaging": true})).unwrap());
+        assert_eq!((s.voice, s.messaging), (Some(false), Some(true)));
+        s.change(given(serde_json::json!({"voice": null})).unwrap());
+        assert_eq!((s.voice, s.messaging), (None, Some(true)));
+        assert!(given(serde_json::json!({"voise": true})).is_err());
+        let mut d: Driver = serde_json::from_value(serde_json::json!({
+            "id": "1", "name": "Kim", "voice": null, "messaging": false
+        }))
+        .unwrap();
+        let text = serde_json::to_string(&d).unwrap();
+        assert!(!text.contains("messaging"), "{text}");
+        let g = d.take_switches();
+        assert_eq!((g.voice, g.messaging), (Some(None), Some(Some(false))));
+        assert!(d.take_switches().is_empty());
     }
 
     /// An IEM channel's source: a source's name, or `SOURCE|ch=N` (its channels N, N+1).
@@ -1225,6 +1510,24 @@ mod tests {
                 ..Settings::default()
             };
             assert_eq!(s.check().is_ok(), ok, "{n}");
+        }
+        // App data.
+        assert!(s.data_on);
+        assert_eq!((s.data_per_min, s.data_timeout_s), (600, 10));
+        assert_eq!(s.link()["data_max_bytes"], 16_384);
+        assert_eq!(s.link()["data_piece_bytes"], 4096);
+        for (name, lo, hi) in [
+            ("data_max_bytes", 1024, 32_768),
+            ("data_per_min", 10, 6000),
+            ("data_timeout_s", 1, 60),
+            ("data_piece_bytes", 1024, 16_384),
+        ] {
+            for (v, ok) in [(lo - 1, false), (lo, true), (hi, true), (hi + 1, false)] {
+                let mut given = serde_json::json!({});
+                given[name] = serde_json::json!(v);
+                let s: Settings = serde_json::from_value(given).unwrap();
+                assert_eq!(s.check().is_ok(), ok, "{name} {v}");
+            }
         }
         // Guests: 10 an address and 200 the site by default, at least one each.
         assert_eq!((s.guests_per_address, s.guests_all), (10, 200));

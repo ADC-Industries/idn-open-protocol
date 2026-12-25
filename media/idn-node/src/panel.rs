@@ -15,7 +15,7 @@ use crate::server::{Change, NodeCore};
 use idn_common::cmd::RunWithin as _;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::discovery::{Browser, BrowserConfig};
-use idn_web::{self as web, Logins, Request, Response, Sessions};
+use idn_web::{self as web, Logins, PasswordChecks, Request, Response, Sessions};
 use serde_json::{Value, json};
 use std::io;
 use std::net::TcpListener;
@@ -26,9 +26,6 @@ use std::time::{Duration, Instant};
 /// The loopback session of a token a program asked for while programs need approval
 ///: its "user".
 const LIMITED: &str = "(opened by a program)";
-
-/// How long a panel session lasts.
-const SESSION: Duration = Duration::from_secs(12 * 3600);
 
 pub struct Panel {
     port: u16,
@@ -55,6 +52,8 @@ struct State {
     /// LAN sessions (from the password).
     lan: Sessions,
     logins: Logins,
+    /// The LAN password's checks running at once, this panel's own.
+    checks: PasswordChecks,
     /// The source lists for the "Network" section, for the current server and interface:
     /// mDNS always, and the Discovery Server when one is set (a browser uses one or the
     /// other).
@@ -113,9 +112,10 @@ impl Panel {
         let st = Arc::new(State {
             core: core.clone(),
             port,
-            local: Sessions::new(SESSION),
-            lan: Sessions::new(SESSION),
+            local: Sessions::new(idn_web::login_life()),
+            lan: Sessions::new(idn_web::login_life()),
             logins: Logins::default(),
+            checks: PasswordChecks::default(),
             browser: Mutex::new(None),
             aes67_found: Arc::default(),
             tokens: {
@@ -436,7 +436,7 @@ impl State {
                 // limited; this machine and addresses that logged in lately stay exempt.
                 let right = self.logins.check_as(r.peer, "", || {
                     let hash = self.core.settings().lan_password;
-                    web::PasswordChecks::shared()
+                    self.checks
                         .run_blocking(|| hash.is_some_and(|h| web::verify_password(&h, &pw)))
                 });
                 match right {

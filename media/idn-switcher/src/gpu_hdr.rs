@@ -70,71 +70,15 @@ impl HdrPath {
         let src = include_str!("compose.wgsl")
             .replace("const HDR: bool = false;", "const HDR: bool = true;")
             .replace("const S: f32 = 1.0;", "const S: f32 = 256.0;");
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("compose hdr"),
-            source: wgpu::ShaderSource::Wgsl(src.into()),
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compose hdr"),
-            bind_group_layouts: &[Some(compose_layout)],
-            immediate_size: 0,
-        });
-        let compose = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("compose hdr"),
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let lift_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("lift"),
-            entries: &[
-                // Every job of a frame in one buffer, each lift at its own offset.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(JOB_BYTES),
-                    },
-                    count: None,
-                },
-                entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
-                entry(2, wgpu::BufferBindingType::Storage { read_only: false }),
-            ],
-        });
-        let lift_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("lift"),
-            source: wgpu::ShaderSource::Wgsl(
-                (idn_open_protocol::color::transfer::wgsl() + include_str!("lift.wgsl")).into(),
-            ),
-        });
-        let lift = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("lift"),
-            layout: Some(
-                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("lift"),
-                    bind_group_layouts: &[Some(&lift_layout)],
-                    immediate_size: 0,
-                }),
-            ),
-            module: &lift_module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        use idn_open_protocol::gpu::{Bind, compute_pipeline, compute_pipelines};
+        let [compose] = compute_pipelines(device, "compose hdr", src, compose_layout, ["main"]);
+        let (lift, lift_layout) = compute_pipeline(
+            device,
+            "lift",
+            idn_open_protocol::color::transfer::wgsl() + include_str!("lift.wgsl"),
+            // Every job of a frame in one buffer, each lift at its own offset.
+            &[Bind::UniformAt(JOB_BYTES), Bind::Read, Bind::Write],
+        );
         let small = |label| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),

@@ -8,11 +8,18 @@ use std::ffi::CString;
 use std::time::Duration;
 
 pub(super) unsafe extern "C" fn get_defaults(settings: *mut ffi::obs_data_t) {
-    // SAFETY: settings OBS gives for the call.
-    unsafe { crate::set_defaults(settings, &SourceSettings::defaults()) };
+    guarded("IDN Source: get_defaults", (), || {
+        // SAFETY: settings OBS gives for the call.
+        unsafe { crate::set_defaults(settings, &SourceSettings::defaults()) };
+    });
 }
 
 pub(super) unsafe extern "C" fn get_properties(_: *mut c_void) -> *mut ffi::obs_properties_t {
+    guarded("IDN Source: get_properties", std::ptr::null_mut(), page)
+}
+
+/// The settings page, made anew each time it opens.
+fn page() -> *mut ffi::obs_properties_t {
     // SAFETY: a properties page made here and handed to OBS; the lists are its own;
     // NUL-ended strings that outlive each call.
     unsafe {

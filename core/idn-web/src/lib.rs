@@ -16,6 +16,7 @@ mod hosts;
 pub mod httpc;
 pub mod lan;
 pub mod problems;
+mod ring;
 mod server;
 mod sessions;
 pub use auth::{SiteKeys, TokenCheck, TokenCheckBuilder, Via, Who};
@@ -27,11 +28,13 @@ pub(crate) use hosts::panel_cert;
 pub use hosts::{lan_host_ok, loopback_host, self_signed};
 pub use idn_common::code::Code;
 pub use idn_open_protocol::access::{guard, limits};
-pub use limits::{LoginLimits, LoginRefused, LoginVerdict, Logins, PasswordChecks, PinLock};
+pub use limits::{
+    LoginLimits, LoginRefused, LoginVerdict, Logins, NoCheck, PasswordChecks, PinLock,
+};
 pub use server::{Gate, Server, serve};
 pub use sessions::{
     HandOff, MIN_PASSWORD, PasswordGate, Role, SITE_PASSWORD_FILE, Sessions, check_password_rules,
-    hash_password, set_site_password, verify_password,
+    hash_password, login_life, set_site_password, verify_password,
 };
 
 use idn_common::code::Refusal;

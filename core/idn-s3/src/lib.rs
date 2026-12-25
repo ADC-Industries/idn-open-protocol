@@ -26,6 +26,7 @@
 mod sign;
 mod wire;
 
+use idn_common::epoch::rfc3339;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -936,7 +937,7 @@ impl Client {
             let text = String::from_utf8_lossy(&a.body);
             let mut rest: &str = &text;
             while let Some((item, more)) = block(rest, "Part") {
-                last = last.max(tag(item, "LastModified").and_then(iso_time));
+                last = last.max(tag(item, "LastModified").and_then(rfc3339));
                 rest = more;
             }
             let next = truncated(&text)
@@ -1221,7 +1222,7 @@ fn parse_list(text: &str) -> Page {
             page.objects.push(Object {
                 key: unescape(key),
                 size: size.trim().parse().unwrap_or(0),
-                modified: tag(item, "LastModified").and_then(iso_time),
+                modified: tag(item, "LastModified").and_then(rfc3339),
                 etag: tag(item, "ETag")
                     .map(|e| bare_etag(&unescape(e)))
                     .unwrap_or_default(),
@@ -1259,7 +1260,7 @@ fn parse_uploads(text: &str) -> (Vec<Upload>, Option<(String, String)>) {
             out.push(Upload {
                 key: unescape(key),
                 id: unescape(id),
-                started: tag(item, "Initiated").and_then(iso_time),
+                started: tag(item, "Initiated").and_then(rfc3339),
             });
         }
         rest = after;
@@ -1302,15 +1303,7 @@ fn unix_of(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Option<i64> {
     {
         return None;
     }
-    // (A civil date to days: the proleptic Gregorian calendar, eras of 400 years from
-    // March, as `sign::stamps` turns them back.)
-    let y = if mo <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = (mo + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
+    let days = idn_common::epoch::days_from_civil(y, mo, d);
     Some(days * 86_400 + h * 3600 + mi * 60 + s)
 }
 
@@ -1322,38 +1315,6 @@ fn clock(s: &str) -> Option<(i64, i64, i64)> {
     let m = c.next()?.parse().ok()?;
     let sec = c.next()?.parse().ok()?;
     c.next().is_none().then_some((h, m, sec))
-}
-
-/// An ISO 8601 time as a listing gives it (`2026-12-21T10:00:00.000Z`; an offset
-/// `+01:00` in place of `Z` is taken too) in seconds since 1970; `None` when not
-/// understood.
-fn iso_time(s: &str) -> Option<u64> {
-    let s = s.trim();
-    let (date, rest) = s.split_once(['T', 't', ' '])?;
-    let mut d = date.split('-');
-    let y = d.next()?.parse().ok()?;
-    let mo = d.next()?.parse().ok()?;
-    let day = d.next()?.parse().ok()?;
-    if d.next().is_some() {
-        return None;
-    }
-    let (time, offset) = match rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
-        Some(t) => (t, 0),
-        None => {
-            let at = rest.rfind(['+', '-'])?;
-            let (t, zone) = rest.split_at(at);
-            let sign = if zone.starts_with('-') { -1 } else { 1 };
-            let digits: String = zone[1..].chars().filter(|c| *c != ':').collect();
-            if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let zh: i64 = digits[..2].parse().ok()?;
-            let zm: i64 = digits[2..].parse().ok()?;
-            (t, sign * (zh * 3600 + zm * 60))
-        }
-    };
-    let (h, mi, sec) = clock(time)?;
-    u64::try_from(unix_of(y, mo, day, h, mi, sec)? - offset).ok()
 }
 
 /// An HTTP date (`Sun, 06 Nov 1994 08:49:37 GMT`, as `Last-Modified` gives it) in

@@ -342,12 +342,9 @@ impl Opts {
                     self.server = m.discovery_server.clone();
                 }
                 let host = HostInfo::local(m.interface)?;
-                let shown = m
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| host.host.clone())
-                    .to_uppercase();
-                (host, format!("{shown} ({})", self.name))
+                let shown = m.name.as_ref().unwrap_or(&host.host);
+                let full = idn_open_protocol::discovery::full_name(shown, &self.name);
+                (host, full)
             }
             None => (host, full),
         })
@@ -556,7 +553,7 @@ pub fn main() -> std::io::Result<()> {
     idn_open_protocol::shutdown::install();
     let mut o = parse_args();
     let host = HostInfo::local(None)?;
-    let full = format!("{} ({})", host.host.to_uppercase(), o.name);
+    let full = idn_open_protocol::discovery::full_name(&host.host, &o.name);
     let color = o.color();
     let precise = o.p216.then(|| test_card_16(o.size));
     let secure_cfg = o.secure_args.config_with(

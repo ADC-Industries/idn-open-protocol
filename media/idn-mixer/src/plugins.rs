@@ -264,6 +264,68 @@ impl Blame {
     }
 }
 
+/// What the host's events change of a desk's [`Plugins`] (its fields of these names),
+/// for the thread that reads them.
+struct Heard {
+    dirty: Arc<Mutex<BTreeSet<(u32, usize)>>>,
+    windows: Arc<Mutex<BTreeSet<(u32, usize)>>>,
+    errors: Arc<Mutex<BTreeMap<u32, String>>>,
+    stuck_since: Arc<Mutex<BTreeMap<u32, Instant>>>,
+    not_started: Arc<Mutex<BTreeMap<(u32, usize), String>>>,
+}
+
+impl Heard {
+    /// Takes one of the host's events (`idn_plugin_host::protocol`).
+    fn event(&self, e: &Value) {
+        let at = (
+            e["chain"].as_u64().unwrap_or(0) as u32,
+            e["index"].as_u64().unwrap_or(0) as usize,
+        );
+        let why = |otherwise: &str| e["error"].as_str().unwrap_or(otherwise).to_owned();
+        // Stuck since the first word of it.
+        let stuck = |why: String| {
+            self.stuck_since
+                .lock_ok()
+                .entry(at.0)
+                .or_insert_with(Instant::now);
+            self.errors.lock_ok().insert(at.0, why);
+        };
+        match e["event"].as_str() {
+            Some("param") => {
+                self.dirty.lock_ok().insert(at);
+            }
+            Some("editor_closed") => {
+                self.windows.lock_ok().remove(&at);
+            }
+            // A chain whose plugin stopped answering plays dry until it answers again:
+            // shown with the strip's plugins.
+            Some("stuck") => {
+                stuck("a plugin stopped answering: this strip plays without its plugins".into());
+            }
+            // A chain whose audio thread ended in the host (a plugin crashed it): as a
+            // stuck one, with why, set aside in turn.
+            Some("failed") => stuck(why(
+                "a plugin crashed: this strip plays without its plugins",
+            )),
+            Some("running") => {
+                self.stuck_since.lock_ok().remove(&at.0);
+                self.errors.lock_ok().remove(&at.0);
+            }
+            // One plugin that couldn't be started again: its chain plays on without it, so
+            // it isn't stuck. (Taken for that, the whole host was let go of ten seconds
+            // on, and the strip lost its other plugins.)
+            Some("plugin_failed") => {
+                let why = why("a plugin couldn't be started again: this strip plays without it");
+                self.not_started.lock_ok().insert(at, why);
+            }
+            Some("plugin_running") => {
+                self.not_started.lock_ok().remove(&at);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The plugins of one desk.
 pub struct Plugins {
     program: Helper,
@@ -284,6 +346,10 @@ pub struct Plugins {
     dirty: Arc<Mutex<BTreeSet<(u32, usize)>>>,
     /// Plugins whose own window is open (§M.10).
     windows: Arc<Mutex<BTreeSet<(u32, usize)>>>,
+    /// Plugins that asked to be restarted and couldn't be started again, and why: their
+    /// strips play on without them. Shown with the strips' errors, but kept apart from
+    /// `errors`: the chain is built and runs, and isn't set aside for it.
+    not_started: Arc<Mutex<BTreeMap<(u32, usize), String>>>,
     /// Samples a block, and the sample rate in Hz, as the desk runs (its chains are built
     /// for them).
     block: usize,
@@ -387,6 +453,7 @@ impl Plugins {
             list: Mutex::new(None),
             dirty: Arc::default(),
             windows: Arc::default(),
+            not_started: Arc::default(),
             restarts: Mutex::new(0),
             block: BLOCK,
             rate: idn_open_protocol::node::rate::DEFAULT,
@@ -459,7 +526,7 @@ impl Plugins {
         if c.len() >= CRASHES_TO_GIVE_UP {
             drop(c);
             self.drop_built();
-            self.windows.lock_ok().clear();
+            self.host_gone();
             self.stuck_since.lock_ok().clear();
             return Err(GIVEN_UP.into());
         }
@@ -526,7 +593,7 @@ impl Plugins {
         // (Stopped since the apply's own `reap`: let go of and counted here.)
         self.reap_locked(&mut h)?;
         self.drop_built();
-        self.windows.lock_ok().clear();
+        self.host_gone();
         // A chain said stuck by the old host isn't stuck in the new one, which never says
         // it runs again: kept, it would be set aside (and the host ended) ten seconds on.
         self.stuck_since.lock_ok().clear();
@@ -536,68 +603,28 @@ impl Plugins {
         // The host's events: a knob turned in a plugin's window (its state is read again,
         // as after a change from the panel), a window closed by the user.
         let events = host.events();
-        let (dirty, windows, errors, stuck_since) = (
-            self.dirty.clone(),
-            self.windows.clone(),
-            self.errors.clone(),
-            self.stuck_since.clone(),
-        );
+        let heard = self.heard();
         std::thread::Builder::new()
             .name("idn-plugins-events".into())
             .spawn(move || {
                 while let Ok(e) = events.recv() {
-                    let at = (
-                        e["chain"].as_u64().unwrap_or(0) as u32,
-                        e["index"].as_u64().unwrap_or(0) as usize,
-                    );
-                    match e["event"].as_str() {
-                        Some("param") => {
-                            dirty.lock_ok().insert(at);
-                        }
-                        Some("editor_closed") => {
-                            windows.lock_ok().remove(&at);
-                        }
-                        // A chain whose plugin stopped answering plays dry until it
-                        // answers again: shown with the strip's plugins.
-                        Some("stuck") => {
-                            stuck_since
-                                .lock_ok()
-                                .entry(at.0)
-                                .or_insert_with(std::time::Instant::now);
-                            errors.lock_ok().insert(
-                                at.0,
-                                "a plugin stopped answering: this strip plays without its plugins"
-                                    .into(),
-                            );
-                        }
-                        // A chain whose audio thread ended in the host (a plugin crashed
-                        // it): as a stuck one, with why, set aside in turn.
-                        Some("failed") => {
-                            stuck_since
-                                .lock_ok()
-                                .entry(at.0)
-                                .or_insert_with(std::time::Instant::now);
-                            errors.lock_ok().insert(
-                                at.0,
-                                e["error"]
-                                    .as_str()
-                                    .unwrap_or(
-                                        "a plugin crashed: this strip plays without its plugins",
-                                    )
-                                    .to_owned(),
-                            );
-                        }
-                        Some("running") => {
-                            stuck_since.lock_ok().remove(&at.0);
-                            errors.lock_ok().remove(&at.0);
-                        }
-                        _ => {}
-                    }
+                    heard.event(&e);
                 }
             })
             .map_err(|e| e.to_string())?;
         *h = Some(host.clone());
         Ok(host)
+    }
+
+    /// What the host's events change, for the thread that reads them.
+    fn heard(&self) -> Heard {
+        Heard {
+            dirty: self.dirty.clone(),
+            windows: self.windows.clone(),
+            errors: self.errors.clone(),
+            stuck_since: self.stuck_since.clone(),
+            not_started: self.not_started.clone(),
+        }
     }
 
     /// A chain stuck for over ten seconds, if any.
@@ -628,7 +655,7 @@ impl Plugins {
             built.clear();
             self.epoch.fetch_add(1, Ordering::SeqCst);
         }
-        self.windows.lock_ok().clear();
+        self.host_gone();
         self.stuck_since.lock_ok().clear();
         // (Dropped here, by the desk and by an apply under way once it ends: the process
         // is ended.)
@@ -713,7 +740,7 @@ impl Plugins {
             // Nothing wanted: whatever is built goes (the host stays, idle).
             let gone = std::mem::take(&mut *self.built.lock_ok());
             for id in gone.keys() {
-                self.windows_gone(*id);
+                self.chain_gone(*id);
             }
             let running = self.host.lock_ok().clone().filter(|h| h.alive());
             if let Some(h) = running {
@@ -753,7 +780,7 @@ impl Plugins {
                 gone
             };
             for id in gone {
-                self.windows_gone(id);
+                self.chain_gone(id);
                 let _ = h.request(json!({"cmd": "remove", "chain": id}), QUICK);
             }
             self.failed.lock_ok().retain(|id, _| want.contains_key(id));
@@ -926,7 +953,7 @@ impl Plugins {
             return result;
         }
         self.built.lock_ok().remove(&id);
-        self.windows_gone(id);
+        self.chain_gone(id);
         if let Some(p) = inserts.iter().find(|p| !self.allowed(&p.key)) {
             // The chain it had is no longer the desk's: removed in the host too (
             // it stayed loaded, its audio thread and window with it, until the
@@ -970,22 +997,29 @@ impl Plugins {
         Ok(())
     }
 
-    /// Why chains couldn't be built (chain 0: the host itself), and the plugins set aside
-    /// after crashing the host, by strip.
+    /// Why chains couldn't be built (chain 0: the host itself), the plugins set aside
+    /// after crashing the host, and those that couldn't be started again, by strip.
     pub fn errors(&self) -> Vec<Value> {
         let mut all = self.errors.lock_ok().clone();
-        for (id, note) in self.notes.lock_ok().iter() {
-            all.entry(*id)
+        let mut add = |id: u32, why: &str| {
+            all.entry(id)
                 .and_modify(|e| {
                     e.push_str("; ");
-                    e.push_str(note);
+                    e.push_str(why);
                 })
-                .or_insert_with(|| note.clone());
+                .or_insert_with(|| why.to_owned());
+        };
+        for (id, note) in self.notes.lock_ok().iter() {
+            add(*id, note);
+        }
+        for ((id, _), why) in self.not_started.lock_ok().iter() {
+            add(*id, why);
         }
         listed(&all)
     }
 
-    /// Why chains couldn't be built, only (not plugins set aside after a crash): a plugin
+    /// Why chains couldn't be built, only (not plugins set aside after a crash, nor those
+    /// that couldn't be started again): a plugin
     /// just added to a strip with one of these is taken out again.
     pub fn load_errors(&self) -> Vec<Value> {
         listed(&self.errors.lock_ok())
@@ -1145,9 +1179,16 @@ impl Plugins {
     }
 
     /// Chain `id` dropped or built afresh: the host closed its plugins' windows without a
-    /// word, and a toggle took them for open.
-    fn windows_gone(&self, id: u32) {
+    /// word, and a toggle took them for open. What was said of its plugins goes too.
+    fn chain_gone(&self, id: u32) {
         self.windows.lock_ok().retain(|&(c, _)| c != id);
+        self.not_started.lock_ok().retain(|&(c, _), _| c != id);
+    }
+
+    /// The host is gone, and every chain's windows and restarts that failed with it.
+    fn host_gone(&self) {
+        self.windows.lock_ok().clear();
+        self.not_started.lock_ok().clear();
     }
 
     /// Whether a plugin's own window is open.

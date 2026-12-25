@@ -82,6 +82,57 @@ fn text_config(sh: &Shared, name: &str) -> idn_open_protocol::input::InputConfig
     }
 }
 
+/// The sources of text (IDN Data, captions) that couldn't be opened, by name: when each is
+/// tried again, waits as [`BROWSER_RETRY`]'s.
+#[derive(Default)]
+pub(super) struct Unopened(BTreeMap<String, (idn_common::backoff::Backoff, Instant)>);
+
+impl Unopened {
+    /// Whether `name` may be tried now.
+    pub(super) fn due(&self, name: &str, now: Instant) -> bool {
+        self.0.get(name).is_none_or(|(_, at)| now >= *at)
+    }
+
+    /// `name` couldn't be opened: tried again later. Whether to say so: at the first of a
+    /// row only (a feed's was said four times a second, a captions source's never).
+    pub(super) fn failed(&mut self, name: &str, now: Instant) -> bool {
+        let first = !self.0.contains_key(name);
+        let (wait, at) = self.0.entry(name.to_owned()).or_insert_with(|| {
+            let (from, most) = BROWSER_RETRY;
+            (idn_common::backoff::Backoff::new(from, most), now)
+        });
+        *at = now + wait.next();
+        first
+    }
+
+    /// `name`'s receiver, opened now if it is due; `what` it is, for the log.
+    fn open(
+        &mut self,
+        sh: &Shared,
+        what: &str,
+        name: &str,
+    ) -> Option<idn_open_protocol::text::TextReceiver> {
+        let now = Instant::now();
+        if !self.due(name, now) {
+            return None;
+        }
+        match idn_open_protocol::text::TextReceiver::open(name, text_config(sh, name)) {
+            Ok(r) => {
+                self.0.remove(name);
+                Some(r)
+            }
+            Err(e) => {
+                if self.failed(name, now) {
+                    idn_open_protocol::log::log(&format!(
+                        "switcher: {what} {name}: {e} (tried again until it opens)"
+                    ));
+                }
+                None
+            }
+        }
+    }
+}
+
 /// Titles' data (§S.20): each source read when due (every `every` seconds), each on a
 /// thread of its own, so a slow one holds up neither the others nor the captions; rows
 /// moved on by themselves when set to. A title whose texts change is drawn again by the
@@ -92,6 +143,7 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
     // something.
     let mut receivers: BTreeMap<String, TextReceiver> = BTreeMap::new();
     let mut heard: std::collections::BTreeSet<String> = Default::default();
+    let mut unopened = Unopened::default();
     // Without encryption yet: the site's may come with a Node reached later.
     let mut plain = sh.site().0.is_none();
     let (done, results) = mpsc::channel();
@@ -107,6 +159,7 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
         if plain && sh.site().0.is_some() {
             plain = false;
             receivers.retain(|n, _| heard.contains(n));
+            unopened = Unopened::default();
         }
         let feeds: Vec<(u32, String)> = sh
             .titling
@@ -118,10 +171,12 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
             .collect();
         // The closed captions' source (G2) is received here too.
         let from = sh.captions.lock_ok().from.clone();
-        receivers.retain(|n, _| feeds.iter().any(|(_, f)| f == n) || from.as_ref() == Some(n));
+        let wanted = |n: &String| feeds.iter().any(|(_, f)| f == n) || from.as_ref() == Some(n);
+        receivers.retain(|n, _| wanted(n));
+        unopened.0.retain(|n, _| wanted(n));
         if let Some(f) = &from {
             if !receivers.contains_key(f)
-                && let Ok(r) = TextReceiver::open(f, text_config(sh, f))
+                && let Some(r) = unopened.open(sh, "captions from", f)
             {
                 receivers.insert(f.clone(), r);
             }
@@ -144,15 +199,10 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
         }
         for (id, name) in feeds {
             if !receivers.contains_key(&name) {
-                match TextReceiver::open(&name, text_config(sh, &name)) {
-                    Ok(r) => {
-                        receivers.insert(name.clone(), r);
-                    }
-                    Err(e) => {
-                        idn_open_protocol::log::log(&format!("switcher: data feed {name}: {e}"));
-                        continue;
-                    }
-                }
+                let Some(r) = unopened.open(sh, "data feed", &name) else {
+                    continue;
+                };
+                receivers.insert(name.clone(), r);
             }
             // A data feed's rows, or a captions source's text as one row: `{caption}` (its
             // last two lines, the draft too), `{line}` (the one being said), `{final}`.
@@ -364,6 +414,25 @@ fn read_title_picture(sh: &Shared, file: &str) -> Result<TitlePicture, String> {
     })
 }
 
+/// Reads the pictures `title` shows that aren't read yet, nor among those `given`.
+pub(super) fn read_title_pictures(
+    sh: &Shared,
+    title: &crate::title::Title,
+    given: &TitlePictures,
+) -> Result<(), String> {
+    for file in title.pictures() {
+        if given.contains_key(file) || sh.titling.title_pictures.lock_ok().contains_key(file) {
+            continue;
+        }
+        let p = read_title_picture(sh, file)?;
+        sh.titling
+            .title_pictures
+            .lock_ok()
+            .insert(file.to_owned(), p);
+    }
+    Ok(())
+}
+
 /// Looks at the files of titles' pictures every [`SwitcherConfig::title_pictures_check`]:
 /// one changed, and the same at two looks (not while it is still being written), is read
 /// again and its titles drawn with it. One that is gone, or can't be read, leaves the
@@ -446,16 +515,7 @@ pub(super) fn render_title(
     slot: &Slot,
     title: &crate::title::Title,
 ) -> Result<DrawnTitle, String> {
-    for file in title.pictures() {
-        if sh.titling.title_pictures.lock_ok().contains_key(file) {
-            continue;
-        }
-        let p = read_title_picture(sh, file)?;
-        sh.titling
-            .title_pictures
-            .lock_ok()
-            .insert(file.to_owned(), p);
-    }
+    read_title_pictures(sh, title, &TitlePictures::new())?;
     let now = crate::clock::local_now();
     let row = data_row(sh, slot.id);
     let value = |k: &str| row_value(&row, k).or_else(|| title_value(sh, &now, k));
@@ -489,13 +549,22 @@ pub(super) fn render_title(
 const TITLE_RETRY: Duration = Duration::from_secs(5);
 
 /// Timers reaching their end (their trigger events), and titles showing a clock or a
-/// timer drawn again when what they show changes. Its own thread, four times a second.
+/// timer drawn again when what they show changes. Its own thread, four times a second; the
+/// inputs' read-back buffers no longer used are let go there too.
 pub(super) fn titles_tick(sh: &Arc<Shared>) {
     let mut shown: BTreeMap<String, u64> = BTreeMap::new();
     // Titles that couldn't be drawn, and when (each kept for `TITLE_RETRY`).
     let mut failed: BTreeMap<u32, Instant> = BTreeMap::new();
     while !sh.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
+        #[cfg(feature = "gpu")]
+        {
+            // (With the list let go: freeing a large buffer takes a moment.)
+            let slots: Vec<Arc<Slot>> = sh.inputs.lock_ok().values().cloned().collect();
+            for slot in slots {
+                slot.pics.reads.let_go_unused();
+            }
+        }
         let now = crate::clock::local_now();
         let mut events = Vec::new();
         let mut changed = false;

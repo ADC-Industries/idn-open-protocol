@@ -37,7 +37,6 @@ pub fn main() -> std::io::Result<()> {
     if let Some(p) = listing_port {
         host.listing_port = p;
     }
-    let upper = host.host.to_uppercase();
     let mut sources = Vec::new();
     for spec in &specs {
         let mut parts = spec.split(':');
@@ -57,7 +56,7 @@ pub fn main() -> std::io::Result<()> {
             }
         }
         sources.push(Published {
-            name: format!("{upper} ({name})"),
+            name: idn_open_protocol::discovery::full_name(&host.host, name),
             port,
             groups,
             routing,

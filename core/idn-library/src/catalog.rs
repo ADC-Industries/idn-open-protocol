@@ -499,38 +499,11 @@ pub fn safe_name(id: &str) -> bool {
 }
 
 /// A file name made safe to keep in a folder: no folders, nothing hidden or partial
-/// (`.part`), nothing Windows refuses (`<>:"|?*`, controls: each made `_`; no trailing
-/// dot or space; a device name such as `con.mp4` made `_con.mp4`), at most 200 bytes.
-/// What is left passes [`idn_common::fsutil::safe_name`]; `None` when nothing is.
+/// (`.part`), else as [`idn_common::fsutil::to_safe_name`] makes it, at most 200 bytes;
+/// `None` when nothing is left.
 pub fn safe_file_name(name: &str) -> Option<String> {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let mut bytes = 0;
-    let s: String = base
-        .chars()
-        .map(|c| {
-            if c.is_control() || r#"<>:"|?*"#.contains(c) {
-                '_'
-            } else {
-                c
-            }
-        })
-        // (Bytes, not characters: 200 characters of most scripts were past the 255 bytes
-        // a name may have on Linux, and the write failed.)
-        .take_while(|c| {
-            bytes += c.len_utf8();
-            bytes <= 200
-        })
-        .collect();
-    // (Dots and any spaces off the end together: one pass after the other could leave a
-    // dot exposed, and the name was refused instead of cleaned.)
-    let mut s = s
-        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
-        .trim_start()
-        .to_owned();
-    if idn_common::fsutil::windows_device(s.split('.').next().unwrap_or(&s)) {
-        s.insert(0, '_');
-    }
-    (!s.is_empty() && shown(&s) && idn_common::fsutil::safe_name(&s)).then_some(s)
+    idn_common::fsutil::to_safe_name(base, 200).filter(|s| shown(s))
 }
 
 /// The folder in [`META_DIR`] that holds the thumbnails.

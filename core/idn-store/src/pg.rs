@@ -21,6 +21,7 @@
 
 use super::files::FileSeen;
 use super::pgtls;
+use idn_common::backoff::Backoff;
 use idn_common::sync::{CondvarOk as _, LockOk as _};
 use postgres::config::SslMode;
 use postgres::types::ToSql;
@@ -132,6 +133,12 @@ fn tune_tcp(c: &mut postgres::Config) {
 
 /// How long a connection may take to open when the URL doesn't say.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// After a connection that couldn't be opened, calls fail at once for a while instead of
+/// each waiting for the database in turn (the writer's calls stand in one queue): the
+/// first such time, and the longest (they double while it stays away).
+const DOWN_FIRST: Duration = Duration::from_millis(500);
+const DOWN_MOST: Duration = Duration::from_secs(5);
 
 /// The program's name to the database when it gives none ([`PgConfig::program`]).
 const PROGRAM: &str = "idn-store";
@@ -410,6 +417,9 @@ impl Conn {
         let mut w = Worker {
             cfg,
             writer,
+            closing: closing.clone(),
+            down: None,
+            down_waits: Backoff::new(DOWN_FIRST, DOWN_MOST).jitter(0.25),
             client: None,
             backend: None,
             stmts: HashMap::new(),
@@ -490,6 +500,13 @@ impl Conn {
 pub(super) struct Worker {
     cfg: Arc<PgConfig>,
     writer: bool,
+    /// The store's: while it closes, a call goes to the database however the last one
+    /// ended (nothing comes after it).
+    closing: Closing,
+    /// The last connection couldn't be opened: until when calls fail at once, and why.
+    down: Option<(Instant, io::ErrorKind, String)>,
+    /// How long they do, growing while the database stays away.
+    down_waits: Backoff,
     client: Option<Client>,
     /// The writer's last session on the server (its process id), once it has had one:
     /// connecting again, that session may still hold the schema's lock.
@@ -507,10 +524,33 @@ fn quote_ident(s: &str) -> String {
 }
 
 impl Worker {
+    /// A new connection, unless the last try failed a moment ago ([`DOWN_FIRST`]): then
+    /// that failure again, at once.
     fn connect(&mut self) -> io::Result<()> {
         self.client = None;
         self.stmts.clear();
         self.in_tx = false;
+        if let Some((until, kind, why)) = &self.down
+            && Instant::now() < *until
+            && self.closing.lock_ok().is_none()
+        {
+            return Err(io::Error::new(*kind, why.clone()));
+        }
+        let r = self.open();
+        match &r {
+            Ok(()) => {
+                self.down = None;
+                self.down_waits.reset();
+            }
+            Err(e) => {
+                let until = Instant::now() + self.down_waits.next();
+                self.down = Some((until, e.kind(), e.to_string()));
+            }
+        }
+        r
+    }
+
+    fn open(&mut self) -> io::Result<()> {
         let tls = pgtls::settings_with(&self.cfg.url, self.cfg.ca.as_deref())?;
         let mut c: postgres::Config = tls.url.parse().map_err(pg_err)?;
         if c.get_connect_timeout().is_none() {
@@ -606,7 +646,7 @@ impl Worker {
                 LOCK_WAIT
             };
         let mut pause = LOCK_RETRY;
-        let mut longer = idn_common::backoff::Backoff::new(LOCK_RETRY, LOCK_RETRY_MAX);
+        let mut longer = Backoff::new(LOCK_RETRY, LOCK_RETRY_MAX);
         longer.next();
         let mut said = false;
         let got = loop {
@@ -1690,6 +1730,54 @@ mod tests {
         assert!(other.call(|_| Ok(())).is_ok());
         closing.lock_ok().as_mut().unwrap().until = began;
         assert!(other.call(|_| Ok(())).is_err());
+    }
+
+    /// After a connection that couldn't be opened the next call fails with the same words
+    /// at once, the database not asked, until its time is over or the store closes.
+    #[test]
+    fn a_database_that_is_down_is_not_waited_for_by_every_call() {
+        // (A port just let go of: nothing listens there.)
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("postgres://u@127.0.0.1:{port}/x");
+        let cfg = Arc::new(PgConfig::new(&url, "idn").unwrap());
+        let closing = Closing::default();
+        let conn = Conn::spawn(cfg, true, 0, &closing).unwrap();
+        let until = |c: &Conn| c.call(|w| Ok(w.down.as_ref().map(|d| d.0))).unwrap();
+        let first = conn.call(|w| w.ensure()).unwrap_err();
+        // (Held for longer than the test takes.)
+        conn.call(|w| {
+            w.down.as_mut().unwrap().0 += Duration::from_secs(600);
+            Ok(())
+        })
+        .unwrap();
+        let held = until(&conn);
+        let again = conn.call(|w| w.ensure()).unwrap_err();
+        assert_eq!(
+            (again.kind(), again.to_string()),
+            (first.kind(), first.to_string())
+        );
+        assert_eq!(until(&conn), held, "not tried");
+        // Its time over: tried, and a new time begins.
+        conn.call(|w| {
+            w.down.as_mut().unwrap().0 = Instant::now();
+            Ok(())
+        })
+        .unwrap();
+        let _ = conn.call(|w| w.ensure()).unwrap_err();
+        let tried = until(&conn);
+        assert_ne!(tried, held);
+        // While the store closes, every call is tried.
+        *closing.lock_ok() = Some(Limits {
+            from: Instant::now(),
+            until: Instant::now() + Duration::from_secs(60),
+            call: Duration::from_secs(60),
+        });
+        let _ = conn.call(|w| w.ensure()).unwrap_err();
+        assert_ne!(until(&conn), tried);
     }
 
     #[test]

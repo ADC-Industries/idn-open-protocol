@@ -86,7 +86,7 @@ it out of every scene. At most 16.
 (`multiview::TileSpec`) of program, preview, an input, a scene or a mix, placed in
 fractions, with or without a label strip and a tally border; `None`: the default
 (preview and program across the top, every input and scene below, growing as there are
-more). `multiview_output(on)` sends it as `NAME (Multiview)` or stops it at run time.
+more). `multiview_output(on)` sends it as `NAME Multiview` or stops it at run time.
 Scenes are drawn there at their tile's size, on the CPU.
 
 **Titles** (§S.16). A title's layers — boxes (colour with alpha, rounded corners) and text
@@ -201,7 +201,7 @@ saved-destination and Planning Center settings (where the switcher connects, its
 keys) and `address_whole` need this machine or the network password, never a site token.
 Every change is written in `audit.jsonl` in its folder (`GET /api/v1/audit`). The program appears on the network as
 `HOST (Switcher)`, the multiview with `--multiview` (or the `multiview` command, at any
-time) as `HOST (Switcher (Multiview))` (`GET /api/v1/multiview.jpg` either way). With the machine's IDN Node running, inputs and
+time) as `HOST (Switcher Multiview)` (`GET /api/v1/multiview.jpg` either way). With the machine's IDN Node running, inputs and
 the program use the site's encryption, and the switcher is a routable receiver named like
 the program: route the desk's mix to it in the routing matrix and choose "routed" as its
 sound (a route to the program's pair alone changes nothing, though the routes list it as
@@ -212,8 +212,21 @@ desks' feeds, the site's tokens and library and the machine's media folder come 
 as if it had been there at the start, and new connections have the site's encryption: new
 inputs and files, and inputs not connected yet. What runs is left alone, and the program's and
 mixes' own encryption and the machine's sound rate come with the next start. Saved inputs
-that couldn't be made without it are tried again at once, and shown again where they were
-(any that can't be made, a file not there yet, is tried again every 30 s too). A Node gone for over 30 s (longer than a restart) puts
+that couldn't be made without it are tried again at once, and come in where they were.
+
+The start doesn't wait for saved inputs: the API is served whether or not a server answers.
+One that isn't here yet (a file not there, a network address or a file of the site's library
+that hasn't answered) is among the inputs all the same, with its id, label and place, its
+`source` `{"waiting": why}` and a problem `input_not_restored`. Scenes, global layers,
+multiview tiles, stingers, luma wipes and the sound name it as any input; it shows nothing
+until it comes in there (a luma wipe is a mix meanwhile). It is tried as the start ends and
+every 30 s, a file's address given up after `IDN_MEDIA_OPEN_WAIT_S` (10 s) each time. Each is
+tried by itself, those from the site's library four at once: a long fetch holds up neither
+the others nor a setup's load, and ends when its input is removed or the switcher stops. It
+can be renamed and removed, and stays saved as it was; a setup's inputs, as it is loaded,
+come in the same way.
+
+A Node gone for over 30 s (longer than a restart) puts
 the frame clock on its own clock until the Node is back.
 
 **Monitor** (what you hear, as streamed — the mixer's headphones are live, a different
@@ -223,7 +236,7 @@ machine and/or fetched with `GET /api/v1/monitor/listen` (`monitor`, `monitor_so
 Meters for each input, the stream and the monitor (`GET /api/v1/meters`).
 
 **On a mixing desk**: the program, each mix, Preview (with its input's sound) and the
-monitor (`NAME (Monitor)`, sound only) announce themselves as a switcher's outputs, so an
+monitor (`NAME Monitor`, sound only) announce themselves as a switcher's outputs, so an
 `idn-mixer` on the site puts each on two desk inputs by itself. The other way, the desk
 can feed the program and each mix a mix of its own (the desk's `switcher_feed`); the
 switcher routes it in by itself, and its state shows what it takes. A mix takes its feed

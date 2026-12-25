@@ -69,19 +69,40 @@ impl Broker {
     /// ([`Logins`]: 5 wrong an address, 20 a name, in a minute), then the check. Counted in
     /// the turn, so a machine whose programs all log in at once isn't refused the right
     /// password for tries of its own still waiting, and CONNECTs sent
-    /// at once can't all pass the count before any has failed.
-    pub(super) async fn login(&self, name: &str, password: &str, remote: &str) -> bool {
+    /// at once can't all pass the count before any has failed. Refused with what the
+    /// CONNACK says: a login that got no turn in time, or whose check failed to run, as
+    /// "server busy", its password not called wrong (nothing stays counted).
+    pub(super) async fn login(
+        &self,
+        name: &str,
+        password: &str,
+        remote: &str,
+    ) -> Result<(), ConnectReturnCode> {
         // An address that isn't one (not over TCP) is counted with every other such.
         let from = idn_common::net::ip_of_addr(remote);
         let (me, name, password) = (self.clone(), name.to_owned(), password.to_owned());
-        self.0
+        let checked = self
+            .0
             .checks
             .run(move || {
-                me.0.logins
-                    .check_as(from, &name, || me.check_login(&name, &password))
-                    .is_ok()
+                let mut failed = false;
+                let r: Result<(), LoginRefused> = me.0.logins.check_as(from, &name, || {
+                    let right = caught(|| me.check_login(&name, &password));
+                    failed = right.is_err();
+                    right
+                });
+                // (Failed to run: told apart from too many tries, and taken back.)
+                if failed {
+                    Err(NoCheck::Failed)
+                } else {
+                    Ok(r.is_ok())
+                }
             })
-            .await
-            .unwrap_or(false)
+            .await;
+        match checked {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(ConnectReturnCode::BadUserNamePassword),
+            Ok(Err(_)) | Err(NoCheck::Busy | NoCheck::Failed) => Err(ConnectReturnCode::ServerBusy),
+        }
     }
 }

@@ -53,6 +53,8 @@ pub struct Users {
     /// The name its log lines start with (the link server's `Config::log_name`), when it
     /// has one.
     log_name: Option<String>,
+    /// The most audit lines one read gives (`IDN_AUDIT_PAGE`), as set when it started.
+    audit_page: usize,
 }
 
 impl std::fmt::Debug for Users {
@@ -71,7 +73,13 @@ impl Users {
             cache: Mutex::new(None),
             log: idn_web::audit::Audit::new(Some(dir)),
             log_name,
+            audit_page: crate::site_api::audit_page(),
         }
+    }
+
+    /// The most audit lines one read gives.
+    pub(crate) fn audit_page(&self) -> usize {
+        self.audit_page
     }
 
     /// The name its log lines start with ([`Users::new`]), when it has one.

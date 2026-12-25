@@ -10,6 +10,13 @@ pub(super) fn complete_mix(m: &mut MixState) {
     m.running = false;
 }
 
+/// What the switcher's own extra outputs are called after its name (`Switcher Preview`).
+pub(super) const PREVIEW_OUTPUT: &str = "Preview";
+pub(super) const MULTIVIEW_OUTPUT: &str = "Multiview";
+pub(super) const MONITOR_OUTPUT: &str = "Monitor";
+/// All of them: no mix may have one's name, sent or not.
+pub(super) const EXTRA_OUTPUTS: [&str; 3] = [PREVIEW_OUTPUT, MULTIVIEW_OUTPUT, MONITOR_OUTPUT];
+
 /// An output's settings, announced as a switcher's.
 pub(super) fn output_config(name: &str) -> OutputConfig {
     let mut c = OutputConfig::new(name);

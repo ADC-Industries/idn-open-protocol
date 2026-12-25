@@ -13,6 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use vst3::Steinberg::IBStream_::IStreamSeekMode_;
 use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
@@ -29,8 +30,11 @@ pub struct Vst3 {
     name: String,
     /// The audio side until the chain takes it.
     audio: Option<Vst3Processor>,
+    setup: Setup,
     to_audio: ToAudio,
     edits: Edits,
+    /// It asked to be stopped and started ([`Handler`]).
+    restart: Arc<AtomicBool>,
     view: Option<(ComPtr<IPlugView>, ComWrapper<Frame>)>,
     resize: Rc<Cell<Option<(u32, u32)>>>,
     runloop: Rc<RunLoop>,
@@ -44,15 +48,9 @@ pub struct Vst3 {
 /// The audio side, on the chain's audio thread.
 pub struct Vst3Processor {
     processor: ComPtr<IAudioProcessor>,
-    ins: usize,
-    outs: usize,
     chans: usize,
-    inbuf: Vec<Vec<f32>>,
-    outbuf: Vec<Vec<f32>>,
-    /// The buffers' pointers, made once (the buffers never grow): no allocation per
-    /// block on the audio thread.
-    in_ptrs: Vec<*mut f32>,
-    out_ptrs: Vec<*mut f32>,
+    ins: Buses,
+    outs: Buses,
     changes: ComWrapper<Changes>,
     changes_ptr: ComPtr<IParameterChanges>,
     from_main: ToAudio,
@@ -64,6 +62,52 @@ pub struct Vst3Processor {
     _events: ComWrapper<NoEvents>,
     events_ptr: ComPtr<IEventList>,
     _module: Arc<Module>,
+}
+
+/// The buffers of a plugin's audio buses in one direction, the main bus first, and what is
+/// handed over of them: made once (the buffers never grow), so nothing is allocated per
+/// block on the audio thread.
+struct Buses {
+    bufs: Vec<Vec<Vec<f32>>>,
+    /// The channels' pointers by bus, which `raw` points at.
+    _ptrs: Vec<Vec<*mut f32>>,
+    raw: Vec<AudioBusBuffers>,
+}
+
+impl Buses {
+    fn new(sizes: &[usize], block: usize) -> Buses {
+        let mut bufs = crate::program::port_buffers(sizes, block);
+        let mut ptrs: Vec<Vec<*mut f32>> = bufs
+            .iter_mut()
+            .map(|bus| bus.iter_mut().map(|b| b.as_mut_ptr()).collect())
+            .collect();
+        let raw = ptrs
+            .iter_mut()
+            .map(|p| AudioBusBuffers {
+                numChannels: p.len() as int32,
+                silenceFlags: 0,
+                __field0: AudioBusBuffers__type0 {
+                    channelBuffers32: p.as_mut_ptr(),
+                },
+            })
+            .collect();
+        Buses {
+            bufs,
+            _ptrs: ptrs,
+            raw,
+        }
+    }
+
+    /// The buses as handed over for a block: how many, and the first (null: none).
+    fn hand_over(&mut self) -> (int32, *mut AudioBusBuffers) {
+        for b in &mut self.raw {
+            b.silenceFlags = 0;
+        }
+        match self.raw.len() {
+            0 => (0, std::ptr::null_mut()),
+            n => (n as int32, self.raw.as_mut_ptr()),
+        }
+    }
 }
 
 // SAFETY: used by one thread at a time (made on the main thread, then only on the chain's
@@ -180,9 +224,11 @@ pub fn open(
     guard.controller = controller.as_ref().map(|c| (c.clone(), separate));
     guard.connection = connection.clone();
     let (to_audio, edits): (ToAudio, Edits) = (ToAudio::default(), Arc::default());
+    let restart = Arc::new(AtomicBool::new(false));
     let handler = ComWrapper::new(Handler {
         to_audio: to_audio.clone(),
         edits: edits.clone(),
+        restart: restart.clone(),
     });
     if let Some(c) = &controller {
         // The controller learns the component's state, and gets the handler.
@@ -206,47 +252,129 @@ pub fn open(
             guard.handler = Some(h);
         }
     }
-    // The main buses: stereo where the chain is, else mono.
-    let main = |dir: BusDirection| -> usize {
-        // SAFETY: the initialised component, on the main thread; a zeroed BusInfo is plain C data
-        // for it to fill.
-        if unsafe { component.getBusCount(MediaTypes_::kAudio as MediaType, dir) } == 0 {
-            return 0;
-        }
+    let setup = Setup {
+        channels,
+        rate,
+        block,
+    };
+    let buses = start(&component, &processor, setup, &restart)?;
+    guard.active = Some(processor.clone());
+    let audio = audio_side(&processor, buses, setup, &to_audio, &module)?;
+    // Made whole: the Vst3's own drop tears it down from here.
+    guard.armed = false;
+    Ok(Box::new(Vst3 {
+        component,
+        processor,
+        controller,
+        separate,
+        connection,
+        name,
+        audio: Some(audio),
+        setup,
+        to_audio,
+        edits,
+        restart,
+        view: None,
+        resize: Rc::default(),
+        runloop: ui.runloop,
+        owner: ui.owner,
+        _host: host,
+        _handler: handler,
+        _module: module,
+    }))
+}
+
+/// What a plugin is started with.
+#[derive(Clone, Copy)]
+struct Setup {
+    channels: usize,
+    rate: f64,
+    block: usize,
+}
+
+/// A plugin not active made so, with its buses as they are now: each one's channels, the main
+/// bus first, in and out. A restart it asks for meanwhile (`asked`) is met by this start:
+/// its latency is read after it. (Kept, a plugin that asks each time it is started was
+/// stopped and started every second for ever.)
+fn start(
+    component: &ComPtr<IComponent>,
+    processor: &ComPtr<IAudioProcessor>,
+    setup: Setup,
+    asked: &AtomicBool,
+) -> Result<(Vec<usize>, Vec<usize>), String> {
+    let Setup {
+        channels,
+        rate,
+        block,
+    } = setup;
+    // Every audio bus, the main ones first and active; the others (a sidechain) stay
+    // inactive and silent, but are named to the plugin here and handed over at each block:
+    // given only its main bus, a plugin may refuse the layout, or read one that isn't there.
+    let count = |dir: BusDirection| -> int32 {
+        // SAFETY: the initialised component, on the main thread.
+        unsafe { component.getBusCount(MediaTypes_::kAudio as MediaType, dir) }.max(0)
+    };
+    let channels_of = |dir: BusDirection, i: int32| -> usize {
+        // SAFETY: as above; a zeroed BusInfo is plain C data for it to fill.
         let mut bi: BusInfo = unsafe { std::mem::zeroed() };
-        unsafe { component.getBusInfo(MediaTypes_::kAudio as MediaType, dir, 0, &mut bi) };
-        unsafe { component.activateBus(MediaTypes_::kAudio as MediaType, dir, 0, 1) };
+        unsafe { component.getBusInfo(MediaTypes_::kAudio as MediaType, dir, i, &mut bi) };
         bi.channelCount.max(0) as usize
     };
-    let (mut ins, mut outs) = (
-        main(BusDirections_::kInput as BusDirection),
-        main(BusDirections_::kOutput as BusDirection),
-    );
+    // The main bus: stereo where the chain is, else mono; the others as they are.
     let want = if channels >= 2 {
         SpeakerArr::kStereo
     } else {
         SpeakerArr::kMono
     };
-    let (mut a_in, mut a_out) = (want, want);
-    // SAFETY: two speaker arrangements on the stack, their counts (0 or 1) matching.
-    if unsafe {
-        processor.setBusArrangements(
-            &mut a_in,
-            (ins > 0) as int32,
-            &mut a_out,
-            (outs > 0) as int32,
-        )
-    } == kResultOk
-    {
-        let n = if channels >= 2 { 2 } else { 1 };
-        if ins > 0 {
-            ins = n;
-        }
-        if outs > 0 {
-            outs = n;
+    let arrangements = |dir: BusDirection| -> Vec<SpeakerArrangement> {
+        (0..count(dir))
+            .map(|i| {
+                if i == 0 {
+                    return want;
+                }
+                let mut a: SpeakerArrangement = 0;
+                // SAFETY: the live processor, on the main thread; `a` is a local.
+                if unsafe { processor.getBusArrangement(dir, i, &mut a) } == kResultOk {
+                    return a;
+                }
+                match channels_of(dir, i) {
+                    0 => 0,
+                    1 => SpeakerArr::kMono,
+                    _ => SpeakerArr::kStereo,
+                }
+            })
+            .collect()
+    };
+    let (dir_in, dir_out) = (
+        BusDirections_::kInput as BusDirection,
+        BusDirections_::kOutput as BusDirection,
+    );
+    for dir in [dir_in, dir_out] {
+        if count(dir) > 0 {
+            // SAFETY: the initialised component, on the main thread.
+            unsafe { component.activateBus(MediaTypes_::kAudio as MediaType, dir, 0, 1) };
         }
     }
-    if outs == 0 {
+    let (mut a_in, mut a_out) = (arrangements(dir_in), arrangements(dir_out));
+    // SAFETY: as many speaker arrangements in each list as its count says.
+    let taken = unsafe {
+        processor.setBusArrangements(
+            a_in.as_mut_ptr(),
+            a_in.len() as int32,
+            a_out.as_mut_ptr(),
+            a_out.len() as int32,
+        )
+    } == kResultOk;
+    let sizes = |dir: BusDirection| -> Vec<usize> {
+        (0..count(dir))
+            .map(|i| match channels_of(dir, i) {
+                n if n > 0 && i == 0 && taken => channels.clamp(1, 2),
+                n => n,
+            })
+            .collect()
+    };
+    let (ins, outs) = (sizes(dir_in), sizes(dir_out));
+    if outs.first().is_none_or(|&n| n == 0) {
         return Err("it has no audio output".into());
     }
     let mut setup = ProcessSetup {
@@ -264,23 +392,33 @@ pub fn open(
         component.setActive(1);
         processor.setProcessing(1);
     }
-    guard.active = Some(processor.clone());
+    asked.store(false, Ordering::Relaxed);
+    Ok((ins, outs))
+}
+
+/// The audio side of a plugin started with buses of `ins` and `outs` channels.
+fn audio_side(
+    processor: &ComPtr<IAudioProcessor>,
+    (ins, outs): (Vec<usize>, Vec<usize>),
+    setup: Setup,
+    to_audio: &ToAudio,
+    module: &Arc<Module>,
+) -> Result<Vst3Processor, String> {
+    let Setup {
+        channels,
+        rate,
+        block,
+    } = setup;
     // (Room for 16 parameters changed in one block made here, not on the audio thread.)
     let changes = ComWrapper::new(Changes::with_queues(16));
     let changes_ptr = changes.to_com_ptr::<IParameterChanges>().ok_or("changes")?;
     let events = ComWrapper::new(NoEvents);
     let events_ptr = events.to_com_ptr::<IEventList>().ok_or("events")?;
-    let mut inbuf = vec![vec![0.0; block]; ins.max(1)];
-    let mut outbuf = vec![vec![0.0; block]; outs];
-    let audio = Vst3Processor {
+    Ok(Vst3Processor {
         processor: processor.clone(),
-        ins,
-        outs,
         chans: channels,
-        in_ptrs: inbuf.iter_mut().map(|b| b.as_mut_ptr()).collect(),
-        out_ptrs: outbuf.iter_mut().map(|b| b.as_mut_ptr()).collect(),
-        inbuf,
-        outbuf,
+        ins: Buses::new(&ins, block),
+        outs: Buses::new(&outs, block),
         changes,
         changes_ptr,
         from_main: to_audio.clone(),
@@ -290,27 +428,7 @@ pub fn open(
         _events: events,
         events_ptr,
         _module: module.clone(),
-    };
-    // Made whole: the Vst3's own drop tears it down from here.
-    guard.armed = false;
-    Ok(Box::new(Vst3 {
-        component,
-        processor,
-        controller,
-        separate,
-        connection,
-        name,
-        audio: Some(audio),
-        to_audio,
-        edits,
-        view: None,
-        resize: Rc::default(),
-        runloop: ui.runloop,
-        owner: ui.owner,
-        _host: host,
-        _handler: handler,
-        _module: module,
-    }))
+    })
 }
 
 /// What a VST3 plugin being opened has made so far, torn down if the opening fails.
@@ -493,6 +611,29 @@ impl Plugin for Vst3 {
         std::mem::take(&mut *self.edits.lock_ok())
     }
 
+    fn take_restart(&mut self) -> bool {
+        self.restart.swap(false, Ordering::Relaxed)
+    }
+
+    fn restart(&mut self) -> Result<Box<dyn Processor>, String> {
+        drop(self.audio.take());
+        // SAFETY: the plugin's live objects, on the main thread; its audio side is gone
+        // (above, or dropped by the chain's audio thread before this is called).
+        unsafe {
+            self.processor.setProcessing(0);
+            self.component.setActive(0);
+        }
+        let buses = start(&self.component, &self.processor, self.setup, &self.restart)?;
+        let audio = audio_side(
+            &self.processor,
+            buses,
+            self.setup,
+            &self.to_audio,
+            &self._module,
+        )?;
+        Ok(Box::new(audio))
+    }
+
     fn has_editor(&mut self) -> bool {
         // Whether it makes a view is known only by asking it for one.
         self.controller.is_some()
@@ -568,8 +709,11 @@ impl Plugin for Vst3 {
 
 impl Processor for Vst3Processor {
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        let frames = frames.min(self.outbuf.first().map_or(0, Vec::len));
-        crate::program::copy_in(io, self.chans, &mut self.inbuf, frames);
+        let frames = frames.min(self.outs.bufs[0].first().map_or(0, Vec::len));
+        if let Some(main) = self.ins.bufs.first_mut() {
+            crate::program::copy_in(io, self.chans, main, frames);
+        }
+        crate::program::silence_others(&mut self.ins.bufs, frames);
         // Changes from the desk and from the plugin's window; never waits for them.
         self.from_main.take_into(&mut self.pending);
         {
@@ -584,40 +728,24 @@ impl Processor for Vst3Processor {
                 }
             }
         }
-        let mut input = AudioBusBuffers {
-            numChannels: self.ins as int32,
-            silenceFlags: 0,
-            __field0: AudioBusBuffers__type0 {
-                channelBuffers32: self.in_ptrs.as_mut_ptr(),
-            },
-        };
-        let mut output = AudioBusBuffers {
-            numChannels: self.outs as int32,
-            silenceFlags: 0,
-            __field0: AudioBusBuffers__type0 {
-                channelBuffers32: self.out_ptrs.as_mut_ptr(),
-            },
-        };
+        let (num_inputs, inputs) = self.ins.hand_over();
+        let (num_outputs, outputs) = self.outs.hand_over();
         let mut data = ProcessData {
             processMode: ProcessModes_::kRealtime as int32,
             symbolicSampleSize: SymbolicSampleSizes_::kSample32 as int32,
             numSamples: frames as int32,
-            numInputs: (self.ins > 0) as int32,
-            numOutputs: 1,
-            inputs: if self.ins > 0 {
-                &mut input
-            } else {
-                std::ptr::null_mut()
-            },
-            outputs: &mut output,
+            numInputs: num_inputs,
+            numOutputs: num_outputs,
+            inputs,
+            outputs,
             inputParameterChanges: self.changes_ptr.as_ptr(),
             outputParameterChanges: std::ptr::null_mut(),
             inputEvents: self.events_ptr.as_ptr(),
             outputEvents: std::ptr::null_mut(),
             processContext: &mut self.context,
         };
-        // SAFETY: `data` and what it points at live through the call: `in_ptrs`/`out_ptrs` hold
-        // `ins`/`outs` pointers into `inbuf`/`outbuf`, each `block` long, and `frames` <= block
+        // SAFETY: `data` and what it points at live through the call: `ins` and `outs` hold
+        // each bus's pointers into its buffers, each `block` long, and `frames` <= block
         // (above); the context and the event list are in `self`; this is the chain's audio
         // thread, the only one that calls process.
         let r = unsafe { self.processor.process(&mut data) };
@@ -625,7 +753,7 @@ impl Processor for Vst3Processor {
         if r != kResultOk {
             return; // passed on unchanged
         }
-        crate::program::copy_out(&self.outbuf, io, self.chans, frames);
+        crate::program::copy_out(&self.outs.bufs[0], io, self.chans, frames);
     }
 }
 
@@ -636,5 +764,36 @@ impl Vst3Processor {
         c.projectTimeSamples += frames as i64;
         c.continousTimeSamples = c.projectTimeSamples;
         c.projectTimeMusic = c.projectTimeSamples as f64 / c.sampleRate.max(1.0) * c.tempo / 60.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every bus is handed over with its own channels (a stereo main and a mono
+    /// sidechain), the main one filled, the other silent at each block.
+    #[test]
+    fn every_bus_is_handed_over() {
+        let mut ins = Buses::new(&[2, 1], 8);
+        crate::program::copy_in(&[vec![1.0; 8], vec![2.0; 8]], 2, &mut ins.bufs[0], 8);
+        ins.bufs[1][0].fill(9.0);
+        crate::program::silence_others(&mut ins.bufs, 8);
+        let (n, first) = ins.hand_over();
+        assert_eq!(n, 2);
+        // SAFETY: `n` buses from `first`, each with `numChannels` pointers to 8 samples,
+        // all alive in `ins`.
+        let heard: Vec<Vec<f32>> = unsafe { std::slice::from_raw_parts(first, n as usize) }
+            .iter()
+            .map(|b| {
+                (0..b.numChannels as usize)
+                    .map(|c| unsafe { **b.__field0.channelBuffers32.add(c) })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(heard, [vec![1.0, 2.0], vec![0.0]]);
+        // None at all (an instrument has no input).
+        let (n, first) = Buses::new(&[], 8).hand_over();
+        assert!(n == 0 && first.is_null());
     }
 }

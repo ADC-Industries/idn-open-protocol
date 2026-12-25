@@ -2131,3 +2131,25 @@ fn a_file_with_an_archived_items_name_in_another_case() {
     assert!(it.archived);
     assert_eq!(it.path, place);
 }
+
+/// Objects waiting to be deleted in a storage location: the log says whether it isn't in the
+/// list, was taken out of it, or is in it and out of reach, once each.
+#[test]
+fn where_deletes_wait_is_said_as_it_is() {
+    let line = |now: Owing, was| now.line(was, "loc-a", 2).unwrap_or_default();
+    let (gone, away) = (Owing::NotListed, Owing::OutOfReach);
+    assert!(line(gone, None).contains("isn't in this machine's list"));
+    assert!(line(away, None).contains("in the list but out of reach"));
+    for was in [away, Owing::Refuses, Owing::Answers] {
+        assert!(line(gone, Some(was)).contains("taken out of the list"));
+    }
+    for same in [gone, away, Owing::Refuses, Owing::Answers] {
+        assert_eq!(line(same, Some(same)), "");
+    }
+    assert_eq!(line(Owing::Answers, Some(away)), "");
+    // By the error a call ended with.
+    use idn_rclone::place::told;
+    assert_eq!(Owing::of(&told(Trouble::NotReached, "no route")), away);
+    let refused = told(Trouble::Refused, "oauth2: \"invalid_grant\"");
+    assert_eq!(Owing::of(&refused), Owing::Refuses);
+}

@@ -78,6 +78,9 @@ const ONCE_UNUSED: Duration = Duration::from_secs(300);
 /// alone (another port only when this one is taken: then mDNS says which).
 pub const LINK_PORT: u16 = idn_common::ports::PAIR_LINK;
 
+/// How long [`Pairs::stop`] waits for the listener to let go of its port.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
 pub struct Pairs {
     path: PathBuf,
     list: Mutex<Vec<Linked>>,
@@ -101,6 +104,9 @@ pub struct Pairs {
     /// a Node started again in the same process got another port, and peers linking by
     /// address reached the old one's thread).
     stopped: AtomicBool,
+    /// Told (by its end closing) once the listener let go of its port, for
+    /// [`stop`](Self::stop) to wait for.
+    listening: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 /// Whether one more connection to the link port is heard: `all` open now, `here` of them
@@ -143,6 +149,7 @@ impl Pairs {
             uses: Mutex::new(HashMap::new()),
             once: Mutex::new(HashMap::new()),
             stopped: AtomicBool::new(false),
+            listening: Mutex::new(None),
         })
     }
 
@@ -320,9 +327,22 @@ impl Pairs {
         }
     }
 
-    /// Stops listening (the Node stopping).
+    /// Stops listening (the Node stopping), and waits for the listener's thread to let go
+    /// of the port, up to [`STOP_WAIT`]: a Node started again at once in the same process
+    /// found the port still taken and took another one.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
+        let Some(freed) = self.listening.lock_ok().take() else {
+            return;
+        };
+        // (Its end dropped: the port is free.)
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = freed.recv_timeout(STOP_WAIT) {
+            idn_open_protocol::log::log(&format!(
+                "links: the port is still held {} s after the stop; a Node started now \
+                 takes another one",
+                STOP_WAIT.as_secs()
+            ));
+        }
     }
 
     /// Listens for other computers on [`LINK_PORT`] (or a port of its own when that is
@@ -338,6 +358,7 @@ impl Pairs {
         *self.port.lock_ok() = Some(port);
         let announcer = ServiceAnnouncer::start(pair::SERVICE).ok();
         let pairs = self.clone();
+        let (free, freed) = std::sync::mpsc::channel::<()>();
         std::thread::Builder::new()
             .name("idn-node-pair".into())
             .spawn(move || {
@@ -409,7 +430,11 @@ impl Pairs {
                         Err(_) => std::thread::sleep(Duration::from_secs(1)),
                     }
                 }
+                // The port first, and said so: the announcement's end may take longer.
+                drop(l);
+                drop(free);
             })?;
+        *self.listening.lock_ok() = Some(freed);
         Ok(port)
     }
 
@@ -849,6 +874,27 @@ mod tests {
     #[track_caller]
     fn wait(what: &str, f: impl FnMut() -> bool) {
         idn_common::testing::wait_for(what, Duration::from_secs(10), f)
+    }
+
+    /// A stop returns with the port free, also once the machine was announced: the next
+    /// listener can have it at once.
+    #[test]
+    fn a_stopped_listener_has_let_go_of_its_port() {
+        let dir = idn_common::testing::TempDir::new("idn-pairs-stop");
+        let spki = idn_open_protocol::trust::pki::KeyFile::generate()
+            .unwrap()
+            .spki();
+        for up_ms in [0, 50, 1300, 1300] {
+            let p = Pairs::load(dir.join("p.xml"));
+            let spki = spki.clone();
+            let me: Me = Arc::new(move || Some(("Alpha".to_owned(), spki.clone(), true)));
+            let port = p.listen(me, Arc::new(|| {})).unwrap();
+            std::thread::sleep(Duration::from_millis(up_ms));
+            p.stop();
+            if let Err(e) = TcpListener::bind(("0.0.0.0", port)) {
+                panic!("port {port} after {up_ms} ms up: {e}");
+            }
+        }
     }
 
     #[test]

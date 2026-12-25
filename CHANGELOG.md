@@ -33,6 +33,416 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [v0.4.53-Beta88] — 2026-12-25 (pre-release)
+
+### Added
+
+- **`Library::fetch_until`**: a fetch from the site's library that ends when it is told to;
+  the next one goes on from what came.
+- **`idn_ffmpeg::player::MediaFile` and `FilePlayer::play`**: a file or address opened first and
+  played later, so what holds a lock or an output doesn't wait for a server.
+- **App data over HTTP, for an application that reads its endpoint's event stream there**:
+  `POST /api/voice/data/{request}/answer` answers a `voice.data` request, `POST /api/voice/data`
+  pushes to people's sessions, `GET /api/voice/sessions` lists them; for the API key and
+  administrators, with the checks and refusals of `answerData`, `sendData` and
+  `voiceSessions`. (Such an application got the requests and had no way to answer, so each
+  ended in `timeout`.) MEDIA-API.md §5.
+- **App data in the browser Voice library**: `requestData(topic, payload, {id, timeoutMs})` to
+  the site's program, `onData()` and the `data` event for its pushes, `features.data`, and long
+  messages sent and joined in pieces so sound and SOS go between them. A request whose link was
+  lost, or made while not connected, ends with `machine_offline`, as in the native client.
+- **Browser library (`@adc-industries/idn-voice-web`): voice and messaging switched on and
+  off.** `voice.features`, a `features` event and each channel's `voice` and `messaging` say
+  what is on for this person, from `hello` and live. With voice off no sound is made and the
+  microphone is never asked for; switched off live, a talk ends and the microphone is let go,
+  and the session stays. `capabilities` is a new event.
+- **Browser library: awake at once after a sleep.** When the page is seen again or the network
+  is back it asks the server, and connects again without an answer within 3 s (`wakePongMs`;
+  `wake: false` turns it off).
+- **Browser library: refusals carry the server's `code`**, and each command a `ref`, so the
+  right one of several waiting commands is refused.
+- **IDN Voice: voice and messaging can be switched off, each by itself**: for the site
+  (settings `voice_on`, `messaging_on`), a channel (`voice`, `messaging`), a role (settings
+  `role_switches`) and a person (`PUT /api/switches/{key}`, or `voice` and `messaging` with a
+  driver or a person). All are on by default. A change counts at once and ends what it must
+  (`why` `voice switched off`); sessions and places in channels stay, texts are kept. Clients
+  are told in `hello.features`, in each channel's `voice` and `messaging`, and by a new
+  `features` message. An SOS goes through whatever is off. While a person's settings can't be
+  read their session is refused with an `error` (`internal`) in place of `hello`, and clients
+  try again. VOICE-CLIENT.md §11, "Switches".
+- **The refusal code `turned_off`**: the site has switched this off
+  (`idn_common::code::Code::TurnedOff`, `RefusalCode` of the Node.js binding).
+- **IDN Voice: errors on the socket and the link have a `code`**, a word of the list HTTP
+  answers use, beside `error`; and the command's `ref` (a number or a short text) where it had
+  one, so a client knows which command was refused.
+- **IDN Voice: app data on Voice's connection**: the site's program and a signed-in person's
+  app exchange small texts on the WebSocket or IDN's link: `data` from the app, answered by
+  `data_answer` or an `error`, and `data` pushed by the program. Voice reads, keeps and logs none
+  of it. In `idn-voice`: `Voice::set_data_host` (`DataHost`, `DataReply`), `Voice::send_data`,
+  `Voice::data_sessions`, module `data`. It works with voice and messaging both off and has its
+  own site switch `data_on`; limits `data_max_bytes`, `data_per_min`, `data_timeout_s`,
+  `data_piece_bytes`. Sound and commands go first: in pieces on a WebSocket, on a second
+  stream on the link. `features.data`, `link.data_max_bytes` and `link.data_piece_bytes` in
+  `hello`, `data_dropped` in the status. VOICE-CLIENT.md §4.5.
+- **`Voice::start_options`** (`idn-voice`): what a program starts Voice with (`voice`,
+  `messaging`). Each sets its switch only where it differs from the last start's, so a switch
+  changed while Voice ran survives a restart. `Voice::sync_feeds` for a program that changes
+  channels or settings on the hub itself.
+- **A Site Manager runs IDN Voice with voice, text messages or both**: `messaging` beside
+  `voice` in `host::Config`, `SidecarOptions` and the Node.js binding's options (left out: as
+  `voice`; alone: messages only), `IDN_MESSAGING` beside `IDN_VOICE`. An option counts at a
+  start only where it differs from the last start's. HOSTING.md, "Voice and messaging".
+- **Voice and messaging are switched while it runs**: `setFeatures({ voice, messaging, data })` of
+  the Node.js binding, `set_voice_features` of `host::Handle` and `SiteManager`. Refused
+  (`not_running`) while Voice isn't running.
+- **`features: {voice, messaging, data}`**, what is on for the site, in `voiceInfo()`, `GET
+  /api/v1/voice`, `GET /api/voice` and the health's `voice`.
+- **App data in the native Voice client** (`idn-voice-client`): `Client::request_data` asks the
+  site's program and gets its answer (`DataAnswer`) or a `Refusal` with its code;
+  `Event::Data` is what the program pushes; `Client::data_on` says whether the site has it on.
+  In C: `idn_voice_request_data`, and the events `data` and `data_answer`. At most once: never
+  held nor sent again. On QUIC it has a stream of its own, on the WebSocket long messages go in
+  pieces, so sound and commands go first.
+- **App data on Voice's connection, for the program that embeds a Site Manager**: a signed-in
+  person's app asks it something (`voice.data` on the endpoint's event stream, with who asks
+  told by the engine), it answers (`answerData`, `SiteManager::answer_data`), and pushes to
+  people's connected sessions (`sendData`, `send_data`). `voiceSessions()` and `voice.session`
+  notices say who is there. At most once: nothing is stored, journaled, audited, published or
+  logged, and the application retries with its own ids. Switched off with
+  `setFeatures({ data: false })`. HOSTING.md, "App data on Voice's connection".
+- **An example of a Site Manager and a Node in one program**: `hosted_site` in
+  `media/idn-node/examples/` starts both in one process, puts the Node in the site with no
+  approval, says how both do, and stops them in order; `--restart N` starts them again in the
+  same process. Described in `docs/HOSTING.md`, "A Site Manager and a Node in one program".
+- **The Site Manager's `host::Config::programs_dir` and `host::Config::log_name`** (new
+  fields: a program that builds the struct gives them, `None` for both as before). The first is
+  IDN's programs folder, as the Node's `Config` has it, set before Voice looks for `idn-codec`;
+  the second names its log lines without the link component too. The example takes
+  `--programs DIR`.
+- **`idn_common::paths::take_programs_dir`**: sets the programs folder, or says why not.
+- **`node::rate::clear_here` and `node::video::clear_here`**, beside `node::clock::clear_here`;
+  **`Direct::stop`** in `idn-link` ends a machine's direct links.
+- **The Node's endpoint for programs a host's parts run**: `node` in the link server's `Config`
+  (the site media gateway) and in `idn_voice::VoiceConfig` (IEM feeds, talk sources, channels
+  made a source). They look for a Node on an endpoint of its own there; without it they looked
+  only where every program does, and found none or another one.
+- **`idn audio recv` counts jumps and streams in its status lines**: `jumps N (last +X ms)`,
+  the steps in time put right at once, and `streams N`, the source's changes of rate or
+  channel count, for `recv --routable` too.
+- **`Storage::removal_failed`** in `idn-storage`: a feature tells a storage location that a
+  removal it owes there failed; a refused sign-in is said in the log once.
+- **A shader's set-up in one call** (feature `gpu`): `gpu::compute_pipeline` takes a WGSL
+  source and the list of what it binds (`gpu::Bind`), and gives its pipeline and bind-group
+  layout; `compute_pipelines` for several entry points or a layout there already;
+  `bind_layout`, `shader` and `render_pipeline` for drawing. Every shader of these crates is
+  set up with it, on the same bindings and formats as before.
+- **`gpu::read_planes_kept`**: as `read_planes`, the read-back buffers kept from picture to
+  picture in the caller's `gpu::ReadBuffers`. `gpu::map_read` (a buffer mapped for reading
+  once its submission is done) is public.
+- **`shq::gpu_idct::most_bytes`**: the largest coefficient buffer a device takes, or
+  `IDN_SHQ_GPU_MOST_MB`'s where set.
+- **`idn_common::entry::guarded`**: the guard for functions a host program or the system
+  calls. A panic in one is a log line, once per entry point and fault, and a safe answer.
+- **`IDN_LOGIN_HOURS`**: how long a login lasts, 1 to 720 hours, in every program and on
+  Voice's page (default 12, as before). `idn_web::login_life()`.
+- **Voice says when its recordings' disk is almost full**: a warning in the log under 5 GB or
+  5% left, an error under 1 GB, and a line when there is room again. Looked at when a
+  recording starts.
+- **Shared helpers in `idn-common`**: `epoch::days_from_civil` and `epoch::rfc3339`;
+  `fsutil::to_safe_name`, `numbered_name`, `free_name`, `free_folder_name` and `new_folder`;
+  `machine::CpuUse`, and `machine::memory()` on Android too. In `idn-web`:
+  `problems::disk_level` and `problems::CALM_AFTER`. In `idn-input`: `evdev`, Linux's input
+  event numbers.
+- **One function makes a source's full name, one splits it**: `discovery::full_name(host, name)`
+  gives `HOST (name)`, `discovery::split_full_name` the host and the name. The host ends at the
+  first `" ("`; brackets in the name stay in it. `discovery::extra_source_name(program, what)`
+  names a program's extra sources. Every program here uses them.
+- **`Switcher::own_names`** (`idn-switcher`): the full names that are the switcher's own, its
+  preview's, multiview's and monitor's too while they aren't sent.
+
+### Changed
+
+- **Switcher: a saved input that isn't here yet is in the state's `inputs`**, with its id,
+  label and place and the `source` `{"waiting": why}` (`Source::Waiting` in the crate), and
+  can be renamed and removed. The problem `input_not_restored` has its id as `input`.
+- **`idn_voice::model::Features` has the new field `data`**, and `Settings` the five `data_…`
+  ones.
+- **`host::Config` and `SidecarOptions` have the new field `messaging`**: a program that gives
+  every field adds `messaging: None`.
+- **Browser library: the sound is made after the first `hello`**, no longer with the client:
+  `voice.audio` is null before it, `audioState` starts as `unavailable` (an `audio` event says
+  `locked` once there is sound to unlock), and `unlockAudio()` before it is refused
+  (`no-audio`).
+- **IDN Voice: `idn-voice`'s hub refuses with `idn_common::code::Refusal`** where it said why in
+  a text alone: `join`, `talk_start`, `call`, `answer`, `message`, `post`, `history`, `replay`,
+  `sos`, `sos_ack`. `set_user_settings` is `set_instant_from`. `Channel`, `Settings`, `Driver`
+  and `Who` have new fields: a program that builds a `Channel` gives `voice` and `messaging`.
+- **`paths::set_programs_dir`** (`setProgramsDir` of the Node.js binding) answers `true` for the
+  folder that is set already; `false` only for another one.
+- **`host::on_host_release` may be called again**: the new installer takes the place of the one
+  before (it was ignored).
+- **Beside a hosted Site Manager a Node runs none of its own**: with `own_site_manager` set,
+  `[sitemanager] on` is ignored with a line in the log (it doesn't hold the machine in the site
+  it ran before either), and switching it on, its password and a new site made here are refused
+  (`conflict`).
+- **`idn_storage::Live::this`, `Speed::new` and `Speed::on` are gone**: `Speed::with` takes the
+  machine's counter and the `Live` it follows.
+- **A machine keeps the name it joined a site by until someone sets its Node's name.** A
+  token used later no longer renames a known machine or changes its topic, and the computer's
+  name a Node offers for want of a set one is marked as such (`name_default`, in the join,
+  the hello and the Node's report) and doesn't take the name's place. A Node without a set
+  name takes the one its site gave it at a token join. A name a person set goes to every
+  site that gave it none of its own; one a site gave is that site's only, over restarts too,
+  and isn't offered to another.
+  `name` is in `node.toml` only when it was set, and one there counts as set. In `idn-link`,
+  `SiteStore::machine_name` gives a `MachineName {name, set}`, `machine_name_in` the name in
+  one site and `machine_name_for` the one offered as a site is joined (both `machine_name`'s
+  unless given); `LinkClient::machine_name` the name offered now. With a Node, a change of
+  its name is no longer listed in `restart_needed`: it counts at once.
+- **A lane that was never locked says so**: `lock.why_stopped` is `it has not been locked
+  yet` (it was null, as for one locked from the start), and the status lines of `idn audio
+  recv` say `not passed through yet`. Null still means locked and never stopped.
+- **The log says a storage location's trouble with deletes owed there as it is**: not in the
+  machine's list, taken out of the list with deletes still owed, or in the list and out of
+  reach (that one was said not to be on this machine).
+- **Node.js binding: smaller.** The link component reads its API's routes from a table of
+  their own, so an application that carries only the link component no longer holds the Site
+  Manager program's commands and reads, which it can't run. No route, role or answer changed.
+- **`idn_shq_gpu`'s `Reconstructor::reconstruct` and `OrCpu::reconstruct` take
+  `&Arc<CoefPicture>`** (it was `&CoefPicture`): both ways out, into memory and kept on the
+  GPU, now share one upload.
+- **`gpu::read_planes` keeps no buffers**: made for one picture and freed after it. Use
+  `read_planes_kept` where pictures are read back one after another.
+- **Scaling on the GPU by area keeps its tables** for the last sizes used, instead of making
+  and uploading them for each picture.
+- **The switcher puts pictures up one way** for the program, the scenes and the inputs'
+  filters, whether they came as planes, as SpeedHQ coefficients or on the GPU.
+- **OBS plugin: the names it shows and saves are in `src/names.rs`** (they were a module in
+  `lib.rs`). The Windows loader compiles the same file, so an application renames the plugin
+  in one place; the loader had its own copy of the module's name and description.
+- **OBS plugin: IDN Routed Audio hands OBS sound as IDN Source does**, one piece of code.
+- **Machines come back to a Site Manager spread out**: a device whose link ended tries again
+  after 1 to 3 seconds, at random. (All came back at the same moment, after 2 seconds.)
+- **A message to all devices goes to several at once**: one slow device no longer holds up a
+  new revocation list, directory or site option for the others.
+- **A Postgres that can't be reached is not waited for by every call**: after a failed
+  connection, calls fail at once for half a second, growing to 5 seconds, then one tries again.
+- **The desk's player refuses track names Windows can't store** (`? * < > | "`, a dot or space
+  at the end, a device's name like `CON`), as the library does.
+- **Names made for recordings, renders and restored files follow one rule**: "NAME (2)" and so
+  on for one that is taken; a rendered folder is no longer refused after 1000 of a name.
+- **The switcher's extra sources have new names**, in the form the desk's have:
+  `HOST (Switcher Preview)`, `HOST (Switcher Multiview)` and `HOST (Switcher Monitor)`. They
+  were `HOST (Switcher (Preview))` and so on, brackets inside brackets. Receivers, routes and
+  screens set to an old name need the new one. A desk takes a renamed output as a new one, on
+  two inputs of its own (`Switcher Monitor L`/`R`). A mix can't be called `<switcher> Preview`,
+  `<switcher> Multiview` or `<switcher> Monitor`.
+- **The Android display's receiver name has all its letters in capitals**, accented ones too.
+
+### Fixed
+
+- **A flood of sign-ins at one part no longer holds up those at the others.** Password
+  checks took turns, four at once, in one queue for the whole process: many tries at Voice
+  made sign-ins to the Site Manager's API and the Node's panel in the same program wait
+  without limit. Each part has four turns of its own now (the Site Manager's API, Voice, the
+  Node's panel, each engine's LAN password, the MQTT broker as before), and a turn is waited
+  for 10 s at most: past it the try is refused as too many (429, `too_many`; by the MQTT
+  broker as "server busy") and doesn't count as a wrong password. A check that fails to run is
+  answered the same way: it counted as a wrong password. In the library
+  `PasswordChecks::shared` is gone (keep one with what checks the passwords);
+  `run` and `run_blocking` answer `Err(NoCheck)` when nothing was checked or the check
+  panicked (`limits::caught` for one made elsewhere).
+- **Switcher: the start no longer waits for saved inputs on the network.** One at an address
+  that takes the connection and never answers held the start up for 10 s, each, with the API
+  not served; a setup's load waited too. Such inputs are opened once the start is done, each
+  on its own: a server that never answers, or a long fetch from the site's library, holds up
+  no other input, nor a setup loaded or saved meanwhile.
+- **Switcher: a saved input that comes in late keeps its id and its place**, and all that
+  names it: scenes, global layers, multiview tiles, stingers, luma wipes and the sound. (It
+  went to the end of the inputs with a new id at each start, and its multiview tile was left
+  out, then lost with the next save of a setup.)
+- **IDN Voice: an all-call's recording ends in a channel where its talker may no longer talk.**
+  It went on until the all-call ended, though nobody there heard it.
+- **A Node stopped and started again in one process has direct paths**: they kept the first
+  Node's link, so every later one was refused a path ("the link isn't running"), or had none
+  for good when the first had no link. Its paths end with it.
+- **A Node beside a hosted Site Manager has its local MQTT endpoint on 127.0.0.1:1885** by
+  default, as one that runs the Site Manager itself: both wanted port 1883.
+- **A hosted Site Manager may have its folder where the Node's own would be**
+  (`site-manager` in the Node's state): the Node set the site's address to 127.0.0.1:5959 and
+  deleted the certificate files, and making a new site there set the folder aside.
+- **A stopped Node leaves nothing behind in its process**: the machine's rate, its video settings
+  and the host as its releases' carrier are cleared, as the site clock was. A start refused
+  because another Node answers no longer changes the running one's carrier.
+- **A pause of transfers is each part's own.** A Site Manager and a Node in one program, or
+  several Site Managers, shared one pause: the last order given held for all, a Node that left
+  its site let the Site Manager's transfers go on, and a stopped part's pause held for whatever
+  was started next. Each now follows the order of its own state folder.
+- **`IDN_AUDIT_PAGE` is read at each start of a Site Manager**, not once in a process.
+- **One machine no longer shows under two names in a Site Manager's events and lists**: it
+  joined under its token's name and went by its host name from its first hello on; and a
+  name set while the link ran, by a person or at the Site Manager, was undone by the name
+  read from the settings file at the start. The routing matrix, its presets, the network's
+  devices, the updates and the metrics (`machine`) give the machine list's name too.
+- **A Node stopped while its link was still starting, and started again at once in the same
+  process, has its link**: the new one could find the first one's outbox still open, and ran
+  without its link until the next start. The stop now ends the start under way and waits for
+  it, 5 s at most.
+- **Fewer and plainer log lines**: a removed machine that keeps asking on the QUIC door is
+  said once in 10 minutes, as on the WebSocket; a storage location that refuses the sign-in
+  while removals are owed there is said when it starts and when it works again, not at each
+  try.
+- **Settings not understood are said**: `IDN_MEDIA_OPEN_WAIT_S` out of range or unreadable,
+  and an on/off setting of the Site Manager (`IDN_VOICE`, `IDN_MQTT_COMMANDS`, …) that is
+  neither, are warned of once, and the settings line says that the default is used.
+- **A synced picture on a screen of about 240 Hz** was seldom drawn for the next refresh, and
+  from 250 Hz up never: the draw had to come 4 ms before it, about as long as such a screen's whole
+  period. It has to come half a period before at most now. Screens up to 125 Hz are as before.
+- **A looped file that says no duration and whose times don't start at 0** (some streams saved
+  as MPEG-TS) paused at every seam for as long as its first time is past 0. The next pass
+  follows the last picture by one picture's time.
+- **The machine's name on macOS**: a program without a `HOSTNAME` variable (a service, most
+  applications) was called "IDN" on the network. The system's host name is used, without
+  `.local`.
+- **Read-back buffers end with what read them**, or a few seconds after their last use. They
+  were kept for the whole program, those of a GPU no longer used too.
+- **A picture whose coefficients are too large for the GPU's buffers no longer ends the
+  filters on the GPU**: that picture is filtered on the CPU, the next ones on the GPU.
+- **A scene that failed on the GPU as it was read back leaves its buffer free** for the next
+  one. (It stayed mapped, and the next scene failed as well.)
+- **`IDN_SHQ_GPU_MOST_MB` holds everywhere coefficients go up**: the switcher's check before
+  a frame and the reconstruction into memory went by the device's own limit.
+- **A fault in the OBS plugin no longer ends OBS Studio.** Every callback OBS makes into the
+  plugin and its Windows loader keeps a panic inside: one line in OBS's log, and an answer
+  that means "nothing". (A panic there ended OBS at once.) An output whose start fails that
+  way says so in its `error`.
+- **A fault in IDN Camera no longer ends Windows' camera service** and every camera it
+  serves: the call fails (`E_UNEXPECTED`), with a line in the debugger's output.
+- **The same guard** at the ASIO driver's registration and class functions, the Node's chat
+  window, the captions' abort callback and a Windows service's stop.
+- **Desk recording started during a touch**: on an offline desk, a recording started while
+  mix moves were being written by hand had none of its own moves written; the touch now
+  ends first, and one asked for as a recording starts is refused. Two recordings one right
+  after the other, and a touch ending as a recording starts, no longer end each other's
+  moves either.
+- **Desk plugins that change their latency or ports** (look-ahead, oversampling): a
+  plugin's request to be restarted is acted on, and the strips line up with its new
+  latency; it kept the old one, or its sound was out of line. One that can't be started
+  again is said with its strip's errors, and the strip plays on without it.
+- **A damaged picture in a stream or a file** costs that picture only when its error comes
+  out with the decoded pictures too: it ended a live feed's connection, or a conversion
+  near its end.
+- **An HDR recording or stream** leaves out a few pictures that come without 16-bit
+  planes, and goes back to 10 bits when they come again; one such picture made the rest
+  SDR.
+- **A looped file that can't be read for a moment** (on a network share that went away)
+  keeps its last picture, is opened again until it can be read, and plays on from its
+  start, or from the place of the seek that found it gone or came meanwhile; it stopped
+  for good. Its status says failed, with the error, until then.
+- **The site clock after a change of network**: when the interface it was on goes (a USB
+  or docking adapter pulled, Wi-Fi turned off) and it or another is there again, the
+  clock starts again on it; it heard no leader any more, and could lead on its own time.
+- **A site link's status** lists a source as received while either its video or its sound
+  comes in; the first of the two to end took it off the list.
+- **Voice, a transcript job after its transcriber was replaced**: a job is stopped with the
+  transcriber it was handed to; the stop went to the new one, where the number is another
+  job's.
+- **Voice, recordings to a bucket**: an upload or removal whose code panics no longer keeps
+  its place among those at once; after a few, nothing more was sent until a restart.
+- **IDN Node on a machine just started**: the Site Manager's loop no longer ends when the
+  service starts within ten seconds of the system.
+- A machine that changes its site sends what it queued after the change to the new site only
+  (the last site's link, still open for a moment, could take it as delivered).
+- A direct link between two machines goes on when a datagram sent on it had nobody at its
+  port for a moment (on Windows it ended).
+- A direct link that hears nothing more from the other machine ends after its 30 s, also
+  while this machine goes on sending into it.
+- A cloud backup plan, a storage location, an update offer or a command that a site sent
+  just before the machine changed to another site is refused, not taken as the new site's.
+- A site's trust connection on which a message couldn't be sent whole is closed and made
+  again; the next message no longer goes out joined to half of the last.
+- Node.js endpoint: a response of `handleRequest()` whose answer is cut in the middle ends
+  too, and `close()` ends those still open, so the application's server can close.
+- Switcher: a captions source or data feed that can't be opened is said once in the log and
+  tried again after growing waits (1 to 30 s).
+- Switcher: an input only the multiview shows is no longer told as another size than the
+  program's; `inputs[].small` in the state says that it is received smaller than it is sent.
+- Switcher: the saved inputs, mixes, timers, multiview and other settings are each looked at
+  and written one save at a time, and a preset shot waiting for its camera stays in the
+  saved inputs while it is looked at (a save just then dropped it). `show.json` is always
+  the show here: a show saved under a new name keeps it after a restart, and a cue fired
+  while a show or a setup is loaded no longer writes the old show over it.
+- Mixer: a plugin with more than one audio input or output (a compressor or gate with a
+  sidechain) gets every one it declares, the extra inputs silent. It got the main one only,
+  and could refuse to run or read a port that wasn't there.
+- **A restore that merges a copy into a folder could go on for ever** when the copy also held
+  a file "NAME (2)" of a file already there.
+- **An unknown `codec.policy` word in the configuration is logged**, and `auto` used. (It was
+  passed over in silence.)
+- **`idn omt`: the name taken from a source with brackets in its name is whole**:
+  `HOST (Camera (wide))` gives `Camera (wide)`; the last bracket was cut off.
+- **The network audio pool names its IDN source by the machine's name in the IDN Node**, as the
+  source is published. It gave the host's name, so on a machine named otherwise a route through
+  the pool found no source.
+- **`idn audio send` prints the source's name as it is on the network** (the host's name was
+  shown on a machine named otherwise in the IDN Node).
+- **The switcher's `network_sources` leaves out only its own sources**: another program's on the
+  same machine called `<switcher> (…)` is listed.
+- **A Node started again in the same process keeps its links port (29204).** The stopped
+  one's listener let go of the port a moment after the stop returned, later still once the
+  machine had been announced on the network, and the new Node took another port. The stop
+  waits until the port is free.
+- **A site that gives a machine no name leaves the Node's name unset.** After a join by a
+  token without a name the Node kept its default (the computer's name) as if the site had
+  given it: it stopped following the computer's name, and a name a person set later didn't
+  reach that site. The join's answer says whether the name is the site's own (`name_given`),
+  and only such a name is kept.
+- **A switcher's file that can't be read is in its `problems`** (`file_failed`, with the
+  input, the path and the error) while it lasts: a looped file opened again and again showed
+  only in the log and in its `media` entry.
+- **A staged site restore is put in place when one of the host's own services joined after
+  it was staged.** The check at the request left this machine's own members out
+  (`join_own_site`), the check at the start did not: a service that joined between the
+  staging and the restart made the start set the restore aside, and the empty site came
+  back with nothing said. Both checks leave them out now. A staged site that isn't used is
+  said: a line to the host's log, and `unused` (`{at, reason, kept}`) in the answer of
+  `restore/sources`.
+- The backups' status no longer shows "no passphrase … give it again" once the passphrase
+  was given (it stayed until the next backup was made, beside `passphrase_set: true`).
+- **A program finds the machines that were in the site before it started.** The directory
+  a program asks its Node for at its start was thrown away when it arrived, and the program
+  heard only of machines that came or changed later: a switcher started after the library's
+  machine never found the site's library (its `library:` inputs stayed waiting), until that
+  machine started again.
+- **Loading a switcher setup without scene snapshots no longer sets a file aside.** Each
+  such load wrote `scene-snapshots.json` in the wrong shape, and the next read moved it to
+  a `.bad-…` file.
+- **A switcher's `library:FOLDER/FILE` name works**, as its messages say: only the item's
+  id (`library:ID`) was found. Both are taken, an id first.
+- **`idn_machine_online` is 1 for a machine connected by its link only.** It went by the
+  LAN's reports alone and said 0 for every off-site machine.
+- **A link stopped in the first moments of its start lets its outbox go before the stop
+  returns**: a call still under way on another thread kept the file open a moment longer, and
+  a Node started again at once in the same process ran without its link.
+- **An adapting receiver takes a sender's stall for what it is.** A sender that stalls and
+  leaves the stalled sound out came late for two seconds running, which reads as a path that
+  is late again and again: the latency went up by the whole stall (18 ms to 161 ms after a
+  120 ms stall). Such a step in the arrivals is counted once now, in its first block; the
+  blocks that stay at its level are set against it. Only a jump from one block to the next
+  is a step: a delay that builds up over many blocks counts in full.
+- **An underrun from a stall, or before anything was measured, is not remembered.** It
+  raises the latency by one step and no more; the level is not held for 10 to 40 minutes
+  and the count of repeats is not touched. (A receiver stalled in its first minutes held its
+  start guess, about 45 ms too high, for up to 40 minutes.) A shortfall of 8 to 20 ms that
+  comes again within ten minutes is the path's after all: made good in full and held.
+- **An adapting receiver no longer comes back down to the level it ran dry at.** After the
+  hold it came down to its measured need, which on some machines is 1 ms under what they
+  hold, and ran dry there every quarter of an hour. The level it ran dry at is kept as too
+  low for an hour (two and four hours when it runs dry there again): it comes down to 1 ms
+  above it. Dry again at once a step higher, that level is the one kept. A level it played
+  at for its sync group's sake, far above its own, is not kept; nor is any of this over a
+  return from the site's latency to adapting.
+
 ## [v0.4.52-Beta87] — 2026-12-24 (pre-release)
 
 ### Added
@@ -288,7 +698,7 @@ people who integrate against the crate. Newest first.
   is asked about 16 at a time, while the files here are read; a restore begins sooner by the
   same. As of a past day, `current` and `removed` are listed at the same time, from any
   destination. What a look says is unchanged.
-- **An adapting lane no longer comes down below what a sound card with late callbacks needs.**
+- **An adapting lane counts what a sound card with late callbacks needs.**
   Only the blocks' arrivals were measured: on a busy machine whose card's callbacks ran late the
   latency walked down until the lane ran dry, several times over. The callbacks' lateness is
   measured too and added, with a fifth more, to where the latency stops. It raises no latency

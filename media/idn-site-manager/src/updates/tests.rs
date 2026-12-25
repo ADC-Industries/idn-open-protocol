@@ -236,6 +236,29 @@ fn tags_and_rollback_across_the_ways() {
     assert_eq!(*link.withdrawn.lock_ok(), ["aa"]);
 }
 
+/// A machine whose report gives only a default name (no name from the LAN way) goes by its
+/// link record's name, else by its fingerprint where the site knows none.
+#[test]
+fn a_machine_with_a_default_name_goes_by_its_name_in_the_site() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-named");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let lan = fake(
+        "lan",
+        &[("aa", "", "example-player"), ("bb", "", "example-player")],
+    );
+    u.set_lan(lan);
+    u.set_link(fake("link", &[("aa", "Stage", "example-player")]));
+    let names: BTreeMap<String, String> = u
+        .census()
+        .into_iter()
+        .map(|(fp, _, f)| (fp, f.name))
+        .collect();
+    assert_eq!(
+        (names["aa"].as_str(), names["bb"].as_str()),
+        ("Stage", "bb")
+    );
+}
+
 /// The staged rollout through the same ways: the first machine, then the rest once
 /// its way says it is done; refusals said in the job.
 #[test]
@@ -402,6 +425,10 @@ fn refusals_are_one_rule() {
                 .with_attr("version", "2.0.0"),
         );
     let f = facts_of_report(&report);
+    assert_eq!(f.name, "PC");
+    // A default name isn't the machine's: the census names it.
+    let default = report.clone().with_attr("name_default", "true");
+    assert_eq!(facts_of_report(&default).name, "");
     assert_eq!(f.update, Some(("installing".into(), "2.0.0".into())));
     assert_eq!(managed_by_of(&report).as_deref(), Some("example-player"));
 }

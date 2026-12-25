@@ -44,11 +44,7 @@ impl StatusCache {
     /// The status and its version: the last made, if made less than `fresh` ago and no
     /// change was made since; else made now by `make` (or by the caller making it
     /// already, waited for).
-    pub(super) fn get(
-        &self,
-        fresh: Duration,
-        make: impl FnOnce() -> (Value, u64),
-    ) -> (Value, u64) {
+    pub(super) fn get(&self, fresh: Duration, make: impl FnOnce() -> (Value, u64)) -> (Value, u64) {
         let mut g = self.now.lock_ok();
         loop {
             if let Some((at, v, ver)) = g.made.as_ref()
@@ -169,7 +165,9 @@ mod tests {
         let c = Arc::new(StatusCache::default());
         let c2 = c.clone();
         let failed = std::thread::spawn(move || {
-            c2.get(FRESH, || -> (Value, u64) { panic!("making failed on purpose") });
+            c2.get(FRESH, || -> (Value, u64) {
+                panic!("making failed on purpose")
+            });
         })
         .join();
         assert!(failed.is_err());

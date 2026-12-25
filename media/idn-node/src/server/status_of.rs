@@ -38,6 +38,8 @@ impl NodeCore {
             // a Node of before stopped reporting while asked,
             // so the Site Manager asks only Nodes that say this).
             .with_attr("levels", "1")
+            // (The host name for want of one set: the site goes on with the name it has.)
+            .with_attr("name_default", if s.name_set { "false" } else { "true" })
             .with_attr("interface", s.interface.as_deref().unwrap_or(""))
             .with_attr("require", if s.require { "true" } else { "false" })
             .with_attr("lan_panel", if lan_panel { "true" } else { "false" })
@@ -424,25 +426,11 @@ fn machine_element() -> Element {
     .element()
 }
 
-/// The machine's CPU use since the last call, % of all its cores (Linux: `/proc/stat`).
+/// The machine's CPU use since the last call, % of all its cores (Linux).
 fn machine_cpu_percent() -> Option<f64> {
-    static LAST: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
-    let text = std::fs::read_to_string("/proc/stat").ok()?;
-    let line = text.lines().next()?.strip_prefix("cpu ")?;
-    let v: Vec<u64> = line
-        .split_whitespace()
-        .filter_map(|x| x.parse().ok())
-        .collect();
-    // user nice system idle iowait irq softirq steal
-    let idle = v.get(3)? + v.get(4).copied().unwrap_or(0);
-    let total: u64 = v.iter().take(8).sum();
-    let mut last = LAST.lock_ok();
-    let out = last.and_then(|(li, lt)| {
-        let (di, dt) = (idle.saturating_sub(li), total.saturating_sub(lt));
-        (dt > 0).then(|| 100.0 * (1.0 - di as f64 / dt as f64))
-    });
-    *last = Some((idle, total));
-    out
+    static LAST: std::sync::Mutex<idn_common::machine::CpuUse> =
+        std::sync::Mutex::new(idn_common::machine::CpuUse::new());
+    LAST.lock_ok().percent()
 }
 
 #[cfg(test)]

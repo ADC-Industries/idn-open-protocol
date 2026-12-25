@@ -192,7 +192,7 @@ async fn a_person_signs_in_by_its_first_message_with_its_channels_and_rights() {
     let e = refused(addr, json!({"t": "ping"})).await;
     assert_eq!(
         e,
-        json!({"t": "error", "what": "auth", "error": "the first frame is auth"})
+        json!({"t": "error", "what": "auth", "error": "the first frame is auth", "code": "bad_request"})
     );
     let e = refused(
         addr,

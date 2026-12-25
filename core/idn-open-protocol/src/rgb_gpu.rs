@@ -5,7 +5,9 @@
 //! there: §E.27): only the RGB goes up, and the CPU neither converts nor encodes it.
 
 use crate::color::ColorConfig;
-use crate::gpu::{Buffers, GpuHandIn, GpuPicture, PlaneAt, Staging, slot_layout};
+use crate::gpu::{
+    Bind, Buffers, GpuHandIn, GpuPicture, PlaneAt, Staging, compute_pipeline, slot_layout,
+};
 use std::io;
 
 /// The fixed-point RGB to Y'CbCr arithmetic of [`crate::color::bgra_to_planes`] in WGSL,
@@ -120,42 +122,12 @@ impl RgbToPlanes {
     /// Its pipeline on `hand`'s device.
     pub fn new(hand: &GpuHandIn) -> RgbToPlanes {
         let d = &hand.device;
-        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("RGB to planes"),
-            source: wgpu::ShaderSource::Wgsl([YCC_WGSL, WGSL].concat().into()),
-        });
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        use wgpu::BufferBindingType as T;
-        let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("RGB to planes"),
-            entries: &[
-                entry(0, T::Storage { read_only: true }),
-                entry(1, T::Storage { read_only: false }),
-                entry(2, T::Uniform),
-            ],
-        });
-        let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("RGB to planes"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("RGB to planes"),
-            layout: Some(&pl),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let (pipeline, layout) = compute_pipeline(
+            d,
+            "RGB to planes",
+            [YCC_WGSL, WGSL].concat(),
+            &[Bind::Read, Bind::Write, Bind::Uniform],
+        );
         let params = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("RGB to planes"),
             size: 96,

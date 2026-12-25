@@ -127,6 +127,9 @@ impl Console {
 
     /// Stops the recording, its files finished: how it went.
     pub fn record_stop(&self) -> Result<Value, String> {
+        // (No recording starts until this one's moves are ended too: one started in between
+        // had none written.)
+        let _one = STARTING.lock_ok();
         let st = end_recording(&self.shared, None, || self.moves_recording(false))
             .ok_or("not recording")?;
         self.bump();

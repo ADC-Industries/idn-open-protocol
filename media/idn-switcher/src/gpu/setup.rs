@@ -154,47 +154,20 @@ impl Gpu {
         height: usize,
         errors: Arc<std::sync::Mutex<Option<String>>>,
     ) -> Gpu {
-        let recon = crate::idct::Recon::new(
-            &device,
+        use idn_open_protocol::gpu::{Bind, GpuHandIn, compute_pipeline};
+        let ways = PictureUpload::new(
+            GpuHandIn {
+                device: device.clone(),
+                queue: queue.clone(),
+            },
             crate::idct::Precision::for_features(device.features()),
         );
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("compose"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../compose.wgsl").into()),
-        });
-        let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let entries = [
-            entry(0, wgpu::BufferBindingType::Uniform),
-            entry(1, wgpu::BufferBindingType::Uniform),
-            entry(2, wgpu::BufferBindingType::Storage { read_only: false }),
-            entry(3, wgpu::BufferBindingType::Storage { read_only: true }),
-        ];
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("compose"),
-            entries: &entries,
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compose"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("compose"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let (pipeline, layout) = compute_pipeline(
+            &device,
+            "compose",
+            include_str!("../compose.wgsl"),
+            &[Bind::Uniform, Bind::Uniform, Bind::Write, Bind::Read],
+        );
         let uniform = |label, size| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -207,7 +180,6 @@ impl Gpu {
         let layers = uniform("layers", (LAYERS * 112) as u64);
         let (pics, staging) = Gpu::pictures(&device, 4, unified);
         let (out, readback) = Gpu::outputs(&device, width, height, unified);
-        let plane_copy = idn_open_protocol::gpu::PlaneCopy::new(&device);
         Gpu {
             device,
             queue,
@@ -225,12 +197,7 @@ impl Gpu {
             held_raw: [vec![false; LAYERS], vec![false; LAYERS]],
             unified,
             copies: Vec::new(),
-            recon,
-            coefs: Default::default(),
-            recon_jobs: Vec::new(),
-            gpu_jobs: Vec::new(),
-            plane_copy,
-            clears: Vec::new(),
+            ways,
             next: 0,
             last_out: None,
             shrink: None,

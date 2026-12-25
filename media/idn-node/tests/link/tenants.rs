@@ -38,6 +38,7 @@ fn start_sm(rt: &tokio::runtime::Runtime, data: &Path, url: String) -> SiteManag
         endpoint: Some(SidecarOptions {
             revocations_first: false,
             voice: false,
+            messaging: None,
             voice_https: None,
         }),
         ..Config::default()

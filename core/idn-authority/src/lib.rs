@@ -308,12 +308,44 @@ struct Opts {
     options_store: Arc<dyn idn_open_protocol::trust::options::OptionsStore>,
 }
 
+/// An enrolled device on a trust connection: (fingerprint, connection id, writer).
+type Online = (String, u64, Arc<Mutex<TcpStream>>);
+
+/// The most messages of one [`send_to_all`] on their way at once.
+const SEND_AT_ONCE: usize = 16;
+
+/// Sends `msg` to every device of `to`, up to [`SEND_AT_ONCE`] side by side, and gives the
+/// connections it couldn't be sent on. (One after another, a machine that doesn't read
+/// held a revocation back from every machine after it.)
+fn send_to_all(to: &[Online], msg: &str) -> Vec<u64> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = Mutex::new(Vec::new());
+    let work = || {
+        while let Some((_, id, w)) = to.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        {
+            if proto::send_or_shut(&mut w.lock_ok(), msg).is_err() {
+                failed.lock_ok().push(*id);
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..to.len().min(SEND_AT_ONCE) {
+            // (No thread to be had: this one sends them all.)
+            let _ = std::thread::Builder::new()
+                .name("idn-authority-send".into())
+                .spawn_scoped(s, work);
+        }
+        work();
+    });
+    std::mem::take(&mut *failed.lock_ok())
+}
+
 /// The trust connections that are up, and what came over them: who is online, the
 /// directory's endpoints and subscribers, the Nodes' reports and answers.
 struct Sessions {
     next_conn: u64,
-    /// Enrolled devices on a trust connection: (fingerprint, connection id, writer).
-    online: Vec<(String, u64, Arc<Mutex<TcpStream>>)>,
+    /// Enrolled devices on a trust connection.
+    online: Vec<Online>,
     /// Each connection's address, by its number, until it ends or the site ends it
     /// ([`Authority::end_sessions`]).
     peers: BTreeMap<u64, Option<IpAddr>>,

@@ -32,6 +32,15 @@ impl Service {
             .unwrap_or_default()
     }
 
+    /// Puts `show` in place of the one here, in its file first, with the show held: a cue
+    /// fired between the two wrote the old show over the new one's file.
+    pub(super) fn new_show(&self, show: crate::show::Show) -> Result<(), String> {
+        let mut r = self.show.lock_ok();
+        Self::write_state_file(SHOW_FILE, &show.to_json())?;
+        *r = crate::show::Runner::new(show);
+        Ok(())
+    }
+
     /// The Planning Center token, if one is kept.
     pub(super) fn pco(&self) -> Option<crate::show::Pco> {
         let v = super::saved::load_saved_value(PCO_FILE)?;

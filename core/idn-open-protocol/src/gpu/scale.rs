@@ -118,6 +118,77 @@ pub(super) fn area_span(n: u32, max: u32) -> u32 {
         .unwrap_or(1)
 }
 
+/// The any-size pass's parameters (`planes`) for planes `from` shrunk to `to`, its weights
+/// (`tabs`), and the words and rows of the largest plane written.
+fn area_tables(from: &[PlaneAt], to: &[PlaneAt]) -> ([u32; 48], Vec<u32>, (u32, u32)) {
+    let mut words = [0u32; 48];
+    let mut tabs: Vec<u32> = Vec::new();
+    let (mut max_words, mut max_rows) = (0u32, 0u32);
+    for (k, (f, t)) in from.iter().zip(to).enumerate() {
+        let span = area_span(t.width, f.width).max(area_span(t.height, f.height));
+        let col_tab = tabs.len() as u32;
+        tabs.extend(area_tab(t.width, f.width, span));
+        let row_tab = tabs.len() as u32;
+        tabs.extend(area_tab(t.height, f.height, span));
+        words[k * 12..k * 12 + 12].copy_from_slice(&[
+            (f.offset / 4) as u32,
+            f.row_bytes / 4,
+            (t.offset / 4) as u32,
+            t.row_bytes / 4,
+            t.width,
+            t.height,
+            col_tab,
+            row_tab,
+            span,
+            f.width,
+            f.height,
+            0,
+        ]);
+        max_words = max_words.max(t.width.div_ceil(4));
+        max_rows = max_rows.max(t.height);
+    }
+    (words, tabs, (max_words, max_rows))
+}
+
+/// The any-size pass's tables on the GPU for planes `from` shrunk to `to`.
+#[derive(Clone)]
+struct AreaTables {
+    from: Vec<PlaneAt>,
+    to: Vec<PlaneAt>,
+    params: wgpu::Buffer,
+    weights: wgpu::Buffer,
+    /// The words and rows of the largest plane written.
+    largest: (u32, u32),
+}
+
+impl AreaTables {
+    fn new(hand: &GpuHandIn, from: &[PlaneAt], to: &[PlaneAt]) -> AreaTables {
+        let (words, tabs, largest) = area_tables(from, to);
+        let upload = |label, data: &[u32], usage| {
+            let b = hand.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: (data.len() * 4) as u64,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bytes: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
+            hand.queue.write_buffer(&b, 0, &bytes);
+            b
+        };
+        AreaTables {
+            from: from.to_vec(),
+            to: to.to_vec(),
+            params: upload("gpu/1 area", &words, wgpu::BufferUsages::UNIFORM),
+            weights: upload("gpu/1 area weights", &tabs, wgpu::BufferUsages::STORAGE),
+            largest,
+        }
+    }
+}
+
+/// Sizes a [`PlaneShrink`] keeps the any-size pass's tables of (a program's proxy and a
+/// multiview's tiles, at a few sizes).
+const AREAS_KEPT: usize = 8;
+
 /// Shrinks a picture on the GPU per plane ([`PlaneShrink::run`]): by whole factors, each
 /// sample exactly the CPU's; to any smaller size, within one step of it.
 pub struct PlaneShrink {
@@ -125,10 +196,27 @@ pub struct PlaneShrink {
     pub(super) layout: wgpu::BindGroupLayout,
     pub(super) area: wgpu::ComputePipeline,
     pub(super) area_layout: wgpu::BindGroupLayout,
+    /// The any-size pass's tables of the sizes shrunk lately, the newest last.
+    areas: std::sync::Mutex<Vec<AreaTables>>,
     pub(super) out: std::sync::Mutex<Buffers>,
 }
 
 impl PlaneShrink {
+    /// The any-size pass's tables for planes `from` shrunk to `to`: those kept, else made
+    /// (they were worked out and put in new buffers for every picture).
+    fn area_for(&self, hand: &GpuHandIn, from: &[PlaneAt], to: &[PlaneAt]) -> AreaTables {
+        let mut kept = self.areas.lock_ok();
+        let t = match kept.iter().position(|t| t.from == from && t.to == to) {
+            Some(k) => kept.remove(k),
+            None => AreaTables::new(hand, from, to),
+        };
+        if kept.len() >= AREAS_KEPT {
+            kept.remove(0);
+        }
+        kept.push(t.clone());
+        t
+    }
+
     /// [`run`](Self::run) for sizes that aren't whole factors: by area weights.
     pub(super) fn run_area(
         &self,
@@ -141,50 +229,15 @@ impl PlaneShrink {
             return None;
         }
         let (to, bytes) = slot_layout(sizes);
-        let mut words = [0u32; 48];
-        let mut tabs: Vec<u32> = Vec::new();
-        let (mut max_words, mut max_rows) = (0u32, 0u32);
-        for (k, (f, t)) in from.iter().zip(&to).enumerate() {
-            if f.offset + f.row_bytes as u64 * f.height as u64 > pic.buffer.size() {
-                return None;
-            }
-            let span = area_span(t.width, f.width).max(area_span(t.height, f.height));
-            let col_tab = tabs.len() as u32;
-            tabs.extend(area_tab(t.width, f.width, span));
-            let row_tab = tabs.len() as u32;
-            tabs.extend(area_tab(t.height, f.height, span));
-            words[k * 12..k * 12 + 12].copy_from_slice(&[
-                (f.offset / 4) as u32,
-                f.row_bytes / 4,
-                (t.offset / 4) as u32,
-                t.row_bytes / 4,
-                t.width,
-                t.height,
-                col_tab,
-                row_tab,
-                span,
-                f.width,
-                f.height,
-                0,
-            ]);
-            max_words = max_words.max(t.width.div_ceil(4));
-            max_rows = max_rows.max(t.height);
+        if from
+            .iter()
+            .any(|f| f.offset + f.row_bytes as u64 * f.height as u64 > pic.buffer.size())
+        {
+            return None;
         }
         let device = &hand.device;
         let buffer = self.out.lock_ok().get(device, bytes);
-        let upload = |label, data: &[u32], usage| {
-            let b = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: (data.len() * 4) as u64,
-                usage: usage | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let bytes: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
-            hand.queue.write_buffer(&b, 0, &bytes);
-            b
-        };
-        let params = upload("gpu/1 area", &words, wgpu::BufferUsages::UNIFORM);
-        let tabs = upload("gpu/1 area weights", &tabs, wgpu::BufferUsages::STORAGE);
+        let t = self.area_for(hand, from, &to);
         fn entry(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry {
                 binding,
@@ -197,8 +250,8 @@ impl PlaneShrink {
             entries: &[
                 entry(0, &pic.buffer),
                 entry(1, &buffer),
-                entry(2, &params),
-                entry(3, &tabs),
+                entry(2, &t.params),
+                entry(3, &t.weights),
             ],
         });
         let mut enc = device.create_command_encoder(&Default::default());
@@ -206,7 +259,8 @@ impl PlaneShrink {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.area);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(max_words.div_ceil(64), max_rows, from.len() as u32);
+            let (words, rows) = t.largest;
+            pass.dispatch_workgroups(words.div_ceil(64), rows, from.len() as u32);
         }
         hand.queue.submit([enc.finish()]);
         Some(GpuPicture { buffer, planes: to })
@@ -221,88 +275,25 @@ unsafe impl Sync for PlaneShrink {}
 impl PlaneShrink {
     /// Its pipeline on `device`.
     pub fn new(device: &wgpu::Device) -> PlaneShrink {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("gpu/1 shrink"),
-            source: wgpu::ShaderSource::Wgsl(SHRINK_WGSL.into()),
-        });
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        };
-        let storage = |read_only| wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("gpu/1 shrink"),
-            entries: &[
-                entry(0, storage(true)),
-                entry(1, storage(false)),
-                entry(
-                    2,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
-            ],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("gpu/1 shrink"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("gpu/1 shrink"),
-            layout: Some(&pl),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let (pipeline, layout) = compute_pipeline(
+            device,
+            "gpu/1 shrink",
+            SHRINK_WGSL,
+            &[Bind::Read, Bind::Write, Bind::Uniform],
+        );
         // The any-size pass: the same, with the weights' table.
-        let area_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("gpu/1 area"),
-            source: wgpu::ShaderSource::Wgsl(AREA_WGSL.into()),
-        });
-        let area_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("gpu/1 area"),
-            entries: &[
-                entry(0, storage(true)),
-                entry(1, storage(false)),
-                entry(
-                    2,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
-                entry(3, storage(true)),
-            ],
-        });
-        let area_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("gpu/1 area"),
-            bind_group_layouts: &[Some(&area_layout)],
-            immediate_size: 0,
-        });
-        let area = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("gpu/1 area"),
-            layout: Some(&area_pl),
-            module: &area_module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let (area, area_layout) = compute_pipeline(
+            device,
+            "gpu/1 area",
+            AREA_WGSL,
+            &[Bind::Read, Bind::Write, Bind::Uniform, Bind::Read],
+        );
         PlaneShrink {
             pipeline,
             layout,
             area,
             area_layout,
+            areas: Default::default(),
             out: std::sync::Mutex::new(Buffers::new(
                 "gpu/1 shrunk",
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
@@ -445,5 +436,74 @@ impl Repack {
         let mut enc = hand.device.create_command_encoder(&Default::default());
         self.0.encode(&hand.device, &mut enc, src, dst, &jobs)?;
         Ok(hand.queue.submit([enc.finish()]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each plane's tables one after another: its columns' (a first index and `span`
+    /// weights each), then its rows'; the weights of one output sum to 1.
+    #[test]
+    fn area_tables_lie_one_after_another() {
+        let (from, _) = slot_layout(&[(1920, 1080), (960, 1080), (960, 1080)]);
+        let (to, _) = slot_layout(&[(1000, 562), (500, 562), (500, 562)]);
+        let (words, tabs, largest) = area_tables(&from, &to);
+        assert_eq!(largest, (250, 562));
+        let mut at = 0u32;
+        for (k, t) in to.iter().enumerate() {
+            let p = &words[k * 12..k * 12 + 12];
+            let (width, rows, span) = (p[4], p[5], p[8]);
+            assert_eq!((width, rows), (t.width, t.height));
+            assert_eq!((p[6], p[7]), (at, at + width * (span + 1)));
+            at += (width + rows) * (span + 1);
+            let first = &tabs[p[6] as usize..][..span as usize + 1];
+            assert_eq!(first[0], 0);
+            let sum: f32 = first[1..].iter().map(|w| f32::from_bits(*w)).sum();
+            assert!((sum - 1.0).abs() < 1e-5, "{sum}");
+        }
+        assert_eq!(at as usize, tabs.len());
+    }
+
+    /// The tables of a pair of sizes are made once, those of the sizes used lately kept,
+    /// and a picture shrunk with kept ones is the same.
+    #[test]
+    fn area_tables_are_kept_for_their_sizes() {
+        let Some(hand) = open_device("test", true) else {
+            idn_common::testing::skip("gpu", "no GPU here");
+            return;
+        };
+        let shrink = PlaneShrink::new(&hand.device);
+        let (planes, bytes) = slot_layout(&[(100, 60), (50, 60), (50, 60)]);
+        let buffer = hand.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let data: Vec<u8> = (0..bytes).map(|i| (i * 7 % 251) as u8).collect();
+        hand.queue.write_buffer(&buffer, 0, &data);
+        let pic = GpuPicture {
+            buffer: std::sync::Arc::new(buffer),
+            planes,
+        };
+        let small = |w: u32| {
+            let sizes = [(w, 33), (w / 2, 33), (w / 2, 33)];
+            let out = shrink.run(&hand, &pic, &sizes).expect("shrunk");
+            out.read_planes(&hand).expect("read back")
+        };
+        let first = small(70);
+        assert_eq!(first, small(70));
+        assert_eq!(shrink.areas.lock_ok().len(), 1);
+        let other = small(62);
+        assert_eq!(shrink.areas.lock_ok().len(), 2);
+        assert_eq!(first, small(70));
+        assert_eq!(other, small(62));
+        assert_eq!(shrink.areas.lock_ok().len(), 2);
+        for w in 0..AREAS_KEPT as u32 {
+            small(40 + 2 * w);
+        }
+        assert_eq!(shrink.areas.lock_ok().len(), AREAS_KEPT);
     }
 }

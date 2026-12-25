@@ -44,49 +44,12 @@ pub struct PlaneJob {
 impl PlaneCopy {
     /// Its pipeline on `device`.
     pub fn new(device: &wgpu::Device) -> PlaneCopy {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("gpu/1 plane copy"),
-            source: wgpu::ShaderSource::Wgsl(COPY_WGSL.into()),
-        });
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        };
-        let storage = |read_only| wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("gpu/1 plane copy"),
-            entries: &[
-                entry(0, storage(true)),
-                entry(1, storage(false)),
-                entry(
-                    2,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
-            ],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("gpu/1 plane copy"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("gpu/1 plane copy"),
-            layout: Some(&pl),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let (pipeline, layout) = compute_pipeline(
+            device,
+            "gpu/1 plane copy",
+            COPY_WGSL,
+            &[Bind::Read, Bind::Write, Bind::Uniform],
+        );
         PlaneCopy { pipeline, layout }
     }
 

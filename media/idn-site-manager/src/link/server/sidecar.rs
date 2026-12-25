@@ -7,6 +7,7 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod app_data;
 mod events;
 mod pump;
 #[cfg(test)]
@@ -15,6 +16,8 @@ mod recover;
 mod revocations;
 mod snapshot;
 
+#[cfg(test)]
+pub(crate) use app_data::{DataNotice, SessionNotice};
 pub use pump::{DEFAULT_WINDOW, EventPump, MAX_WINDOW, PumpHandle, blocking};
 
 pub use snapshot::{
@@ -66,7 +69,10 @@ pub struct SidecarOptions {
     /// Whether IDN Voice is served too (`/voice` and its ports; off: the API, `/healthz`
     /// and `/idn/link` only).
     pub voice: bool,
-    /// Voice's own HTTPS port (with `voice`): `None` as the process says
+    /// Text messages in it: `None` as `voice`. `Some(true)` with `voice` off: Voice is served
+    /// with messages alone. Neither on: it isn't ([`voice_options`](Self::voice_options)).
+    pub messaging: Option<bool>,
+    /// Voice's own HTTPS port (while it is served): `None` as the process says
     /// (`IDN_VOICE_HTTPS`, 29203 by default); `Some(None)`: none (Voice's link is still on
     /// the door when QUIC is on); `Some(Some(a))`: that address.
     pub voice_https: Option<Option<std::net::SocketAddr>>,
@@ -77,7 +83,20 @@ impl Default for SidecarOptions {
         SidecarOptions {
             revocations_first: true,
             voice: false,
+            messaging: None,
             voice_https: None,
+        }
+    }
+}
+
+impl SidecarOptions {
+    /// What Voice is started with: each option sets the site's switch (`voice_on`,
+    /// `messaging_on`) only where it differs from the last start's, so a switch changed
+    /// while Voice ran stays as it is over a restart.
+    pub fn voice_options(&self) -> idn_voice::model::StartOptions {
+        idn_voice::model::StartOptions {
+            voice: self.voice,
+            messaging: self.messaging,
         }
     }
 }
@@ -94,6 +113,8 @@ pub(crate) struct State {
     voice: tokio::sync::broadcast::Sender<Arc<serde_json::Value>>,
     /// Voice's notices a slow reader lost, since the start.
     voice_dropped: std::sync::atomic::AtomicU64,
+    /// App data's requests waiting for the application's answer.
+    data: app_data::Requests,
     /// The databases this Site Manager opened itself (its store, its broker's, Voice's):
     /// what [`Closed`] waits for besides the Site Manager.
     databases: Arc<Mutex<Vec<idn_store::Probe>>>,
@@ -108,6 +129,7 @@ impl State {
             stream: Mutex::new(None),
             voice: tokio::sync::broadcast::channel(voice_notices.max(1)).0,
             voice_dropped: Default::default(),
+            data: Default::default(),
             databases: Default::default(),
         }
     }
@@ -160,9 +182,48 @@ impl SiteManager {
         self.0.cfg.endpoint.as_ref()
     }
 
-    /// Whether IDN Voice is served: always, but for a sidecar that didn't turn it on.
+    /// Whether IDN Voice is served: always, but for a sidecar that turned on neither voice nor
+    /// messaging.
     pub fn voice_served(&self) -> bool {
-        self.sidecar().is_none_or(|s| s.voice)
+        self.voice_options().runs()
+    }
+
+    /// What Voice is started with here ([`SidecarOptions::voice_options`]); no sidecar: all
+    /// of it.
+    pub(crate) fn voice_options(&self) -> idn_voice::model::StartOptions {
+        self.sidecar().map_or(
+            idn_voice::model::StartOptions {
+                voice: true,
+                messaging: None,
+            },
+            SidecarOptions::voice_options,
+        )
+    }
+
+    /// The three switches of the Voice this endpoint runs changed for the site while it runs
+    /// (one not given stays as it is), as `by`; what is on now. Voice and messaging off:
+    /// sign-in, presence, SOS and app data go on. Kept over a restart with the same options.
+    /// `not_running` when it runs none (a whole Site Manager's is changed at
+    /// [`Handle::set_voice_features`](crate::host::Handle::set_voice_features)). On a thread
+    /// that may wait (the store).
+    pub fn set_voice_features(
+        &self,
+        voice: Option<bool>,
+        messaging: Option<bool>,
+        data: Option<bool>,
+        by: &str,
+    ) -> Result<crate::VoiceFeatures, idn_common::code::Refusal> {
+        crate::voice::set_features(self.own_voice(), voice, messaging, data, by)
+    }
+
+    /// The Voice this endpoint runs itself. (Not used under the lock: a stop takes Voice out
+    /// meanwhile.)
+    fn own_voice(&self) -> Option<idn_voice::Voice> {
+        self.0
+            .voice
+            .lock_ok()
+            .as_ref()
+            .and_then(crate::voice::Running::voice)
     }
 
     /// Where Voice's recordings are kept ([`Config::voice_recordings`]).
@@ -192,14 +253,21 @@ impl SiteManager {
         let Some(kind) = voice_notice_type(topic, body) else {
             return;
         };
+        // (No stream connected: nobody to tell.)
+        self.live_notice(kind, body.clone());
+    }
+
+    /// A notice of type `kind` to the streams connected now, and nowhere else: never the
+    /// journal (only [`journal`](Self::journal) writes that, and only its events are sent
+    /// again). `false`: no stream is connected.
+    fn live_notice(&self, kind: String, body: serde_json::Value) -> bool {
         let v = serde_json::to_value(VoiceNotice {
             msg: "voice",
             kind,
-            body: body.clone(),
+            body,
         })
         .unwrap_or_default();
-        // (No stream connected: nobody to tell.)
-        let _ = self.0.sidecar.voice.send(Arc::new(v));
+        self.0.sidecar.voice.send(Arc::new(v)).is_ok()
     }
 
     /// A stream's own receiver of Voice's notices, from now on.
@@ -359,8 +427,14 @@ impl SiteManager {
         // on a thread of its own (its runtime can't end on one of this runtime's).
         let voice = self.0.voice.lock_ok().take();
         let mut voice_ended = true;
+        if voice.is_none() {
+            // (Nobody waits for an answer any more, without Voice either.)
+            self.data_forget();
+        }
         if let Some(v) = voice {
             self.set_voice_found(None);
+            v.data_off();
+            self.data_forget();
             if let Some(s) = crate::files::voice_store_of(&self.0.cfg.data_dir.join("voice")) {
                 s.closing(files_by, STOP_STORE_ANSWER);
             }
@@ -749,6 +823,7 @@ mod tests {
             endpoint: Some(SidecarOptions {
                 revocations_first: false,
                 voice: false,
+                messaging: None,
                 voice_https: Some(None),
             }),
             off_site: OffSite {
@@ -993,9 +1068,18 @@ mod tests {
     fn voices_health_names_what_is_wrong_without_the_stores_error() {
         use idn_voice::{hub::SetAside, store::WriteStatus};
         let of = |w: &WriteStatus, unread, aside, cut| {
-            serde_json::to_value(VoiceHealth::of(w, unread, aside, cut)).unwrap()
+            let on = crate::VoiceFeatures {
+                voice: true,
+                messaging: false,
+                data: true,
+            };
+            serde_json::to_value(VoiceHealth::of(on, w, unread, aside, cut)).unwrap()
         };
         let well = of(&WriteStatus::default(), false, SetAside::default(), 3);
+        assert_eq!(
+            well["features"],
+            serde_json::json!({"voice": true, "messaging": false, "data": true})
+        );
         assert_eq!(well["problems"], serde_json::json!([]));
         assert_eq!(well["recordings_cut_short"], 3);
         assert!(well["store"]["failing_since_ms"].is_null());
@@ -1216,6 +1300,7 @@ mod tests {
                     endpoint: Some(SidecarOptions {
                         revocations_first: false,
                         voice: true,
+                        messaging: None,
                         voice_https: Some(None),
                     }),
                     off_site: OffSite {
@@ -1367,6 +1452,8 @@ pub(crate) struct VoiceRecordingsHealth {
 /// Voice's own status and the log have it.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct VoiceHealth {
+    /// What is switched on for the site.
+    pub features: crate::VoiceFeatures,
     pub store: VoiceStoreHealth,
     /// The site's Voice settings can't be read: Voice runs on the defaults and removes no
     /// recording by itself until they can.
@@ -1416,8 +1503,9 @@ pub(crate) struct VoiceProblem {
 }
 
 impl VoiceHealth {
-    /// The health of a Voice whose writing goes as `writes` says.
+    /// The health of a Voice with `features` on, whose writing goes as `writes` says.
     pub(crate) fn of(
+        features: crate::VoiceFeatures,
         writes: &idn_voice::store::WriteStatus,
         settings_unread: bool,
         aside: idn_voice::hub::SetAside,
@@ -1473,6 +1561,7 @@ impl VoiceHealth {
             );
         }
         VoiceHealth {
+            features,
             store: VoiceStoreHealth {
                 waiting: writes.waiting,
                 failing_since_ms: writes.failing_since_ms,
@@ -1523,10 +1612,11 @@ pub(crate) struct DoorTurnedAway {
 pub(crate) struct VoiceNotice {
     pub msg: &'static str,
     /// `voice.sos`, `voice.sos_realert`, `voice.sos_ack`, `voice.talk_start`,
-    /// `voice.talk_end`, `voice.message`, `voice.presence`.
+    /// `voice.talk_end`, `voice.message`, `voice.presence`; `voice.data`, `voice.session`.
     #[serde(rename = "type")]
     pub kind: String,
-    /// Exactly what Voice publishes on the site's broker for it.
+    /// Exactly what Voice publishes on the site's broker for it; the last two are on the
+    /// stream alone ([`app_data::DataNotice`], [`app_data::SessionNotice`]).
     pub body: serde_json::Value,
 }
 

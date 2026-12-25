@@ -443,7 +443,10 @@ impl Conn {
             };
             *slot.value.lock_ok() = Some(v);
             slot.cv.notify_all();
-        } else if id.is_none() {
+        } else if id.is_none() || m.name == "idn_directory_result" {
+            // (The directory is asked for without waiting, `Enrollment::watch_directory`:
+            // its answer carries the request's id and is the event. Dropped, a program
+            // knew only the machines that changed after it started.)
             // A matrix watches this machine's levels (meters.rs).
             if m.name == "meters" {
                 meters::wanted_for(m.attr("secs").and_then(|s| s.parse().ok()).unwrap_or(5));
@@ -1194,6 +1197,29 @@ mod tests {
             next_handle: AtomicU64::new(1),
             route_watch: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// The directory a program asked for without waiting reaches it as an event: any other
+    /// answer nobody waits for is dropped.
+    #[test]
+    fn the_directory_asked_for_arrives_as_an_event() {
+        let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let conn = test_conn(tx);
+        let (etx, events) = std::sync::mpsc::channel();
+        *conn.events.lock_ok() = Some(etx);
+        conn.send(Element::new("directory"));
+        let asked = crate::xml::parse(&sent.blocking_recv().expect("the request")).expect("XML");
+        let id = asked.attr("id").expect("an id");
+        conn.dispatch(Element::new("ok").with_attr("id", id));
+        conn.dispatch(
+            Element::new("idn_directory_result")
+                .with_attr("id", id)
+                .with_child(Element::new("device").with_attr("fp", "ab")),
+        );
+        let got: Vec<Element> = events.try_iter().collect();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].name, "idn_directory_result");
+        assert_eq!(got[0].children.len(), 1);
     }
 
     /// The Node's error answers keep their kind, code and text; a request without an answer

@@ -94,7 +94,8 @@ fn a_clap_chain_processes_and_keeps_its_state() {
     assert_eq!(r["plugins"][0]["params"][0]["name"], "Gain");
     assert_eq!(r["plugins"][0]["params"][0]["value"], 0.5);
     assert_eq!(r["plugins"][0]["params"][0]["text"], "0.50x");
-    // Audio: the default gain, then a parameter change at the next block.
+    // Audio: the default gain, then a parameter change at the next block. (The plugin
+    // refuses a block without its sidechain, which would pass the sound unchanged.)
     let out = block(&host, 1, 7, 1.0);
     assert_eq!((out.channels, out.frames), (2, 96));
     assert!(out.data.iter().all(|&v| v == 0.5), "{:?}", &out.data[..4]);
@@ -753,6 +754,71 @@ fn a_hanging_plugin_leaves_only_its_chain_out() {
     unsafe {
         libc::kill(host.pid() as i32, libc::SIGKILL);
     }
+}
+
+/// Chain 1's latency asked for, as the desk does each second (the host acts on a plugin's
+/// asking for a restart between its commands).
+fn poll_latency(host: &Host) {
+    host.request(
+        json!({"cmd": "latency", "chain": 1}),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+}
+
+/// A plugin that asks to be restarted and refuses to start: told by its place, not as its
+/// chain's end, and the sound passes without it; a later restart works, told too, and it
+/// plays again.
+#[test]
+fn a_plugin_that_refuses_its_restart_comes_back_with_a_later_one() {
+    let (host, _) = host_with_test_chain();
+    let events = host.events();
+    let told = |what: &str| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            poll_latency(&host);
+            if let Ok(e) = events.recv_timeout(Duration::from_millis(50)) {
+                assert_eq!(e["event"], what, "{e}");
+                assert_eq!(
+                    (e["chain"].as_u64(), e["index"].as_u64()),
+                    (Some(1), Some(0))
+                );
+                return;
+            }
+        }
+        panic!("{what} wasn't told");
+    };
+    block(&host, 1, 1, 2345.0);
+    told("plugin_failed");
+    assert!(block(&host, 2, 1, 1.0).data.iter().all(|&v| v == 1.0));
+    told("plugin_running");
+    assert!(block(&host, 3, 1, 1.0).data.iter().all(|&v| v == 0.5));
+}
+
+/// A plugin that asks for a restart each time it is started is started once for its asking,
+/// not every second for ever.
+#[test]
+fn a_restart_asked_for_while_starting_is_met_by_that_start() {
+    let (host, _) = host_with_test_chain();
+    // (Its gain grows by 0.125 with each start.)
+    let gain = || {
+        poll_latency(&host);
+        let r = host
+            .request(
+                json!({"cmd": "params", "chain": 1, "index": 0}),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        r["params"][0]["value"].as_f64().unwrap()
+    };
+    block(&host, 1, 1, 3456.0);
+    idn_common::testing::wait_for("the restart", Duration::from_secs(10), || gain() == 0.625);
+    let end = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < end {
+        assert_eq!(gain(), 0.625, "restarted again");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(block(&host, 2, 1, 1.0).data.iter().all(|&v| v == 0.625));
 }
 
 /// Files that aren't plugins where plugins are looked for (a text file named .clap, a

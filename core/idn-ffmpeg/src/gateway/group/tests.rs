@@ -1,5 +1,6 @@
 use super::{
-    EightBit, EncodeState, Encoding, TenBit, drop_picture_keep_sound, fit, gap_to_fill, silence_len,
+    DEEP_AGAIN, Depth, EightBit, EncodeState, Encoding, PLAIN_LEFT_OUT, TenBit,
+    drop_picture_keep_sound, fit, gap_to_fill, silence_len,
 };
 use crate::gateway::{State, StreamSettings, testing};
 use idn_open_protocol::api::TappedFrame;
@@ -134,6 +135,44 @@ fn the_10_bit_encoder_falls_back_to_8_bits() {
     e.ten_bit_open_failed();
     assert!(!e.ten_bit_allowed());
     assert_eq!(e.eight_bit, EightBit::NotOpened);
+}
+
+/// A few pictures without 16-bit planes are left out of an HDR stream; more take it to 8
+/// bits, and it goes back to 10 once pictures with them come again.
+#[test]
+fn an_hdr_stream_comes_back_after_pictures_without_16_bits() {
+    let mut e = Encoding::new();
+    e.installed(true);
+    for _ in 0..3 {
+        for _ in 0..PLAIN_LEFT_OUT {
+            assert_eq!(e.depth(false, true), Depth::Drop);
+        }
+        assert_eq!(e.depth(true, true), Depth::Keep, "counted in a row");
+    }
+    for _ in 0..PLAIN_LEFT_OUT {
+        assert_eq!(e.depth(false, true), Depth::Drop);
+    }
+    assert_eq!(e.depth(false, true), Depth::Reopen);
+    e.installed(false);
+    assert_eq!(e.depth(false, true), Depth::Keep);
+    for _ in 1..DEEP_AGAIN {
+        assert_eq!(e.depth(true, true), Depth::Keep);
+    }
+    // (Not where the output isn't encoded in 10 bits, or none can be.)
+    let (mut sdr, mut failed) = (e, e);
+    assert_eq!(sdr.depth(true, false), Depth::Keep);
+    failed.ten_bit_open_failed();
+    assert_eq!(failed.depth(true, true), Depth::Keep);
+    assert_eq!(e.depth(true, true), Depth::Reopen);
+
+    // In the group: the picture goes no further, the encoder stays.
+    let g = testing::group(Vec::new());
+    let mut st = EncodeState::new(1);
+    st.enc.installed(true);
+    st.venc = Some((Box::new(Fake { works: true }), (4, 2), 6_000_000));
+    let ff = crate::Ffmpeg::probe();
+    assert!(!g.open_video(&ff, &mut st, &frame(), (4, 2)));
+    assert!(st.venc.is_some() && st.enc.open_is_hdr());
 }
 
 /// An HDR picture never goes to the GPU encoder path: no encoder opened on the GPU

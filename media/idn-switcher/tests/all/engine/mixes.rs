@@ -31,10 +31,19 @@ fn an_independent_vertical_mix() {
     let v = sw.add_mix("Vertical", 360, 640).unwrap();
     // Not another output's name: two sources of one name.
     assert!(sw.add_mix("Vertical", 360, 640).is_err(), "another mix's");
-    assert!(
-        sw.add_mix("MixTest (Monitor)", 360, 640).is_err(),
-        "the monitor's"
-    );
+    for own in ["Preview", "Multiview", "Monitor"] {
+        // The switcher's own, sent now or not.
+        assert!(
+            sw.add_mix(&format!("MixTest {own}"), 360, 640).is_err(),
+            "{own}"
+        );
+        assert!(
+            sw.own_names()
+                .iter()
+                .any(|n| n.ends_with(&format!(" (MixTest {own})"))),
+            "{own}"
+        );
+    }
     let got = Arc::new(Mutex::new((0usize, 0usize, 0u8)));
     let g = got.clone();
     let _tap = sw

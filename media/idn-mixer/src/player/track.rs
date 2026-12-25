@@ -7,6 +7,7 @@
 use super::Roles;
 use crate::record::markers::{Marker, MarkerFields, MarkerList};
 use crate::record::{Parts, WavIn};
+use idn_common::fsutil::safe_name;
 use idn_common::pcm::Pcm;
 use idn_common::wav::WavWriter;
 use serde::{Deserialize, Serialize};
@@ -113,11 +114,6 @@ struct SectionJson {
     color: Option<String>,
 }
 
-/// A folder's or file's name as given: one name in its folder, nothing more.
-pub fn plain_name(n: &str) -> bool {
-    !n.is_empty() && !n.contains(['/', '\\', ':', '\0']) && !n.starts_with('.')
-}
-
 /// A role as the patch keys it: trimmed, lower case.
 pub fn role_key(r: &str) -> String {
     r.trim().to_lowercase()
@@ -127,7 +123,7 @@ impl TrackInfo {
     /// Track `folder` under `root`, for a desk at `desk_rate`: refused (with why) when its
     /// `track.json` or its files aren't right.
     pub fn open(root: &Path, folder: &str, desk_rate: u32) -> Result<TrackInfo, String> {
-        if !plain_name(folder) {
+        if !safe_name(folder) {
             return Err(format!("{folder:?}: a track's folder name"));
         }
         let dir = root.join(folder);
@@ -405,7 +401,7 @@ impl TrackInfo {
 
 /// File `name` in `dir` among `files` (opened and added the first time): its index.
 fn open_file(files: &mut Vec<TrackFile>, dir: &Path, name: &str) -> Result<usize, String> {
-    if !plain_name(name) {
+    if !safe_name(name) {
         return Err(format!("{name:?}: not a file in the track's folder"));
     }
     let path = dir.join(name);
@@ -440,7 +436,7 @@ pub fn tracks(root: &Path, desk_rate: u32) -> Vec<Value> {
         .filter_map(|e| e.ok())
         .filter(|e| e.path().is_dir())
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| plain_name(n))
+        .filter(|n| safe_name(n))
         .collect();
     names.sort();
     names

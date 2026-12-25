@@ -19,10 +19,9 @@ use std::time::Instant;
 pub(super) fn receive(cfg: SourceSettings, shared: Arc<Shared>, mut sink: Box<dyn SourceSink>) {
     crate::apply_threads(cfg.threads);
     shared.step(1);
-    let full_name = format!(
-        "{} ({})",
-        idn_open_protocol::discovery::hostname(),
-        cfg.receiver_name
+    let full_name = idn_open_protocol::discovery::full_name(
+        &idn_open_protocol::discovery::hostname(),
+        &cfg.receiver_name,
     );
     let net = crate::net_config(
         &cfg.net,

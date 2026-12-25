@@ -43,8 +43,9 @@ extern "C" {
 typedef struct IdnVoiceClient IdnVoiceClient;
 
 /* One event: {"event": "connected"|"reconnecting"|"hello"|"driver"|"joined"|"left"|
- * "talking"|"talk"|"message"|"sos"|"error"|"closed"|"other", ...}; valid during the
- * call only. */
+ * "talking"|"talk"|"message"|"sos"|"error"|"closed"|"data"|"data_answer"|"other", ...};
+ * valid during the call only. "data": {"topic", "payload"}, app data the site's program
+ * pushed. "data_answer": see idn_voice_request_data. */
 typedef void (*IdnVoiceEventCallback)(void *user_data, const char *event_json);
 
 /*
@@ -96,9 +97,24 @@ IdnVoiceClient *idn_voice_connect(const char *config_json, IdnVoiceEventCallback
  * one driver of a dispatch line, by key). Commands are kept until the
  * server confirms them and sent again after a drop (one sent in the second before a
  * silent drop may arrive twice). IDN_VOICE_BAD_JSON for one that isn't a JSON object
- * with "t", a talk on without a target, or "bye" (use idn_voice_close). A "ping" is
+ * with "t", a talk on without a target, "bye" (use idn_voice_close), or "data" (use
+ * idn_voice_request_data). A "ping" is
  * ignored (the library pings). */
 int32_t idn_voice_send_json(const IdnVoiceClient *client, const char *json);
+
+/* Asks the site's program (app data): payload, a text (UTF-8; at most the site's limit, 16
+ * KiB unless it says otherwise), under topic (1 to 64 of A-Z a-z 0-9 . _ / -). The answer
+ * comes to the callback, once: {"event": "data_answer", "id", "status", "payload"} (payload
+ * null where the program gave none), or {"event": "data_answer", "id", "error", "code"},
+ * code "machine_offline" (not connected, or the link lost before the answer), "timeout",
+ * "turned_off", "too_large", "too_many", "bad_request" or "not_running" (no program
+ * listens). At most once: never held nor sent again. id: the app's own, 1 to 64 bytes, not
+ * one still waiting; the program is told it. After "timeout" or a lost link the program may
+ * have handled the request: to try again, give the same id. IDN_VOICE_BAD_ARGUMENT for a
+ * NULL or a text that isn't UTF-8 (no event then). */
+int32_t idn_voice_request_data(const IdnVoiceClient *client, const char *id,
+                               const char *topic, const char *payload,
+                               uint32_t timeout_ms);
 
 /* Push-to-talk on a channel: on non-zero starts (the microphone is sent from now on),
  * zero stops (channel then unused). The server may end a talk itself ("talk" event,

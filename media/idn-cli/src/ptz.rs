@@ -143,7 +143,10 @@ pub fn main() -> std::io::Result<()> {
         send(
             &mut sock,
             kind::CONTROL,
-            &control::ndi_identify(&format!("{host} ({name} M)")),
+            &control::ndi_identify(&idn_open_protocol::discovery::full_name(
+                &host,
+                &format!("{name} M"),
+            )),
         )?;
         send(
             &mut sock,

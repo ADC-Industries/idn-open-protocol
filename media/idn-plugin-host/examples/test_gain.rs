@@ -1,8 +1,12 @@
 //! A small CLAP plugin for the plugin host's tests: a stereo gain with one parameter
-//! ("Gain", 0–2, linear, default 0.5) and its state (the gain). Built as a library
+//! ("Gain", 0–2, linear, default 0.5), a sidechain input, without which it refuses to run
+//! (or when that isn't silent), and its state (the gain). Built as a library
 //! (`cargo build -p idn-plugin-host --examples`), loaded like any CLAP plugin. For the
 //! host's own tests it misbehaves on cue: a block starting with the sample 1234 makes it
-//! crash (abort), one starting with 4321 makes it hang.
+//! crash (abort), one starting with 4321 makes it hang. One starting with 2345 makes it ask
+//! to be restarted, then refuse that start (asking again in it) and take the next; one
+//! starting with 3456 makes it ask, and ask again in every start from then on, each of
+//! which adds 0.125 to its gain.
 
 use clack_extensions::audio_ports::{
     AudioPortFlags, AudioPortInfo, AudioPortInfoWriter, AudioPortType, PluginAudioPorts,
@@ -19,7 +23,7 @@ use clack_plugin::stream::{InputStream, OutputStream};
 use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const GAIN: u32 = 1;
 
@@ -27,6 +31,10 @@ pub struct Gain;
 
 pub struct Shared {
     gain: AtomicU32,
+    /// Its next start is refused.
+    refuses: AtomicBool,
+    /// It asks to be restarted in every start.
+    asks: AtomicBool,
 }
 
 impl Shared {
@@ -71,6 +79,8 @@ impl DefaultPluginFactory for Gain {
         println!("IDN Test Gain loaded");
         Ok(Shared {
             gain: AtomicU32::new(0.5f32.to_bits()),
+            refuses: AtomicBool::new(false),
+            asks: AtomicBool::new(false),
         })
     }
 
@@ -84,16 +94,26 @@ impl DefaultPluginFactory for Gain {
 
 pub struct Processor<'a> {
     shared: &'a Shared,
+    host: HostSharedHandle<'a>,
 }
 
 impl<'a> PluginAudioProcessor<'a, Shared, Main<'a>> for Processor<'a> {
     fn activate(
-        _host: HostAudioProcessorHandle<'a>,
+        host: HostAudioProcessorHandle<'a>,
         _main: &Main<'a>,
         shared: &'a Shared,
         _cfg: PluginAudioConfiguration,
     ) -> Result<Self, PluginError> {
-        Ok(Processor { shared })
+        let host = host.shared();
+        if shared.refuses.swap(false, Ordering::Relaxed) {
+            host.request_restart();
+            return Err(PluginError::Message("not now"));
+        }
+        if shared.asks.load(Ordering::Relaxed) {
+            shared.set(shared.get() + 0.125);
+            host.request_restart();
+        }
+        Ok(Processor { shared, host })
     }
 
     fn process(
@@ -111,26 +131,36 @@ impl<'a> PluginAudioProcessor<'a, Shared, Main<'a>> for Processor<'a> {
         }
         let g = self.shared.get() as f32;
         let mut checked = false;
+        let mut ports = 0;
         for mut port in &mut audio {
+            ports += 1;
             let Some(pairs) = port.channels()?.into_f32() else {
                 continue;
             };
             for pair in pairs {
-                // The host's crash and hang tests: cued by the block's first sample.
+                // The host's crash, hang and restart tests: cued by the block's first sample.
                 if !std::mem::replace(&mut checked, true) {
-                    cue(match &pair {
+                    let first = match &pair {
                         ChannelPair::InputOutput(i, _) => i.first().copied(),
                         ChannelPair::InPlace(b) => b.first().copied(),
                         _ => None,
-                    });
+                    };
+                    cue(first, self.shared, &self.host);
                 }
                 match pair {
                     ChannelPair::InputOutput(i, o) => i.iter().zip(o).for_each(|(i, o)| *o = i * g),
                     ChannelPair::InPlace(b) => b.iter_mut().for_each(|s| *s *= g),
                     ChannelPair::OutputOnly(o) => o.fill(0.0),
-                    ChannelPair::InputOnly(_) => {}
+                    ChannelPair::InputOnly(i) => {
+                        if i.iter().any(|&s| s != 0.0) {
+                            return Err(PluginError::Message("a sidechain with sound"));
+                        }
+                    }
                 }
             }
+        }
+        if ports < 2 {
+            return Err(PluginError::Message("no sidechain"));
         }
         Ok(ProcessStatus::Continue)
     }
@@ -207,11 +237,21 @@ impl PluginStateImpl for Main<'_> {
 }
 
 impl PluginAudioPortsImpl for Main<'_> {
-    fn count(&self, _is_input: bool) -> u32 {
-        1
+    fn count(&self, is_input: bool) -> u32 {
+        1 + u32::from(is_input)
     }
 
-    fn get(&self, index: u32, _is_input: bool, writer: &mut AudioPortInfoWriter) {
+    fn get(&self, index: u32, is_input: bool, writer: &mut AudioPortInfoWriter) {
+        if index == 1 && is_input {
+            writer.set(&AudioPortInfo {
+                id: ClapId::new(1),
+                name: b"sidechain",
+                channel_count: 2,
+                flags: AudioPortFlags::empty(),
+                port_type: Some(AudioPortType::STEREO),
+                in_place_pair: None,
+            });
+        }
         if index == 0 {
             writer.set(&AudioPortInfo {
                 id: ClapId::new(0),
@@ -227,13 +267,22 @@ impl PluginAudioPortsImpl for Main<'_> {
 
 clack_export_entry!(SinglePluginEntry<Gain>);
 
-/// A block starting with 1234 crashes the plugin (and its host), one with 4321 hangs it.
-fn cue(first: Option<f32>) {
+/// A block starting with 1234 crashes the plugin (and its host), one with 4321 hangs it;
+/// with 2345 and 3456 it asks for a restart (see the top).
+fn cue(first: Option<f32>, shared: &Shared, host: &HostSharedHandle<'_>) {
     match first {
         Some(1234.0) => std::process::abort(),
         Some(4321.0) => loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
         },
+        Some(2345.0) => {
+            shared.refuses.store(true, Ordering::Relaxed);
+            host.request_restart();
+        }
+        Some(3456.0) => {
+            shared.asks.store(true, Ordering::Relaxed);
+            host.request_restart();
+        }
         _ => {}
     }
 }

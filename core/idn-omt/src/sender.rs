@@ -6,7 +6,7 @@
 use crate::vmx::{Profile, Vmx};
 use crate::wire::{self, Frame, msg};
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::discovery::service::ServiceAnnouncer;
+use idn_open_protocol::discovery::{self, service::ServiceAnnouncer};
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
@@ -97,8 +97,8 @@ impl Sender {
         listener.set_nonblocking(true)?;
         let announcer = if cfg.announce {
             let a = ServiceAnnouncer::start(wire::SERVICE)?;
-            let host = idn_open_protocol::discovery::hostname().to_uppercase();
-            a.set(vec![(format!("{host} ({})", cfg.name), port)]);
+            let full = discovery::full_name(&discovery::hostname(), &cfg.name);
+            a.set(vec![(full, port)]);
             Some(a)
         } else {
             None

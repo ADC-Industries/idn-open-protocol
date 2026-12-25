@@ -24,7 +24,7 @@
 //! the environment elsewhere follow the same order, and [`layer`] tells which layer a
 //! setting came from.
 
-use crate::link::{address, on_off, public_urls, setting};
+use crate::link::{address, on_off, on_off_given, public_urls, setting};
 use idn_common::switches;
 use std::collections::BTreeSet;
 use std::io;
@@ -128,6 +128,19 @@ pub fn layer(k: &str) -> Layer {
     }
 }
 
+/// [`layer`] of a setting that is on or off ([`on_off`]): the default where its word is
+/// neither, as the default is used then.
+pub fn on_off_layer(k: &str) -> Layer {
+    layer_of_word(switches::value(k).as_deref(), layer(k))
+}
+
+fn layer_of_word(word: Option<&str>, from: Layer) -> Layer {
+    match word.and_then(idn_common::text::parse_on_off) {
+        Some(_) => from,
+        None => Layer::Default,
+    }
+}
+
 /// The folder `idn-site-manager` runs in, from its command line before it is parsed
 /// (for [`load_settings_file`]): `--trust-dir DIR`, `--site-manager`'s
 /// ([`node_folder`]), else [`crate::link::default_data_dir`].
@@ -203,6 +216,9 @@ pub struct SmConfig {
     pub mqtt_commands: Setting<bool>,
     /// IDN Voice at `/voice` (`IDN_VOICE`; on by default, off for a sidecar).
     pub voice: Setting<bool>,
+    /// Text messages in it (`IDN_MESSAGING`): `None` as `voice`; on with Voice off, messages
+    /// alone.
+    pub messaging: Setting<Option<bool>>,
     /// IDN Voice's HTTPS for handsets ([`voice_https`]; its default port follows the
     /// API's, so it is worked out again when Voice starts: here it is checked).
     pub voice_https: Setting<Option<SocketAddr>>,
@@ -267,11 +283,15 @@ impl SmConfig {
             mqtt,
             mqtt_commands: Setting {
                 value: on_off("IDN_MQTT_COMMANDS", false),
-                from: layer("IDN_MQTT_COMMANDS"),
+                from: on_off_layer("IDN_MQTT_COMMANDS"),
             },
             voice: Setting {
                 value: on_off("IDN_VOICE", !sidecar),
-                from: layer("IDN_VOICE"),
+                from: on_off_layer("IDN_VOICE"),
+            },
+            messaging: Setting {
+                value: on_off_given("IDN_MESSAGING", "as Voice"),
+                from: on_off_layer("IDN_MESSAGING"),
             },
             voice_https: Setting {
                 value: voice_https(None)?,
@@ -327,7 +347,11 @@ impl SmConfig {
             password: crate::env_site_password(),
             restored: false,
             host: None,
+            node: None,
             voice: self.voice.value,
+            messaging: self.messaging.value,
+            programs_dir: None,
+            log_name: None,
             link,
         }
     }
@@ -339,7 +363,7 @@ impl SmConfig {
         }
         format!(
             "settings: HTTP {} ({}), QUIC {} ({}), MQTT {} ({}), Voice {} ({}), \
-             public URLs {} ({})",
+             messaging {} ({}), public URLs {} ({})",
             self.http.value,
             self.http.from.as_str(),
             addr(self.quic.value),
@@ -348,6 +372,12 @@ impl SmConfig {
             self.mqtt.from.as_str(),
             if self.voice.value { "on" } else { "off" },
             self.voice.from.as_str(),
+            if self.messaging.value.unwrap_or(self.voice.value) {
+                "on"
+            } else {
+                "off"
+            },
+            self.messaging.from.as_str(),
             if self.public_urls.value.is_empty() {
                 "none".to_owned()
             } else {
@@ -412,6 +442,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.quic.value.map(|a| a.port()), Some(29998));
+    }
+
+    /// A word that is neither on nor off is the default's, and said to be.
+    #[test]
+    fn an_on_off_setting_not_understood_is_the_default() {
+        let env = Layer::Environment;
+        assert_eq!(layer_of_word(Some("off"), env), env);
+        assert_eq!(layer_of_word(Some(" Yes "), env), env);
+        assert_eq!(layer_of_word(Some("offf"), env), Layer::Default);
+        assert_eq!(layer_of_word(None, Layer::Default), Layer::Default);
+    }
+
+    /// `IDN_MESSAGING` not understood counts as not given: as Voice, and from the defaults
+    /// (the start line said it came from the environment).
+    #[test]
+    fn a_messaging_word_not_understood_is_as_voice() {
+        let dir = std::env::temp_dir().join(format!("idn-sm-config-msg-{}", std::process::id()));
+        let load = |word: &str| {
+            // SAFETY: a test's process of its own (nextest); nothing else reads it meanwhile.
+            unsafe { std::env::set_var("IDN_MESSAGING", word) };
+            let m = SmConfig::load(&dir, &CommandLine::default(), false)
+                .unwrap()
+                .messaging;
+            (m.value, m.from)
+        };
+        assert_eq!(load("offf"), (None, Layer::Default));
+        assert_eq!(load("off"), (Some(false), Layer::Environment));
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("IDN_MESSAGING") };
     }
 
     #[test]

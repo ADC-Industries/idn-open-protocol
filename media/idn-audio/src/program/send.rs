@@ -6,6 +6,7 @@ use super::finish;
 use super::remove_on_stop;
 use crate::{Capture, CaptureConfig};
 use idn_open_protocol::api::{AudioOptions, Output, OutputConfig, Publisher, PublisherConfig};
+use idn_open_protocol::discovery;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -127,15 +128,14 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
     let (_tap, _tap_sink, _tap_remove) = tap_app(&mut cfg, speaker, made.as_deref());
     // Low latency (R.14 stage 2): 2 ms blocks, unless --block-ms says otherwise.
     cfg.block_ms = block_ms.unwrap_or(if low_latency { 2 } else { cfg.block_ms });
-    let host = idn_open_protocol::discovery::hostname().to_uppercase();
     let secure_cfg = secure.config_with(
         &args,
         server.as_deref(),
-        &format!("{host} ({name})"),
+        &discovery::full_name(&discovery::hostname(), &name),
         idn_open_protocol::trust::DeviceRole::Output,
     );
     let (_publisher, out) = publish(&args, mdns, server, secure_cfg, port, labels, &name);
-    let said = |capture: &Capture| say_capture(capture, &out, origin_kind, &host, &name);
+    let said = |capture: &Capture| say_capture(capture, &out, origin_kind);
     // The program's state last, so it is the line a supervisor shows (the capture's line
     // came after "waiting for …" and hid it).
     let say_tap = || {
@@ -333,7 +333,7 @@ fn publish(
 }
 
 /// The source's origin set from the capture, and the capture's line said.
-fn say_capture(capture: &Capture, out: &Output, origin_kind: &str, host: &str, name: &str) {
+fn say_capture(capture: &Capture, out: &Output, origin_kind: &str) {
     let st = capture.stats();
     // The device and its channels behind each of the source's (§A.16; beyond the
     // device's, silent: none).
@@ -351,10 +351,11 @@ fn say_capture(capture: &Capture, out: &Output, origin_kind: &str, host: &str, n
             .collect(),
     });
     println!(
-        "capturing {:?} ({} ch {} Hz) -> \"{host} ({name})\" {} ch {} Hz on port {}{}",
+        "capturing {:?} ({} ch {} Hz) -> \"{}\" {} ch {} Hz on port {}{}",
         st.device,
         st.device_channels,
         st.device_rate,
+        out.name(),
         st.channels,
         st.sample_rate,
         out.port(),

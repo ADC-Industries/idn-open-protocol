@@ -133,10 +133,7 @@ fn serve_inner(start: SessionStart, set_mc: &mut dyn FnMut(Option<bool>)) -> io:
     // the session so that it reconnects with site trust (§E.10.7).
     let receiver_ca = peer_version
         .as_ref()
-        .filter(|v| {
-            v.attr("x_idn_ext")
-                .is_some_and(|l| l.split_whitespace().any(|t| t == "secure/2"))
-        })
+        .filter(|v| crate::ext::lists(v, "secure/2"))
         .and_then(|v| v.attr("x_idn_ca").map(str::to_owned));
     let upgrade_check = Instant::now();
     // (For encrypted sessions `sock` is now the plaintext pipe to the TLS threads.)

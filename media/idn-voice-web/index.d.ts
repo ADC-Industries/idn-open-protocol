@@ -17,6 +17,8 @@ export interface LinkSettings {
   link_connect_ms: number;
   link_retry_s?: number;
   link_keepalive_ms?: number;
+  data_max_bytes?: number;
+  data_piece_bytes?: number;
   /** Where IDN's link (QUIC) is; browsers stay on the WebSocket. */
   quic?: { port: number; addrs: string[]; cert_sha256?: string } | null;
 }
@@ -62,7 +64,39 @@ export interface Channel {
   needs_password: boolean;
   talk_source?: string;
   store_forward_s?: number;
+  /** Whether voice is on here for you (absent: on). */
+  voice?: boolean;
+  /** Whether messaging is on here for you (absent: on). */
+  messaging?: boolean;
 }
+
+/** What is switched on for this person, whatever the channel. */
+export interface Features {
+  /** Talk, calls and sound. */
+  voice: boolean;
+  /** Texts and their history. */
+  messaging: boolean;
+  /** App data between the application and the site's program. */
+  data: boolean;
+}
+
+/** The site's program's answer to requestData(). */
+export interface DataAnswer {
+  /** The program's own word. */
+  status: string;
+  payload: string | null;
+}
+
+/** A push of the site's program. */
+export interface DataPush {
+  topic: string;
+  payload: string;
+}
+
+/** A payload's most bytes and a WebSocket piece's, where the server doesn't say; requestData()'s wait, ms. */
+export const DATA_MAX_BYTES: number;
+export const DATA_PIECE_BYTES: number;
+export const DATA_TIMEOUT_MS: number;
 
 /**
  * In a dispatch line, whose conversation something is in: the driver's key and name, or
@@ -135,6 +169,7 @@ export type TalkEndReason =
   | 'your role changed'
   | 'driver changed'
   | 'talk switched off'
+  | 'voice switched off'
   | 'link lost'
   | 'driver left'
   | 'call ended'
@@ -153,6 +188,8 @@ export interface HelloMessage {
   latency: Latency;
   frame_ms: FrameMs;
   link: LinkSettings;
+  /** Absent: both are on. */
+  features?: Features;
   resume?: string;
   resumed?: boolean;
   backlog?: number;
@@ -214,7 +251,19 @@ export interface UsersMessage { t: 'users'; all: string[] }
 export interface SosMessage { t: 'sos'; sos: Sos; realert?: boolean }
 export interface SosSentMessage { t: 'sos_sent'; id: number }
 export interface SosAckMessage { t: 'sos_ack'; id: number; by: string; time_ms: number }
-export interface ErrorMessage { t: 'error'; what: string; error: string }
+export interface ErrorMessage {
+  t: 'error';
+  what: string;
+  error: string;
+  /** Why, as a word to act on (`turned_off`, `not_allowed`, …; `not-sent` is the library's own). */
+  code?: string;
+  /** The `ref` of the command refused. */
+  ref?: number | string;
+  /** A join: the channel. */
+  channel?: number;
+}
+/** A switch changed. */
+export interface FeaturesMessage extends Features { t: 'features' }
 export interface ByeMessage { t: 'bye'; why: string }
 export interface PongMessage { t: 'pong' }
 export interface LinkMessage { t: 'link'; link: LinkSettings }
@@ -246,6 +295,7 @@ export type ServerMessage =
   | ErrorMessage
   | ByeMessage
   | PongMessage
+  | FeaturesMessage
   | LinkMessage;
 
 // ---------------------------------------------------------------- client messages
@@ -311,10 +361,16 @@ export interface VoiceClientOptions {
   holdCmds?: number;
   /** The WebSocket class (default the browser's). */
   WebSocket?: new (url: string) => WebSocketLike;
-  /** The sound backend (default a BrowserAudio where Web Audio exists); null: control only. */
+  /** The sound backend (default a BrowserAudio where Web Audio exists), used only while voice is on; null: control only. */
   audio?: AudioBackend | null;
   /** Options for the default BrowserAudio. */
   audioOptions?: BrowserAudioOptions;
+  /** Ask the link at once when the page may have slept (default true). */
+  wake?: boolean;
+  /** ... and connect again without a pong after this, ms (default 3000). */
+  wakePongMs?: number;
+  /** Where `visibilitychange` (document), `pageshow` and `online` (window) are listened for (tests). */
+  wakeTargets?: { document?: EventTarget & { visibilityState?: string }; window?: EventTarget };
   /** The clock, Unix ms (tests). */
   now?: () => number;
 }
@@ -382,6 +438,10 @@ export interface VoiceEvents {
   state: [state: ConnectionState, detail: StateDetail];
   /** Channels joined again on a new session after a reconnect. */
   rejoin: [{ channels: number[] }];
+  /** What is on for this person: after the first `hello`, then at each change. */
+  features: [Features];
+  /** What the browser can do, after voice was switched on or off. */
+  capabilities: [Capabilities];
   talk: [TalkEvent];
   audio: [AudioState];
   audio_error: [unknown];
@@ -414,6 +474,8 @@ export interface VoiceEvents {
   bye: [ByeMessage];
   pong: [PongMessage];
   link: [LinkMessage];
+  /** A push of the site's program. */
+  data: [DataPush];
 }
 
 export class Emitter<E extends { [K in keyof E]: unknown[] } = Record<string, unknown[]>> {
@@ -429,9 +491,12 @@ export class VoiceError extends Error {
   /**
    * `auth`, `credential`, `unreachable`, `closed`, `bye`, `refused`, `not-sent`, `busy`,
    * `ended`, `released`, `replaced`, `no-target`, `bad-target`, `no-audio`, `mic-refused`,
-   * `no-mic`, `mic-busy`, `mic-failed`.
+   * `no-mic`, `mic-busy`, `mic-failed`; of app data `timeout`, `machine_offline`, `too_large`,
+   * `bad_request`; or the server's own (`turned_off`, `not_allowed`, …).
    */
   code: string;
+  /** A refusal: the server's text (also `message`). */
+  error?: string;
   /** The command an error is about. */
   what?: string;
   /** busy: who has the floor. */
@@ -468,13 +533,16 @@ export class VoiceClient extends Emitter<VoiceEvents> {
   readonly audioState: AudioState;
   /** The current talk, or null. */
   readonly talk: { n: number; target: TalkTarget; on: boolean; held: boolean } | null;
+  /** The sound backend; null before the first `hello`, while voice is off, and without audio. */
   readonly audio: AudioBackend | null;
+  /** What is on for this person; null before the first `hello`. */
+  readonly features: Features | null;
   readonly stats: { micDropped: number; soundDropped: number; commandsDropped: number };
 
   /** Connects and signs in; resolves with the first `hello`. */
   connect(): Promise<HelloMessage>;
   checkCapabilities(): Promise<Capabilities>;
-  /** Call from a user's click or key press: starts the sound output (and asks for the microphone with `{microphone: true}`). */
+  /** Call from a user's click or key press: starts the sound output (and asks for the microphone with `{microphone: true}`). After the first `hello`; `turned_off` while voice is off. */
   unlockAudio(opts?: { microphone?: boolean }): Promise<void>;
   /** Signs off and stops for good. */
   close(): void;
@@ -506,6 +574,15 @@ export class VoiceClient extends Emitter<VoiceEvents> {
   setVolume(channel: number, value: number): void;
   /** Silences everything heard (or not). */
   setMuted(muted: boolean): void;
+  /**
+   * A request to the site's program, sent at most once. `id`: your own (1–64 bytes, the same
+   * again for a retry; the server does not remove repeats). Rejects with a VoiceError: the
+   * server's `code` (`turned_off`, `too_large`, `too_many`, `bad_request`, `not_running`,
+   * `timeout`), or `timeout`, `machine_offline`, `closed`.
+   */
+  requestData(topic: string, payload: string, opts?: { id?: string; timeoutMs?: number }): Promise<DataAnswer>;
+  /** Each push of the site's program; returns a function that stops it. */
+  onData(handler: (topic: string, payload: string) => void): () => void;
 }
 
 // ---------------------------------------------------------------- sound

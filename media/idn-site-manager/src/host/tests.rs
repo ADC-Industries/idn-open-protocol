@@ -21,7 +21,11 @@ fn a_site_manager_hosted_in_this_process() {
         password: Some("a-long-site-password".into()),
         restored: false,
         host: None,
+        node: None,
         voice: true,
+        messaging: None,
+        programs_dir: None,
+        log_name: None,
         link: None,
     };
     let site = start(config.clone(), move |l| seen.lock_ok().push(l)).expect("it starts");
@@ -1429,6 +1433,9 @@ fn where_voice_is_and_engine_tokens_on_the_link_side() {
     assert_eq!(voice(None).0, 401);
     let (status, v) = voice(Some(key));
     assert_eq!((status, v), (200, serde_json::json!({"enabled": false})));
+    // (App data's routes are an application's endpoint's: here the handle has the calls.)
+    let (status, v) = link_http(at, "GET", "/api/voice/sessions", Some(key), "");
+    assert_eq!((status, &v["code"]), (409, &"unsupported".into()));
     let api_read = issue("sam", crate::tokens::SITE_API, "read");
     assert_eq!(voice(Some(&api_read)).0, 200);
     let sam_voice = issue("sam", crate::tokens::VOICE_APP, "read");
@@ -1653,7 +1660,11 @@ fn one_audit_with_the_link_component() {
             password: None,
             restored: false,
             host: None,
+            node: None,
             voice: false,
+            messaging: None,
+            programs_dir: None,
+            log_name: None,
             link: Some(LinkComponent {
                 http: "127.0.0.1:0".parse().unwrap(),
                 api_key: "test-key-0123456789abcdef0123456789".into(),
@@ -1711,7 +1722,11 @@ fn with_link(name: &str) -> (idn_common::testing::TempDir, Handle) {
             password: None,
             restored: false,
             host: None,
+            node: None,
             voice: false,
+            messaging: None,
+            programs_dir: None,
+            log_name: None,
             link: Some(LinkComponent {
                 http: "127.0.0.1:0".parse().unwrap(),
                 api_key: "test-key-0123456789abcdef0123456789".into(),
@@ -1843,6 +1858,43 @@ fn a_new_user_withdraws_earlier_tokens_under_the_name() {
     site.stop();
 }
 
+/// The name of its log lines: its own setting with the link component or without, else the
+/// link component's.
+#[test]
+fn its_log_name_needs_no_link_component() {
+    let named = |own: Option<&str>, link: Option<&str>| {
+        Config {
+            dir: Default::default(),
+            passphrase: None,
+            discovery_port: 0,
+            api_port: None,
+            announce: false,
+            open_new_site: None,
+            password: None,
+            restored: false,
+            host: None,
+            node: None,
+            voice: false,
+            messaging: None,
+            programs_dir: None,
+            log_name: own.map(str::to_owned),
+            link: link.map(|n| LinkComponent {
+                http: ([127, 0, 0, 1], 0).into(),
+                api_key: String::new(),
+                server: crate::link::server::Config {
+                    log_name: Some(n.to_owned()),
+                    ..Default::default()
+                },
+            }),
+        }
+        .log_name()
+    };
+    assert_eq!(named(None, None), None);
+    assert_eq!(named(Some("acme"), None).as_deref(), Some("acme"));
+    assert_eq!(named(None, Some("link")).as_deref(), Some("link"));
+    assert_eq!(named(Some("acme"), Some("link")).as_deref(), Some("acme"));
+}
+
 /// Without the LAN API (a host embedding the Site Manager): a host's tokens are issued
 /// and withdrawn all the same; a name of Voice's own principals, a key's or the API
 /// key's is refused at issue.
@@ -1862,7 +1914,11 @@ fn host_tokens_without_the_lan_api() {
             password: None,
             restored: false,
             host: None,
+            node: None,
             voice: false,
+            messaging: None,
+            programs_dir: None,
+            log_name: None,
             link: None,
         },
         |_| {},
@@ -1913,6 +1969,20 @@ fn host_tokens_without_the_lan_api() {
         );
     }
     assert!(site.voice_info().is_none(), "Voice off");
+    assert_eq!(
+        site.set_voice_features(Some(true), None, None, "ann")
+            .unwrap_err()
+            .code,
+        crate::Code::NotRunning
+    );
+    let off = [
+        site.send_data(&["person:ann".into()], "t", "p").err(),
+        site.answer_data(1, "ok", None).err(),
+        site.voice_sessions().err(),
+    ];
+    for e in off {
+        assert_eq!(e.unwrap().code, crate::Code::NotRunning);
+    }
     site.stop();
 }
 
@@ -2504,7 +2574,11 @@ fn a_changed_start_password_withdraws_the_admins_tokens() {
         password: Some(password.into()),
         restored: false,
         host: None,
+        node: None,
         voice: false,
+        messaging: None,
+        programs_dir: None,
+        log_name: None,
         link: None,
     };
     let admin_nb = || token::not_before(&a.options(), "", crate::users::ADMIN);
@@ -2556,7 +2630,11 @@ fn a_password_reset_while_stopped_withdraws_the_admins_tokens_at_the_start() {
         password: None,
         restored: false,
         host: None,
+        node: None,
         voice: false,
+        messaging: None,
+        programs_dir: None,
+        log_name: None,
         link: None,
     };
     let aud = TokenAud {
@@ -2633,7 +2711,11 @@ fn a_restored_sites_options_reach_a_machine_that_holds_newer_ones() {
                 password: None,
                 restored,
                 host: None,
+                node: None,
                 voice: false,
+                messaging: None,
+                programs_dir: None,
+                log_name: None,
                 link: None,
             },
             |_| {},
@@ -2732,7 +2814,11 @@ fn a_failed_withdrawal_after_a_password_reset_is_tried_again() {
             password: None,
             restored: false,
             host: None,
+            node: None,
             voice: false,
+            messaging: None,
+            programs_dir: None,
+            log_name: None,
             link: None,
         },
         |_| {},
@@ -2805,7 +2891,11 @@ fn restart_with_machines(voice: bool, link: bool, mode: u8) {
         password: Some("a-long-site-password".into()),
         restored: false,
         host: None,
+        node: None,
         voice,
+        messaging: None,
+        programs_dir: None,
+        log_name: None,
         link: link.then(|| LinkComponent {
             http: format!("127.0.0.1:{http_port}").parse().unwrap(),
             api_key: "test-key-0123456789abcdef0123456789".into(),
@@ -2993,7 +3083,11 @@ fn a_backup_staged_by_the_host_is_the_site_at_the_next_start() {
         password: None,
         restored: false,
         host,
+        node: None,
         voice: false,
+        messaging: None,
+        programs_dir: None,
+        log_name: None,
         link: None,
     };
     let (da, db) = (
@@ -3142,7 +3236,11 @@ fn cloud_site(dir: &std::path::Path) -> Handle {
             password: None,
             restored: false,
             host: None,
+            node: None,
             voice: false,
+            messaging: None,
+            programs_dir: None,
+            log_name: None,
             link: None,
         },
         |_| {},
@@ -3549,7 +3647,11 @@ fn a_new_sites_backups_and_restores_are_read_by_the_host() {
             password: None,
             restored: false,
             host: None,
+            node: None,
             voice: false,
+            messaging: None,
+            programs_dir: None,
+            log_name: None,
             link: None,
         },
         |_| {},
@@ -3744,7 +3846,11 @@ fn a_new_site_manager_takes_the_place_of_a_lost_one() {
         password: None,
         restored: false,
         host: None,
+        node: None,
         voice: false,
+        messaging: None,
+        programs_dir: None,
+        log_name: None,
         link: None,
     };
     let copies = d.join("copies");
@@ -3880,7 +3986,11 @@ fn a_restored_site_keeps_the_locations_entered_on_the_new_machine() {
         password: None,
         restored: false,
         host: None,
+        node: None,
         voice: false,
+        messaging: None,
+        programs_dir: None,
+        log_name: None,
         link: None,
     };
     let add = |h: &Handle, id: &str, key: &str| {
@@ -3932,7 +4042,11 @@ fn a_send_that_never_ends_holds_up_no_backup() {
             password: None,
             restored: false,
             host: None,
+            node: None,
             voice: false,
+            messaging: None,
+            programs_dir: None,
+            log_name: None,
             link: None,
         },
         |_| {},

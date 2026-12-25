@@ -1,7 +1,7 @@
 //! Messages and the record: text messages, their history, missed transmissions and replays.
 
 use super::*;
-use crate::model::MAX_MESSAGE_CHARS;
+use crate::model::{Feature, MAX_MESSAGE_CHARS};
 
 /// Where a channel's messages are published on the site's broker (§V.10): the channel's
 /// name as one topic level, never the name as written.
@@ -31,9 +31,9 @@ fn connections(st: &State, want: impl Fn(&Session) -> bool) -> Vec<Listener> {
 }
 
 /// A message's text (trimmed) checked: 1 to [`MAX_MESSAGE_CHARS`] characters.
-fn message_ok(text: &str) -> Result<(), String> {
+fn message_ok(text: &str) -> Result<(), Refusal> {
     if text.is_empty() || text.chars().count() > MAX_MESSAGE_CHARS {
-        return Err(format!("a message: 1 to {MAX_MESSAGE_CHARS} characters"));
+        return Err(Code::BadRequest.why(format!("a message: 1 to {MAX_MESSAGE_CHARS} characters")));
     }
     Ok(())
 }
@@ -65,28 +65,33 @@ impl Hub {
         self.host.users().iter().any(|u| u.name == key)
     }
 
-    pub fn message(&self, id: Sid, to: &Target, text: &str) -> Result<(), String> {
+    /// A text from session `id`. Refused (`turned_off`) where messaging is off for the
+    /// sender or the channel; someone it is off for is not told of it, and has it in the
+    /// history once theirs is on again.
+    pub fn message(&self, id: Sid, to: &Target, text: &str) -> Result<(), Refusal> {
         let text = text.trim();
         message_ok(text)?;
         // (Asked before the hub's lock: the site's users are the host's.)
         if let Target::User(name) = to
             && !self.person_known(name)
         {
-            return Err("no such person".into());
+            return Err(Code::NotFound.why("no such person"));
         }
         let mut st = self.st.lock_ok();
         {
+            let who = &st.sessions.get(&id).ok_or_else(gone)?.who;
+            Self::need(&st, who, to.channel(), Feature::Messaging)?;
             let Some(me) = st.sessions.get_mut(&id) else {
-                return Err("gone".into());
+                return Err(gone());
             };
             let limit = me.who.feed.is_none().then_some(MESSAGES_PER_MINUTE);
             if !me.sent.allow(limit) {
-                return Err("too many messages: wait a minute".into());
+                return Err(Code::TooMany.why("too many messages: wait a minute"));
             }
         }
         let st = st;
         let Some(me) = st.sessions.get(&id) else {
-            return Err("gone".into());
+            return Err(gone());
         };
         let from = me.who.name.clone();
         let key = me.who.key().to_owned();
@@ -98,7 +103,7 @@ impl Hub {
         let conv = match to {
             Target::Channel(c) | Target::Driver(c, _) => {
                 if !me.channels.contains_key(c) {
-                    return Err("not in that channel".into());
+                    return Err(Code::NotAllowed.why("not in that channel"));
                 }
                 let driver = match to {
                     Target::Driver(_, key) => Some(key.as_str()),
@@ -109,37 +114,34 @@ impl Hub {
             }
             Target::User(name) => {
                 if !me.who.user {
-                    return Err("guests can't message a person".into());
+                    return Err(Code::NotAllowed.why("guests can't message a person"));
                 }
                 // (A site user named like a handset's or a person's key: those are the
                 // other's messages, never theirs.)
                 if !me.who.answers_to(&key) {
-                    return Err("your name is a handset's or a person's key".into());
+                    return Err(Code::NotAllowed.why("your name is a handset's or a person's key"));
                 }
                 // Between two keys: a driver named as a site user never reads theirs.
                 store::direct(&key, name)
             }
-            _ => return Err("a channel or a person".into()),
+            _ => return Err(Code::BadRequest.why("a channel or a person")),
         };
         // The hub's lock goes before the store and the broker are touched (a bug run,
         // 3-7): a slow store holds up only this caller, never the rest of Voice.
         drop(st);
         let order = self.messages.lock_ok();
-        let m = self
-            .store
-            .add_message_by(
-                &conv,
-                &store::Sender {
-                    from: &from,
-                    from_id: ident.as_deref(),
-                    handset: handset.as_deref(),
-                    handset_id: handset_id.as_deref(),
-                    conversation: conversation.as_ref(),
-                },
-                text,
-                now_ms(),
-            )
-            .map_err(|e| e.to_string())?;
+        let m = self.store.add_message_by(
+            &conv,
+            &store::Sender {
+                from: &from,
+                from_id: ident.as_deref(),
+                handset: handset.as_deref(),
+                handset_id: handset_id.as_deref(),
+                conversation: conversation.as_ref(),
+            },
+            text,
+            now_ms(),
+        )?;
         // Who hears it, read after the write: a session that joined while the store
         // worked still gets the message live rather than only in its history.
         let (topic, listeners) = {
@@ -150,13 +152,17 @@ impl Hub {
                     (
                         st.channels.get(c).map(|ch| messages_topic(&ch.name)),
                         connections(&st, |s| {
-                            s.channels.contains_key(c) && line::told(&st.settings, &s.who, *c, key)
+                            s.channels.contains_key(c)
+                                && line::told(&st.settings, &s.who, *c, key)
+                                && Self::on(&st, &s.who, Some(*c), Feature::Messaging)
                         }),
                     )
                 }
                 Target::User(name) => (
                     None,
-                    connections(&st, |s| s.who.answers_to(name) || s.who.answers_to(&key)),
+                    connections(&st, |s| {
+                        (s.who.answers_to(name) || s.who.answers_to(&key)) && s.features.messaging
+                    }),
                 ),
                 _ => (None, Vec::new()),
             }
@@ -173,27 +179,32 @@ impl Hub {
     }
 
     /// A program's message (a dispatch system's HTTP API, cues): into a channel, as
-    /// `from`; into a dispatch line to all its members, an announcement.
-    pub fn post(&self, channel: u32, from: &str, text: &str) -> Result<store::Message, String> {
+    /// `from`; into a dispatch line to all its members, an announcement. Refused
+    /// (`turned_off`) while messaging is off for the site or the channel.
+    pub fn post(&self, channel: u32, from: &str, text: &str) -> Result<store::Message, Refusal> {
         let text = text.trim();
         message_ok(text)?;
         {
             let st = self.st.lock_ok();
             if !st.channels.contains_key(&channel) {
-                return Err("no such channel".into());
+                return Err(Code::NotFound.why("no such channel"));
             }
+            // (The program is nobody with switches of their own.)
+            Self::need(&st, &Who::default(), Some(channel), Feature::Messaging)?;
         }
         // As in [`Hub::message`]: nothing of the store or the broker under the hub's lock.
         let order = self.messages.lock_ok();
         let m = self
             .store
-            .add_message(&store::in_channel(channel), from, text, now_ms())
-            .map_err(|e| e.to_string())?;
+            .add_message(&store::in_channel(channel), from, text, now_ms())?;
         let (topic, listeners) = {
             let st = self.st.lock_ok();
             (
                 st.channels.get(&channel).map(|ch| messages_topic(&ch.name)),
-                connections(&st, |s| s.channels.contains_key(&channel)),
+                connections(&st, |s| {
+                    s.channels.contains_key(&channel)
+                        && Self::on(&st, &s.who, Some(channel), Feature::Messaging)
+                }),
             )
         };
         let v = json!({"t": "message", "message": m});
@@ -207,17 +218,21 @@ impl Hub {
         Ok(m)
     }
 
-    pub fn history(&self, id: Sid, to: &Target) -> Result<Vec<store::Message>, String> {
+    /// The newest messages of `to`, as `id` may read them. Refused (`turned_off`) where
+    /// messaging is off for it: they are kept, and there once it is on again.
+    pub fn history(&self, id: Sid, to: &Target) -> Result<Vec<store::Message>, Refusal> {
         let st = self.st.lock_ok();
         let Some(me) = st.sessions.get(&id) else {
-            return Err("gone".into());
+            return Err(gone());
         };
+        Self::need(&st, &me.who, to.channel(), Feature::Messaging)?;
         let (conv, channel, driver) = match to {
             Target::Channel(c) if me.channels.contains_key(c) => (store::in_channel(*c), *c, None),
             // One conversation of a dispatch line (the driver may have left it since).
             Target::Driver(c, key) if me.channels.contains_key(c) => {
                 if !line::is_line(&st, *c) || !is_dispatch(&me.who, &st.settings) {
-                    return Err("one driver's history in a dispatch line is for dispatch".into());
+                    return Err(Code::NotAllowed
+                        .why("one driver's history in a dispatch line is for dispatch"));
                 }
                 (store::in_channel(*c), *c, Some(key.as_str()))
             }
@@ -225,20 +240,18 @@ impl Hub {
             Target::User(n) if me.who.answers_to(me.who.key()) => {
                 let conv = store::direct(me.who.key(), n);
                 drop(st);
-                return self.store.history(&conv, 100).map_err(|e| e.to_string());
+                return Ok(self.store.history(&conv, 100)?);
             }
-            _ => return Err("not yours".into()),
+            _ => return Err(Code::NotAllowed.why("not yours")),
         };
         let (who, settings) = (me.who.clone(), st.settings.clone());
         drop(st);
         // (The newest 100: 500 long ones made a reply of megabytes, and a client asking
         // again and again without reading held them all.)
-        self.store
-            .history_where(&conv, 100, |m| {
-                let of = m.conversation.as_deref();
-                line::told(&settings, &who, channel, of) && (driver.is_none() || of == driver)
-            })
-            .map_err(|e| e.to_string())
+        Ok(self.store.history_where(&conv, 100, |m| {
+            let of = m.conversation.as_deref();
+            line::told(&settings, &who, channel, of) && (driver.is_none() || of == driver)
+        })?)
     }
 
     // ---- recordings
@@ -267,18 +280,22 @@ impl Hub {
     /// Transmissions since `since_ms` that `id` may hear, not its own (in a talkback
     /// channel, those it hears live only: members don't hear each other, §V.4; in a
     /// dispatch line, those of the conversations it hears), as members are given them
-    /// ([`Transmission::for_members`]).
+    /// ([`Transmission::for_members`]). None where voice is off for it.
     pub fn missed(&self, id: Sid, since_ms: i64) -> Vec<Transmission> {
         let (chans, who, settings) = {
             let st = self.st.lock_ok();
             let Some(s) = st.sessions.get(&id) else {
                 return Vec::new();
             };
+            if !s.features.voice {
+                return Vec::new();
+            }
             (
                 s.channels
                     .keys()
                     .copied()
                     .filter(|c| line::hears(&st, &s.who, *c, None))
+                    .filter(|c| Self::on(&st, &s.who, Some(*c), Feature::Voice))
                     .collect::<BTreeSet<u32>>(),
                 s.who.clone(),
                 st.settings.clone(),
@@ -322,13 +339,13 @@ impl Hub {
     /// here, so called where waiting is allowed (never on a runtime's worker): a recording
     /// sent to the site's bucket is read from there. It stops, with its `replay_end`, once
     /// the session is another person or may no longer hear the recording, or ends; one
-    /// whose connection is lost is told at its resume.
-    pub fn replay(self: &Arc<Self>, id: Sid, tid: u64) -> Result<(), String> {
+    /// whose connection is lost is told at its resume. Refused (`turned_off`), or stopped,
+    /// where voice is off for it or for the recording's channel.
+    pub fn replay(self: &Arc<Self>, id: Sid, tid: u64) -> Result<(), Refusal> {
         let t = self
             .store
-            .transmission(tid)
-            .map_err(|e| e.to_string())?
-            .ok_or("no such recording")?;
+            .transmission(tid)?
+            .ok_or_else(|| Code::NotFound.why("no such recording"))?;
         // (Who asked, taken with the check: the session may be another person's by the time
         // the sound is read.)
         let (n, key, name) = {
@@ -339,10 +356,11 @@ impl Hub {
                 .filter(|s| Self::may_hear_now(&st, s, &t))
                 .map(|s| (s.who.key().to_owned(), s.who.name.clone()));
             let Some((key, name)) = asked else {
-                return Err("not yours to hear".into());
+                return Err(Code::NotAllowed.why("not yours to hear"));
             };
+            Self::need(&st, &st.sessions[&id].who, t.channel, Feature::Voice)?;
             if st.replaying.contains_key(&id) {
-                return Err("a recording is playing already".into());
+                return Err(Code::Busy.why("a recording is playing already"));
             }
             let n = st.next_replay;
             st.next_replay += 1;
@@ -351,11 +369,9 @@ impl Hub {
         };
         // On disk, else (sent there) from the site's bucket.
         let frames = match self.sound_of(&t) {
-            Ok(Sound::Disk(f)) => f
-                .collect::<std::io::Result<Vec<_>>>()
-                .map_err(|e| e.to_string()),
-            Ok(Sound::Bucket(at)) => self.bucket_frames(t.id, &at).map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
+            Ok(Sound::Disk(f)) => f.collect::<std::io::Result<Vec<_>>>(),
+            Ok(Sound::Bucket(at)) => self.bucket_frames(t.id, &at),
+            Err(e) => Err(e),
         };
         let frames = match frames {
             Ok(f) => f,
@@ -365,12 +381,12 @@ impl Hub {
                 if Self::replays(&st, id, n) {
                     st.replaying.remove(&id);
                 }
-                return Err(e);
+                return Err(e.into());
             }
         };
         // (Ended meanwhile: the session gone, or on another connection.)
         if !Self::replays(&self.st.lock_ok(), id, n) {
-            return Err("gone".into());
+            return Err(gone());
         }
         self.host
             .audit(&name, "voice.replay", json!({"id": tid, "from": t.from}));
@@ -391,7 +407,10 @@ impl Hub {
                 let Some(s) = st.sessions.get(&id) else {
                     return;
                 };
-                if s.who.key() != key || !Self::may_hear_now(&st, s, &t) {
+                if s.who.key() != key
+                    || !Self::may_hear_now(&st, s, &t)
+                    || !Self::on(&st, &s.who, t.channel, Feature::Voice)
+                {
                     break;
                 }
                 let f = frame(2, 0, channel, k as u32, data);

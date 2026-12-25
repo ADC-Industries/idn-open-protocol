@@ -57,7 +57,7 @@ use crate::sources::unlisted;
 use crate::{Location, Remote, Storage};
 use idn_common::epoch::still_to_come;
 use idn_common::sync::LockOk as _;
-use idn_rclone::place::{Place, days_from_civil, told, trouble, wait_unless_stopped};
+use idn_rclone::place::{Place, told, trouble, wait_unless_stopped};
 use idn_storage::Opened;
 use serde_json::{Value, json};
 use std::io;
@@ -311,13 +311,9 @@ pub fn job_folders(jobs: &[Job]) -> Vec<String> {
         if base.is_empty() {
             base = "job".into();
         }
-        let taken = |f: &str, out: &[String]| out.iter().any(|o| o.eq_ignore_ascii_case(f));
-        let mut name = base.clone();
-        let mut n = 2;
-        while taken(&name, &out) {
-            name = format!("{base} ({n})");
-            n += 1;
-        }
+        let name = idn_common::fsutil::free_folder_name(&base, |f| {
+            out.iter().any(|o| o.eq_ignore_ascii_case(f))
+        });
         out.push(name);
     }
     out
@@ -1464,7 +1460,7 @@ pub(crate) fn days_since_1970(s: &str) -> Option<u64> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || s.len() != 10 {
         return None;
     }
-    u64::try_from(days_from_civil(y, m, d)).ok()
+    u64::try_from(idn_common::epoch::days_from_civil(y, m, d)).ok()
 }
 
 #[cfg(test)]

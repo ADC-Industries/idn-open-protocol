@@ -143,7 +143,11 @@ pub struct OnGpu {
 /// error logged once and kept for the state.
 #[cfg(feature = "gpu")]
 #[derive(Default)]
-pub struct ReadBack(std::sync::Mutex<Reads>);
+pub struct ReadBack(
+    std::sync::Mutex<Reads>,
+    /// The buffers they are read through.
+    idn_open_protocol::gpu::ReadBuffers,
+);
 
 #[cfg(feature = "gpu")]
 #[derive(Default)]
@@ -202,6 +206,12 @@ impl ReadBack {
             f.scaled((0.0, 0.0, 1.0, 1.0), w, h)
         };
         if keep_420 { f } else { f.into_422() }
+    }
+
+    /// Lets go of the buffers it reads through once unused for a few seconds (a 2160p
+    /// picture's is about 16 MB).
+    pub fn let_go_unused(&self) {
+        self.1.let_go_unused();
     }
 
     /// Why pictures can't be read back, while they can't.
@@ -288,7 +298,9 @@ impl OnGpu {
 
     #[cfg(feature = "gpu")]
     fn read_of(&self, picture: &idn_open_protocol::gpu::GpuPicture) -> Result<Picture, String> {
-        let planes = picture.read_planes(&self.hand).map_err(|e| e.to_string())?;
+        let planes = picture
+            .read_planes_kept(&self.hand, &self.reads.1)
+            .map_err(|e| e.to_string())?;
         let at = &picture.planes;
         let (w, h) = (at[0].width as usize, at[0].height as usize);
         let full = at.get(1).is_some_and(|c| c.height as usize == h);

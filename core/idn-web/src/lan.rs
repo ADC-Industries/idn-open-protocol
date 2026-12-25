@@ -235,7 +235,7 @@ pub fn start_when_large(
         .name("idn-lan-start".into())
         .spawn(move || {
             // (One failed start was the end: off the network until the program restarted.)
-            let mut retry = START_RETRY_FIRST;
+            let mut retry = Backoff::new(START_RETRY_FIRST, START_RETRY_MOST);
             let mut next = std::time::Instant::now();
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 if std::time::Instant::now() >= next && want() {
@@ -256,12 +256,12 @@ pub fn start_when_large(
                             return;
                         }
                         Err(e) => {
+                            let wait = retry.next();
                             say(&format!(
                                 "not on the network: {e} (trying again in {} s)",
-                                retry.as_secs()
+                                wait.as_secs()
                             ));
-                            next = std::time::Instant::now() + retry;
-                            retry = (retry * 2).min(START_RETRY_MOST);
+                            next = std::time::Instant::now() + wait;
                         }
                     }
                 }

@@ -9,6 +9,10 @@ use super::*;
 pub struct Settings {
     /// The device name (default: the host name).
     pub name: String,
+    /// The name was set on purpose (here, by a program, by the site), not the host name for
+    /// want of one: only such a name takes the place of the one the machine has at its site.
+    /// In the document as the name itself: there only when set.
+    pub name_set: bool,
     /// The Discovery Server hosting the site authority, if any.
     pub server: Option<String>,
     /// The remembered site active now (§N.43): its id (the first 16 hex digits of its CA's

@@ -717,7 +717,7 @@ struct RunState {
     report_at: Option<Instant>,
     last_report: String,
     health_at: Option<Instant>,
-    cpu: Option<(u64, u64)>,
+    cpu: idn_common::machine::CpuUse,
     files: Option<tokio::sync::broadcast::Receiver<idn_link::files::FileInfo>>,
     /// The files put in the cache (by id).
     taken: std::collections::HashSet<String>,
@@ -760,7 +760,7 @@ fn run(site: std::sync::Weak<Site>) {
         report_at: None,
         last_report: String::new(),
         health_at: None,
-        cpu: None,
+        cpu: idn_common::machine::CpuUse::new(),
         files: None,
         taken: Default::default(),
     };

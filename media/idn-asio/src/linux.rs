@@ -46,6 +46,12 @@ unsafe fn name_of<'a>(name: *const c_char) -> Option<&'a str> {
     unsafe { CStr::from_ptr(name) }.to_str().ok()
 }
 
+/// Runs a list function's work: a panic in it is `EIO` and a line in the log, not the end
+/// of the program that loaded the library.
+fn guarded(entry: &'static str, f: impl FnOnce() -> c_int) -> c_int {
+    idn_common::entry::guarded(idn_common::log::log, entry, libc::EIO, f)
+}
+
 /// Lists this library as driver `name` in cwASIO's list: 0, or an error number (`EINVAL`:
 /// no name; `EEXIST`: the name is another library's).
 ///
@@ -57,7 +63,9 @@ pub unsafe extern "C" fn registerDriver(name: *const c_char) -> c_int {
     let Some(name) = (unsafe { name_of(name) }) else {
         return libc::EINVAL;
     };
-    register_in(&idn_asio_abi::registry_dir(), name)
+    guarded("registerDriver", || {
+        register_in(&idn_asio_abi::registry_dir(), name)
+    })
 }
 
 /// Takes driver `name` off cwASIO's list: 0, or an error number (`EINVAL`: no name;
@@ -71,7 +79,9 @@ pub unsafe extern "C" fn unregisterDriver(name: *const c_char) -> c_int {
     let Some(name) = (unsafe { name_of(name) }) else {
         return libc::EINVAL;
     };
-    unregister_in(&idn_asio_abi::registry_dir(), name)
+    guarded("unregisterDriver", || {
+        unregister_in(&idn_asio_abi::registry_dir(), name)
+    })
 }
 
 /// `registerDriver`'s work in list `dir` (tests use their own folder).

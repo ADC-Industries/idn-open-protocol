@@ -715,10 +715,7 @@ pub(crate) struct SoundKeys {
 
 /// A short hash of `text`.
 fn key_of(text: &str) -> String {
-    Sha256::digest(text.as_bytes())[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    idn_common::hex::hex(&Sha256::digest(text.as_bytes())[..8])
 }
 
 /// A token given out: the recording it plays, until when (Unix seconds), and the links'
@@ -1178,10 +1175,7 @@ impl LibraryServer {
                 std::fs::metadata(file).map_or((0, 0), |m| (m.len(), crate::index::mtime_of(&m)));
             h.update(format!("mix\t{path}\t{size}\t{mtime}\n").as_bytes());
         }
-        let ver: String = h.finalize()[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let ver = idn_common::hex::hex(&h.finalize()[..8]);
         Ok(Plan {
             id: real,
             dir,

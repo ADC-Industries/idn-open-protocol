@@ -114,6 +114,12 @@ pub fn set_here(identity: &Element) {
     heard(identity);
 }
 
+/// The Node running in this process stopped ([`set_here`]): no rate heard, so [`machine`]
+/// is [`DEFAULT`] again rather than the stopped Node's.
+pub fn clear_here() {
+    MACHINE.store(0, Ordering::Relaxed);
+}
+
 /// Asks `node` for the machine's rate now (and keeps it as heard); the rate last heard
 /// ([`DEFAULT`] before any) when it can't be asked.
 pub fn ask(node: &super::Node) -> u32 {

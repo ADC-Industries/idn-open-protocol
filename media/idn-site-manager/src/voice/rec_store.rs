@@ -197,7 +197,11 @@ impl Inner {
         // (An object lock refuses a removal in a location that works; a refused sign-in is
         // the location's.)
         let locked = |e: &io::Error| trouble(e) == Trouble::Refused && !sign_in_refused(e);
-        self.with(locked, |p| p.opened.remove(key))
+        self.with(locked, |p| {
+            p.opened.remove(key).inspect_err(|e| {
+                self.storage.removal_failed(USE, &self.id, e);
+            })
+        })
     }
 }
 

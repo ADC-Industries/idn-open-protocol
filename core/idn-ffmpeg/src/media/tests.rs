@@ -483,6 +483,72 @@ fn this_machines_capabilities() {
     eprintln!("{c:?}");
 }
 
+/// Damaged pictures cost themselves only, in the middle of a file and at its end (where
+/// the decoder gives out what it still holds): the others come out, and it is converted.
+#[test]
+fn damaged_pictures_cost_themselves_only() {
+    let d = dir("damaged");
+    let src = d.join("damaged.mov");
+    // Ten PNG pictures, each decoded by itself (frame threads).
+    let made = make(
+        &src,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x240:r=10:d=1",
+            "-c:v",
+            "png",
+        ],
+    );
+    if !made {
+        return;
+    }
+    let mut file = std::fs::read(&src).unwrap();
+    // The start of each picture's compressed data (its first `IDAT` after its `IHDR`).
+    let mut starts = Vec::new();
+    let mut header = false;
+    for i in 0..file.len().saturating_sub(12) {
+        match &file[i..i + 4] {
+            b"IHDR" => header = true,
+            b"IDAT" if header => {
+                starts.push(i + 4);
+                header = false;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(starts.len(), 10);
+    for n in [4, 9] {
+        file[starts[n]..starts[n] + 8].fill(0xFF);
+    }
+    std::fs::write(&src, file).unwrap();
+    let mut demux = Demuxer::open(&src.to_string_lossy()).unwrap();
+    let mut dec = FileDecoder::open(&demux.streams[0], None).unwrap();
+    let mut out = 0;
+    while let Some(p) = demux.read().unwrap() {
+        dec.send_or_skip(&p).unwrap();
+        while dec.receive_or_skip().unwrap().is_some() {
+            out += 1;
+        }
+    }
+    dec.drain();
+    while dec.receive_or_skip().unwrap().is_some() {
+        out += 1;
+    }
+    assert_eq!(out, 8);
+    let ff = crate::Ffmpeg::probe();
+    let cfg = ConvertConfig {
+        frame_rate: Some((10, 1)),
+        gpu: false,
+        ..Default::default()
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let r = convert(&src, d.join("ready.mp4"), &cfg, &ff, |_| {}, &cancel).unwrap();
+    assert!((r.frames as i64 - 10).abs() <= 1, "{} frames", r.frames);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A variable-rate MPEG-4 Part 2 file with 44.1 kHz sound: probed as variable, made a
 /// constant-rate H.264 MP4 with AAC at 48 kHz, as long as it was.
 #[test]

@@ -1,6 +1,7 @@
 //! Channels: their administration (made, changed, removed), joining and leaving, and member lists.
 
 use super::*;
+use crate::model::Feature;
 use idn_voice_audio::reason;
 
 impl Hub {
@@ -54,6 +55,12 @@ impl Hub {
             if !talk {
                 self.talk_taken_locked(&mut st, id, c.id, reason::talk::ACCESS_CHANGED);
             }
+        }
+        if before
+            .as_ref()
+            .is_some_and(|b| (b.voice, b.messaging) != (c.voice, c.messaging))
+        {
+            self.switches_follow(&mut st);
         }
         self.datagrams_used_now(&st);
         Self::broadcast_channels(&st);
@@ -113,9 +120,19 @@ impl Hub {
             .filter(|(_, x)| is_dispatch(&x.who, &st.settings) != is_dispatch(&x.who, &s))
             .map(|(id, _)| *id)
             .collect();
+        let switched = st.settings.voice_on != s.voice_on
+            || st.settings.messaging_on != s.messaging_on
+            || st.settings.role_switches != s.role_switches
+            || st.settings.data_on != s.data_on;
         st.settings = s;
         for id in changed {
             self.line_sight_changed(&mut st, id);
+        }
+        if !st.settings.data_on {
+            st.sessions.values().for_each(|s| s.data.clear());
+        }
+        if switched {
+            self.switches_follow(&mut st);
         }
         // Who has the dispatch permission is in the presence and member lists: sent again.
         if dispatch_changed {
@@ -165,6 +182,10 @@ impl Hub {
                 let talk = may(who, c, true)?;
                 let mut v = c.public();
                 v["may_talk"] = json!(talk);
+                // (For this person: the site's, the channel's and their own switches.)
+                for f in [Feature::Voice, Feature::Messaging] {
+                    v[f.as_str()] = json!(Self::on(st, who, Some(c.id), f));
+                }
                 // Its mode (its own, else the site's) and the frame length its talks
                 // are coded in (§V.8).
                 let latency = st.settings.latency_of(c);
@@ -193,7 +214,9 @@ impl Hub {
 
     // ---- channels
 
-    pub fn join(&self, id: Sid, channel: u32, password: Option<&str>) -> Result<(), String> {
+    /// Session `id` into `channel`: for its sound or its texts, whichever is on for it
+    /// there (a channel's program: its sound); refused (`turned_off`) with neither.
+    pub fn join(&self, id: Sid, channel: u32, password: Option<&str>) -> Result<(), Refusal> {
         // The password checked with the hub let go (Argon2: tens of ms; under the lock,
         // every session's sound waited, and a guest's tries stopped all talk; a bug
         // round).
@@ -206,13 +229,19 @@ impl Hub {
         {
             Some(Access::Password { hash }) => Some(hash),
             Some(_) => None,
-            None => return Err("no such channel".into()),
+            None => return Err(Code::NotFound.why("no such channel")),
         };
         let pw_given_ok = match (&hash, password) {
             (Some(h), Some(p)) => idn_web::verify_password(h, p),
             _ => false,
         };
         let mut st = self.st.lock_ok();
+        if let Some(who) = st.sessions.get(&id).map(|s| &s.who) {
+            let texts = who.feed.is_none() && Self::on(&st, who, Some(channel), Feature::Messaging);
+            if !texts {
+                Self::need(&st, who, Some(channel), Feature::Voice)?;
+            }
+        }
         let pw_ok = match st.channels.get(&channel).map(|c| &c.access) {
             // (The same password as checked: changed meanwhile, checked again next time.)
             Some(Access::Password { hash: now }) => pw_given_ok && hash.as_ref() == Some(now),
@@ -229,18 +258,18 @@ impl Hub {
         id: Sid,
         channel: u32,
         pw_ok: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Refusal> {
         let Some(c) = st.channels.get(&channel).cloned() else {
-            return Err("no such channel".into());
+            return Err(Code::NotFound.why("no such channel"));
         };
         let Some(s) = st.sessions.get(&id) else {
-            return Err("gone".into());
+            return Err(gone());
         };
         let Some(talk) = may(&s.who, &c, pw_ok || s.who.admin) else {
             return Err(if matches!(c.access, Access::Password { .. }) {
-                "wrong password".into()
+                Code::CodeWrong.why("wrong password")
             } else {
-                "not allowed in this channel".into()
+                Code::NotAllowed.why("not allowed in this channel")
             });
         };
         let members = st
@@ -249,7 +278,7 @@ impl Hub {
             .filter(|x| x.channels.contains_key(&channel))
             .count();
         if members >= MAX_MEMBERS {
-            return Err("the channel is full".into());
+            return Err(Code::TooMany.why("the channel is full"));
         }
         if let Some(s) = st.sessions.get_mut(&id) {
             s.channels.insert(channel, talk);
@@ -422,6 +451,10 @@ impl Hub {
         if is_dispatch(&was, &st.settings) != is_dispatch(&who, &st.settings) {
             self.line_sight_changed(st, id);
         }
+        // (A role may switch voice or messaging.)
+        if st.sessions[&id].features != Self::features(st, &who) {
+            self.switches_follow(st);
+        }
     }
 
     /// Talk in `channel` taken from `id` (it stays a member): a talk there ends; an
@@ -441,9 +474,31 @@ impl Hub {
         if target == Some(Target::All) {
             // (Not reached again if the talk right comes back during it.)
             if let Some(t) = st.sessions.get_mut(&id).and_then(|s| s.talk.as_mut()) {
-                t.reach.remove(&channel);
+                self.unreach(t, channel);
             }
             Self::send_talkers(st, channel, None);
+        }
+    }
+
+    /// Talk `t` no longer reaches `channel`: its recording there ends now, the others going
+    /// on (it kept the talk's frames after the caller left the channel, or could no longer
+    /// talk there).
+    fn unreach(&self, t: &mut Talk, channel: u32) {
+        t.reach.remove(&channel);
+        let k = t.recordings.iter().position(|r| r.channel == Some(channel));
+        if let Some(k) = k
+            && let Some(file) = t
+                .rec
+                .as_mut()
+                .and_then(|r| r.finish_one(t.recordings[k].id))
+        {
+            let mut tr = t.recordings.remove(k);
+            if t.rec.as_ref().is_some_and(|r| r.ids().is_empty()) {
+                t.rec = None;
+            }
+            tr.end_ms = now_ms();
+            self.store
+                .put_transmission_when_recorded(move || talk::kept(tr, file.wait()));
         }
     }
 
@@ -477,24 +532,7 @@ impl Hub {
         };
         // (An all-call doesn't reach it again if joined again during it.)
         if let Some(t) = s.talk.as_mut() {
-            t.reach.remove(&channel);
-            // Its recording there ends now (it kept the talk's frames after the caller
-            // left), the others going on.
-            let k = t.recordings.iter().position(|r| r.channel == Some(channel));
-            if let Some(k) = k
-                && let Some(file) = t
-                    .rec
-                    .as_mut()
-                    .and_then(|r| r.finish_one(t.recordings[k].id))
-            {
-                let mut tr = t.recordings.remove(k);
-                if t.rec.as_ref().is_some_and(|r| r.ids().is_empty()) {
-                    t.rec = None;
-                }
-                tr.end_ms = now_ms();
-                self.store
-                    .put_transmission_when_recorded(move || talk::kept(tr, file.wait()));
-            }
+            self.unreach(t, channel);
         }
         let s = &st.sessions[&id];
         send(s, json!({"t": "left", "channel": channel, "why": why}));

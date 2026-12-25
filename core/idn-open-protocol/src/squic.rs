@@ -144,14 +144,7 @@ impl Offer {
 }
 
 fn unhex16(s: &str) -> Option<[u8; 16]> {
-    if s.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(out)
+    idn_common::hex::unhex(s)?.try_into().ok()
 }
 
 /// The receiver's secure QUIC endpoint. Kept for the life of an input; each control

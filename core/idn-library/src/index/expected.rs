@@ -424,17 +424,9 @@ impl Index {
         if !coming.contains(first.as_str()) {
             return Some(first);
         }
-        let (dir, name) = match path.rsplit_once('/') {
-            Some((d, n)) => (format!("{d}/"), n),
-            None => (String::new(), path),
-        };
-        let (stem, ext) = match name.rfind('.') {
-            Some(at) if at > 0 => name.split_at(at),
-            _ => (name, ""),
-        };
-        (2..)
-            .map(|n| format!("{dir}{stem} ({n}){ext}"))
-            .find(|p| !coming.contains(p.as_str()) && self.free_place_for(p).as_ref() == Some(p))
+        Some(idn_common::fsutil::free_name(path, |p| {
+            coming.contains(p) || self.free_place_for(p).as_deref() != Some(p)
+        }))
     }
 
     /// The copy's recording `v` expected back at `to`, unless the recording there is that

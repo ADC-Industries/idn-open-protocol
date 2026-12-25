@@ -116,6 +116,23 @@ fn voice_message_is_the_engine_s() {
 }
 
 #[test]
+fn app_data_is_the_engine_s() {
+    use crate::link::server::sidecar as engine;
+    assert_eq!(
+        interface("VoiceDataBody"),
+        schema_fields::<engine::DataNotice>()
+    );
+    assert_eq!(
+        interface("VoiceSessionBody"),
+        schema_fields::<engine::SessionNotice>()
+    );
+    assert_eq!(
+        interface("VoiceSession"),
+        schema_fields::<crate::VoiceSession>()
+    );
+}
+
+#[test]
 fn door_health_is_the_engine_s() {
     assert_eq!(
         interface("DoorHealth"),
@@ -141,6 +158,10 @@ fn voice_health_is_the_engine_s() {
     assert_eq!(
         interface("VoiceHealth"),
         schema_fields::<engine::VoiceHealth>()
+    );
+    assert_eq!(
+        interface("VoiceFeatures"),
+        schema_fields::<crate::VoiceFeatures>()
     );
     assert_eq!(
         interface("VoiceStoreHealth"),
@@ -245,7 +266,12 @@ fn the_options_index_js_takes_are_the_d_ts_s() {
         "/../idn-site-manager-napi/index.js"
     );
     let js = std::fs::read_to_string(p).expect("index.js");
-    for name in ["EndpointOptions", "StoreOptions", "DoorOptions"] {
+    for name in [
+        "EndpointOptions",
+        "StoreOptions",
+        "DoorOptions",
+        "FeaturesChange",
+    ] {
         let open = format!("  {name}: [");
         let at = js
             .find(&open)

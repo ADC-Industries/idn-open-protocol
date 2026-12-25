@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use up::{Progress, dir, from_files, stage};
@@ -260,7 +260,8 @@ struct Host {
 /// A process static, not the core's: it is set before the Node's core exists (an update
 /// staged for this start is handed over before the core starts, [`at_start`]), and read
 /// by the paths that have the state folder only (an offer over the link, the carrier's
-/// report). One program hosts one Node (one Node per machine).
+/// report). One program hosts one Node (one Node per machine). Cleared as that Node stops
+/// ([`clear_host`]).
 static HOST: std::sync::RwLock<Option<Host>> = std::sync::RwLock::new(None);
 
 /// Says the Node is hosted by a program whose releases are of `product` (signed with
@@ -285,6 +286,11 @@ pub(crate) fn set_host(product: Option<String>, key: Option<[u8; 32]>, version: 
     *HOST.write_ok() = h;
 }
 
+/// The hosted Node stopped: no program carries one here until the next start.
+pub(crate) fn clear_host() {
+    *HOST.write_ok() = None;
+}
+
 fn host() -> Option<Host> {
     HOST.read_ok().clone()
 }
@@ -301,15 +307,23 @@ pub type HostInstaller =
     dyn Fn(&release::Manifest, &Path) -> io::Result<()> + Send + Sync + 'static;
 
 /// What [`on_host_release`] set. A process static: the hosting program sets it through
-/// the public [`on_host_release`], once for its process, whenever it likes (before its
-/// Node starts too), and it is reached from the same paths as [`HOST`].
-static HOST_INSTALLER: std::sync::OnceLock<Box<HostInstaller>> = std::sync::OnceLock::new();
+/// the public [`on_host_release`], whenever it likes (before its Node starts too: so a
+/// Node's stop leaves it), and it is reached from the same paths as [`HOST`], only while a
+/// hosted Node runs.
+static HOST_INSTALLER: std::sync::RwLock<Option<Arc<HostInstaller>>> = std::sync::RwLock::new(None);
 
-/// Sets what installs the host program's releases (once; later calls are ignored).
+/// Sets what installs the host program's releases, in place of what was set before (a host
+/// that starts its Node again in the process says it again with what is its now; the first
+/// one stayed for good). Kept over a stop of the Node; called only while one runs.
 pub fn on_host_release(
     f: impl Fn(&release::Manifest, &Path) -> io::Result<()> + Send + Sync + 'static,
 ) {
-    let _ = HOST_INSTALLER.set(Box::new(f));
+    *HOST_INSTALLER.write_ok() = Some(Arc::new(f));
+}
+
+/// The installer now (called outside the lock: it may take minutes, or set another).
+fn host_installer() -> Option<Arc<HostInstaller>> {
+    HOST_INSTALLER.read_ok().clone()
 }
 
 // ---- Who carries the Node, as reported.
@@ -404,7 +418,7 @@ pub fn check_proof(
             m.product, by.product
         )));
     }
-    if by.source == ManagedSource::Host && HOST_INSTALLER.get().is_none() {
+    if by.source == ManagedSource::Host && host_installer().is_none() {
         return Err(refused(
             Code::Unsupported,
             "the program hosting this Node installs no releases",
@@ -691,7 +705,7 @@ pub fn install(
     rollback: bool,
 ) -> io::Result<()> {
     if let Some(h) = host() {
-        let f = HOST_INSTALLER.get().ok_or_else(|| {
+        let f = host_installer().ok_or_else(|| {
             refused(
                 Code::Unsupported,
                 "the program hosting this Node installs no releases",

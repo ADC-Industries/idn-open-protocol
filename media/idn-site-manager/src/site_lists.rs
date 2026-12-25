@@ -157,7 +157,11 @@ pub(crate) fn apply_staged(dir: &Path) -> io::Result<bool> {
             "restore: the storage locations entered here couldn't be kept: {e}"
         ));
     }
-    idn_open_protocol::backup::apply_staged_with(dir, &|| devices_now(dir))
+    // (Without this machine's own members, as it was staged: a service of the host that
+    // joined since doesn't stop it.)
+    idn_open_protocol::backup::apply_staged_with(dir, &|| {
+        crate::backups::others(dir, &devices_now(dir))
+    })
 }
 
 #[cfg(test)]

@@ -398,7 +398,7 @@ fn run(
             if dec.send(&p).is_err() {
                 continue;
             }
-            while let Some((frame, ts)) = dec.receive()? {
+            while let Some((frame, ts)) = dec.receive_or_skip()? {
                 let mut planar = crate::player::to_planar(frame, &mut scaler, &mut scaled, None)?;
                 planar.coded = ts.and_then(|t| coded.take(t));
                 planar.timestamp = Some(clock.stamp(ts, vtb));

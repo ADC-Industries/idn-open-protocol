@@ -75,7 +75,7 @@ export async function waitUntil(what, f, ms = 15000) {
 }
 
 /** Something that gathers messages and lets a test wait for one matching a test. */
-class Gathered {
+export class Gathered {
   constructor() {
     this.messages = [];
     this.waiters = new Set();

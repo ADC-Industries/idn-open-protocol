@@ -183,10 +183,12 @@ impl LinkClient {
         let on_ws = link.transport == "websocket";
         // Hello: the Site Manager answers with the settings; and, for the
         // machine's status there, how QUIC went (idn-link.md §L.4.4). The machine's own
-        // name, which its record takes (a token's name is only the enrolment's label).
+        // name, which its record takes unless it is only a default (`name_default`).
+        let name = self.name_in(&site.slot);
         let hello = serde_json::json!({
             // (Its name now: a rename since the link started is the record's too.)
-            "name": self.name_now(),
+            "name": name.name,
+            "name_default": !name.set,
             "version": self.0.cfg.version,
             // For the Site Manager's clock check (idn-link.md §L.6.3).
             "time_ms": wire::now_ms(),
@@ -265,7 +267,7 @@ impl LinkClient {
         self.0.upgrade.offer.send_replace(None);
         let creds2 = creds.clone();
         let (why, moved) = tokio::select! {
-            e = self.drain(&link) => (format!("sending: {e}"), None),
+            e = self.drain(&link, site) => (format!("sending: {e}"), None),
             e = self.serve(&link, creds, site) => (format!("receiving: {e}"), None),
             e = ping(&link, &self.0.upgrade.ping_s) => (format!("ping: {e}"), None),
             m = self.upgrade(&link, creds), if on_ws => ("moved to QUIC".to_owned(), Some(m)),
@@ -307,8 +309,9 @@ impl LinkClient {
 
     /// Sends the outbox in order, a batch at a time (up to [`BATCH`] items or
     /// [`BATCH_BYTES`] on one stream; the Site Manager stores them in that order and
-    /// answers for each), and forgets each item once stored. Returns only on a failure.
-    async fn drain(&self, link: &Link) -> io::Error {
+    /// answers for each), and forgets each item once stored. `link` is `site`'s: once another
+    /// is the active one, nothing more goes out on it. Returns only on a failure or then.
+    pub(super) async fn drain(&self, link: &Link, site: &LinkSite) -> io::Error {
         loop {
             // Another site's items still in the outbox: tried again here, and nothing
             // sent while they are (the link starts again, at its usual pace).
@@ -346,6 +349,12 @@ impl LinkClient {
             let batch = &batch[..];
             // Held until the answer is handled: a move to QUIC waits for it.
             let _sending = self.0.upgrade.sending.lock().await;
+            // The site changed: what was queued since is the next site's, and this link is
+            // about to be closed. (Items queued before it closed went to the last site's
+            // Site Manager and were forgotten here as delivered.)
+            if !self.still_site(site) {
+                return err("the active site changed");
+            }
             let statuses = match send_batch(link, batch).await {
                 Ok(s) => s,
                 Err(e) => return e,

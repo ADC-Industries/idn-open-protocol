@@ -314,7 +314,7 @@ impl Console {
                 .map(|s| s.name.clone())
                 .ok_or("recording: which one (none is loaded)")?,
         };
-        if !plain_name(&recording) || recording.starts_with('.') {
+        if !plain_name(&recording) {
             return Err("recording: a recording's folder name".into());
         }
         // (Wherever it is: the library's recordings, or the desk's folder.)
@@ -773,20 +773,8 @@ fn put_in_place(part: &Path, to: &Path) -> Result<(), String> {
 
 /// A new folder `name` in `root` (` (2)`, ` (3)`… when taken).
 fn fresh_dir(root: &Path, name: &str) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
-    for n in 1..1000 {
-        let dir = root.join(if n == 1 {
-            name.to_owned()
-        } else {
-            format!("{name} ({n})")
-        });
-        match std::fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("{}: {e}", dir.display())),
-        }
-    }
-    Err(format!("{name}: too many exports of that name"))
+    idn_common::fsutil::new_folder(root, name, |_| false)
+        .map_err(|e| format!("{}: {e}", root.join(name).display()))
 }
 
 /// A marker as an export goes by it: what `from` and `to` name it by (`None`: nothing),

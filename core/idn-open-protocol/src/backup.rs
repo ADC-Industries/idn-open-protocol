@@ -351,6 +351,7 @@ pub fn stage_with(files: &[(String, Vec<u8>)], dir: &Path, devices: &[u8]) -> io
     // (A new one is checked afresh: an old marker left behind skipped its checks.)
     let _ = std::fs::remove_file(dir.join(STAGED_APPLYING));
     let _ = std::fs::remove_file(dir.join(STAGED_NOTE));
+    let _ = std::fs::remove_file(dir.join(STAGED_UNUSED));
     restore(files, &s, false)?;
     // The machines the site had when it was staged (none, as the panel allows it).
     std::fs::write(dir.join(STAGED_GUARD), devices)
@@ -368,6 +369,33 @@ const STAGED_APPLYING: &str = "restore-pending.applying";
 const APPLY_TRIES: u32 = 3;
 /// How long a staged restore waits for a start.
 const STAGED_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// In the folder after a staged restore was set aside instead of put in place: why
+/// ([`staged_unused`]). Gone when another is staged.
+const STAGED_UNUSED: &str = "restore-pending.unused.json";
+
+/// The staged restore that was set aside at a start instead of put in place, if the last
+/// one was: `{"at": Unix seconds, "reason": "machines_joined" | "too_old" | "failed",
+/// "kept": the folder it was set aside in}`. Until another is staged.
+pub fn staged_unused(dir: &Path) -> Option<serde_json::Value> {
+    idn_common::fsutil::load_json(&dir.join(STAGED_UNUSED))
+        .ok()
+        .flatten()
+}
+
+/// Notes why the staged restore set aside in `aside` wasn't put in place.
+fn note_unused(dir: &Path, reason: &str, aside: &Path) {
+    let v = serde_json::json!({
+        "at": idn_common::epoch::secs(),
+        "reason": reason,
+        "kept": aside.file_name().map(|n| n.to_string_lossy().into_owned()),
+    });
+    if let Err(e) = idn_common::fsutil::write(&dir.join(STAGED_UNUSED), v.to_string()) {
+        crate::log::log(&format!(
+            "restore: why it wasn't used couldn't be noted: {e}"
+        ));
+    }
+}
 
 /// Beside a staged restore: its application's note ([`stage_note`]).
 const STAGED_NOTE: &str = "restore-pending.note";
@@ -443,6 +471,7 @@ pub fn apply_staged_with(dir: &Path, devices: &dyn Fn() -> Vec<u8>) -> io::Resul
         let _ = std::fs::remove_file(&guard);
         let _ = std::fs::remove_file(&applying);
         let _ = std::fs::remove_file(dir.join(STAGED_NOTE));
+        note_unused(dir, "failed", &aside);
         crate::log::log(&format!(
             "the restore staged in the panel failed {APPLY_TRIES} times: set aside in {} (the folder may be part restored)",
             aside.display()
@@ -454,6 +483,11 @@ pub fn apply_staged_with(dir: &Path, devices: &dyn Fn() -> Vec<u8>) -> io::Resul
         std::fs::rename(&s, &aside)?;
         let _ = std::fs::remove_file(&guard);
         let _ = std::fs::remove_file(dir.join(STAGED_NOTE));
+        note_unused(
+            dir,
+            if same { "too_old" } else { "machines_joined" },
+            &aside,
+        );
         crate::log::log(&format!(
             "the restore staged in the panel was not used ({}): set aside in {}",
             if same {
@@ -584,6 +618,17 @@ mod tests {
                 .to_string_lossy()
                 .starts_with("restore-pending.not-used-")
         }));
+        // Why is noted, until another is staged.
+        let why = staged_unused(&to).expect("noted");
+        assert_eq!(why["reason"], "machines_joined");
+        assert!(
+            why["kept"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("restore-pending.not-used-") && to.join(k).is_dir())
+        );
+        std::fs::remove_file(to.join("devices.tsv")).unwrap();
+        stage(&files, &to).unwrap();
+        assert!(staged_unused(&to).is_none());
     }
 
     /// Files of all sizes (empty ones too) and a caller's extra come back whole and in

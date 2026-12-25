@@ -55,7 +55,11 @@ fn run(node: LinkClient, stop: Arc<AtomicBool>) {
         let Some(r) = sites.node_report() else {
             return;
         };
-        let now = (of_report(&r), r.attr("name").unwrap_or("").to_owned());
+        // (A default name isn't sent: the machine keeps the one it has at the site.)
+        let name = r
+            .attr("name")
+            .filter(|_| r.attr("name_default") != Some("true"));
+        let now = (of_report(&r), name.unwrap_or("").to_owned());
         let due = last
             .as_ref()
             .is_none_or(|(v, at)| *v != now || at.elapsed() >= FORCE_EVERY);

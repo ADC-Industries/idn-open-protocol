@@ -11,7 +11,8 @@ pub(super) fn read_only(reports: &[NodeReport]) -> bool {
     !read_only_on(reports).is_empty()
 }
 
-/// The machines that set read only (named; their devices on or not).
+/// The machines that set read only (by the names the `reports` give; their devices on or
+/// not).
 fn read_only_on(reports: &[NodeReport]) -> Vec<String> {
     reports
         .iter()
@@ -311,7 +312,8 @@ fn settings_json(reply: &Element) -> serde_json::Map<String, serde_json::Value> 
 }
 
 /// `{"machines": [{"name", "fingerprint", "by", "error", "devices": [...]}]}`: each
-/// machine whose report carries `network_devices`, its devices with their channels.
+/// machine whose report carries `network_devices`, its devices with their channels (the
+/// `reports` under the names [`crate::machines::named`] gave them).
 pub(super) fn devices_json(reports: &[idn_authority::NodeReport]) -> serde_json::Value {
     use serde_json::json;
     let attrs =

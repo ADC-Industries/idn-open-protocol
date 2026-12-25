@@ -1,5 +1,8 @@
-//! Transfers paused or slowed while the site is live ([`Live`]): one order for all of a
-//! program's transfers, whatever location they go to.
+//! Transfers paused or slowed while the site is live ([`Live`]): one order for all the
+//! transfers of a [`crate::Storage`], whatever location they go to. Each follows its own:
+//! a Site Manager and a Node in one program are two, as they are in two programs, and each
+//! may have an order of its own. (One order was the whole program's: the last one given
+//! held for both, and a Node that left its site let the Site Manager's transfers go on.)
 //!
 //! *Paused*, a transfer stays where it is with what it has done, and its connection is kept:
 //! the limiter it asks how long to wait ([`crate::Limiter`]) answers with a long wait each
@@ -12,7 +15,7 @@
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::io;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// How long an order holds when it doesn't say.
@@ -222,14 +225,7 @@ pub struct Live {
 }
 
 impl Live {
-    /// This program's: every [`crate::Speed`] of it follows it, a feature's that uses no
-    /// location too.
-    pub fn this() -> Arc<Live> {
-        static THIS: OnceLock<Arc<Live>> = OnceLock::new();
-        THIS.get_or_init(Live::new).clone()
-    }
-
-    /// One of its own.
+    /// One with no order yet; every [`crate::Speed`] made with it follows it.
     pub fn new() -> Arc<Live> {
         Arc::new(Live::default())
     }

@@ -95,6 +95,13 @@ impl SiteRecord {
         idn_common::fsutil::write_private(&dir.join(RECORD), e.to_xml().as_bytes())
     }
 
+    /// The name this site gave the machine (its Site Manager's, or its token's at the join),
+    /// for that site only.
+    pub(in crate::server) fn given_name(&self) -> Option<String> {
+        let name = self.pushed.get(NAME)?.trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    }
+
     /// The name it is shown and logged by: its name, else its server's host.
     pub(in crate::server) fn shown_name(&self) -> String {
         if self.name.is_empty() {

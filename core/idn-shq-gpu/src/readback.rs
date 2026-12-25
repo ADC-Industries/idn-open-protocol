@@ -3,16 +3,12 @@
 //! step off now and then), for receivers whose consumer takes pictures in memory (OBS).
 //! The inverse DCT was half a 2160p picture's decode on the CPU.
 
-use crate::idct::{PlaneJob, Precision, Recon, pack_into};
+use crate::idct::{Precision, Recon, Upload, most_bytes};
 use idn_common::sync::LockOk as _;
+use idn_open_protocol::gpu::{Buffers, GpuHandIn, GpuPicture, map_read, slot_layout};
 use idn_open_protocol::shq::{CoefPicture, Format, Picture, Plane};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
-
-/// How long a picture's reconstruction may take before the GPU counts as stuck.
-const WAIT: Duration = Duration::from_secs(2);
 
 /// A GPU device, shared by every [`Reconstructor`] of the process.
 pub struct Gpu {
@@ -98,6 +94,14 @@ impl Gpu {
         }
     }
 
+    /// The device and its queue, as the library's GPU work takes them.
+    fn hand(&self) -> GpuHandIn {
+        GpuHandIn {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+        }
+    }
+
     /// An error the device reported since the last look: taken, so one picture's error
     /// isn't every later picture's, in every source, for good.
     fn check(&self) -> io::Result<()> {
@@ -113,17 +117,16 @@ impl Gpu {
 pub struct Reconstructor {
     gpu: Arc<Gpu>,
     recon: Recon,
-    /// (coefficient words, samples, the mappable copy of the samples), with their sizes.
-    buffers: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer)>,
-    words: Vec<u32>,
-    jobs: Vec<PlaneJob>,
+    /// The picture's coefficients on their way up, and the buffer they go to.
+    up: Upload,
+    /// The samples and their mappable copy.
+    buffers: Option<(wgpu::Buffer, wgpu::Buffer)>,
     /// Plane buffers handed back ([`Reconstructor::recycle`]), filled again: a fresh 16 MB
     /// a 2160p picture cost its page faults every time.
     spare: Vec<Vec<u8>>,
     /// Pictures kept on the GPU ([`Reconstructor::reconstruct_gpu`]), taken back once
-    /// nothing holds them; and the coefficient words' buffer for them.
-    kept: idn_open_protocol::gpu::Buffers,
-    kept_up: crate::idct::Upload,
+    /// nothing holds them.
+    kept: Buffers,
 }
 
 impl Reconstructor {
@@ -143,18 +146,16 @@ impl Reconstructor {
         Reconstructor {
             gpu,
             recon,
+            up: Upload::default(),
             buffers: None,
-            words: Vec::new(),
-            jobs: Vec::new(),
             spare: Vec::new(),
-            kept: idn_open_protocol::gpu::Buffers::new(
+            kept: Buffers::new(
                 "reconstructed (kept)",
                 wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_SRC
                     | wgpu::BufferUsages::COPY_DST,
                 4,
             ),
-            kept_up: Default::default(),
         }
     }
 
@@ -162,10 +163,7 @@ impl Reconstructor {
     /// (rows on 256 bytes; 4:2:0 chroma as it is), for a receiver that draws there (the
     /// monitor, §E.27): nothing comes back to memory. The work is submitted, not waited
     /// for. An error means the GPU can't be relied on (reconstruct on the CPU).
-    pub fn reconstruct_gpu(
-        &mut self,
-        c: &Arc<CoefPicture>,
-    ) -> io::Result<idn_open_protocol::gpu::GpuPicture> {
+    pub fn reconstruct_gpu(&mut self, c: &Arc<CoefPicture>) -> io::Result<GpuPicture> {
         self.gpu.check()?;
         let sizes: Vec<(u32, u32)> = c
             .planes
@@ -176,33 +174,15 @@ impl Reconstructor {
         if sizes.is_empty() {
             return Err(io::Error::other("an empty picture"));
         }
-        let (planes, bytes) = idn_open_protocol::gpu::slot_layout(&sizes);
-        // The same limit as the read-back's (a lab check: this path, the switcher's, had
-        // none, so the test limit never took and an over-large picture went to the GPU):
-        // the samples' buffer, and the coefficients' (about as large) under it.
-        let most = most_bytes(&self.gpu.device);
-        if bytes > most {
-            // Its own kind: that picture only, not the GPU failing.
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                format!(
-                    "a picture too large for this GPU's buffers ({} MB)",
-                    bytes >> 20
-                ),
-            ));
-        }
+        let (planes, bytes) = slot_layout(&sizes);
+        room(&self.gpu.device, bytes)?;
         let mut dst = [0u32; 4];
         for (d, p) in dst.iter_mut().zip(&planes) {
             *d = p.offset as u32;
         }
-        // Packed straight into a mapped staging buffer (no zeroed copy first).
-        let hand = idn_open_protocol::gpu::GpuHandIn {
-            device: self.gpu.device.clone(),
-            queue: self.gpu.queue.clone(),
-        };
-        self.kept_up.clear();
-        self.kept_up.add(c.clone(), dst, None);
-        let (words, mut jobs) = self.kept_up.upload(&hand)?;
+        self.up.clear();
+        self.up.add(c.clone(), dst, None);
+        let (words, mut jobs) = self.up.upload(&self.gpu.hand())?;
         for (j, p) in jobs.iter_mut().zip(&planes) {
             j.stride = p.row_bytes;
         }
@@ -215,7 +195,9 @@ impl Reconstructor {
         enc.clear_buffer(&out, 0, None);
         self.recon.record(device, &mut enc, words, &out, &jobs);
         self.gpu.queue.submit([enc.finish()]);
-        Ok(idn_open_protocol::gpu::GpuPicture {
+        // (The picture isn't held until the next one: its owner may use its memory again.)
+        self.up.clear();
+        Ok(GpuPicture {
             buffer: out,
             planes,
         })
@@ -238,7 +220,7 @@ impl Reconstructor {
 
     /// The picture's samples, as `shq::reconstruct` gives them. An error means the GPU
     /// can't be relied on: the caller reconstructs on the CPU from then on.
-    pub fn reconstruct(&mut self, c: &CoefPicture) -> io::Result<Picture> {
+    pub fn reconstruct(&mut self, c: &Arc<CoefPicture>) -> io::Result<Picture> {
         // Planes one after another in the sample buffer, each from a 4-byte boundary (the
         // shader writes four samples a word).
         let mut dst = [0u32; 4];
@@ -250,94 +232,49 @@ impl Reconstructor {
         if at == 0 {
             return Err(io::Error::other("an empty picture"));
         }
-        self.words.clear();
-        self.jobs = pack_into(c, &mut self.words, dst);
-        let (device, queue) = (&self.gpu.device, &self.gpu.queue);
-        let word_bytes = (self.words.len() as u64 * 4).max(4);
         // Over what one binding may be: this picture on the CPU, the GPU untouched (an 8K
         // picture's buffers went over the default 128 MiB, and the error that made turned
-        // the GPU off for every source).
-        let most = most_bytes(device);
-        let slack = |n: u64| n * 5 / 4 / 4 * 4 + 4;
-        if word_bytes > most || at > most {
-            // Its own kind: that picture only, not the GPU failing.
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                format!(
-                    "a picture too large for this GPU's buffers ({} MB)",
-                    word_bytes.max(at) >> 20
-                ),
-            ));
-        }
-        let fits = self
-            .buffers
-            .as_ref()
-            .is_some_and(|(w, s, _)| w.size() >= word_bytes && s.size() >= at);
-        if !fits {
+        // the GPU off for every source). The coefficients' own check is in the upload.
+        let most = room(&self.gpu.device, at)?;
+        self.up.clear();
+        self.up.add(c.clone(), dst, None);
+        // Packed straight into a mapped staging buffer (the words were packed into a list
+        // of their own first, and copied from there: 13 MB more a 2160p picture).
+        let (words, jobs) = self.up.upload(&self.gpu.hand())?;
+        let (device, queue) = (&self.gpu.device, &self.gpu.queue);
+        if self.buffers.as_ref().is_none_or(|(s, _)| s.size() < at) {
             use wgpu::BufferUsages as U;
-            let mk = |label, size: u64, usage| {
+            let mk = |label, usage| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
                     // (Room to grow, within the limit.)
-                    size: slack(size).min(most / 4 * 4),
+                    size: (at * 5 / 4 / 4 * 4 + 4).min(most / 4 * 4),
                     usage,
                     mapped_at_creation: false,
                 })
             };
             self.buffers = Some((
-                mk("coefficients", word_bytes, U::STORAGE | U::COPY_DST),
-                mk("samples", at, U::STORAGE | U::COPY_SRC | U::COPY_DST),
-                mk("read back", at, U::MAP_READ | U::COPY_DST),
+                mk("samples", U::STORAGE | U::COPY_SRC | U::COPY_DST),
+                mk("read back", U::MAP_READ | U::COPY_DST),
             ));
         }
-        let (words, samples, back) = self.buffers.as_ref().expect("made above");
-        // The words as the GPU reads them (little-endian): no copy where the machine is.
-        // (wgpu's staging view is write-only: packing into it straight isn't offered.)
-        #[cfg(target_endian = "little")]
-        queue.write_buffer(words, 0, bytemuck::cast_slice(&self.words));
-        #[cfg(not(target_endian = "little"))]
-        queue.write_buffer(
-            words,
-            0,
-            &self
-                .words
-                .iter()
-                .flat_map(|w| w.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        );
+        let (samples, back) = self.buffers.as_ref().expect("made above");
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("reconstruct"),
         });
         // Samples are ORed in, four to a word: from zero.
         enc.clear_buffer(samples, 0, Some(at));
-        self.recon
-            .record(device, &mut enc, words, samples, &self.jobs);
+        self.recon.record(device, &mut enc, words, samples, &jobs);
         enc.copy_buffer_to_buffer(samples, 0, back, 0, at);
         let submission = queue.submit([enc.finish()]);
-        let (done, failed) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
-        {
-            let (done, failed) = (done.clone(), failed.clone());
-            back.slice(..at)
-                .map_async(wgpu::MapMode::Read, move |r| match r {
-                    Ok(()) => done.store(true, Ordering::Release),
-                    Err(_) => failed.store(true, Ordering::Release),
-                });
+        // (The picture isn't held until the next one: its owner may use its memory again.)
+        self.up.clear();
+        map_read(device, back.slice(..at), submission)?;
+        if let Err(e) = self.gpu.check() {
+            // (Left mapped, the next picture's copy into it would fail too.)
+            back.unmap();
+            return Err(e);
         }
-        while !done.load(Ordering::Acquire) {
-            if failed.load(Ordering::Acquire) {
-                return Err(io::Error::other("GPU: the samples could not be read back"));
-            }
-            device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: submission.clone(),
-                    timeout: Some(WAIT),
-                })
-                .map_err(|e| io::Error::other(format!("GPU: {e}")))?;
-        }
-        self.gpu.check()?;
         let planes = {
             let data = back
                 .slice(..at)
@@ -379,20 +316,21 @@ impl Reconstructor {
     }
 }
 
-/// The most bytes one buffer may hold on `device` (its limits), or less with
-/// `IDN_SHQ_GPU_MOST_MB` (for trying the per-picture fallback on a GPU that takes 8K,
-/// a lab check).
-fn most_bytes(device: &wgpu::Device) -> u64 {
-    let limits = device.limits();
-    let most = limits
-        .max_storage_buffer_binding_size
-        .min(limits.max_buffer_size);
-    match idn_common::switches::value("IDN_SHQ_GPU_MOST_MB")
-        .and_then(|v| v.trim().parse::<u64>().ok())
-    {
-        Some(mb) => most.min(mb << 20),
-        None => most,
+/// The most bytes one buffer of a picture may hold on `device` ([`most_bytes`]), where
+/// `bytes` of samples are within it. Else an error of its own kind, `FileTooLarge`: that
+/// picture only, not the GPU failing.
+fn room(device: &wgpu::Device, bytes: u64) -> io::Result<u64> {
+    let most = most_bytes(device);
+    if bytes > most {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!(
+                "a picture too large for this GPU's buffers ({} MB)",
+                bytes >> 20
+            ),
+        ));
     }
+    Ok(most)
 }
 
 #[cfg(test)]
@@ -466,7 +404,7 @@ mod tests {
         let adopted = Arc::new(Gpu::adopt(owned.device.clone(), owned.queue.clone()));
         assert_eq!(adopted.has_f64, owned.has_f64);
         assert_eq!(adopted.precision, owned.precision);
-        let c = coefficients(96, 64, Fourcc::Shq2);
+        let c = Arc::new(coefficients(96, 64, Fourcc::Shq2));
         let a = Reconstructor::new(owned).reconstruct(&c).unwrap();
         let b = Reconstructor::new(adopted).reconstruct(&c).unwrap();
         assert_eq!(a.planes.len(), b.planes.len());
@@ -495,9 +433,9 @@ mod tests {
             (1920, 1080, Fourcc::Shq2),
             (1920, 1080, Fourcc::Shq2),
         ] {
-            let c = coefficients(w, h, fourcc);
+            let c = Arc::new(coefficients(w, h, fourcc));
             let want = r.reconstruct(&c).unwrap();
-            let kept = r.reconstruct_gpu(&Arc::new(c.clone())).unwrap();
+            let kept = r.reconstruct_gpu(&c).unwrap();
             assert!(kept.planes[0].row_bytes.is_multiple_of(256));
             let got = kept.read_planes(&hand).unwrap();
             assert_eq!(got.len(), want.planes.len());
@@ -521,9 +459,10 @@ mod tests {
             (2560, 1440, Fourcc::Shq0),
             (722, 302, Fourcc::Shq0),
         ] {
-            let c = coefficients(w, h, fourcc);
+            let c = Arc::new(coefficients(w, h, fourcc));
             let cpu = reconstruct(&c);
             let got = r.reconstruct(&c).unwrap();
+            assert_eq!(Arc::strong_count(&c), 1, "held after it was read back");
             assert_eq!(got.planes.len(), cpu.planes.len());
             let (mut off, mut worst, mut total) = (0usize, 0u8, 0usize);
             for (g, c) in got.planes.iter().zip(&cpu.planes) {
@@ -554,7 +493,7 @@ mod tests {
             idn_common::testing::skip("gpu", "no GPU here");
             return;
         };
-        let c = coefficients(3840, 2160, Fourcc::Shq2);
+        let c = Arc::new(coefficients(3840, 2160, Fourcc::Shq2));
         let mut r = Reconstructor::new(gpu.clone());
         r.reconstruct(&c).unwrap();
         let t = std::time::Instant::now();

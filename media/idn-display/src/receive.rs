@@ -387,6 +387,7 @@ fn receive(
         on_gpu_said: false,
         unshown_said: false,
         tone: ToneOnGpu::new(cfg.gpu_software),
+        down: Default::default(),
         recon: match &cfg.gpu {
             Some(h) => idn_shq_gpu::OrCpu::adopt(h),
             None => idn_shq_gpu::OrCpu::new(None),

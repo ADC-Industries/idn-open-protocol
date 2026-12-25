@@ -467,7 +467,7 @@ pub fn thumbnail(path: impl AsRef<Path>, at: Duration, max_width: usize) -> io::
             }
         }
         let mut got = false;
-        while let Some((f, ts)) = dec.receive()? {
+        while let Some((f, ts)) = dec.receive_or_skip()? {
             got = true;
             let t = file_time(ts.unwrap_or(0), tb, start_us);
             if t > at && best.is_some() {

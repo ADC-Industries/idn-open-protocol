@@ -64,9 +64,7 @@ impl Authority {
             })
         };
         if let Some((xml, online)) = pushed {
-            for (_, _, w) in &online {
-                let _ = proto::send(&mut *w.lock_ok(), &xml);
-            }
+            send_to_all(&online, &xml);
         }
         Ok(())
     }
@@ -111,9 +109,7 @@ impl Authority {
             )
         };
         // Pushed after releasing the lock, like the CRL.
-        for (_, _, w) in &online {
-            let _ = proto::send(&mut *w.lock_ok(), &xml);
-        }
+        send_to_all(&online, &xml);
         Ok(version)
     }
 }

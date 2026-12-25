@@ -1499,7 +1499,7 @@ pub(super) fn gpu_scene(
     // each frame: about three cores at 2160p).
     let shot = |id: Option<u32>| -> Option<Layer> {
         let slot = inputs.get(&id?)?;
-        let Source::Virtual { input: cam, .. } = slot.source else {
+        let Source::Virtual { input: cam, .. } = *slot.source() else {
             return None;
         };
         let pic = shown(inputs.get(&cam)?)?;
@@ -1608,6 +1608,8 @@ fn multiview_worker(
     jobs: std::sync::mpsc::Receiver<MultiviewJob>,
 ) {
     let mut mv_preview: Option<PreviewTile> = None;
+    #[cfg(feature = "gpu")]
+    let down = idn_open_protocol::gpu::ReadBuffers::default();
     // Shown for an empty bus: made again only for another size (a program-size picture
     // was made for every job, 15 a second).
     let mut black_kept: Option<Arc<Frame>> = None;
@@ -1623,7 +1625,7 @@ fn multiview_worker(
             Some(MultiviewProgram::Here(f)) => f,
             #[cfg(feature = "gpu")]
             Some(MultiviewProgram::OnGpu(small, hand, (tw, th))) => {
-                match crate::gpu::read_small(&small, &hand, tw, th) {
+                match crate::gpu::read_small(&small, &hand, tw, th, &down) {
                     Some(f) => f,
                     None => continue,
                 }

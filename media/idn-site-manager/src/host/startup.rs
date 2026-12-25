@@ -4,9 +4,17 @@ use super::*;
 
 /// Starts the Site Manager in this process. `say` gets its lines (what it did, the
 /// authority's events: join requests, approvals, refusals), as the program prints them.
-pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::Result<Handle> {
+pub fn start(mut cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::Result<Handle> {
     let say: Arc<dyn Fn(String) + Send + Sync> = Arc::new(say);
     let log_name = cfg.log_name();
+    // One name for all of its lines, the link component's among them.
+    if let Some(l) = &mut cfg.link {
+        l.server.log_name = log_name.clone();
+    }
+    // Before anything looks for a program (Voice looks once, as it starts).
+    if let Some(d) = &cfg.programs_dir {
+        idn_common::paths::take_programs_dir(d)?;
+    }
     // A share of the record of login tokens out of range: refused here, where the host
     // sees it.
     crate::tokens::per_user_from_env()?;
@@ -14,9 +22,21 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
     // A backup the API staged at the last run put in place before anything in the folder
     // is opened (the store included).
     let mut restored = cfg.restored;
+    let staged = cfg.dir.join(idn_open_protocol::backup::STAGED).is_dir();
     if crate::site_lists::apply_staged(&cfg.dir)? {
         say("restored the backup the panel staged".into());
         restored = true;
+    } else if staged && let Some(u) = idn_open_protocol::backup::staged_unused(&cfg.dir) {
+        // (Said to the host too: to a person it is a restore that worked and is gone.)
+        say(format!(
+            "the staged restore was NOT used ({}): the site is as it was; the copy is kept in {}",
+            match u["reason"].as_str() {
+                Some("machines_joined") => "machines joined the site since it was staged",
+                Some("too_old") => "staged over a week ago",
+                _ => "it couldn't be put in place",
+            },
+            u["kept"].as_str().unwrap_or("its folder")
+        ));
     }
     // Restored, and what follows a restore not yet done (the store renewed, the backup's
     // API keys switched off): the folder's mark says so until it is, over restarts and
@@ -218,7 +238,7 @@ pub(super) fn start_with(
     if let (Some(l), Some(p)) = (link.as_ref(), api.as_ref()) {
         hook_link_and_api(l, p);
     }
-    let voice = if cfg.voice {
+    let voice = if cfg.voice_options().runs() {
         // (Read and checked once already, before the store's copy began.)
         let recordings = voice_recordings(&cfg)?;
         start_voice(

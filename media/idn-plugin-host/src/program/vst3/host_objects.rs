@@ -13,6 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use vst3::Steinberg::IBStream_::IStreamSeekMode_;
 #[cfg(target_os = "linux")]
@@ -248,6 +249,8 @@ pub(super) type Edits = Arc<Mutex<Vec<(u32, f64)>>>;
 pub(super) struct Handler {
     pub(super) to_audio: ToAudio,
     pub(super) edits: Edits,
+    /// The plugin asked to be stopped and started.
+    pub(super) restart: Arc<AtomicBool>,
 }
 
 impl Class for Handler {
@@ -266,7 +269,14 @@ impl IComponentHandlerTrait for Handler {
     unsafe fn endEdit(&self, _id: ParamID) -> tresult {
         kResultOk
     }
-    unsafe fn restartComponent(&self, _flags: int32) -> tresult {
+    unsafe fn restartComponent(&self, flags: int32) -> tresult {
+        // (A changed latency or bus holds from the plugin's next start on.)
+        let stops = (RestartFlags_::kReloadComponent
+            | RestartFlags_::kIoChanged
+            | RestartFlags_::kLatencyChanged) as int32;
+        if flags & stops != 0 {
+            self.restart.store(true, Ordering::Relaxed);
+        }
         kResultOk
     }
 }
@@ -671,6 +681,25 @@ pub(super) fn process_context(rate: f64) -> ProcessContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plugin's word that its latency or buses changed asks for a restart; that its
+    /// parameters' values did doesn't.
+    #[test]
+    fn a_changed_latency_asks_for_a_restart() {
+        let h = Handler {
+            to_audio: ToAudio::default(),
+            edits: Edits::default(),
+            restart: Arc::default(),
+        };
+        let asked = |flags: int32| {
+            // SAFETY: our own handler, called with a number.
+            assert_eq!(unsafe { h.restartComponent(flags) }, kResultOk);
+            h.restart.swap(false, Ordering::Relaxed)
+        };
+        assert!(!asked(RestartFlags_::kParamValuesChanged as int32));
+        assert!(asked(RestartFlags_::kLatencyChanged as int32));
+        assert!(asked(RestartFlags_::kIoChanged as int32));
+    }
 
     /// A plugin seeking far past the cap and writing there is refused, not grown to.
     #[test]

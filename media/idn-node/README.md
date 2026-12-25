@@ -245,6 +245,12 @@ settings document: the Node's own settings and the modules', §N.45), `modules/*
 `secrets.toml`, and what the Site Manager pushes (`pushed/*.toml`; pushed files can't name
 actions, make Modbus points writable or add SQL connections).
 
+The machine has one name. A person's (`idn-node set name=…`, or `name` in `node.toml`) goes
+to every site it joins; one a site gave it (its Site Manager's, or its token's at the join)
+is that site's only: kept with that site, and not offered to another. With neither, it goes
+by its computer's name, which never takes the place of the name a site has for it, and which
+is not written in `node.toml`.
+
 Setup from an installer, as root / administrator, each answering with an exit code and
 one line (docs/WINDOWS-COMPONENTS.md section 12):
 

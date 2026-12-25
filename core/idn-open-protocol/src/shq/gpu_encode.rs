@@ -591,48 +591,14 @@ impl GpuShqEncoder {
 
     fn make(hand: &GpuHandIn) -> GpuShqEncoder {
         let d = &hand.device;
-        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("SpeedHQ encode"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let entry = |binding, read_only| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("SpeedHQ encode"),
-            entries: &[
-                entry(0, true),
-                entry(1, false),
-                entry(2, true),
-                entry(3, true),
-                entry(4, true),
-                entry(5, false),
-                entry(6, false),
-                entry(7, false),
-            ],
-        });
-        let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("SpeedHQ encode"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = |e: &str| {
-            d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("SpeedHQ encode"),
-                layout: Some(&pl),
-                module: &module,
-                entry_point: Some(e),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
+        // The picture, blocks, parameters, quantiser and codes; then rows, lengths and
+        // macroblocks out.
+        use crate::gpu::Bind::{Read, Write};
+        let label = "SpeedHQ encode";
+        let binds = [Read, Write, Read, Read, Read, Write, Write, Write];
+        let layout = crate::gpu::compute_layout(d, label, &binds);
+        let mains = ["blocks", "rows"];
+        let [blocks, rows] = crate::gpu::compute_pipelines(d, label, SHADER, &layout, mains);
         let storage = |size: u64, label| {
             d.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -666,8 +632,8 @@ impl GpuShqEncoder {
         );
         GpuShqEncoder {
             hand: hand.clone(),
-            blocks: pipeline("blocks"),
-            rows: pipeline("rows"),
+            blocks,
+            rows,
             layout,
             params: storage(64 * 4, "SpeedHQ params"),
             tf: storage(192 * 4, "SpeedHQ quantiser"),

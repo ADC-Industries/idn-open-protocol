@@ -283,9 +283,7 @@ impl Reader {
     /// `ndi_version`: the extensions agreed, and the colours said to one that takes them.
     fn on_version(&mut self, e: &crate::control::Element) {
         let active = crate::ext::Active::negotiate_with(e.attr("x_idn_ext"), self.cfg.identify);
-        self.said.peer_sync = e
-            .attr("x_idn_ext")
-            .is_some_and(|l| l.split_whitespace().any(|t| t == crate::sync::TOKEN));
+        self.said.peer_sync = crate::ext::lists(e, crate::sync::TOKEN);
         self.client
             .plain_ndi
             .store(e.attr("x_idn_ext").is_none(), Ordering::Relaxed);

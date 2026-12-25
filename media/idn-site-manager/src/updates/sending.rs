@@ -48,6 +48,13 @@ impl Updates {
         };
         // A machine with no link record has the tags it was given on the LAN (§SM.4.5).
         let lan_tags = crate::machines::lan_tags(&self.store, self.log_name.as_deref());
+        // A machine that reports only a default name goes by the one it has here.
+        let enrolled: BTreeMap<String, String> = self
+            .authority
+            .devices()
+            .into_iter()
+            .map(|d| (d.fingerprint, d.name))
+            .collect();
         crate::reach::presence_of(&trust, &seen)
             .into_iter()
             .filter_map(|r| {
@@ -69,7 +76,13 @@ impl Updates {
                     facts.tags = lan_tags.get(&r.fingerprint).cloned().unwrap_or_default();
                 }
                 if facts.name.is_empty() {
-                    facts.name = r.fingerprint.clone();
+                    let record = find(&link_facts[..], &r.fingerprint).map(|f| f.name);
+                    let known = enrolled
+                        .get(&r.fingerprint)
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or(&r.fingerprint);
+                    facts.name =
+                        crate::machines::name_now(None, record.as_deref(), known).to_owned();
                 }
                 Some((r.fingerprint, ways, facts))
             })

@@ -67,9 +67,10 @@ impl Service {
         }
         s["starters"] = starters_list(STARTERS);
         s["stream_alerts"] = Value::Array(self.streams.alerts.lock_ok().iter().cloned().collect());
+        // (Before the problems: a file that can't be read is one.)
+        s["media"] = self.media.state();
         // What is wrong now (§S.37).
         s["problems"] = Value::Array(self.problems_of(&s));
-        s["media"] = self.media.state();
         s["screens"] = self.displays.status();
         {
             let log = self.undo.lock_ok();
@@ -114,20 +115,12 @@ impl Service {
             // IDN Data's feeds on the network, for a title's data (§S.20).
             s["data_feeds"] = json!(self.sw.data_feeds());
             // The other sources, for an input's Add: not this switcher's own outputs.
-            let name = s["name"].as_str().unwrap_or("").to_owned();
-            let outputs: Vec<String> = self.sw.outputs().into_iter().map(|o| o.1).collect();
-            // This machine as its outputs name it (the Node's machine name, else the host's).
-            let host = outputs
-                .first()
-                .and_then(|o| o.split_once(" ("))
-                .map_or_else(idn_open_protocol::discovery::hostname, |(h, _)| {
-                    h.to_owned()
-                });
+            let own = self.sw.own_names();
             s["network_sources"] = json!(
                 self.sw
                     .network_sources()
                     .into_iter()
-                    .filter(|n| !rules::own_source(n, &name, &host, &outputs))
+                    .filter(|n| !rules::own_source(n, &own))
                     .collect::<Vec<_>>()
             );
             // The show's version, for `show_set`'s and the cue edits' `if_version`.
@@ -137,8 +130,9 @@ impl Service {
         s
     }
 
-    /// What the state adds to the engine's and the streams': each title's summary, each
-    /// virtual shot's crop, each stream's kind and sent-rate history.
+    /// What the state adds to the engine's and the streams': each title's summary, why an
+    /// input still to be made isn't here, each virtual shot's crop, each stream's kind and
+    /// sent-rate history.
     pub(super) fn state_extras(&self, s: &mut Value) {
         let (w, h) = (
             s["format"]["width"].as_u64().unwrap_or(16) as usize,
@@ -158,7 +152,14 @@ impl Service {
                 ))
             })
             .collect();
+        let waiting = self.unrestored.lock_ok().clone();
         for i in s["inputs"].as_array_mut().into_iter().flatten() {
+            let id = i["id"].as_u64();
+            if let Some(why) = i.pointer_mut("/source/waiting")
+                && let Some(u) = waiting.iter().find(|u| Some(u64::from(u.id)) == id)
+            {
+                *why = json!(u.error);
+            }
             if i["source"]["title"].is_object() {
                 i["summary"] = json!(rules::title_summary(&i["source"]["title"]));
             }

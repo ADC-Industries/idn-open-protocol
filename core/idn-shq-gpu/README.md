@@ -12,7 +12,7 @@ CPU (`Reconstructor`); the switcher's compositor keeps them on the GPU (`idct`).
 ## Which API
 
 - **`Reconstructor` — samples back to the CPU.** For a receiver that hands pictures on in
-  memory. `Reconstructor::new(gpu)`, then `reconstruct(&CoefPicture) -> io::Result<Picture>`. The `Picture` is exactly what `shq::reconstruct` produces on the CPU (bit for
+  memory. `Reconstructor::new(gpu)`, then `reconstruct(&Arc<CoefPicture>) -> io::Result<Picture>`. The `Picture` is exactly what `shq::reconstruct` produces on the CPU (bit for
   bit in f64; in f32, a sample may be one step off). `recycle(picture)` hands its plane
   buffers back to be filled again, so a steady stream doesn't reallocate. An `Err` of kind
   `FileTooLarge` is one picture too large for this GPU's buffers (that one on the CPU, the

@@ -15,7 +15,7 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.52-Beta87`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.53-Beta88`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
@@ -48,7 +48,11 @@ events). Push-to-talk goes through IDN Voice, not the desk: `idn_iem::talkback::
 (`connect` with the Site Manager's `GET /api/v1/voice` answer (in-process, with or
 without the LAN API: `host::Handle::voice_info()`), an `app:voice` site token and the
 talkback channel; `talk_start`, `talk_feed` at any rate, `talk_stop`, `status`,
-events), which the desk hears as the channel's routed program input. Both have a C ABI for Kotlin (JNI) and Swift
+events), which the desk hears as the channel's routed program input. A site can run Voice
+with voice, text messages or both, and change it while it runs
+([HOSTING.md](HOSTING.md), "Voice and messaging"). The site's program and a person's app can
+exchange small texts of their own on Voice's connection (there, "App data"): at most once,
+nothing stored. Both have a C ABI for Kotlin (JNI) and Swift
 (`include/idn_iem.h`, built as a `cdylib` for Android or a `staticlib` for iOS with
 `cargo rustc --crate-type`). Its build targets, threads and latency budget:
 [media/idn-iem/README.md](../media/idn-iem/README.md); the protocol: spec idn-iem.md.
@@ -167,7 +171,12 @@ out.send(f)?;                  // returns at once
   receivers keep the fixed quality. `loss_pct` is about pictures lost for good, which
   only UDP and multicast have: the IDN link, QUIC and TCP send lost packets again, so on a
   bad network the sender falls behind and skips pictures there, and every skipped picture
-  lowers the quality whatever `loss_pct` is.
+  lowers the quality whatever `loss_pct` is. Between members of a site pictures ride such
+  a reliable connection, so the step for lost pictures acts only on plain UDP paths there
+  are besides. The figure is the share of the *pictures* of a second that were lost, not of
+  the packets: one lost packet in a group of 16 is made up, two lose the whole picture, and
+  a large picture has many groups, so a few percent of lost packets can be more than half
+  of large pictures.
   `idn send --adapt --floor 60`.
 - **Changed regions (`regions/1`, off by default).** With `cfg.regions = true`, IDN
   receivers that also have it on get only the parts of each picture that changed: a
@@ -177,6 +186,11 @@ out.send(f)?;                  // returns at once
 - **Names.** The full name `HOST (name)` must fit in 63 bytes (one DNS label;
   `api::MAX_FULL_NAME`). `Output::new` refuses a longer one, an empty one, or one with
   control characters, with an error saying how long the name may be on this host.
+  `discovery::full_name(host, name)` makes a full name (the host in capitals) and
+  `discovery::split_full_name` takes it apart: the host ends at the first `" ("`, so a name
+  may have brackets (`PC (Camera 1 (wide))` is `PC` and `Camera 1 (wide)`). Don't split
+  names by hand. A program's extra sources are `HOST (<program> <what>)`
+  (`discovery::extra_source_name`): `HOST (Switcher Preview)`, `HOST (Mixer IEM)`.
 - **Discovery.** Outputs are announced on mDNS, on every network the machine is on, each
   with its own address (a server on the church LAN and a video network is found on
   both). With `PublisherConfig { discovery_server:

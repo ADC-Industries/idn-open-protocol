@@ -10,12 +10,39 @@ impl Switcher {
         src.check(&self.shared.data_access())
     }
 
+    /// Whether [`set_title_with`](Self::set_title_with) would take `title` with the
+    /// `pictures` read for it: its size, and its other pictures read (they are kept for it).
+    pub(crate) fn check_title(
+        &self,
+        title: &crate::title::Title,
+        pictures: &TitlePictures,
+    ) -> Result<(), String> {
+        if title.layers.len() > crate::title::MAX_LAYERS {
+            return Err(format!("at most {} layers", crate::title::MAX_LAYERS));
+        }
+        if title.fields.len() > crate::title::MAX_FIELDS {
+            return Err(format!("at most {} fields", crate::title::MAX_FIELDS));
+        }
+        read_title_pictures(&self.shared, title, pictures)
+    }
+
     /// Sets a title's layers (§S.16), as a whole, and draws it (at the program's size; on a
     /// mix of another shape it is fitted like any input). The first title loads the fonts,
     /// which can take a moment on a machine with many.
     pub fn set_title(&self, id: u32, title: crate::title::Title) -> Result<(), String> {
+        self.set_title_with(id, title, TitlePictures::new())
+    }
+
+    /// [`set_title`](Self::set_title) with `pictures` read for it already: none of those is
+    /// read here.
+    pub(crate) fn set_title_with(
+        &self,
+        id: u32,
+        title: crate::title::Title,
+        pictures: TitlePictures,
+    ) -> Result<(), String> {
         let slot = self.slot(id)?;
-        if !matches!(slot.source, Source::Title) {
+        if !matches!(slot.source(), Source::Title) {
             return Err(format!("input {id} is not a title"));
         }
         if title.layers.len() > crate::title::MAX_LAYERS {
@@ -50,6 +77,12 @@ impl Switcher {
         // One title's change at a time from here to letting go of unused pictures: one
         // can't drop a picture another has read for its drawing.
         let setting = sh.titling.title_set.lock_ok();
+        {
+            let mut read = sh.titling.title_pictures.lock_ok();
+            for (file, p) in pictures {
+                read.entry(file).or_insert(p);
+            }
+        }
         // Shown and put in its place together: a drawing of the old one that lands later
         // isn't shown.
         let drawn = match render_title(sh, &slot, &title) {

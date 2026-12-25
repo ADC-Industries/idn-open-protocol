@@ -110,12 +110,14 @@ pub mod site;
 
 mod browser;
 mod mdns;
+mod names;
 #[cfg(test)]
 mod tests;
 
 pub use browser::{Browser, BrowserConfig, SourceEvent, browse, find, service_types, shared};
 pub(crate) use browser::{Change, ChangeEvent, queue_change};
 pub use mdns::{BrowseOptions, Cache, browse_until, hostname};
+pub use names::{extra_source_name, full_name, split_full_name};
 
 use crate::control::{parse_element, unescape};
 use std::io::{self, Read};

@@ -5,6 +5,7 @@
 //! Every input has a `uid` here, made when it is added and kept for good: the files name
 //! inputs by it, never by their label (two inputs may have the same one).
 
+use super::media::{NOT_WAITED_FOR, Ready};
 use super::*;
 
 /// A new input's uid.
@@ -45,6 +46,15 @@ pub(super) fn put_back(items: &mut Vec<Value>, unplaced: &[Unplaced]) {
             .position(|i| u.below.is_some() && i["id"].as_u64() == u.below);
         items.insert(under.map_or(0, |k| k + 1), u.item.clone());
     }
+}
+
+/// The saved input `x`, still to be made, under the uid and label its place has now.
+fn as_now(mut x: Value, uid: &str, label: &str) -> Value {
+    if let Some(o) = x.as_object_mut() {
+        o.insert("uid".into(), json!(uid));
+        o.insert("label".into(), json!(label));
+    }
+    x
 }
 
 /// Whether the saved input `x` is among `made` (as [`Service::saved_input`] keeps them): the
@@ -167,6 +177,7 @@ impl Service {
     /// Keeps the multiview's layout and whether it is sent (`multiview.json`, §S.7): its
     /// tiles' inputs and scenes by uid, mixes by name (`null`: the default layout).
     pub(super) fn save_multiview(&self) {
+        let _saving = self.saving.lock_ok();
         let st = self.sw.state_to_keep();
         let mv = &st["multiview"];
         let tiles = if mv["custom"] == true {
@@ -267,6 +278,7 @@ impl Service {
 
     /// Keeps the mixes' names and formats in the state directory (`mixes.json`).
     pub(super) fn save_mixes(&self) {
+        let _saving = self.saving.lock_ok();
         let mixes = saved_mixes(&self.sw.state_to_keep());
         let _ = Self::write_state_file(MIXES_FILE, &mixes);
     }
@@ -357,6 +369,14 @@ impl Service {
                 .and_then(uid_in)
                 .map(str::to_owned)
         };
+        // One still to be made: as it was saved, in its place.
+        if let Some(u) = i["id"].as_u64().and_then(|id| {
+            let all = self.unrestored.lock_ok();
+            all.iter().find(|u| u64::from(u.id) == id).cloned()
+        }) {
+            let text = |k: &str| i[k].as_str().unwrap_or("");
+            return Some(as_now(u.saved, text("uid"), text("label")));
+        }
         let kept = |field: &str, v: Value| {
             let mut x = json!({"uid": i["uid"], "label": i["label"]});
             x[field] = v;
@@ -424,36 +444,83 @@ impl Service {
     /// Keeps the inputs but the scenes in the state directory (`sources.json`), their
     /// addresses whole.
     pub(super) fn save_sources(&self) {
+        let _saving = self.saving.lock_ok();
         let st = self.sw.state_to_keep();
-        let mut kept = self.inputs_to_save(&st);
-        // And the shots still waiting for their camera.
-        kept.extend(self.pending_shots.lock_ok().iter().cloned());
-        // And the inputs that couldn't be made at the start (unless made since).
-        let waiting: Vec<Value> = {
-            let unrestored = self.unrestored.lock_ok();
-            unrestored
-                .iter()
-                .filter(|u| !is_made(&u.saved, &kept))
-                .map(|u| u.saved.clone())
-                .collect()
-        };
-        kept.extend(waiting);
-        let _ = Self::write_state_file(SOURCES_FILE, &Value::Array(kept));
-    }
-
-    /// The inputs of `st`, the state to keep, as `sources.json` keeps them.
-    fn inputs_to_save(&self, st: &Value) -> Vec<Value> {
-        st["inputs"]
+        // (Those still to be made are among them, in their places.)
+        let mut kept: Vec<Value> = st["inputs"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|i| self.saved_input(st, i))
-            .collect()
+            .filter_map(|i| self.saved_input(&st, i))
+            .collect();
+        // And the shots still waiting for their camera (unless just made).
+        let shots: Vec<Value> = {
+            let pending = self.pending_shots.lock_ok();
+            pending
+                .iter()
+                .filter(|x| !is_made(x, &kept))
+                .cloned()
+                .collect()
+        };
+        kept.extend(shots);
+        let _ = Self::write_state_file(SOURCES_FILE, &Value::Array(kept));
     }
 
-    /// Tries the saved inputs that couldn't be made again every [`RETRY_EVERY`], and when
-    /// `asked`, until the service is closed or dropped. (On a thread of their own: one may
-    /// wait for a file from the site's library.)
+    /// Makes the saved inputs `list`, in their order (`whose`, for the log: a setup's, or the
+    /// "saved" ones). One that can't be made holds its place and is tried again; so does one
+    /// whose making waits on the network, made by the retry thread from now on: neither the
+    /// start nor a setup's load waits for a server. (The start did, with the API not served
+    /// yet.)
+    pub(super) fn restore_inputs(&self, whose: &str, list: Vec<Value>) {
+        let mut later = false;
+        for x in list {
+            let error = if MediaFiles::opens_address(&x) || self.media.files.asks_library(&x) {
+                later = true;
+                NOT_ANSWERED.to_owned()
+            } else {
+                let Err(e) = self.restore_input(&x) else {
+                    continue;
+                };
+                idn_open_protocol::log::log(&format!(
+                    "switcher: the {whose} input {} wasn't made ({e}); kept in the saved inputs",
+                    x["label"].as_str().unwrap_or("?")
+                ));
+                e
+            };
+            self.hold_place(x, error);
+        }
+        if later {
+            self.ask_retry();
+        }
+    }
+
+    /// Puts an input in the place of the saved input `x`, which isn't here for `error`: its
+    /// id, uid and label are there for all that names it, and `x` comes in there once it
+    /// can be made. The id.
+    pub(super) fn hold_place(&self, x: Value, error: String) -> Option<u32> {
+        let label = x["label"].as_str().unwrap_or("Input").to_owned();
+        let uid = uid_in(&x).map_or_else(new_uid, str::to_owned);
+        // (The list held: nobody sees the place without what it is held for.)
+        let mut all = self.unrestored.lock_ok();
+        match self.sw.add_input_as(&label, Source::Waiting, &uid) {
+            Ok(id) => {
+                all.push(Unmade {
+                    id,
+                    saved: x,
+                    error,
+                });
+                Some(id)
+            }
+            Err(e) => {
+                idn_open_protocol::log::log(&format!("switcher: the saved input {label}: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Tries the saved inputs still to be made again every [`RETRY_EVERY`], and when
+    /// `asked`, until the service is closed or dropped. (On a thread of their own: they may
+    /// be on a slow disk; those that wait for the network are on others yet.)
     pub(super) fn keep_retrying(self: &Arc<Self>, asked: std::sync::mpsc::Receiver<()>) {
         use std::sync::mpsc::RecvTimeoutError::Timeout;
         let weak = Arc::downgrade(self);
@@ -461,125 +528,202 @@ impl Service {
             .name("idn-switcher-restore".into())
             .spawn(move || {
                 while let Ok(()) | Err(Timeout) = asked.recv_timeout(RETRY_EVERY) {
+                    // (Asked several times: tried once.)
+                    while asked.try_recv().is_ok() {}
                     Self::retry_unrestored(&weak);
                 }
             })
             .expect("a thread");
     }
 
-    /// The saved inputs that couldn't be made (one from the site's library with no Node
-    /// then, a file not there) tried again; one made goes back in the scenes' and global
-    /// layers that waited for it.
-    pub(super) fn retry_unrestored(service: &std::sync::Weak<Self>) {
-        Self::retry_with(service, |files, x| {
-            files.make_ready(x, &|| !Self::still_waits(service, x))
-        });
+    /// Asks for the saved inputs still to be made to be tried now, on their thread.
+    pub(super) fn ask_retry(&self) {
+        if let Some(ask) = &*self.retry_now.lock_ok() {
+            let _ = ask.send(());
+        }
     }
 
-    /// As [`retry_unrestored`](Self::retry_unrestored), `make_ready` doing the waiting for
-    /// each input. The service isn't held meanwhile, nor `restoring`: dropped by its host,
-    /// it goes then (its engine and outputs ran on until an address gave up), and a setup
-    /// loaded doesn't wait.
-    pub(super) fn retry_with(
-        service: &std::sync::Weak<Self>,
-        make_ready: impl Fn(&MediaFiles, &Value) -> Result<(), String>,
-    ) {
-        let Some(api) = service.upgrade() else {
+    /// The saved inputs still to be made (one from the site's library with no Node then, a
+    /// file not there, a server that didn't answer) tried again. Each at a network address
+    /// or from the library is tried on a thread of its own, not waited for here: a server
+    /// that doesn't answer or a long fetch holds up none of the others, nor the next ask.
+    /// Such a thread holds neither the service nor its engine; it stops waiting for the
+    /// library soon after its input is gone or the service closed, and gives an address up
+    /// as ever. One still being tried isn't tried again meanwhile.
+    pub(super) fn retry_unrestored(service: &std::sync::Weak<Self>) {
+        let Some((waiting, files)) = Self::to_retry(service) else {
             return;
         };
-        let waiting = api.unrestored.lock_ok().clone();
-        let files = api.media.files.clone();
-        drop(api);
-        for Unmade { saved: x, .. } in waiting {
-            if !Self::still_waits(service, &x) {
+        for u in waiting {
+            let Some(trying) = files.trying.begin(u.id) else {
+                continue;
+            };
+            let library = files.asks_library(&u.saved);
+            if !library && !MediaFiles::opens_address(&u.saved) {
+                Self::retry_one(service, &files, &u, |files, x| {
+                    files.make_ready(x, &|| !Self::still_waits(service, u.id))
+                });
                 continue;
             }
-            let ready = make_ready(&files, &x).map_err(|e| hide_in_text(&e, &x));
-            let Some(api) = service.upgrade() else {
-                return;
-            };
-            api.restore_waiting(&x, ready);
+            let (of, files, id) = (service.clone(), files.clone(), u.id);
+            let started = std::thread::Builder::new()
+                .name("idn-switcher-try".into())
+                .spawn(move || {
+                    let _trying = trying;
+                    Self::retry_one(&of, &files, &u, |files, x| {
+                        let gone = || !Self::still_waits(&of, u.id);
+                        // (A few at once: each may find the library, and fetch, for long.)
+                        let _asking = match library {
+                            true => Some(
+                                files
+                                    .asking
+                                    .wait(u.id, LIBRARY_TRIES, &gone)
+                                    .ok_or(NOT_WAITED_FOR)?,
+                            ),
+                            false => None,
+                        };
+                        files.make_ready(x, &gone)
+                    });
+                });
+            if let Err(e) = started
+                && let Some(api) = service.upgrade()
+            {
+                api.still_unmade(id, e.to_string());
+            }
         }
     }
 
-    /// Whether the saved input `x` is still to be made: the service is there and not
-    /// closed, and no other try made it, nor another setup took its place.
-    fn still_waits(service: &std::sync::Weak<Self>, x: &Value) -> bool {
-        service.upgrade().is_some_and(|api| api.waits_for(x))
+    /// The saved inputs still to be made, one after another, `make_ready` doing the waiting
+    /// for each.
+    #[cfg(test)]
+    pub(super) fn retry_with(
+        service: &std::sync::Weak<Self>,
+        make_ready: impl Fn(&MediaFiles, &Value) -> Result<Ready, String>,
+    ) {
+        let Some((waiting, files)) = Self::to_retry(service) else {
+            return;
+        };
+        for u in &waiting {
+            Self::retry_one(service, &files, u, &make_ready);
+        }
     }
 
-    /// As [`still_waits`](Self::still_waits), of this service.
-    fn waits_for(&self, x: &Value) -> bool {
-        let closed = self.retry_now.lock_ok().is_none();
-        !closed && self.unrestored.lock_ok().iter().any(|u| u.saved == *x)
+    /// What is still to be made now, and where its files are found (`None`: the service is
+    /// gone).
+    fn to_retry(service: &std::sync::Weak<Self>) -> Option<(Vec<Unmade>, Arc<MediaFiles>)> {
+        let api = service.upgrade()?;
+        let waiting = api.unrestored.lock_ok().clone();
+        Some((waiting, api.media.files.clone()))
     }
 
-    /// Makes the saved input `x` if it still waits, `ready` being how the waiting for its
-    /// files went, and puts it back in the layers that waited for it.
-    fn restore_waiting(&self, x: &Value, ready: Result<(), String>) {
-        let _restoring = self.restoring.lock_ok();
-        // Closed, made by another try, or another setup loaded, meanwhile. (A setup loaded
-        // empties the list with `restoring` held: what is in it now is this setup's.)
-        if !self.waits_for(x) {
+    /// Tries `u` again, `make_ready` doing the waiting. The service isn't held meanwhile,
+    /// nor `restoring`: dropped by its host, it goes then (its engine and outputs ran on
+    /// until an address gave up), and a setup loaded doesn't wait.
+    fn retry_one(
+        service: &std::sync::Weak<Self>,
+        files: &MediaFiles,
+        u: &Unmade,
+        make_ready: impl Fn(&MediaFiles, &Value) -> Result<Ready, String>,
+    ) {
+        if !Self::still_waits(service, u.id) {
             return;
         }
-        let here = self.inputs_to_save(&self.sw.state_to_keep());
-        if !is_made(x, &here) {
-            if let Err(e) = ready.and_then(|()| self.restore_input(x)) {
-                self.still_unmade(x, e);
+        let ready = make_ready(files, &u.saved).map_err(|e| hide_in_text(&e, &u.saved));
+        if let Some(api) = service.upgrade() {
+            api.restore_waiting(u.id, ready);
+        }
+    }
+
+    /// Whether the input `id` is still to be made: the service is there and not closed, and
+    /// no other try made it, nor was it removed (by a command, or for another setup).
+    fn still_waits(service: &std::sync::Weak<Self>, id: u32) -> bool {
+        service
+            .upgrade()
+            .is_some_and(|api| api.still_to_make(id).is_some())
+    }
+
+    /// As [`still_waits`](Self::still_waits), of this service: how it is kept now.
+    fn still_to_make(&self, id: u32) -> Option<Value> {
+        if self.retry_now.lock_ok().is_none() {
+            return None;
+        }
+        let saved = {
+            let all = self.unrestored.lock_ok();
+            all.iter().find(|u| u.id == id)?.saved.clone()
+        };
+        Some(as_now(saved, &self.sw.uid_of(id)?, &self.sw.label_of(id)?))
+    }
+
+    /// Makes the saved input whose place `id` holds, if it is still to be made, from what
+    /// the waiting for its files got (`ready`): nothing is waited for here, with `restoring`
+    /// held. It comes in at its place: what names it shows it from now on.
+    fn restore_waiting(&self, id: u32, ready: Result<Ready, String>) {
+        let _restoring = self.restoring.lock_ok();
+        // Closed, made by another try, or removed, meanwhile.
+        let Some(x) = self.still_to_make(id) else {
+            return;
+        };
+        let made = match ready.and_then(|ready| self.restore_ready(&x, ready)) {
+            Ok(made) => made,
+            Err(e) => {
+                self.still_unmade(id, e);
                 return;
             }
-            idn_open_protocol::log::log(&format!(
-                "switcher: the saved input {} is made now",
-                x["label"].as_str().unwrap_or("?")
-            ));
+        };
+        let waited = {
+            let mut all = self.unrestored.lock_ok();
+            let before = all.len();
+            all.retain(|u| u.id != id);
+            all.len() < before
+        };
+        if !waited || made != Some(id) {
+            // Removed by a command as it was made: gone with what plays into it.
+            if let Some(made) = made {
+                let _ = self.command_inner("remove_input", &json!({"id": made}));
+            }
+            return;
         }
-        self.unrestored.lock_ok().retain(|u| u.saved != *x);
-        self.place_globals();
-        self.place_layers();
+        idn_open_protocol::log::log(&format!(
+            "switcher: the saved input {} is made now",
+            x["label"].as_str().unwrap_or("?")
+        ));
         self.save_sources();
-        self.save_globals();
-        self.save_scenes();
         self.show_changed();
     }
 
-    /// The saved input `x` couldn't be made again, for `error`: noted and said in the log
-    /// only when that isn't why it couldn't the last time. Whether it was said.
-    pub(super) fn still_unmade(&self, x: &Value, error: String) -> bool {
+    /// The saved input `id` holds the place of couldn't be made again, for `error`: noted
+    /// and said in the log only when that isn't why it couldn't the last time. Whether it
+    /// was said.
+    pub(super) fn still_unmade(&self, id: u32, error: String) -> bool {
         {
             let mut all = self.unrestored.lock_ok();
-            let Some(u) = all.iter_mut().find(|u| u.saved == *x && u.error != error) else {
+            let Some(u) = all.iter_mut().find(|u| u.id == id && u.error != error) else {
                 return false;
             };
             u.error.clone_from(&error);
         }
         idn_open_protocol::log::log(&format!(
             "switcher: the saved input {} still can't be made ({error})",
-            x["label"].as_str().unwrap_or("?")
+            self.label_of(id)
         ));
         self.show_changed();
         true
     }
 
-    /// The saved inputs that couldn't be made, as problems (§S.37); not one that is
-    /// here now.
+    /// The saved inputs still to be made, as problems (§S.37).
     pub(super) fn unrestored_problems(&self) -> Vec<Value> {
         let waiting = self.unrestored.lock_ok().clone();
-        if waiting.is_empty() {
-            return Vec::new();
-        }
-        let here = self.inputs_to_save(&self.sw.state_to_keep());
         waiting
             .iter()
-            .filter(|u| !is_made(&u.saved, &here))
-            .map(|u| {
-                let label = hide_in_text(u.saved["label"].as_str().unwrap_or("?"), &u.saved);
-                idn_web::problems::problem(
+            .filter_map(|u| {
+                let label = hide_in_text(&self.sw.label_of(u.id)?, &u.saved);
+                Some(idn_web::problems::problem(
                     "input_not_restored",
                     "warning",
-                    &format!("the saved input {label} couldn't be made: {}", u.error),
-                    json!({"label": label, "uid": uid_in(&u.saved), "error": u.error}),
-                )
+                    &format!("the saved input {label} isn't here yet: {}", u.error),
+                    json!({"input": u.id, "label": label, "uid": self.sw.uid_of(u.id),
+                        "error": u.error}),
+                ))
             })
             .collect()
     }
@@ -686,6 +830,7 @@ impl Service {
 
     /// Keeps what the screens show in the state directory (`screens.json`).
     pub(super) fn save_screens(&self) {
+        let _saving = self.saving.lock_ok();
         let list: Vec<Value> = self
             .displays
             .screens()
@@ -717,6 +862,7 @@ impl Service {
 
     /// Keeps the monitor's settings but its solos in the state directory (`monitor.json`).
     pub(super) fn save_monitor(&self) {
+        let _saving = self.saving.lock_ok();
         let mut m = self.sw.state()["monitor"].clone();
         if let Some(o) = m.as_object_mut() {
             o.remove("solo");
@@ -747,6 +893,7 @@ impl Service {
 
     /// Keeps the compositor's chroma setting in the state directory (`chroma.json`).
     pub(super) fn save_chroma(&self) {
+        let _saving = self.saving.lock_ok();
         let p = self.sw.compositor_chroma();
         let v = json!({
             "setting": p.setting.name(),
@@ -777,6 +924,7 @@ impl Service {
 
     /// Keeps the frame clock's setting in the state directory (`clock.json`).
     pub(super) fn save_clock(&self) {
+        let _saving = self.saving.lock_ok();
         let v = json!({
             "follow": if self.sw.frame_clock_own() { "own" } else { "auto" },
             "frame_sync": self.sw.frame_sync(),
@@ -798,6 +946,7 @@ impl Service {
 
     /// Keeps the timers' names and modes in the state directory (`timers.json`).
     pub(super) fn save_timers(&self) {
+        let _saving = self.saving.lock_ok();
         let timers: Vec<Value> = self.sw.state()["timers"]
             .as_array()
             .into_iter()
@@ -859,6 +1008,7 @@ impl Service {
                 ))
             })
             .collect();
+        let mut left = Vec::new();
         for x in saved {
             if let Some(k) = x["network"]
                 .as_str()
@@ -870,17 +1020,9 @@ impl Service {
                 }
                 continue;
             }
-            if let Err(e) = self.restore_input(&x) {
-                let msg = format!(
-                    "switcher: the saved input {} wasn't made ({e}); kept in the saved inputs",
-                    x["label"].as_str().unwrap_or("?")
-                );
-                idn_open_protocol::log::log(&msg);
-                self.unrestored
-                    .lock_ok()
-                    .push(Unmade { saved: x, error: e });
-            }
+            left.push(x);
         }
+        self.restore_inputs("saved", left);
         true
     }
 
@@ -896,13 +1038,6 @@ impl Service {
                 .lock_ok()
                 .iter()
                 .filter_map(uid_in)
-                .map(str::to_owned),
-        );
-        here.extend(
-            self.unrestored
-                .lock_ok()
-                .iter()
-                .filter_map(|u| uid_in(&u.saved))
                 .map(str::to_owned),
         );
         for file in SETTING_FILES {
@@ -1016,6 +1151,38 @@ impl Service {
         true
     }
 
+    /// Makes the pending shots whose camera is here now. They stay in the list until they
+    /// are made: a save meanwhile keeps them. (Taken out while each was looked at, a save
+    /// just then wrote the inputs without them, and they were gone at the next start.)
+    pub(super) fn make_pending_shots(&self) {
+        // (With the setups' count, read with the list held: a setup loaded meanwhile has
+        // its own list, left alone.)
+        let count = || self.setup_gen.load(std::sync::atomic::Ordering::Relaxed);
+        let (loaded, pending) = {
+            let shots = self.pending_shots.lock_ok();
+            (count(), shots.clone())
+        };
+        let made: Vec<Value> = pending.into_iter().filter(|x| self.make_shot(x)).collect();
+        if made.is_empty() {
+            return;
+        }
+        {
+            let mut shots = self.pending_shots.lock_ok();
+            if count() == loaded {
+                shots.retain(|x| !made.contains(x));
+            }
+        }
+        // What waited for them shows them. (Not while a setup is loaded: it puts its own in.)
+        {
+            let _restoring = self.restoring.lock_ok();
+            self.place_globals();
+            self.place_layers();
+        }
+        self.save_sources();
+        self.save_globals();
+        self.save_scenes();
+    }
+
     /// Makes the pending shots whose camera has appeared (checked at each change).
     pub(super) fn keep_pending_shots(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
@@ -1024,26 +1191,7 @@ impl Service {
             .spawn(move || {
                 let mut version = 0;
                 while let Some(api) = weak.upgrade() {
-                    // (With the setups' count, read with the list held: a setup loaded
-                    // meanwhile has its own, and what was taken isn't put back.)
-                    let count = || api.setup_gen.load(std::sync::atomic::Ordering::Relaxed);
-                    let (loaded, pending) = {
-                        let mut shots = api.pending_shots.lock_ok();
-                        (count(), std::mem::take(&mut *shots))
-                    };
-                    let n = pending.len();
-                    let left: Vec<Value> =
-                        pending.into_iter().filter(|x| !api.make_shot(x)).collect();
-                    let made = left.len() < n;
-                    {
-                        let mut shots = api.pending_shots.lock_ok();
-                        if count() == loaded {
-                            shots.extend(left);
-                        }
-                    }
-                    if made {
-                        api.save_sources();
-                    }
+                    api.make_pending_shots();
                     // (Waited without the service held: dropped by its host, it goes then,
                     // not up to 5 s later on this thread.)
                     drop(api);

@@ -127,14 +127,24 @@ export class Outbox {
     return true;
   }
 
-  /** An `error` for command `what`: the oldest sent one of it is refused. Returns it, or null. */
-  refuse(what, error) {
-    const i = this.entries.findIndex((e) => e.conn !== null && e.msg.t === what);
+  /**
+   * An `error` of the server: the command it names by its `ref` is refused; without one, the
+   * oldest sent one of `what` (a join's: of that channel, where it is named). It is final:
+   * not sent again. Returns it, or null.
+   */
+  refuse(m) {
+    const byRef = m.ref !== undefined && m.ref !== null;
+    const i = this.entries.findIndex((e) => {
+      if (e.conn === null) return false;
+      if (byRef) return e.msg.ref === m.ref;
+      return e.msg.t === m.what && (m.what !== 'join' || m.channel === undefined || m.channel === e.msg.channel);
+    });
     if (i < 0) return null;
     const [e] = this.entries.splice(i, 1);
-    const err = new Error(error);
-    err.code = 'refused';
-    err.what = what;
+    const err = new Error(m.error);
+    err.code = m.code || 'refused';
+    err.error = m.error;
+    err.what = m.what ?? e.msg.t;
     e.reject(err);
     return e;
   }

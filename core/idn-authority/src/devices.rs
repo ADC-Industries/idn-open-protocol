@@ -338,12 +338,10 @@ impl Authority {
             st.online
                 .iter()
                 .filter(|(_, id, _)| *id != from && st.directory_subs.contains(id))
-                .map(|(_, _, w)| w.clone())
+                .cloned()
                 .collect()
         };
-        for w in to {
-            let _ = proto::send(&mut *w.lock_ok(), &msg);
-        }
+        send_to_all(&to, &msg);
     }
 
     /// The live sessions of a device revoked end, with the notice of it.

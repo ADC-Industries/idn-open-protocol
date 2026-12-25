@@ -3,9 +3,12 @@
 //! talker's Opus packets to the others — unchanged, never mixed — with their recording.
 
 use crate::Host;
-use crate::model::{Access, Channel, Handset, InstantFrom, Latency, Settings, UserSettings};
+use crate::model::{
+    Access, Channel, Features, Handset, InstantFrom, Latency, Settings, Switches, UserSettings,
+};
 use crate::record::{self, Recorder};
 use crate::store::{self, Store, Transmission};
+use idn_common::code::{Code, Refusal};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -16,6 +19,7 @@ use std::time::{Duration, Instant};
 
 mod calls;
 mod channels;
+mod data;
 mod drivers;
 mod enrol;
 pub mod frames;
@@ -29,6 +33,7 @@ mod restart;
 mod sessions;
 mod signin;
 mod sos;
+mod switches;
 mod talk;
 mod tick;
 pub use frames::{Budget, FRAME_QUEUE_MAX, FrameQueue};
@@ -37,6 +42,7 @@ pub(crate) use messages::Sound;
 pub use people::PERSON_PREFIX;
 use publish::QueuedHost;
 pub use restart::SetAside;
+pub use switches::VOICE_OFF;
 
 /// A connected session's number.
 pub type Sid = u32;
@@ -108,6 +114,8 @@ pub struct Who {
     pub talk_default: Option<String>,
     /// Its assignment's direct-talk rules.
     pub direct: crate::model::DirectRules,
+    /// Its own switches ([`Hub::set_switches`]), read as its session is made.
+    pub switches: Switches,
 }
 
 /// Which person (of the site's program) a session is, and the credential it signed in
@@ -275,6 +283,10 @@ type Floor = (u32, Option<String>);
 
 struct Session {
     who: Who,
+    /// What is on for it, whatever the channel, as it was last told: worked out again at
+    /// each change of a switch, of its roles or of who it is ([`Hub::switches_follow`]), so
+    /// each sound packet asks nothing more.
+    features: Features,
     /// Its JSON (and replays): never dropped (a client that falls 10,000 behind is
     /// closed instead, ws.rs).
     tx: tokio::sync::mpsc::UnboundedSender<Out>,
@@ -305,6 +317,11 @@ struct Session {
     /// Its last calls: [`CALLS_PER_MINUTE`] at most (each rings the callee and writes the
     /// audit).
     calls: RateWindow,
+    /// Its app data's last requests: the site's `data_per_min` at most.
+    asked: RateWindow,
+    /// The app data that waits for its connection (a new one at each resume: nothing is
+    /// kept over a lost link).
+    data: Arc<crate::data::DataQueue>,
 }
 
 /// The times of a session's last events of one kind (messages, talk starts, calls), to
@@ -378,6 +395,9 @@ struct State {
     /// The next replay's number ([`Replay::n`]).
     next_replay: u64,
     settings: Settings,
+    /// People's own switches set since the start, by key: a session made while one is set
+    /// may have read their record before the change.
+    switched: HashMap<String, Switches>,
     /// Channels whose member list changed since the last tick: sent then, once (a list to
     /// each member at each join made 200 joining cost 40,000 lists, profile round 8).
     members_dirty: BTreeSet<u32>,
@@ -479,7 +499,7 @@ pub struct Hub {
     /// Held by the API's channel and settings changes from reading the record to writing
     /// it: each writes the whole record, and two at once lost one's change.
     /// Taken before `admin`, `hs` and `st`, never under them.
-    pub(crate) edits: Mutex<()>,
+    pub edits: Mutex<()>,
     /// Why the site's settings can't be read, while they can't ([`Hub::settings_error`]).
     settings_error: Mutex<Option<String>>,
     /// The sound files without an entry, set aside ([`Hub::set_aside`]).
@@ -510,6 +530,8 @@ pub struct Hub {
     /// Sound packets on sessions' streams (WebSocket or link) past
     /// [`MAX_STREAM_SOUND_PER_S`], since the start. Counted without `st`.
     stream_sound_dropped: AtomicU64,
+    /// The program that takes app data, and what it is to be told.
+    data: data::DataSide,
 }
 
 /// Sound datagrams a session's link connection may send a second (§V.14); the rest are
@@ -535,6 +557,11 @@ impl Drop for ExportSlot {
 /// Milliseconds since 1970.
 pub(crate) fn now_ms() -> i64 {
     idn_common::epoch::millis() as i64
+}
+
+/// The refusal of a session that is no more.
+fn gone() -> Refusal {
+    Code::NotSignedIn.why("gone")
 }
 
 fn send(s: &Session, v: Value) {
@@ -739,6 +766,7 @@ impl Hub {
             datagrams_used,
             datagrams_dropped: AtomicU64::new(0),
             stream_sound_dropped: AtomicU64::new(0),
+            data: Default::default(),
         });
         // What the store has marked to send or remove is taken up now.
         if let Some(c) = &hub.clips {

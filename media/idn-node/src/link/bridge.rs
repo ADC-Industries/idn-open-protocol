@@ -12,11 +12,12 @@ use std::path::Path;
 
 /// Where the endpoint listens when `[mqtt] loopback` isn't set: `127.0.0.1:1883`, or
 /// `127.0.0.1:1885` when this Node runs the Site Manager (`[sitemanager] on` in the
-/// settings document `node.toml` of its state folder `state`), whose site broker takes
+/// settings document `node.toml` of its state folder `state`) or the program hosting it
+/// runs one beside it (`beside`: `SiteStore::site_manager_beside`), whose site broker takes
 /// 1883 on every address (idn-ports.md P.5): on Windows a loopback bind beside it
 /// succeeds and takes the machine's own clients from the site broker.
-pub fn default_loopback(state: &Path) -> &'static str {
-    if runs_site_manager(state) {
+pub fn default_loopback(state: &Path, beside: bool) -> &'static str {
+    if beside || runs_site_manager(state) {
         BESIDE_SITE_MANAGER
     } else {
         ALONE
@@ -84,7 +85,7 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
     let loopback = cfg
         .loopback
         .clone()
-        .unwrap_or_else(|| default_loopback(state).into());
+        .unwrap_or_else(|| default_loopback(state, node.sites().site_manager_beside()).into());
     let l = rt.block_on(tokio::net::TcpListener::bind(&loopback))?;
     // Everything that can fail before anything runs (the loopback endpoint was
     // up and acknowledging messages nobody took on when the plant's then failed).
@@ -280,8 +281,13 @@ mod tests {
     fn the_defaults_are_the_named_ports() {
         let dir = std::env::temp_dir().join(format!("idn-bridge-ports-{}", std::process::id()));
         assert_eq!(
-            super::default_loopback(&dir),
+            super::default_loopback(&dir, false),
             format!("127.0.0.1:{}", ports::MQTT)
+        );
+        // Beside a Site Manager of the hosting program's, whatever the Node's settings say.
+        assert_eq!(
+            super::default_loopback(&dir, true),
+            format!("127.0.0.1:{}", ports::NODE_MQTT_LOOPBACK)
         );
         assert_eq!(
             super::BESIDE_SITE_MANAGER,

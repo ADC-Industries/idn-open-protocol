@@ -94,6 +94,9 @@ type Answer = std::sync::mpsc::SyncSender<io::Result<u64>>;
 /// Default (`[outbox] max_mb` in the machine's own `node.toml`): 1 GB.
 pub const OUTBOX_MAX_BYTES: u64 = 1 << 30;
 
+/// How long [`Outbox::close`] waits for a call still under way.
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// A trim goes this share of the limit below it (1/32: 32 MB of 1 GB), so the pushes
 /// after it don't each scan the whole queue again (they did, at the limit).
 const TRIM_SLACK: u64 = 32;
@@ -109,12 +112,24 @@ impl Outbox {
     }
 
     /// Lets go of the database (the client stopped): what is in it stays for the next
-    /// start; every call from now on is refused.
+    /// start; every call from now on is refused. A call still under way on another thread
+    /// is waited for, up to [`CLOSE_WAIT`]: the file is free once this returns (a link
+    /// started again at once on the same folder found it still open).
     pub fn close(&self) {
-        *self
+        let db = self
             .db
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(db) = db else {
+            return;
+        };
+        let closed = db.probe();
+        drop(db);
+        let end = std::time::Instant::now() + CLOSE_WAIT;
+        while !closed.is_closed() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// Opens (or makes) the outbox at `path`, its folder too.
@@ -420,6 +435,25 @@ impl Outbox {
 mod tests {
     use super::*;
     use crate::wire::{OP_MESSAGE, OP_VALUES};
+
+    /// A close waits for a call still under way: the file can be opened again at once.
+    #[test]
+    fn a_closed_outbox_lets_its_file_go_at_once() {
+        let dir = idn_common::testing::TempDir::new("outbox-close");
+        let path = dir.path().join("outbox.redb");
+        for _ in 0..20 {
+            let o = std::sync::Arc::new(Outbox::open(&path).unwrap());
+            // (A call under way: it holds the database for a while.)
+            let held = o.db().unwrap();
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                drop(held);
+            });
+            o.close();
+            Outbox::open(&path).unwrap().close();
+            t.join().unwrap();
+        }
+    }
 
     #[test]
     fn the_outbox_keeps_order_across_a_reopen_and_drops_values_first() {

@@ -835,6 +835,8 @@ pub(crate) struct Archive {
     storage: Mutex<Option<Arc<Storage>>>,
     /// The places it was kept in before where objects still wait to be deleted.
     elsewhere: Mutex<BTreeMap<ObjectPlace, Elsewhere>>,
+    /// How the places where objects wait to be deleted did when last asked (said once).
+    owing: Mutex<BTreeMap<ObjectPlace, Owing>>,
 }
 
 /// A place the archive isn't kept in any more, while objects there wait to be deleted.
@@ -843,8 +845,53 @@ struct Elsewhere {
     bucket: Option<Arc<LocationBucket>>,
     /// It didn't answer: not asked again until then.
     next: Option<Instant>,
-    /// That the machine doesn't have the location was said.
-    said: bool,
+}
+
+/// How a storage location where objects wait to be deleted does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owing {
+    /// It answers.
+    Answers,
+    /// It isn't in the machine's list of storage locations.
+    NotListed,
+    /// It is in the list, and doesn't answer.
+    OutOfReach,
+    /// It refuses the sign-in (said by the location, [`Storage::removal_failed`]).
+    Refuses,
+}
+
+impl Owing {
+    /// By the error a call of a location in the list ended with.
+    fn of(e: &io::Error) -> Owing {
+        if sign_in_refused(e) {
+            Owing::Refuses
+        } else if unreachable(e) {
+            Owing::OutOfReach
+        } else {
+            Owing::Answers
+        }
+    }
+
+    /// What the log says of the location `id`, where `n` objects wait to be deleted, doing
+    /// so now and as `was` before (`None`: not looked at yet); nothing while it stays so.
+    /// (One in the list but out of reach was said not to be on this machine.)
+    fn line(self, was: Option<Owing>, id: &str, n: usize) -> Option<String> {
+        if was == Some(self) {
+            return None;
+        }
+        Some(match (self, was) {
+            (Owing::Answers | Owing::Refuses, _) => return None,
+            (Owing::NotListed, None) => format!(
+                "library: archived copies no longer needed ({n}) are in the storage location {id}, which isn't in this machine's list: deleted once it is"
+            ),
+            (Owing::NotListed, Some(_)) => format!(
+                "library: the storage location {id} was taken out of the list with archived copies still to be deleted there ({n}): they stay until one with that id is in it again"
+            ),
+            (Owing::OutOfReach, _) => format!(
+                "library: archived copies no longer needed ({n}) are in the storage location {id}, which is in the list but out of reach now: deleted once it answers"
+            ),
+        })
+    }
 }
 
 /// One such fetch: how it ended, once it has. Whoever asks for the same file meanwhile
@@ -863,7 +910,27 @@ impl Archive {
             staging: Mutex::new(BTreeMap::new()),
             storage: Mutex::new(None),
             elsewhere: Mutex::new(BTreeMap::new()),
+            owing: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The `n` objects waiting to be deleted at `place` found it doing as `now` says: a line
+    /// in the log where that is news.
+    fn owing_at(&self, place: &ObjectPlace, n: usize, now: Owing) {
+        let was = self.owing.lock_ok().insert(place.clone(), now);
+        if let Some(line) = now.line(was, &place.0, n) {
+            idn_open_protocol::log::log(&line);
+        }
+    }
+
+    /// [`owing_at`](Self::owing_at) for the archive's own bucket, a call of which failed.
+    fn owing_here(&self, place: &ObjectPlace, n: usize, bucket: &dyn Bucket, e: &io::Error) {
+        let now = if bucket.state() == "not_here" {
+            Owing::NotListed
+        } else {
+            Owing::of(e)
+        };
+        self.owing_at(place, n, now);
     }
 
     /// Where the archive is kept now; `None`: no archive.
@@ -2108,6 +2175,7 @@ impl LibraryServer {
         }
         let here = at.remove(now).unwrap_or_default();
         if let Err(e) = self.delete_objects(bucket, &here, set.delete_tries) {
+            self.archive.owing_here(now, here.len(), bucket, &e);
             self.archive.jobs.lock_ok().last_error = Some(said(&e));
             return false;
         }
@@ -2147,8 +2215,8 @@ impl LibraryServer {
 
     /// The objects `at` places the archive is not kept in any more deleted there. Each such
     /// location is in use by the library until they are; one that doesn't answer is asked
-    /// again after [`ArchiveSettings::retry_max`], and one the machine doesn't have (said in
-    /// the log once) as soon as it has it.
+    /// again after [`ArchiveSettings::retry_max`], and one the machine doesn't have as soon
+    /// as it has it; each is said in the log once.
     fn delete_elsewhere(&self, set: &ArchiveSettings, at: &BTreeMap<ObjectPlace, Vec<Unneeded>>) {
         let storage = self.archive.storage.lock_ok().clone();
         let feature = self.archive_feature();
@@ -2165,29 +2233,26 @@ impl LibraryServer {
                         b.used();
                         Arc::new(b)
                     });
-                    Elsewhere {
-                        bucket,
-                        next: None,
-                        said: false,
-                    }
+                    Elsewhere { bucket, next: None }
                 });
                 let here = e.bucket.clone().filter(|b| b.is_here());
-                if here.is_none() && !e.said {
-                    idn_open_protocol::log::log(&format!(
-                        "library: archived copies no longer needed ({}) are in the storage location {}, which isn't on this machine now: deleted once it is",
-                        objects.len(),
-                        place.0
-                    ));
-                }
-                e.said = here.is_none();
                 (here, e.next.is_none_or(|t| t <= Instant::now()))
             };
+            if bucket.is_none() {
+                self.archive
+                    .owing_at(place, objects.len(), Owing::NotListed);
+            }
             let Some(bucket) = bucket.filter(|_| due) else {
                 continue;
             };
             let done = bucket
                 .start()
                 .and_then(|()| self.delete_objects(&*bucket, objects, set.delete_tries));
+            if let Err(e) = &done {
+                bucket.removal_failed(e);
+            }
+            let does = done.as_ref().err().map_or(Owing::Answers, Owing::of);
+            self.archive.owing_at(place, objects.len(), does);
             let left = {
                 let ix = self.index.lock_ok();
                 ix.unneeded
@@ -2197,6 +2262,7 @@ impl LibraryServer {
             let mut all = self.archive.elsewhere.lock_ok();
             if !left {
                 all.remove(place);
+                self.archive.owing.lock_ok().remove(place);
                 bucket.halt();
             } else if let Some(e) = all.get_mut(place) {
                 e.next = done.is_err().then(|| Instant::now() + set.retry_max);
@@ -2219,6 +2285,7 @@ impl LibraryServer {
             return;
         }
         let due = self.index.lock_ok().archived_trash_due();
+        let waiting = due.len();
         for (id, a) in due {
             // (Asked at each one's turn: restored from the trash meanwhile, it is kept.)
             let ours = {
@@ -2244,6 +2311,8 @@ impl LibraryServer {
                     Ok(()) => self.archive.reader.forget(key),
                     Err(e) => {
                         if unreachable(&e) {
+                            self.archive
+                                .owing_here(&set.place(), waiting, bucket.as_ref(), &e);
                             self.archive.jobs.lock_ok().last_error = Some(said(&e));
                             return;
                         }
@@ -2269,6 +2338,7 @@ impl LibraryServer {
                 }
             }
         }
+        self.archive.owing.lock_ok().remove(&set.place());
     }
 
     /// The rule's items queued now (none while it is off for both items and recordings):

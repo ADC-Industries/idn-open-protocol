@@ -97,7 +97,7 @@ usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1
   SDR inputs and graphics are mapped in with white at 203 nits (BT.2408); the preview,
   multiview and mixes stay SDR. On the CPU it suits up to 1080p30.
   --input adds a source (\"HOST (name)\" or host:port) at start; --preview also sends the
-  preview bus, --multiview the multiview from the start (NAME (Multiview), 1080p at about
+  preview bus, --multiview the multiview from the start (\"NAME Multiview\", 1080p at about
   15 fps; on and off later with the multiview command; also GET /api/v1/multiview.jpg).
   With a password (8 characters at least, a shorter one refused with a message; read from standard input with
   --lan-password -, or from the environment variable VAR), the API is also
@@ -125,9 +125,6 @@ usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1
   the saved-destination and Planning Center settings, and address_whole (an address with
   its stream key or password), need this machine (no token) or the network password, not
   a site token.";
-
-/// How long a network login lasts.
-const SESSION: Duration = Duration::from_secs(12 * 3600);
 
 /// The service behind HTTP, with the network's logins (with a password).
 struct App {
@@ -404,8 +401,8 @@ fn run(args: Vec<String>) {
     let has_password = password.is_some();
     let lan = match (password, tokens.clone()) {
         (Some(p), t) => {
-            let g =
-                web::PasswordGate::new(&p, SESSION, SW.session(), SW.header).unwrap_or_else(|e| {
+            let g = web::PasswordGate::new(&p, web::login_life(), SW.session(), SW.header)
+                .unwrap_or_else(|e| {
                     eprintln!("idn-switcher: {e}");
                     std::process::exit(1)
                 });

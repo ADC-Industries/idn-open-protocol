@@ -10,6 +10,7 @@ mod approval;
 mod clock;
 mod crash;
 mod host;
+mod hosted_site;
 mod media;
 mod node;
 mod routing;

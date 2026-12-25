@@ -6,7 +6,8 @@
 //! ([`backoff`]), the one logger ([`log`]), whether a peer's version works with this
 //! program's ([`compat`]), running helper programs, started again when they stop
 //! ([`supervisor`]), where IDN's programs are ([`paths`]), and owned tokio runtimes
-//! (`runtime`, feature `tokio`). Only the standard library, the system's own interfaces
+//! (`runtime`, feature `tokio`), and the guard that keeps a panic of ours from ending the
+//! program that called us ([`entry`]). Only the standard library, the system's own interfaces
 //! and serde_json (saved files): nothing here is worth a heavy dependency. `STYLE.md`
 //! lists the shared helpers and when to use each.
 
@@ -15,6 +16,7 @@ pub mod cmd;
 pub mod code;
 pub mod compat;
 pub mod edid;
+pub mod entry;
 pub mod epoch;
 pub mod err;
 pub mod ffmpeg;
@@ -33,6 +35,7 @@ pub mod netrings;
 pub mod paths;
 pub mod pcm;
 pub mod ports;
+pub mod removed;
 pub mod rt;
 #[cfg(feature = "tokio")]
 pub mod runtime;

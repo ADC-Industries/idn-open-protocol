@@ -124,7 +124,7 @@ impl Publisher {
             .then(|| Listing::start(host.listing_port, Default::default()))
             .flatten();
         Ok(Publisher(Arc::new(PublisherInner {
-            display_host: cfg.host_name.or(machine.name).map(|n| n.to_uppercase()),
+            display_host: cfg.host_name.or(machine.name),
             host,
             responder,
             listing,
@@ -141,10 +141,8 @@ impl Publisher {
     /// The full name an output called `name` gets on the network: `HOST (name)`, with
     /// the host name in capitals, e.g. `CHURCH-PC (Program)`.
     pub fn full_name(&self, name: &str) -> String {
-        match &self.0.display_host {
-            Some(h) => format!("{h} ({name})"),
-            None => format!("{} ({name})", self.0.host.host.to_uppercase()),
-        }
+        let host = self.0.display_host.as_ref().unwrap_or(&self.0.host.host);
+        crate::discovery::full_name(host, name)
     }
 }
 
@@ -283,11 +281,13 @@ impl OutputConfig {
             && crate::node::video::machine().encoding.is_none()
             && !c.fixed
         {
-            c.policy = match p {
-                "force" => crate::codec::CodecPolicy::Force,
-                "offer" => crate::codec::CodecPolicy::Offer,
-                _ => crate::codec::CodecPolicy::Auto,
-            };
+            c.policy = crate::codec::CodecPolicy::from_name(p).unwrap_or_else(|| {
+                crate::log::log(&format!(
+                    "output {}: the site option codec.policy {p:?} isn't offer, auto or force: auto",
+                    self.name
+                ));
+                crate::codec::CodecPolicy::Auto
+            });
         }
     }
 

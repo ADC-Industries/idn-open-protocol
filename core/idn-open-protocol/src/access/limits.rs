@@ -48,8 +48,8 @@ impl Default for LoginLimits {
 pub enum LoginRefused {
     /// No such user, or the wrong password (the try stays counted).
     Wrong,
-    /// Too many tries lately, from the address or for the name: not checked (answered
-    /// 429, so a right password isn't called wrong).
+    /// Too many tries lately, from the address or for the name, or no check could be made
+    /// ([`NoCheck`]): not checked (answered 429, so a right password isn't called wrong).
     TooMany,
 }
 
@@ -540,8 +540,40 @@ fn wait_text(d: Duration) -> String {
 
 /// How many password checks (Argon2id: tens of milliseconds of a core and ~19 MiB each)
 /// run at once: more wait their turn, so logins sent together can't take the machine's
-/// memory. One for a server's logins, or [`shared`](Self::shared) for the process.
-pub struct PasswordChecks(Arc<tokio::sync::Semaphore>);
+/// memory. A turn is waited for [`LONGEST_WAIT`](Self::LONGEST_WAIT) at most. Each part
+/// that checks passwords keeps its own, made and dropped with it. (One for the whole
+/// process let a flood of logins at one part hold up the logins at every other.)
+pub struct PasswordChecks {
+    turns: Arc<tokio::sync::Semaphore>,
+    /// How long a check waits for its turn before it is refused.
+    wait: Duration,
+}
+
+/// Why [`PasswordChecks`] has no answer from a check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoCheck {
+    /// No turn came in time: nothing was checked.
+    Busy,
+    /// The check panicked: whether the password is right isn't known.
+    Failed,
+}
+
+/// Runs `check`, a panic in it caught ([`NoCheck::Failed`]): for a check made outside
+/// [`PasswordChecks`], or within its turn but inside a [`Logins`] of its own.
+pub fn caught<T>(check: impl FnOnce() -> T) -> Result<T, NoCheck> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).map_err(|_| NoCheck::Failed)
+}
+
+/// A check that ran says what it says; one that got no turn, or panicked, is
+/// [`TooMany`](LoginRefused::TooMany) (its try taken back: no password was found wrong).
+impl<T, V: LoginVerdict<T>> LoginVerdict<T> for Result<V, NoCheck> {
+    fn verdict(self) -> Result<T, LoginRefused> {
+        match self {
+            Ok(v) => v.verdict(),
+            Err(NoCheck::Busy | NoCheck::Failed) => Err(LoginRefused::TooMany),
+        }
+    }
+}
 
 impl Default for PasswordChecks {
     fn default() -> Self {
@@ -553,45 +585,59 @@ impl PasswordChecks {
     /// Checks at once unless said otherwise.
     pub const DEFAULT: usize = 4;
 
+    /// How long a check waits for its turn unless said otherwise.
+    pub const LONGEST_WAIT: Duration = Duration::from_secs(10);
+
     /// At most `permits` (at least 1) checks at once.
     pub fn new(permits: usize) -> Self {
-        PasswordChecks(Arc::new(tokio::sync::Semaphore::new(permits.max(1))))
+        PasswordChecks {
+            turns: Arc::new(tokio::sync::Semaphore::new(permits.max(1))),
+            wait: Self::LONGEST_WAIT,
+        }
     }
 
-    /// The process's own ([`DEFAULT`](Self::DEFAULT) at once), for servers that keep none.
-    pub fn shared() -> &'static PasswordChecks {
-        static SHARED: std::sync::OnceLock<PasswordChecks> = std::sync::OnceLock::new();
-        SHARED.get_or_init(PasswordChecks::default)
+    /// These with `wait` as the longest wait for a turn.
+    pub fn with_wait(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
     }
 
-    /// Runs `check` on a blocking thread once its turn comes, from async code: its
-    /// answer, `None` if it panicked.
+    /// Runs `check` on a blocking thread once its turn comes, from async code (on a runtime
+    /// with its timer on): its answer, or why there is none.
     pub async fn run<T: Send + 'static>(
         &self,
         check: impl FnOnce() -> T + Send + 'static,
-    ) -> Option<T> {
+    ) -> Result<T, NoCheck> {
         // The turn goes into the blocking task: a caller that stops waiting (a client gone
         // mid-login) can't free it while the check still runs.
-        let turn = self.0.clone().acquire_owned().await.ok()?;
+        let turn = match tokio::time::timeout(self.wait, self.turns.clone().acquire_owned()).await {
+            Ok(Ok(turn)) => turn,
+            // (The turns are never closed.)
+            Ok(Err(_)) | Err(_) => return Err(NoCheck::Busy),
+        };
         tokio::task::spawn_blocking(move || {
             let _turn = turn;
             check()
         })
         .await
-        .ok()
+        .map_err(|_| NoCheck::Failed)
     }
 
     /// Runs `check` on this thread once its turn comes (a thread of its own: a web
-    /// connection's; not an async task, which would hold its runtime's thread waiting).
-    pub fn run_blocking<T>(&self, check: impl FnOnce() -> T) -> T {
-        let _turn = wait_on(self.0.acquire());
-        check()
+    /// connection's; not an async task, which would hold its runtime's thread waiting);
+    /// [`NoCheck::Busy`] when none came in time, [`NoCheck::Failed`] when it panicked. (The
+    /// panic ended the connection's thread, and the try stayed counted.)
+    pub fn run_blocking<T>(&self, check: impl FnOnce() -> T) -> Result<T, NoCheck> {
+        let Some(Ok(_turn)) = wait_on(self.turns.acquire(), self.wait) else {
+            return Err(NoCheck::Busy);
+        };
+        caught(check)
     }
 }
 
-/// `f` waited for on this thread, the thread parked until it is woken (tokio's semaphore
-/// needs no runtime).
-fn wait_on<F: std::future::Future>(f: F) -> F::Output {
+/// `f` waited for on this thread, `most` at the longest (then `None`), the thread parked
+/// until it is woken (tokio's semaphore needs no runtime).
+fn wait_on<F: std::future::Future>(f: F, most: Duration) -> Option<F::Output> {
     struct Unpark(std::thread::Thread);
     impl std::task::Wake for Unpark {
         fn wake(self: Arc<Self>) {
@@ -601,11 +647,16 @@ fn wait_on<F: std::future::Future>(f: F) -> F::Output {
     let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
     let mut cx = std::task::Context::from_waker(&waker);
     let mut f = std::pin::pin!(f);
+    let since = Instant::now();
     loop {
         if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
-            return v;
+            return Some(v);
         }
-        std::thread::park();
+        let left = most.saturating_sub(since.elapsed());
+        if left.is_zero() {
+            return None;
+        }
+        std::thread::park_timeout(left);
     }
 }
 

@@ -826,14 +826,16 @@ pub(crate) fn fit(w: usize, h: usize, max: Option<(usize, usize)>) -> (usize, us
 }
 
 /// `f`'s planes (sizes without samples) with the samples of `pic`, its picture on the
-/// GPU, read back. Only the planes: the frame's sound and captions aren't copied.
+/// GPU, read back through `kept`. Only the planes: the frame's sound and captions aren't
+/// copied.
 #[cfg(feature = "gpu")]
 fn read_back(
     f: &TappedFrame,
     pic: &idn_open_protocol::gpu::GpuPicture,
     hand: &idn_open_protocol::gpu::GpuHandIn,
+    kept: &idn_open_protocol::gpu::ReadBuffers,
 ) -> io::Result<Vec<idn_open_protocol::shq::Plane>> {
-    let data = pic.read_planes(hand).map_err(io::Error::other)?;
+    let data = pic.read_planes_kept(hand, kept).map_err(io::Error::other)?;
     let planes: Vec<idn_open_protocol::shq::Plane> = f
         .planes
         .iter()

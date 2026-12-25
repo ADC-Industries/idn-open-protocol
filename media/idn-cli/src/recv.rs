@@ -139,12 +139,12 @@ impl Args {
         }
         self.write_files = files_asked || self.rgba > 0;
         let host = idn_open_protocol::discovery::responder::HostInfo::local(self.iface)
-            .map(|h| h.host.to_uppercase())
+            .map(|h| h.host)
             .unwrap_or_else(|_| "HOST".into());
         self.secure_cfg = self.secure.config_with(
             it,
             self.server.as_deref(),
-            &format!("{host} ({})", self.name),
+            &idn_open_protocol::discovery::full_name(&host, &self.name),
             idn_open_protocol::trust::DeviceRole::Input,
         );
         if self.advertise && self.server.is_none() {
@@ -538,10 +538,9 @@ fn advertise(
     if !args.advertise {
         return Ok(None);
     }
-    let full_name_adv = format!(
-        "{} ({})",
-        idn_open_protocol::discovery::hostname(),
-        args.name
+    let full_name_adv = idn_open_protocol::discovery::full_name(
+        &idn_open_protocol::discovery::hostname(),
+        &args.name,
     );
     let sv = idn_open_protocol::discovery::ds::server_addr(args.server.as_deref().unwrap())?;
     let a = idn_open_protocol::discovery::ds::Advertiser::start(sv, &full_name_adv, "video")?;

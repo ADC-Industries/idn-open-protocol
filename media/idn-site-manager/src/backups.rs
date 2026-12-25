@@ -152,6 +152,27 @@ fn own_members(dir: &Path) -> std::collections::HashSet<String> {
         .collect()
 }
 
+/// The site's machine list `list` (`devices.tsv`'s lines) without this machine's own members
+/// ([`own_members`]), for a staged restore's check: the same list when it is staged and at
+/// the start that puts it in place, whichever of this machine's own services joined in
+/// between (one joining after the staging stopped the restore; [`machines_joined`]
+/// doesn't count them either).
+pub(crate) fn others(dir: &Path, list: &[u8]) -> Vec<u8> {
+    let own = own_members(dir);
+    let mut out = Vec::with_capacity(list.len());
+    for l in list.split_inclusive(|b| *b == b'\n') {
+        let fingerprint = l
+            .split(|b| *b == b'\t')
+            .nth(1)
+            .and_then(|f| std::str::from_utf8(f).ok())
+            .map(str::trim);
+        if !fingerprint.is_some_and(|f| own.contains(f)) {
+            out.extend_from_slice(l);
+        }
+    }
+    out
+}
+
 /// Whether machines have joined the site (§SM.8: a restore is for a Site Manager with
 /// none yet). This machine's own members don't count: the machine the Site Manager runs
 /// on (it is given a certificate from the restored keys at the start) and the services
@@ -178,7 +199,11 @@ pub(crate) fn stage(
             m.kind
         )));
     }
-    idn_open_protocol::backup::stage_with(&files, dir, &crate::site_lists::devices_now(dir))?;
+    idn_open_protocol::backup::stage_with(
+        &files,
+        dir,
+        &others(dir, &crate::site_lists::devices_now(dir)),
+    )?;
     idn_open_protocol::backup::stage_note(
         dir,
         &crate::tokens::restore_note(keep_api_keys, keep_login_tokens),
@@ -574,6 +599,17 @@ fn is_due(s: &Schedule, now: u64) -> bool {
     };
     let given = s.last_error == NO_PASSPHRASE && !s.passphrase.is_empty();
     s.on && (given || passed(s.last_ok, every)) && passed(s.last_at, wait)
+}
+
+/// The schedule's last error as the status shows it: a failure for want of a passphrase
+/// is over once one is given (the backup it is due for is made at the next look; the
+/// status said both "set" and "give it again" until then).
+fn shown_error(s: &Schedule) -> &str {
+    if s.last_error == NO_PASSPHRASE && !s.passphrase.is_empty() {
+        ""
+    } else {
+        &s.last_error
+    }
 }
 
 /// The scheduled backups as a user of their storage location, for people.
@@ -1203,7 +1239,7 @@ impl State {
             "passphrase_set": !s.passphrase.is_empty(),
             "last_at": (s.last_at > 0).then_some(s.last_at),
             "last_file": s.last_file,
-            "last_error": s.last_error,
+            "last_error": shown_error(&s),
             "files": files_in(&folder)
                 .into_iter()
                 .rev()
@@ -1239,6 +1275,42 @@ mod tests {
         ] {
             assert!(!sets_nothing(&v), "{v}");
         }
+    }
+
+    /// The status no longer asks for a passphrase that was given, and shows any other error.
+    #[test]
+    fn a_passphrase_given_ends_the_ask_for_one_in_the_status() {
+        let mut s = Schedule {
+            last_error: NO_PASSPHRASE.into(),
+            ..Schedule::default()
+        };
+        assert_eq!(shown_error(&s), NO_PASSPHRASE);
+        s.passphrase = Passphrase("one".into());
+        assert_eq!(shown_error(&s), "");
+        s.last_error = "the disk is full".into();
+        assert_eq!(shown_error(&s), "the disk is full");
+    }
+
+    /// A staged restore's machine list leaves this machine's own members out: a service of
+    /// the host that joins after the staging changes nothing of it, another machine does.
+    #[test]
+    fn a_service_of_the_host_joined_since_doesnt_change_the_staged_list() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-others");
+        idn_common::fsutil::write(&dir.join(THIS_MACHINE), "aa\n").unwrap();
+        note_own_service(&dir, "bb").unwrap();
+        let line = |serial: u32, fp: &str| format!("{serial}\t{fp}\tapp\t0\t0\tName\n");
+        let staged = others(&dir, (line(1, "aa") + &line(2, "bb")).as_bytes());
+        assert!(staged.is_empty(), "only its own");
+        // A service joined after the staging, noted as it joined.
+        note_own_service(&dir, "cc").unwrap();
+        let now = line(1, "aa") + &line(2, "bb") + &line(3, "cc");
+        assert_eq!(others(&dir, now.as_bytes()), staged);
+        // Another machine counts, whole line kept.
+        let with = now + &line(4, "dd");
+        assert_eq!(others(&dir, with.as_bytes()), line(4, "dd").as_bytes());
+        // A name that holds an own fingerprint is no own member.
+        let named = "5\tee\tapp\t0\t0\taa\n";
+        assert_eq!(others(&dir, named.as_bytes()), named.as_bytes());
     }
 
     /// This machine's own services are noted one a line, each once; a list that can't be

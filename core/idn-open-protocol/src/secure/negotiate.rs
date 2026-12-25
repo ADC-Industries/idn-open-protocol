@@ -60,9 +60,14 @@ struct Until<'a> {
 impl Read for Until<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let too_long = || {
-            io::Error::new(io::ErrorKind::TimedOut, "the plain-text start took too long")
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the plain-text start took too long",
+            )
         };
-        let left = self.end.saturating_duration_since(std::time::Instant::now());
+        let left = self
+            .end
+            .saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             return Err(too_long());
         }
@@ -159,9 +164,7 @@ pub const REFUSAL_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
 /// Why a device in a site refuses this peer (§E.10.7), from what it announced: enrolled
 /// with another site, or not a member of this one.
 fn site_reason(peer: Option<&crate::control::Element>, who: &str) -> String {
-    let lists_s2 = peer
-        .and_then(|p| p.attr("x_idn_ext"))
-        .is_some_and(|l| l.split_whitespace().any(|x| x == "secure/2"));
+    let lists_s2 = peer.is_some_and(|p| crate::ext::lists(p, "secure/2"));
     if lists_s2 && peer.and_then(|p| p.attr("x_idn_ca")).is_some() {
         format!("{who} is enrolled with another site authority")
     } else {
@@ -187,10 +190,7 @@ fn refuse(m: &str) -> io::Error {
 /// or it offers `secure/1` under another key id (a different passphrase, not to be
 /// reported as "does not offer encryption").
 fn no_match(peer: Option<&crate::control::Element>, who: &str) -> String {
-    let lists = |t: &str| {
-        peer.and_then(|p| p.attr("x_idn_ext"))
-            .is_some_and(|l| l.split_whitespace().any(|x| x == t))
-    };
+    let lists = |t: &str| peer.is_some_and(|p| crate::ext::lists(p, t));
     if lists("secure/1") {
         format!("{who}'s passphrase is not ours (its key id differs)")
     } else if lists("secure/2") {
@@ -263,7 +263,12 @@ pub fn negotiate_receiver(
         .ok_or_else(|| io::Error::other("bad version"))?;
     write_text(&mut s, our_version)?;
     let end = std::time::Instant::now() + PLAIN_START_DEADLINE;
-    let (pre, peer) = read_until(&mut s, "ndi_version", std::time::Duration::from_secs(1), end)?;
+    let (pre, peer) = read_until(
+        &mut s,
+        "ndi_version",
+        std::time::Duration::from_secs(1),
+        end,
+    )?;
     let Some(creds) = peer.as_ref().and_then(|p| cfg.choose(&ours, p)) else {
         if cfg.requires() {
             return Err(refuse(&format!(
@@ -339,7 +344,12 @@ pub fn negotiate_sender(
         .ok_or_else(|| io::Error::other("bad version"))?;
     write_text(&mut s, our_version)?;
     let end = std::time::Instant::now() + PLAIN_START_DEADLINE;
-    let (pre, peer) = read_until(&mut s, "ndi_version", std::time::Duration::from_secs(1), end)?;
+    let (pre, peer) = read_until(
+        &mut s,
+        "ndi_version",
+        std::time::Duration::from_secs(1),
+        end,
+    )?;
     let Some(creds) = peer.as_ref().and_then(|p| cfg.choose(&ours, p)) else {
         if cfg.requires() {
             // Hold the refused connection a while before closing (§E.8.5): NDI receivers

@@ -244,12 +244,14 @@ static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// [`sweep`] on a thread of its own, one at a time (a Node that didn't answer
 /// held the watch thread up to 8 s a machine).
 /// `dir`: the Site Manager's folder (routes remembered there); `held`: the saved routing
-/// presets' routes (source, channel from 0), which count as in use; `log_name`: the name
-/// its log lines start with, when there is one.
+/// presets' routes (source, channel from 0), which count as in use; `linked`: what the link
+/// knows of the machines (their names in the log); `log_name`: the name its log lines start
+/// with, when there is one.
 pub(super) fn sweep_later(
     a: &Authority,
     dir: &std::path::Path,
     held: Vec<(String, u16)>,
+    linked: crate::machines::LinkSides,
     log_name: Option<String>,
 ) {
     use std::sync::atomic::Ordering;
@@ -271,7 +273,7 @@ pub(super) fn sweep_later(
                 }
             }
             let _done = Done;
-            sweep(&a, &dir, &held, log_name.as_deref());
+            sweep(&a, &dir, &held, &linked, log_name.as_deref());
         });
     if spawned.is_err() {
         SWEEPING.store(false, Ordering::Relaxed);
@@ -285,6 +287,7 @@ pub(super) fn sweep(
     a: &Authority,
     dir: &std::path::Path,
     held_by_presets: &[(String, u16)],
+    linked: &crate::machines::LinkSides,
     log_name: Option<&str>,
 ) {
     let reports = a.node_reports();
@@ -351,7 +354,7 @@ pub(super) fn sweep(
                 log_name,
                 &format!(
                     "site manager: network audio pool on {}: {e}",
-                    r.report.attr("name").unwrap_or(&r.fingerprint)
+                    crate::machines::name_of_report(a, r, linked)
                 ),
             );
         }

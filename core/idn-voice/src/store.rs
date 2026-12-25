@@ -786,13 +786,32 @@ impl Store {
         self.kv.write(|w| w.insert(META, "settings", v.as_slice()))
     }
 
+    /// A person's settings, for showing or following them: the defaults when they can't be
+    /// read. Never to be written back changed ([`try_user_settings`](Self::try_user_settings)).
     pub fn user_settings(&self, name: &str) -> UserSettings {
+        self.try_user_settings(name).unwrap_or_default()
+    }
+
+    /// A person's settings: the defaults when none were ever saved; `Err` when they can't be
+    /// read (`InvalidData`: the record is damaged).
+    pub fn try_user_settings(&self, name: &str) -> io::Result<UserSettings> {
+        match self.kv.read(|r| r.get(USERS, name))? {
+            None => Ok(UserSettings::default()),
+            Some(v) => serde_json::from_slice(&v).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("a person's settings are damaged: {e}"),
+                )
+            }),
+        }
+    }
+
+    /// `name`'s settings made unreadable, as when the store fails.
+    #[cfg(test)]
+    pub(crate) fn damage_user_settings(&self, name: &str) {
         self.kv
-            .read(|r| r.get(USERS, name))
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_slice(&v).ok())
-            .unwrap_or_default()
+            .write(|w| w.insert(USERS, name, b"{".as_slice()))
+            .unwrap();
     }
 
     pub fn put_user_settings(&self, name: &str, s: &UserSettings) -> io::Result<()> {
@@ -1843,6 +1862,8 @@ mod tests {
                 latency: None,
                 talkback: false,
                 dispatch_line: false,
+                voice: true,
+                messaging: true,
             })
             .unwrap();
         assert_eq!(c.id, 1);

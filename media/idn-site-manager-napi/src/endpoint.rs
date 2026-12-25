@@ -89,6 +89,9 @@ pub struct EndpointOptions {
     /// `quic` its QUIC on that port too (`idn-voice/1`; on the shared door, for handsets
     /// that send the site's name); off unless set.
     pub voice: Option<bool>,
+    /// Text messages in it: as `voice` unless set; on with `voice` off, Voice runs with
+    /// messages alone.
+    pub messaging: Option<bool>,
     /// The inbox's limits and the dead letters, tokens and downlink retries: an object
     /// with any of `max_items`, `max_mb`, `dead_max_per_machine`, `dead_max_days`,
     /// `downlink_retry_s`, `downlink_tries`, `tokens_kept_days`, `voice_notices` (Voice
@@ -117,6 +120,14 @@ pub struct EndpointOptions {
     pub storage_raw_rclone: Option<bool>,
 }
 
+/// What `setFeatures()` changes (index.d.ts `FeaturesChange`); one left out stays as it is.
+#[napi(object)]
+pub struct FeaturesChange {
+    pub voice: Option<bool>,
+    pub messaging: Option<bool>,
+    pub data: Option<bool>,
+}
+
 /// Where an endpoint is in its life.
 const NEW: u8 = 0;
 const STARTING: u8 = 1;
@@ -134,7 +145,7 @@ pub(crate) struct Inner {
     trust: idn_web::TrustedProxies,
     /// The name its log lines start with.
     name: String,
-    /// Voice runs with it, at `/voice` on the link's port.
+    /// Voice runs with it (`voice` or `messaging` on), at `/voice` on the link's port.
     voice: bool,
     /// `quic: 'shared'`: its QUIC on the process's door, taken at `start()`.
     shared_door: bool,
@@ -382,6 +393,20 @@ pub struct NativeEndpoint {
     inner: Arc<Inner>,
 }
 
+impl NativeEndpoint {
+    /// `f` on the caller's thread, within the endpoint's runtime (what the engine spawns
+    /// lives there).
+    fn on_engine<T>(
+        &self,
+        f: impl FnOnce(&SiteManager) -> Result<T, idn_common::code::Refusal>,
+    ) -> napi::Result<T> {
+        let sm = self.inner.sm()?;
+        let rt = self.inner.handle()?;
+        let _in = rt.enter();
+        f(&sm).map_err(js_err)
+    }
+}
+
 #[napi]
 impl NativeEndpoint {
     /// Checks the options and makes the endpoint's runtime; nothing runs until `start()`.
@@ -429,7 +454,6 @@ impl NativeEndpoint {
             idn_link::transport::check_url(u)
                 .map_err(|e| js_err(format!("publicUrls: {u:?}: {e}")))?;
         }
-        let voice = o.voice.unwrap_or(false);
         // A key a set doesn't know, or a value of the wrong kind, is refused here, naming
         // the option; a value out of range, at `start()`.
         let inbox = limits_object("inbox", o.inbox)?
@@ -448,6 +472,15 @@ impl NativeEndpoint {
             .map(serde_json::from_value::<VoiceRecordingsSet>)
             .transpose()
             .map_err(|e| js_err(format!("voiceRecordings: {e}")))?;
+        let sidecar = SidecarOptions {
+            revocations_first: o.revocations_first.unwrap_or(true),
+            voice: o.voice.unwrap_or(false),
+            messaging: o.messaging,
+            // Never a port of its own: Voice is served on the endpoint's (and its QUIC
+            // on the door, with `quic`).
+            voice_https: Some(None),
+        };
+        let voice = sidecar.voice_options().runs();
         let mut config = Config {
             data_dir: PathBuf::from(&o.data_dir),
             door: quic.map_or(Door::None, Door::Own),
@@ -459,13 +492,7 @@ impl NativeEndpoint {
                 quic_public,
                 ..OffSite::default()
             },
-            endpoint: Some(SidecarOptions {
-                revocations_first: o.revocations_first.unwrap_or(true),
-                voice,
-                // Never a port of its own: Voice is served on the endpoint's (and its QUIC
-                // on the door, with `quic`).
-                voice_https: Some(None),
-            }),
+            endpoint: Some(sidecar),
             snapshot_dirs: o
                 .snapshot_dirs
                 .unwrap_or_default()
@@ -678,6 +705,62 @@ impl NativeEndpoint {
         self.inner
             .on_runtime(async move { call(api, &key, &method, &path, body, ctype).await })
             .await
+    }
+
+    /// Voice's three switches changed for the site while it runs, one left out as it is, as
+    /// the application (audited as a change of Voice's settings with its key is). Resolves to
+    /// `{voice, messaging, data}` as they are now; `not_running` while no Voice runs here.
+    #[napi]
+    pub async fn set_features(&self, given: FeaturesChange) -> napi::Result<serde_json::Value> {
+        let sm = self.inner.sm()?;
+        self.inner
+            .on_runtime(async move {
+                // (Off the runtime's workers: the store.)
+                let now = tokio::task::spawn_blocking(move || {
+                    let by = idn_site_manager::link::http::LINK_KEY_CALLER;
+                    sm.set_voice_features(given.voice, given.messaging, given.data, by)
+                })
+                .await
+                .map_err(js_fault)?
+                .map_err(js_err)?;
+                serde_json::to_value(now).map_err(js_fault)
+            })
+            .await
+    }
+
+    /// The answer to a session's request (a `voice.data` notice's number): refused
+    /// `not_found` when it isn't waiting any more. (Not async, like the two below: calls
+    /// count in the order they are made. None waits for the store.)
+    #[napi]
+    pub fn answer_data(
+        &self,
+        request: i64,
+        status: String,
+        payload: Option<String>,
+    ) -> napi::Result<()> {
+        let request = u64::try_from(request)
+            .map_err(|_| js_err(format!("{request}: not a request's number")))?;
+        self.on_engine(|sm| sm.answer_data(request, &status, payload))
+    }
+
+    /// `payload` pushed to every connected session of the people `keys`: `{sessions}`, how
+    /// many it was handed to.
+    #[napi]
+    pub fn send_data(
+        &self,
+        keys: Vec<String>,
+        topic: String,
+        payload: String,
+    ) -> napi::Result<serde_json::Value> {
+        let sessions = self.on_engine(|sm| sm.send_data(&keys, &topic, &payload))?;
+        Ok(serde_json::json!({ "sessions": sessions }))
+    }
+
+    /// Voice's sessions now: `[{key, session, name, connected}]`.
+    #[napi]
+    pub fn voice_sessions(&self) -> napi::Result<serde_json::Value> {
+        let all = self.on_engine(SiteManager::voice_sessions)?;
+        serde_json::to_value(all).map_err(js_fault)
     }
 
     /// `request` for the application itself, of its storage locations (`/api/storage…`): not

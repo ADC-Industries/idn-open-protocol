@@ -1049,22 +1049,11 @@ impl Index {
     /// `name`: itself, else "NAME (2).EXT"…, free on disk and among the items (an archived
     /// item's place has no file).
     pub(crate) fn free_path(&self, folder: &str, into: &Path, name: &str) -> String {
-        let (stem, ext) = match name.rsplit_once('.') {
-            Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
-            _ => (name.to_owned(), String::new()),
-        };
-        (1..)
-            .map(|n| {
-                if n == 1 {
-                    name.to_owned()
-                } else {
-                    format!("{stem} ({n}){ext}")
-                }
-            })
-            .map(|f| (in_folder(folder, &into.join(&f)), into.join(&f)))
-            .find(|(path, disk)| !self.paths.contains_key(path) && !disk.exists())
-            .map(|(path, _)| path)
-            .expect("a free name")
+        let free = idn_common::fsutil::free_name(name, |f| {
+            let disk = into.join(f);
+            self.paths.contains_key(&in_folder(folder, &disk)) || disk.exists()
+        });
+        in_folder(folder, &into.join(free))
     }
 
     /// Who holds item `id` in use.

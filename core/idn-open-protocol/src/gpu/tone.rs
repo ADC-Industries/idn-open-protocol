@@ -253,41 +253,12 @@ impl GpuToneMap {
     }
 
     fn make(device: &wgpu::Device) -> GpuToneMap {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("HDR tone map"),
-            source: wgpu::ShaderSource::Wgsl((crate::color::transfer::wgsl() + TONE_WGSL).into()),
-        });
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("HDR tone map"),
-            entries: &[
-                entry(0, wgpu::BufferBindingType::Uniform),
-                entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
-                entry(2, wgpu::BufferBindingType::Storage { read_only: false }),
-            ],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("HDR tone map"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("HDR tone map"),
-            layout: Some(&pl),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let (pipeline, layout) = compute_pipeline(
+            device,
+            "HDR tone map",
+            crate::color::transfer::wgsl() + TONE_WGSL,
+            &[Bind::Uniform, Bind::Read, Bind::Write],
+        );
         GpuToneMap {
             pipeline,
             layout,

@@ -50,6 +50,9 @@ Use these; don't write another. Below the library, in `idn_common`:
   `Condvar`'s waits: `sync::CondvarOk` (`wait_ok`, `wait_timeout_ok`,
   `wait_timeout_while_ok`). Something that changes and is waited on (a long poll):
   `sync::Version` (`bump`, `current`, `wait_past`), never a `Mutex<u64>` and a `Condvar`.
+- **Functions a host program or the system calls** (a plugin's callbacks, COM methods, a
+  window procedure): their work inside `entry::guarded(log, name, safe, f)`. A panic out
+  of an `extern` function ends the whole process, the host's with it.
 - **On or off**: `text::parse_on_off(v)` (on/off, true/false, yes/no, 1/0, any case; `""`
   is "not set", `None`) for anything a person or a file says; `text::on_off_setting(key,
   v)` for a setting (empty is off; the error names the key). Switches:
@@ -66,7 +69,8 @@ Use these; don't write another. Below the library, in `idn_common`:
   code that goes with its kind), `code::said_as(&e, …)` says it another way. Over a machine
   link: `Refusal::wire` and `Refusal::read`, which takes plain words too.
 - **Time since 1970**: `epoch::secs()`, `epoch::millis()`, `epoch::now()`; a day number
-  as a date: `epoch::civil_from_days`.
+  as a date: `epoch::civil_from_days`, and back: `epoch::days_from_civil`; an RFC 3339
+  time read: `epoch::rfc3339`.
 - **Saved files**: `fsutil::write` (whole or not at all, on disk), `write_private`,
   `write_quick`; read back with `fsutil::load_json` (serde) or `fsutil::load_saved` (any
   parser): a damaged file is set aside as `NAME.bad-SECS-PID-N` (the newest 5 kept) and
@@ -85,7 +89,9 @@ Use these; don't write another. Below the library, in `idn_common`:
   `net::ip_of_addr`.
 - **Paths a person gives**: `fsutil::file_inside` / `dir_inside` / `new_file_inside`
   (inside these folders, links and `..` resolved, network paths refused first); a name
-  that becomes a file or folder: `fsutil::safe_name` (Windows-safe); a file read whole
+  that becomes a file or folder: `fsutil::safe_name` (Windows-safe), or made into one
+  with `to_safe_name`; a name not taken yet ("NAME (2)"): `free_name`,
+  `free_folder_name`, `new_folder` (made at once), `numbered_name`; a file read whole
   that someone else chose: `fsutil::read_capped` (a size cap; never a device or FIFO).
 - **Text**: `text::percent_decode(s, plus_space)` (a URL's query or path);
   `text::url_host_only(s)` for an address in an error, a log or a status (its scheme and
@@ -96,6 +102,8 @@ Use these; don't write another. Below the library, in `idn_common`:
   too new, unknown; `v0.3.8-Beta18` read), `compat::parse`.
 - **Retries**: `backoff::Backoff::new(initial, max)` (`.factor`, `.jitter`; `next()`
   each failure, `reset()` on success) for every wait that grows.
+- **The machine**: `machine::memory()`, `machine::CpuUse` (`percent()` since the last
+  call); never `/proc/stat` or `/proc/meminfo` read again.
 - **Helper programs**: `supervisor::spawn_owned(&mut cmd)` for every child (IDN's secrets
   kept out of its environment unless set on it, no console window, ending with this
   process); `supervisor::Keeper::start(ChildSpec::new(p).args(…)…)` for one kept running
@@ -143,6 +151,12 @@ In `idn_open_protocol`:
   `check_password_rules` (a new password; checked when set, never when verifying), `PinLock` (a PIN's wrong tries: `check(|| …)`), `PasswordChecks` (the cap on
   Argon2 checks at once: `run(..).await`, `run_blocking`, `shared()`). These take any
   `web::Headers` (the library's `Request`, an axum `HeaderMap`).
+- **Engines and panels** (`idn_web`): `login_life()` for every login's length,
+  `problems::disk_level` (a recording's disk almost full) and `problems::CALM_AFTER`.
+- **Words in a header or list**: an XML list attribute's tokens through `ext::lists`
+  (inside the library).
+- **Reconnecting to site media**: `link::site_media::Reconnect`.
+- **Linux input events**: the numbers are in `idn_input::evdev`.
 - **Voice and phone sound** (crate `idn-voice-audio`, libopus only, builds for phones):
   Opus (`Encoder` with `EncoderConfig::handset`/`feed` or its own settings,
   `StreamEncoder` for planar pieces, `Decoder`, `packet_samples`), the sequence jitter

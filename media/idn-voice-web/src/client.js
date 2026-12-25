@@ -1,11 +1,23 @@
 // The Voice client: the control WebSocket (docs/VOICE-CLIENT.md §4), signing in, the
 // keep-alive from `hello.link`, reconnecting with back-off, joining the channels again
-// on the new session, the commands kept until confirmed, and the talk (its number, the
-// server's `talking` before any sound, sound held through a drop). The sound itself is
-// the audio backend's (src/audio.js in a browser); without one the control side works
-// alone.
+// on the new session, the commands kept until confirmed, waking after a sleep, and the
+// talk (its number, the server's `talking` before any sound, sound held through a drop).
+// The sound itself is the audio backend's (src/audio.js in a browser), made only once the
+// server said that voice is on; without one the control side works alone.
 
-import { createBrowserAudio } from './audio.js';
+import {
+  DATA_MAX_BYTES,
+  DATA_PIECE_BYTES,
+  DATA_TIMEOUT_MS,
+  PieceJoiner,
+  cutPieces,
+  nextTask,
+  utf8Length,
+  validId,
+  validPayload,
+  validTopic,
+} from './appdata.js';
+import { createBrowserAudio, detectCapabilities } from './audio.js';
 import { Emitter } from './events.js';
 import { Outbox } from './outbox.js';
 import {
@@ -23,10 +35,15 @@ import {
   talkTarget,
   uplinkFrame,
 } from './protocol.js';
+import { watchWake } from './wake.js';
 
 /** Library defaults where `hello` hasn't said yet. */
 const DEFAULT_LINK = { ping_s: 10, idle_timeout_s: 30, jitter_start_ms: 200, jitter_max_ms: 2000, link_connect_ms: 3000 };
 const OPEN = 1;
+/** Woken, a connection that answers no ping within this is given up, ms. */
+const WAKE_PONG_MS = 3000;
+/** The socket still has more than a piece to send: the next piece looks again after this, ms. */
+const DATA_BACKED_UP_MS = 5;
 
 /** An error of the client, with a short `code`. */
 export class VoiceError extends Error {
@@ -66,18 +83,15 @@ export class VoiceClient extends Emitter {
     this._WS = this.options.WebSocket ?? globalThis.WebSocket;
     if (typeof this._WS !== 'function') throw new TypeError('no WebSocket: pass options.WebSocket');
     this._now = this.options.now ?? (() => Date.now());
-    // The browser's sound by default; null: control only.
-    this.audio = this.options.audio === undefined ? createBrowserAudio(this.options.audioOptions) : this.options.audio;
-    if (this.audio && typeof this.audio.attach === 'function') {
-      this.audio.attach({
-        state: (s) => {
-          this._audioState = s;
-          this.emit('audio', s);
-        },
-        error: (e) => this.emit('audio_error', e),
-        stats: (s) => this.emit('stats', s),
-      });
-    }
+    /** The sound, only while the server says voice is on (_voiceOn); null: control only. */
+    this.audio = null;
+    this._audioState = 'unavailable';
+    /** The application's own backend, once attached: its last state. */
+    this._givenState = null;
+    this._volumes = new Map();
+    this._muted = null;
+    /** What is on for this person, `{voice, messaging, data}`; null until the first `hello`. */
+    this.features = null;
 
     /** connecting | online | reconnecting | closed */
     this.state = 'closed';
@@ -101,7 +115,6 @@ export class VoiceClient extends Emitter {
     /** Each dispatch line's driver who talked last (lastDriver()). */
     this._lastDriver = new Map();
     this.capabilities = { talk: false, listen: false };
-    this._audioState = this.audio ? 'locked' : 'unavailable';
 
     this._outbox = new Outbox({
       holdCmdMs: (opts.holdCmdS ?? 30) * 1000,
@@ -113,6 +126,16 @@ export class VoiceClient extends Emitter {
     this._remembered = new Map();
     /** Passwords of joins waiting for their answer. */
     this._joinPasswords = new Map();
+    this._ref = 0; // the last command's `ref`
+    /** App data requests waiting for their answer: id → {resolve, reject, timer}. */
+    this._dataWaiting = new Map();
+    // The last id the library made. (From a random one below 2^52, so a page loaded again, or
+    // another tab, doesn't use the ids of requests the program has had.)
+    this._dataId = Math.floor(Math.random() * 2 ** 52);
+    /** App data not yet sent, in order: {id, text, waiting}; and whether one is going in pieces. */
+    this._dataQueue = [];
+    this._dataSending = false;
+    this._stopWake = null;
     this._conn = null; // the current try: {id, ws, hello, openedAt, helloAt}
     this._connSeq = 0;
     this._failures = 0;
@@ -148,32 +171,43 @@ export class VoiceClient extends Emitter {
     const p = new Promise((resolve, reject) => {
       this._first = { resolve, reject };
     });
-    // Known by the time connect() resolves.
-    const caps = this.checkCapabilities().catch(() => {});
     this._setState('connecting');
+    if (!this._stopWake && this.options.wake !== false) this._stopWake = watchWake(() => this._woke(), this.options.wakeTargets);
     this._open();
+    // Known by the time connect() resolves.
     return p.then(async (h) => {
-      await caps;
+      await this.checkCapabilities();
       return h;
     });
   }
 
-  /** What this browser can do: `{talk, listen}`. */
+  /**
+   * What this browser can do: `{talk, listen}`. Neither while voice is switched off. Makes
+   * no sound graph and asks for nothing.
+   */
   async checkCapabilities() {
-    let c = { talk: false, listen: false };
-    if (this.audio && typeof this.audio.capabilities === 'function') {
+    let c = null;
+    if (!this.features || this.features.voice) {
+      const given = this.audio ?? this.options.audio;
       try {
-        c = await this.audio.capabilities();
+        if (given === undefined) c = await detectCapabilities();
+        else if (given && typeof given.capabilities === 'function') c = await given.capabilities();
       } catch {
-        c = { talk: false, listen: false };
+        c = null;
       }
     }
+    // (Switched off while the browser was asked.)
+    if (!c || (this.features && !this.features.voice)) c = { talk: false, listen: false };
     this.capabilities = { talk: !!c.talk, listen: !!c.listen };
     return this.capabilities;
   }
 
   _setState(state, detail = {}) {
     this.state = state;
+    if (state === 'closed' && this._stopWake) {
+      this._stopWake();
+      this._stopWake = null;
+    }
     this.emit('state', state, detail);
   }
 
@@ -196,7 +230,10 @@ export class VoiceClient extends Emitter {
   _open() {
     this._retryTimer = null;
     if (this._closed) return;
-    const conn = { id: ++this._connSeq, ws: null, hello: false, openedAt: 0, helloAt: 0, ended: false };
+    const conn = { id: ++this._connSeq, ws: null, hello: false, openedAt: 0, helloAt: 0, ended: false, waking: false, atOnce: false };
+    // App data's pieces are counted and joined per connection.
+    conn.dataN = 0;
+    conn.parts = new PieceJoiner();
     this._conn = conn;
     let ws;
     try {
@@ -280,6 +317,8 @@ export class VoiceClient extends Emitter {
     this._stopKeepAlive();
     const wasOnline = conn.hello;
     this._outbox.dropped();
+    // App data is never sent again.
+    this._failData(new VoiceError('the link was lost before an answer', 'machine_offline', { what: 'data' }));
     this._pingsSent = 0;
     this._pongs = 0;
     this._pingAt = [];
@@ -305,7 +344,7 @@ export class VoiceClient extends Emitter {
       return;
     }
     const lived = wasOnline && this._now() - conn.helloAt >= LIVED_MS;
-    this._failures = lived ? 0 : this._failures + 1;
+    this._failures = lived || conn.atOnce ? 0 : this._failures + 1;
     const delayMs = Math.max(0, this.options.reconnectDelay(this._failures));
     this._setState('reconnecting', { why, attempt: this._failures, delayMs });
     this._retryTimer = this._timeout(() => this._open(), delayMs);
@@ -313,6 +352,7 @@ export class VoiceClient extends Emitter {
 
   _failAll(err) {
     this._outbox.clear(err);
+    this._failData(err);
     if (this._talk) this._endTalk('closed', err);
     this._stopDrain();
   }
@@ -375,6 +415,37 @@ export class VoiceClient extends Emitter {
     this._watchTimer = this._timeout(check, Math.min(500, this._deadMs() / 4));
   }
 
+  /**
+   * The page may have slept: the link is asked at once, and one that doesn't answer is
+   * replaced without waiting for the usual time. A wait before the next try ends now.
+   */
+  _woke() {
+    const conn = this._conn;
+    if (this._retryTimer) {
+      this._clear(this._retryTimer);
+      this._failures = 0;
+      this._open();
+      return;
+    }
+    if (!conn || !conn.hello || conn.waking) return;
+    const giveUp = () => {
+      conn.atOnce = true;
+      this._drop(conn, 'no answer after waking');
+    };
+    const k = this._pingsSent + 1;
+    this._ping();
+    if (this._pingsSent < k) {
+      giveUp();
+      return;
+    }
+    // Only this ping's pong counts: what came before the sleep may be delivered now.
+    conn.waking = true;
+    this._timeout(() => {
+      conn.waking = false;
+      if (conn === this._conn && this._pongs < k) giveUp();
+    }, this.options.wakePongMs ?? WAKE_PONG_MS);
+  }
+
   // ------------------------------------------------------------------ receiving
 
   _received(conn, data) {
@@ -389,10 +460,12 @@ export class VoiceClient extends Emitter {
     if (!conn.hello) {
       if (m.t === 'hello') this._hello(conn, m);
       else if (m.t === 'error') {
-        // The sign-in refused: final.
-        this._final = { why: m.error || 'sign-in refused', code: m.what === 'auth' ? 'auth' : 'refused' };
+        // The sign-in refused: final, but for a fault of the server's own (its store), which
+        // passes.
+        const why = m.error || 'sign-in refused';
+        if (m.code !== 'internal') this._final = { why, code: m.what === 'auth' ? 'auth' : 'refused' };
         this.emit('error', m);
-        this._drop(conn, this._final.why);
+        this._drop(conn, why);
       } else if (m.t === 'bye') {
         this._bye(conn, m);
       }
@@ -430,13 +503,19 @@ export class VoiceClient extends Emitter {
     if (m.frame_ms) this.frameMs = m.frame_ms;
     if (m.link && typeof m.link === 'object') this.link = { ...DEFAULT_LINK, ...m.link };
     this.talkDefault = this.me && this.me.talk_default !== undefined && this.me.talk_default !== null ? this.me.talk_default : null;
+    const switched = this._setFeatures(m.features);
     this._pushLimits();
+    const tell = () => {
+      this.emit('hello', m);
+      if (switched) this.emit('features', { ...this.features });
+    };
     if (!fresh) {
       // A second hello on the same session replaces what the client knew of itself.
       const keep = new Map();
       for (const id of this.joined.keys()) keep.set(id, this._remembered.get(id));
       this._remembered = keep;
-      this.emit('hello', m);
+      tell();
+      if (switched) this._tellCapabilities();
       return;
     }
     conn.helloAt = this._now();
@@ -444,7 +523,8 @@ export class VoiceClient extends Emitter {
     const first = this._first;
     this._first = null;
     this._setState('online');
-    this.emit('hello', m);
+    tell();
+    if (switched && !first) this._tellCapabilities();
     if (first) first.resolve(m);
     // A new session holds no channels of the old one: join them again before anything.
     const ids = new Set(this.channels.map((c) => c.id));
@@ -457,7 +537,7 @@ export class VoiceClient extends Emitter {
       }
       if (this.joined.has(id)) continue;
       again.push(id);
-      const msg = { t: 'join', channel: id };
+      const msg = { t: 'join', channel: id, ref: ++this._ref };
       if (password) msg.password = password;
       this._joinPasswords.set(id, password);
       const { entry } = this._outbox.add(msg, this._now(), (x) => x.t === 'joined' && x.channel === id);
@@ -472,6 +552,70 @@ export class VoiceClient extends Emitter {
     if (this._talk) this._talkResume();
   }
 
+  /** What is on for this person. Returns whether it changed. */
+  _setFeatures(f) {
+    // (A `hello` that doesn't say: all are on.)
+    const now = { voice: !f || f.voice !== false, messaging: !f || f.messaging !== false, data: !f || f.data !== false };
+    const before = this.features;
+    this.features = now;
+    if (now.voice) this._voiceOn();
+    else this._voiceOff();
+    return !before || before.voice !== now.voice || before.messaging !== now.messaging || before.data !== now.data;
+  }
+
+  /** What the browser can do, told again once a switch changed it. */
+  _tellCapabilities() {
+    this.checkCapabilities().then((c) => {
+      if (!this._closed) this.emit('capabilities', c);
+    });
+  }
+
+  /** Voice is on: the sound is made, unless the application wants none. */
+  _voiceOn() {
+    if (this.audio) return;
+    const own = this.options.audio === undefined;
+    const audio = own ? createBrowserAudio(this.options.audioOptions) : this.options.audio;
+    if (!audio) return;
+    this.audio = audio;
+    if (own || this._givenState === null) {
+      if (!own) this._givenState = 'locked';
+      if (typeof audio.attach === 'function') {
+        audio.attach({
+          state: (s) => {
+            if (!own) this._givenState = s;
+            if (this.audio === audio) this._setAudioState(s);
+          },
+          error: (e) => this.audio === audio && this.emit('audio_error', e),
+          stats: (s) => this.audio === audio && this.emit('stats', s),
+        });
+      }
+    }
+    for (const [channel, value] of this._volumes) if (audio.setVolume) audio.setVolume(channel, value);
+    if (this._muted !== null && audio.setMuted) audio.setMuted(this._muted);
+    this._setAudioState(own ? 'locked' : this._givenState);
+  }
+
+  /** Voice is off: the talk ends, the microphone and the sound are let go. */
+  _voiceOff() {
+    if (this._talk) this._endTalk('voice switched off', new VoiceError('voice is switched off', 'turned_off'));
+    const audio = this.audio;
+    this.audio = null;
+    if (audio) this._letAudioGo(audio);
+    this._setAudioState('unavailable');
+  }
+
+  /** The library's own is closed (a new one is made when needed); the application's rests. */
+  _letAudioGo(audio) {
+    if (this.options.audio === undefined) audio.close();
+    else if (audio.stopMic) audio.stopMic();
+  }
+
+  _setAudioState(s) {
+    if (this._audioState === s) return;
+    this._audioState = s;
+    this.emit('audio', s);
+  }
+
   _message(conn, m) {
     switch (m.t) {
       case 'hello':
@@ -482,6 +626,13 @@ export class VoiceClient extends Emitter {
         this._pingAt.shift();
         this._outbox.pong(this._pongs);
         break;
+      case 'features':
+        if (this._setFeatures(m)) {
+          this._pushLimits();
+          this.emit('features', { ...this.features });
+          this._tellCapabilities();
+        }
+        return;
       case 'channels':
         this.channels = Array.isArray(m.channels) ? m.channels : [];
         if (m.talk_default !== undefined) this.talkDefault = m.talk_default;
@@ -551,16 +702,32 @@ export class VoiceClient extends Emitter {
       case 'replay_end':
         if (this.audio && this.audio.replayEnded) this.audio.replayEnded();
         break;
+      case 'data':
+        this._dataPushed(m);
+        return;
+      case 'data_answer':
+        this._dataAnswered(m);
+        return;
+      case 'data_part': {
+        const text = conn.parts.add(m);
+        const whole = text === null ? null : parseMessage(text);
+        // Only app data comes in pieces.
+        if (whole && (whole.t === 'data' || whole.t === 'data_answer')) this._message(conn, whole);
+        return;
+      }
       case 'error':
-        if (m.what === 'join') {
-          const e = this._outbox.entries.find((x) => x.conn !== null && x.msg.t === 'join');
-          if (e) this._joinPasswords.delete(e.msg.channel);
-          if (e) this._remembered.delete(e.msg.channel);
-        }
-        if (m.what === 'talk') {
-          this._talkRefused('refused', m.error, m);
+        if (m.what === 'data') {
+          // Its `ref` is the request's id, not a command's.
+          const w = this._takeData(m.ref);
+          if (w) w.reject(new VoiceError(m.error, m.code || 'refused', { what: 'data', error: m.error }));
+        } else if (m.what === 'talk') {
+          this._talkRefused('refused', m.error, m, m.code);
         } else {
-          this._outbox.refuse(m.what, m.error);
+          const e = this._outbox.refuse(m);
+          if (e && e.msg.t === 'join') {
+            this._joinPasswords.delete(e.msg.channel);
+            this._remembered.delete(e.msg.channel);
+          }
         }
         break;
       case 'bye':
@@ -615,17 +782,17 @@ export class VoiceClient extends Emitter {
     this.stats.commandsDropped++;
     const err = new VoiceError(`not sent: waited too long (${e.msg.t})`, 'not-sent', { what: e.msg.t });
     e.reject(err);
-    this.emit('error', { t: 'error', what: e.msg.t, error: err.message });
+    this.emit('error', { t: 'error', what: e.msg.t, error: err.message, code: err.code });
   }
 
   /**
    * A command kept until confirmed. Resolves with its answer (`answer` given) or when the
-   * server has it.
+   * server has it. Its `ref` comes back in the server's refusal of it.
    */
   _command(msg, answer = null) {
     if (this._closed) return Promise.reject(new VoiceError('this client was closed', 'closed'));
     return new Promise((resolve, reject) => {
-      const { dropped } = this._outbox.add(msg, this._now(), answer, resolve, reject);
+      const { dropped } = this._outbox.add({ ...msg, ref: ++this._ref }, this._now(), answer, resolve, reject);
       for (const e of dropped) this._droppedCmd(e);
       this._flush();
     });
@@ -638,9 +805,10 @@ export class VoiceClient extends Emitter {
   send(msg) {
     if (!msg || typeof msg.t !== 'string') throw new TypeError('a command is an object with a t');
     if (msg.t === 'talk') throw new TypeError('use startTalk() and stopTalk()');
+    if (msg.t === 'data' || msg.t === 'data_part') throw new TypeError('use requestData()');
     if (msg.t === 'auth' || msg.t === 'ping' || msg.t === 'bye') throw new TypeError(`${msg.t} is the client's own`);
     if (msg.t === 'join') return this.join(msg.channel, { password: msg.password });
-    return this._command({ ...msg });
+    return this._command(msg);
   }
 
   /** Joins a channel; resolves with the server's `joined`. */
@@ -733,25 +901,149 @@ export class VoiceClient extends Emitter {
     return hasC ? { channel: to.channel } : { user: to.user };
   }
 
+  // ------------------------------------------------------------------ app data
+
+  /**
+   * A request to the site's program: resolves with its answer, `{status, payload}` (`payload`
+   * null where it gave none). Sent at most once, on the current session. Rejects with the
+   * server's `code`, or with `timeout`, `machine_offline`, `turned_off`, `too_large`, `bad_request`.
+   * @param {string} topic 1 to 64 of A-Z a-z 0-9 . _ / -
+   * @param {string} payload
+   * @param {{id?: string, timeoutMs?: number}} [opts] `id`: the application's own (the same
+   *   again for a retry), 1 to 64 bytes; left out, the library makes one
+   */
+  requestData(topic, payload, { id, timeoutMs = DATA_TIMEOUT_MS } = {}) {
+    const no = (why, code) => Promise.reject(new VoiceError(why, code, { what: 'data' }));
+    if (this._closed) return no('this client was closed', 'closed');
+    if (this.features && !this.features.data) return no('app data is switched off', 'turned_off');
+    if (!validTopic(topic)) return no('a topic is 1 to 64 of A-Z a-z 0-9 . _ / -', 'bad_request');
+    if (!validPayload(payload)) return no('a payload is a text', 'bad_request');
+    if (id !== undefined && !validId(id)) return no('an id is a text of 1 to 64 bytes', 'bad_request');
+    if (this._dataWaiting.has(id)) return no('a request with this id is still waiting', 'bad_request');
+    if (utf8Length(payload) > this._dataLimit('data_max_bytes', DATA_MAX_BYTES)) return no('the payload is too large', 'too_large');
+    const conn = this._conn;
+    if (!conn || !conn.hello) return no('not connected', 'machine_offline');
+    const wire = id ?? ++this._dataId;
+    return new Promise((resolve, reject) => {
+      const waiting = { resolve, reject, timer: null };
+      waiting.timer = this._timeout(() => {
+        this._takeData(wire);
+        reject(new VoiceError('no answer in time', 'timeout', { what: 'data' }));
+      }, timeoutMs);
+      this._dataWaiting.set(wire, waiting);
+      this._dataQueue.push({ id: wire, text: JSON.stringify({ t: 'data', id: wire, topic, payload }), waiting });
+      this._sendData(conn);
+    });
+  }
+
+  /** Calls `handler(topic, payload)` for each push of the site's program; returns a function that stops it. */
+  onData(handler) {
+    if (typeof handler !== 'function') throw new TypeError('a listener is a function');
+    return this.on('data', (d) => handler(d.topic, d.payload));
+  }
+
+  _dataLimit(name, fallback) {
+    return Number(this.link[name]) || fallback;
+  }
+
+  /**
+   * Sends the app data that waits, in order. A long message goes in pieces, each a task of
+   * its own, so sound and other messages (an SOS) go between them.
+   */
+  _sendData(conn) {
+    while (!this._dataSending) {
+      const job = this._dataQueue.shift();
+      if (!job) return;
+      // (One given up while it waited is not sent.)
+      const wanted = () => this._dataWaiting.get(job.id) === job.waiting;
+      if (!wanted()) continue;
+      const max = this._dataLimit('data_piece_bytes', DATA_PIECE_BYTES);
+      if (utf8Length(job.text) <= max) {
+        try {
+          conn.ws.send(job.text);
+        } catch {
+          return; // the connection is going: the request fails with it
+        }
+        continue;
+      }
+      const pieces = cutPieces(job.text, max);
+      const n = (conn.dataN = (conn.dataN + 1) >>> 0);
+      let i = 0;
+      this._dataSending = true;
+      const step = () => {
+        if (conn !== this._conn || conn.ended) return; // dropped with the connection
+        if (wanted()) {
+          if (conn.ws.bufferedAmount > max) {
+            this._timeout(step, DATA_BACKED_UP_MS);
+            return;
+          }
+          if (!this._sendText(conn, { t: 'data_part', n, i, of: pieces.length, s: pieces[i] })) return;
+          if (++i < pieces.length) {
+            nextTask(step);
+            return;
+          }
+        }
+        this._dataSending = false;
+        this._sendData(conn);
+      };
+      step();
+      return;
+    }
+  }
+
+  /** The request `id` stops waiting; returns it, or null. */
+  _takeData(id) {
+    const w = this._dataWaiting.get(id);
+    if (!w) return null;
+    this._dataWaiting.delete(id);
+    this._clear(w.timer);
+    return w;
+  }
+
+  _failData(err) {
+    this._dataQueue = [];
+    this._dataSending = false;
+    for (const id of [...this._dataWaiting.keys()]) this._takeData(id).reject(err);
+  }
+
+  _dataAnswered(m) {
+    const w = this._takeData(m.id);
+    if (w) w.resolve({ status: m.status, payload: typeof m.payload === 'string' ? m.payload : null });
+  }
+
+  _dataPushed(m) {
+    // (A push has no id.)
+    if ((m.id !== undefined && m.id !== null) || typeof m.topic !== 'string' || typeof m.payload !== 'string') return;
+    this.emit('data', { topic: m.topic, payload: m.payload });
+  }
+
   // ------------------------------------------------------------------ sound out
 
   /** Each channel's volume, 0–1 (more amplifies, up to 4); channel 0 is calls and talk to you. */
   setVolume(channel, value) {
+    this._volumes.set(channel, value);
     if (this.audio && this.audio.setVolume) this.audio.setVolume(channel, value);
   }
 
   /** Silences (or not) everything heard. */
   setMuted(muted) {
+    this._muted = !!muted;
     if (this.audio && this.audio.setMuted) this.audio.setMuted(!!muted);
   }
 
   /**
    * Starts the sound output (and, with `{microphone: true}`, asks for the microphone). Call
-   * it from a user's click or key press: browsers start sound only then.
+   * it from a user's click or key press: browsers start sound only then. There is no sound
+   * before the first `hello`, nor while voice is switched off.
    */
   unlockAudio(opts = {}) {
-    if (!this.audio || !this.audio.unlock) return Promise.reject(new VoiceError('no audio in this client', 'no-audio'));
-    return this.audio.unlock(opts);
+    if (this.features && !this.features.voice) return Promise.reject(new VoiceError('voice is switched off', 'turned_off'));
+    const audio = this.audio;
+    if (!audio || !audio.unlock) return Promise.reject(new VoiceError('no audio in this client', 'no-audio'));
+    // (Switched off while the browser asked: a microphone given only now is let go.)
+    return Promise.resolve(audio.unlock(opts)).finally(() => {
+      if (this.audio !== audio) this._letAudioGo(audio);
+    });
   }
 
   /** The sound output: `locked` (needs unlockAudio), `running`, `unavailable` or `closed`. */
@@ -819,7 +1111,12 @@ export class VoiceClient extends Emitter {
     } catch (e) {
       return Promise.reject(e instanceof VoiceError ? e : new VoiceError(e.message, 'bad-target'));
     }
-    if (!this.audio || !this.audio.startMic) return Promise.reject(new VoiceError('this client has no audio: it cannot talk', 'no-audio'));
+    const channel = this.channels.find((c) => c.id === t.channel);
+    if ((this.features && !this.features.voice) || (channel && channel.voice === false)) {
+      return Promise.reject(new VoiceError('voice is switched off', 'turned_off'));
+    }
+    const audio = this.audio;
+    if (!audio || !audio.startMic) return Promise.reject(new VoiceError('this client has no audio: it cannot talk', 'no-audio'));
     if (this._talk) this._endTalk('replaced', new VoiceError('replaced by another talk', 'replaced'), true);
     const frameMs = this._frameMsFor(t);
     const talk = {
@@ -840,11 +1137,16 @@ export class VoiceClient extends Emitter {
       talk.resolve = resolve;
       talk.reject = reject;
     });
-    this.audio
+    audio
       .startMic({ frameMs, onPacket: (b) => this._micPacket(talk, b) })
       .then(() => {
+        // (Switched off while the browser asked: a microphone given only now is let go.)
+        if (this.audio !== audio) {
+          this._letAudioGo(audio);
+          return;
+        }
         if (this._talk !== talk) {
-          if (!this._talk) this.audio.stopMic();
+          if (!this._talk) audio.stopMic();
           return;
         }
         if (!talk.held) {
@@ -855,6 +1157,7 @@ export class VoiceClient extends Emitter {
         this._sendTalkStart(talk);
       })
       .catch((e) => {
+        if (this.audio !== audio) this._letAudioGo(audio);
         if (this._talk !== talk) return;
         const err = e instanceof VoiceError ? e : new VoiceError(micMessage(e), micCode(e), { cause: e });
         this._endTalk('microphone', err);
@@ -939,12 +1242,12 @@ export class VoiceClient extends Emitter {
     this._endTalk(why, new VoiceError(`the talk ended: ${why}`, 'ended', { why }));
   }
 
-  _talkRefused(code, text, m) {
+  _talkRefused(why, text, m, code = why) {
     const talk = this._talk;
     if (!talk || talk.state !== 'starting' || talk.conn === null) return;
-    if (code === 'busy' && m.channel !== undefined && talk.target.channel !== undefined && m.channel !== talk.target.channel && !talk.target.all) return;
+    if (why === 'busy' && m.channel !== undefined && talk.target.channel !== undefined && m.channel !== talk.target.channel && !talk.target.all) return;
     this.stats.micDropped += talk.queue.length;
-    this._endTalk(code, new VoiceError(text, code, { by: m.by, channel: m.channel }));
+    this._endTalk(why, new VoiceError(text, code, { what: 'talk', error: text, by: m.by, channel: m.channel }));
   }
 
   /** The talk is over (or never was): the microphone stops, its promise settles. */
@@ -1040,7 +1343,8 @@ export class VoiceClient extends Emitter {
       this._first = null;
     }
     this._failAll(err);
-    if (this.audio && this.audio.close) this.audio.close();
+    const audio = this.audio ?? this.options.audio;
+    if (audio && audio.close) audio.close();
     this._audioState = 'closed';
     this._setState('closed', { why: 'closed' });
   }

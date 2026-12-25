@@ -1,6 +1,40 @@
 //! The switcher's media library: files, stills, playlists.
 
 use super::*;
+use crate::engine::{TitlePicture, TitlePictures};
+
+/// A file input's file, opened.
+#[cfg(feature = "ffmpeg")]
+pub(super) enum OpenFile {
+    /// A picture, decoded: held, not played.
+    Picture(Arc<Frame>),
+    Played(Box<idn_ffmpeg::player::MediaFile>),
+}
+
+/// What a saved input is made from, its files fetched and its addresses answered
+/// ([`MediaFiles::make_ready`]): adding it waits for nothing.
+pub(super) enum Ready {
+    /// Nothing there to open first.
+    AsSaved,
+    #[cfg(feature = "ffmpeg")]
+    File(OpenFile),
+    /// A list as kept, and its items as they are played.
+    #[cfg(feature = "ffmpeg")]
+    List(Value, Vec<idn_ffmpeg::player::ListItem>),
+    Slideshow(Slideshow),
+    /// A title, with its pictures from an address or the library read.
+    Title(Box<crate::title::Title>, TitlePictures),
+}
+
+/// Why a saved input's files aren't waited for any more.
+pub(super) const NOT_WAITED_FOR: &str = "no longer waited for";
+
+/// The library's item a `library:` name stands for: the one with that id, else the one at
+/// that place in the library (`FOLDER/FILE`).
+fn library_item<'a>(cat: &'a idn_library::Catalog, name: &str) -> Option<&'a idn_library::Item> {
+    cat.item(name)
+        .or_else(|| cat.items.iter().find(|i| i.path == name))
+}
 
 impl MediaFiles {
     /// The site's library and its catalog, as found in the last 30 s, else again.
@@ -33,13 +67,22 @@ impl MediaFiles {
     /// network address, as it is); a full path only inside the allowed folders
     /// ([`MediaFiles::roots`]); a name without a folder of its own in the machine's media
     /// folder (the Node's; without one, the switcher's own folder), so a saved show works
-    /// on any machine with the file there; `library:FOLDER/FILE` the site's media
-    /// library's item, fetched into the media folder at the same place the first time (or
+    /// on any machine with the file there; `library:FOLDER/FILE` (or `library:ID`) the site's
+    /// media library's item, fetched into the media folder at the same place the first time (or
     /// when the library's copy has another size) and played from there, the network not
     /// needed while it plays. A local path is checked again each time it is read (a link
     /// made meanwhile can't lead out). (any full path, and
     /// `file://` addresses, were read.)
     pub(super) fn resolve(&self, name: &str) -> Result<String, String> {
+        self.resolve_until(name, &|| false)
+    }
+
+    /// [`resolve`](Self::resolve), a fetch from the library ended once `gone` says so.
+    fn resolve_until(
+        &self,
+        name: &str,
+        gone: &(dyn Fn() -> bool + Sync),
+    ) -> Result<String, String> {
         if name.contains("://") {
             return network_address(name).map(|()| name.to_owned());
         }
@@ -51,49 +94,159 @@ impl MediaFiles {
             let (lib, cat) = self
                 .library(node)
                 .map_err(|e| format!("{name}: the site's library: {e}"))?;
-            let it = cat
-                .item(id)
+            let it = library_item(&cat, id)
                 .ok_or_else(|| format!("{name}: not in the site's library"))?;
-            if std::fs::metadata(&local).map(|m| m.len()).ok() != Some(it.size) {
-                lib.fetch(id, &local, &mut |_, _| {})
-                    .map_err(|e| format!("{name}: fetching it from the library: {e}"))?;
+            let id = it.id.as_str();
+            let here = || std::fs::metadata(&local).map(|m| m.len()).ok() == Some(it.size);
+            if !here() {
+                // (Fetched for another meanwhile: once is enough.)
+                let one = self.fetching.wait(local.clone(), usize::MAX, gone);
+                let _one = one.ok_or(NOT_WAITED_FOR)?;
+                if !here() {
+                    lib.fetch_until(id, &local, gone, &mut |_, _| {})
+                        .map_err(|e| format!("{name}: fetching it from the library: {e}"))?;
+                }
             }
             return self.confined(name, &local);
         }
         Ok(at)
     }
 
+    /// The names the saved input `x` is made from: those opened as it is made (its file, a
+    /// title's pictures), then those only looked up (a list's items, a slideshow's
+    /// pictures, each opened later on a thread of its own).
+    fn names_in(x: &Value) -> (Vec<&str>, Vec<&str>) {
+        fn each<'a>(list: &'a Value, key: &str) -> Vec<&'a str> {
+            let all = list.as_array().into_iter().flatten();
+            all.filter_map(|v| v.as_str().or_else(|| v[key].as_str()))
+                .collect()
+        }
+        let mut opened = each(&x["title"]["layers"], "file");
+        opened.extend(x["file"].as_str());
+        let mut looked_up = each(&x["list"]["items"], "path");
+        looked_up.extend(each(&x["slideshow"]["pictures"], "path"));
+        (opened, looked_up)
+    }
+
+    /// Whether making the saved input `x` opens a network address.
+    pub(super) fn opens_address(x: &Value) -> bool {
+        Self::names_in(x).0.iter().any(|n| n.contains("://"))
+    }
+
+    /// Whether making the saved input `x` asks the site's library (with no Node it is
+    /// refused at once).
+    pub(super) fn asks_library(&self, x: &Value) -> bool {
+        let (opened, looked_up) = Self::names_in(x);
+        let mut names = opened.iter().chain(&looked_up);
+        self.node.get().is_some() && names.any(|n| n.starts_with("library:"))
+    }
+
     /// Does the waiting there may be in making the saved input `x`: fetches what it is made
-    /// from out of the site's library (its file, a list's items, a slideshow's pictures)
-    /// and isn't on this machine yet, and tries its file's address (one that doesn't answer
-    /// can take minutes to say so). `gone` is asked before each of them: once it says so,
-    /// the rest isn't waited for.
-    pub(super) fn make_ready(&self, x: &Value, gone: &dyn Fn() -> bool) -> Result<(), String> {
+    /// from out of the site's library (its file, a title's pictures, a list's items, a
+    /// slideshow's pictures) and isn't on this machine yet, and opens the addresses it opens
+    /// (one that doesn't answer takes a while to be given up). What it opened is handed
+    /// over, not opened again as the input is added. `gone` is asked before each of them
+    /// and while a file is fetched: once it says so, the rest isn't waited for.
+    pub(super) fn make_ready(
+        &self,
+        x: &Value,
+        gone: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Ready, String> {
         let go_on = || match gone() {
-            true => Err("no longer waited for".to_owned()),
+            true => Err(NOT_WAITED_FOR.to_owned()),
             false => Ok(()),
         };
-        let items = x["list"]["items"].as_array().into_iter().flatten();
-        let pictures = x["slideshow"]["pictures"].as_array().into_iter().flatten();
-        let names: Vec<&str> = std::iter::once(&x["file"])
-            .chain(items.map(|i| &i["path"]))
-            .chain(pictures)
-            .filter_map(|n| n.as_str())
-            .filter(|n| n.starts_with("library:"))
-            .collect();
-        // (Twice: after a long fetch the catalog kept is an old one, and is asked for again
-        // here, not as the input is made.)
-        for name in names.iter().chain(&names) {
+        let (opened, looked_up) = Self::names_in(x);
+        let all = opened.iter().chain(&looked_up).copied();
+        for name in all.filter(|n| n.starts_with("library:")) {
             go_on()?;
-            self.resolve(name)?;
+            self.resolve_until(name, gone)?;
         }
         #[cfg(feature = "ffmpeg")]
-        if let Some(url) = x["file"].as_str().filter(|f| f.contains("://")) {
+        if let Some(name) = x["file"].as_str() {
             go_on()?;
-            let url = self.resolve(url)?;
-            idn_ffmpeg::media::probe(&url, &self.ff).map_err(|e| format!("{url}: {e}"))?;
+            return self.open_file(name).map(Ready::File);
         }
-        Ok(())
+        #[cfg(feature = "ffmpeg")]
+        if x["list"].is_object() {
+            let made = list_made(&x["list"], self)?;
+            let items = list_items(&made, self)?;
+            return Ok(Ready::List(made, items));
+        }
+        if x["title"].is_object() {
+            let title = crate::title::Title::from_json(&x["title"])?;
+            let mut pictures = TitlePictures::new();
+            // (A file of this machine is read once for all its titles, as they are set.)
+            let far = |n: &str| n.contains("://") || n.starts_with("library:");
+            for file in title.pictures().into_iter().filter(|n| far(n)) {
+                if !pictures.contains_key(file) {
+                    go_on()?;
+                    if let Some(p) = self.title_picture(file)? {
+                        pictures.insert(file.to_owned(), p);
+                    }
+                }
+            }
+            return Ok(Ready::Title(Box::new(title), pictures));
+        }
+        if x["slideshow"].is_object() {
+            return slideshow_from_json(&x["slideshow"], self).map(Ready::Slideshow);
+        }
+        Ok(Ready::AsSaved)
+    }
+
+    /// Opens a file input's file `name`: a picture is decoded.
+    #[cfg(feature = "ffmpeg")]
+    pub(super) fn open_file(&self, name: &str) -> Result<OpenFile, String> {
+        use idn_ffmpeg::player::{MediaFile, PlayerConfig};
+        let file = self.resolve(name)?;
+        if is_picture(&file) {
+            let frame = load_picture(&file).map_err(|e| format!("{name}: {e}"))?;
+            return Ok(OpenFile::Picture(Arc::new(frame)));
+        }
+        let opened = MediaFile::open(&file, &PlayerConfig::default());
+        let opened = opened.map_err(|e| format!("{file}: {e}"))?;
+        Ok(OpenFile::Played(Box::new(opened)))
+    }
+
+    /// A title's picture `file` read, as the titles' own loader reads it (`None`: this
+    /// build has none).
+    #[cfg(feature = "ffmpeg")]
+    fn title_picture(&self, file: &str) -> Result<Option<TitlePicture>, String> {
+        // (Its stamp first: a change while it is read is then seen after.)
+        let stamp = self.stamp(file);
+        let picture = load_title_picture(&self.resolve(file)?);
+        let picture = Arc::new(picture.map_err(|e| format!("{file}: {e}"))?);
+        Ok(Some(TitlePicture { picture, stamp }))
+    }
+
+    #[cfg(not(feature = "ffmpeg"))]
+    fn title_picture(&self, _file: &str) -> Result<Option<TitlePicture>, String> {
+        Ok(None)
+    }
+
+    /// A folder's entries (a list's or a slideshow's `folder`, §S.18): the folder named as
+    /// [`MediaFiles::resolve`] reads it, inside the allowed folders, and only its entries that
+    /// are files inside them too (a link out of them left out).
+    pub(super) fn listing(&self, folder: &str) -> Result<Vec<std::fs::DirEntry>, String> {
+        let roots = self.roots();
+        let dir = self.resolve(folder)?;
+        let dir = idn_common::fsutil::dir_inside(&roots, std::path::Path::new(&dir), None)
+            .ok_or_else(|| format!("folder {folder}: not a folder in the switcher's media, recordings or files folder"))?;
+        Ok(std::fs::read_dir(&dir)
+            .map_err(|e| format!("folder {folder}: {e}"))?
+            .filter_map(|e| e.ok())
+            .filter(|e| idn_common::fsutil::file_inside(&roots, &e.path(), None).is_some())
+            .collect())
+    }
+
+    /// Whether `name` is a folder there is (in the media folder unless a full path; a
+    /// library item or an address never is).
+    pub(super) fn is_dir(&self, name: &str) -> bool {
+        !name.starts_with("library:")
+            && !name.contains("://")
+            && self
+                .resolve(name)
+                .is_ok_and(|d| std::path::Path::new(&d).is_dir())
     }
 
     /// The file on this machine that `name` (not an address) stands for, not checked
@@ -164,11 +317,6 @@ impl MediaFiles {
 }
 
 impl Media {
-    /// Where a file input's name points ([`MediaFiles::resolve`]).
-    pub(super) fn resolve(&self, name: &str) -> Result<String, String> {
-        self.files.resolve(name)
-    }
-
     /// When the file `name` is read from was last changed ([`MediaFiles::stamp`]).
     pub(super) fn stamp(&self, name: &str) -> Option<crate::FileStamp> {
         self.files.stamp(name)
@@ -181,36 +329,11 @@ impl Media {
         all.last().expect("one from the start").clone()
     }
 
-    /// A folder's entries (a list's or a slideshow's `folder`, §S.18): the folder named as
-    /// [`Media::resolve`] reads it, inside the allowed folders, and only its entries that
-    /// are files inside them too (a link out of them left out).
-    pub(super) fn listing(&self, folder: &str) -> Result<Vec<std::fs::DirEntry>, String> {
-        let roots = self.files.roots();
-        let dir = self.resolve(folder)?;
-        let dir = idn_common::fsutil::dir_inside(&roots, std::path::Path::new(&dir), None)
-            .ok_or_else(|| format!("folder {folder}: not a folder in the switcher's media, recordings or files folder"))?;
-        Ok(std::fs::read_dir(&dir)
-            .map_err(|e| format!("folder {folder}: {e}"))?
-            .filter_map(|e| e.ok())
-            .filter(|e| idn_common::fsutil::file_inside(&roots, &e.path(), None).is_some())
-            .collect())
-    }
-
-    /// Whether `name` is a folder there is (in the media folder unless a full path; a
-    /// library item or an address never is).
-    pub(super) fn is_dir(&self, name: &str) -> bool {
-        !name.starts_with("library:")
-            && !name.contains("://")
-            && self
-                .resolve(name)
-                .is_ok_and(|d| std::path::Path::new(&d).is_dir())
-    }
-
-    /// Starts `path` playing; the address the switcher takes it from.
+    /// Starts `file` playing; the address the switcher takes it from.
     #[cfg(feature = "ffmpeg")]
-    pub(super) fn open(
+    pub(super) fn play(
         &self,
-        path: &str,
+        file: idn_ffmpeg::player::MediaFile,
         looped: bool,
     ) -> Result<(String, idn_ffmpeg::player::FilePlayer), String> {
         use idn_ffmpeg::player::{FilePlayer, IdleDecode, PlayerConfig};
@@ -219,14 +342,16 @@ impl Media {
         static N: AtomicU32 = AtomicU32::new(1);
         // A picture is a one-frame file: looped, it is sent again and again, so the
         // switcher's input (connecting just after) gets it.
-        let still = is_picture(path);
-        let p = FilePlayer::open(
+        let path = file.path().to_owned();
+        let still = is_picture(&path);
+        // (Its pass-through as `open_file` looked at it: the default.)
+        let p = FilePlayer::play(
             &self.publisher(),
             idn_open_protocol::api::OutputConfig::new(&format!(
                 "switcher media {}",
                 N.fetch_add(1, Ordering::Relaxed)
             )),
-            path,
+            file,
             self.ff.clone(),
             PlayerConfig {
                 looped: looped || still,
@@ -284,18 +409,19 @@ impl Media {
         Ok((i.address(), i))
     }
 
-    /// Starts a list (§S.18) playing: the address the switcher takes it from, and the list
-    /// as kept (its items with their ids).
+    /// Starts a list (§S.18), `v`, playing: `made` as kept ([`list_made`]), its `items` as
+    /// played ([`list_items`]). The address the switcher takes it from, and the list as
+    /// kept (its items with their ids).
     #[cfg(feature = "ffmpeg")]
-    pub(super) fn open_list(
+    pub(super) fn play_list(
         &self,
         v: &Value,
+        mut made: Value,
+        items: Vec<idn_ffmpeg::player::ListItem>,
     ) -> Result<(String, Value, idn_ffmpeg::player::ListPlayer), String> {
         use idn_ffmpeg::player::{ListConfig, ListPlayer};
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(1);
-        let mut made = list_made(v, self)?;
-        let items = list_items(&made, self)?;
         let p = ListPlayer::open(
             &self.publisher(),
             idn_open_protocol::api::OutputConfig::new(&format!(
@@ -421,5 +547,31 @@ pub(super) fn network_address(url: &str) -> Result<(), String> {
         Err(format!(
             "{url}: an http(s), rtsp(s), rtmp(s), srt, rist, udp, rtp or tcp address, or a file in the switcher's media, recordings or files folder"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A library name finds its item by id, and by where it is in the library; an id comes
+    /// first.
+    #[test]
+    fn a_library_name_is_an_id_or_a_place() {
+        let cat = idn_library::Catalog::from_json(&serde_json::json!({
+            "folders": ["co"],
+            "items": [
+                {"id": "a1", "path": "co/a.mp4", "size": 3},
+                {"id": "co/b.mp4", "path": "co/c.mp4", "size": 4},
+                {"id": "z9", "path": "co/b.mp4", "size": 5},
+            ],
+        }))
+        .expect("a catalog");
+        let id = |n: &str| library_item(&cat, n).map(|i| i.id.as_str());
+        assert_eq!(id("a1"), Some("a1"));
+        assert_eq!(id("co/a.mp4"), Some("a1"));
+        assert_eq!(id("co/b.mp4"), Some("co/b.mp4"), "the id first");
+        assert_eq!(id("co/c.mp4"), Some("co/b.mp4"));
+        assert_eq!(id("co/none.mp4"), None);
     }
 }

@@ -71,6 +71,8 @@ struct State {
 /// A source's GPU view: this plugin's device and the textures OBS draws.
 pub(crate) struct GpuView {
     pub hand: GpuHandIn,
+    /// Its pictures' read-back buffers.
+    down: idn_open_protocol::gpu::ReadBuffers,
     state: Mutex<State>,
 }
 
@@ -231,6 +233,7 @@ impl GpuView {
         let hand = device()?.hand.clone();
         Ok(GpuView {
             hand,
+            down: Default::default(),
             state: Mutex::new(State {
                 sharing: None,
                 sets: [None, None],
@@ -319,7 +322,9 @@ impl GpuView {
             let read;
             let planes: Vec<&[u8]> = match gpu {
                 Some(g) => {
-                    read = g.read_planes(&self.hand).map_err(|e| e.to_string())?;
+                    read = g
+                        .read_planes_kept(&self.hand, &self.down)
+                        .map_err(|e| e.to_string())?;
                     read.iter().map(Vec::as_slice).collect()
                 }
                 None => p.planes.iter().map(|pl| pl.data.as_slice()).collect(),

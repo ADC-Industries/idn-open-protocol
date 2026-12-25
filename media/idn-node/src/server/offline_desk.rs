@@ -780,8 +780,7 @@ impl NodeCore {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.creation_flags(idn_common::supervisor::CREATE_NO_WINDOW);
         }
         let (mut child, hold) =
             spawn_held(cmd).map_err(|e| format!("{}: {e}", idn.program.display()))?;

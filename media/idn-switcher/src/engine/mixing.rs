@@ -87,20 +87,19 @@ pub(super) fn compose_mix(
         return own(program);
     }
     let preview = fit(preview, drawer);
-    match m.kind {
+    // A luma wipe by its pattern's picture (a mix while it has none).
+    let pattern = match m.kind {
         Kind::Luma {
             pattern,
             soft,
             invert,
-        } => {
-            let p = source(Some(pattern), drawer);
-            let p = fit(p, drawer);
-            Composed::Owned(compose::luma(
-                &program, &preview, &p, soft, invert, m.position,
-            ))
-        }
-        kind => Composed::Owned(compose::transition(&program, &preview, kind, m.position)),
-    }
+        } => source(Some(pattern), drawer).map(|p| (fit(Some(p), drawer), soft, invert)),
+        _ => None,
+    };
+    Composed::Owned(match pattern {
+        Some((p, soft, invert)) => compose::luma(&program, &preview, &p, soft, invert, m.position),
+        None => compose::transition(&program, &preview, m.kind, m.position),
+    })
 }
 
 /// The virtual shot `id` as a mix's layer on the GPU: its camera's picture as it arrived,
@@ -114,7 +113,7 @@ fn shot_layer(
     (at, prog): (Instant, (usize, usize)),
 ) -> Option<MixLayer> {
     let slot = inputs.get(&id)?;
-    let Source::Virtual { input: cam, .. } = slot.source else {
+    let Source::Virtual { input: cam, .. } = *slot.source() else {
         return None;
     };
     let pic = shown(inputs.get(&cam)?)?;
@@ -236,26 +235,20 @@ fn compose_following(
         };
     }
     let preview = bus(vshot, m.preview, drawer);
-    match m.kind {
+    Composed::Owned(match m.kind {
+        // (A mix while its pattern has no picture.)
         Kind::Luma {
             pattern,
             soft,
             invert,
-        } => {
-            let p = cut(at_program_size(Some(pattern), drawer));
-            Composed::Owned(compose::luma(
-                &program, &preview, &p, soft, invert, m.position,
-            ))
-        }
+        } => match at_program_size(Some(pattern), drawer) {
+            Some(p) => compose::luma(&program, &preview, &cut(Some(p)), soft, invert, m.position),
+            None => compose::transition(&program, &preview, Kind::Mix, m.position),
+        },
         // (A stinger's clip plays on the program; the follower mixes as a dissolve.)
-        Kind::Stinger(_) => Composed::Owned(compose::transition(
-            &program,
-            &preview,
-            Kind::Mix,
-            m.position,
-        )),
-        kind => Composed::Owned(compose::transition(&program, &preview, kind, m.position)),
-    }
+        Kind::Stinger(_) => compose::transition(&program, &preview, Kind::Mix, m.position),
+        kind => compose::transition(&program, &preview, kind, m.position),
+    })
 }
 
 /// A crop as the GPU's layers take it.
@@ -408,7 +401,7 @@ pub(super) fn scene_worker(shared: &std::sync::Weak<Shared>, mut drawer: SceneDr
             && gpu_inputs
             && !inputs
                 .values()
-                .any(|s| matches!(s.source, Source::Delay { .. }));
+                .any(|s| matches!(s.source(), Source::Delay { .. }));
         for id in roots {
             draw_scene(id, &defs, &inputs, w, h, 0, &mut drawn, &mut drawer);
         }

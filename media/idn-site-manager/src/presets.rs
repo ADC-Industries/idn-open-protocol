@@ -27,7 +27,8 @@ fn routes_of(rx: &idn_open_protocol::xml::Element) -> Routes {
         .collect()
 }
 
-/// Every receiver's routes in the machines' reports now: `[{fingerprint, machine,
+/// Every receiver's routes in the machines' reports now (under the names
+/// [`crate::machines::named`] gave them): `[{fingerprint, machine,
 /// receiver, routes: [{ch, tx, tx_ch}]}]`.
 pub fn snapshot(reports: &[NodeReport]) -> Vec<Value> {
     let mut out = Vec::new();

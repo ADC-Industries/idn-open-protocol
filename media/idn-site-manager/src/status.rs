@@ -182,7 +182,7 @@ pub(crate) fn machine_list(
             // The Node's current name when it reports one (a rename from the panel
             // doesn't change the enrolment record): the one rule events name it by too.
             name: crate::machines::name_now(
-                report.and_then(|n| n.report.attr("name")),
+                report.and_then(|n| crate::machines::reported_name(&n.report)),
                 link_name,
                 enrolled_as,
             )
@@ -622,7 +622,7 @@ impl State {
                 version: o.version,
                 entries,
             },
-            audio: self.audio_value(&reports),
+            audio: self.audio_value(&crate::machines::named(a, &linked, reports)),
             // (A template's PIN as "pin_set", never its hash: the status is any role's,
             // and a short PIN's hash falls to an offline search.)
             templates: serde_json::Value::Array(
@@ -674,6 +674,13 @@ impl State {
                 .as_ref()
                 .map_or(serde_json::Value::Null, |m| m.settings()),
         }
+    }
+
+    /// The machines' reports now, each under its machine's name in this site
+    /// ([`crate::machines::named`]).
+    pub(super) fn named_reports(&self) -> Vec<idn_authority::NodeReport> {
+        let a = &self.authority;
+        crate::machines::named(a, &self.watch.linked.now(), a.node_reports())
     }
 
     /// The routing matrix's data (idn-routing.md §A.6): [`audio_json`] with the Discovery
@@ -743,8 +750,8 @@ fn query_ds_sources(port: u16) -> Vec<String> {
 }
 
 /// The routing matrix's data (idn-routing.md §A.6): transmitters (from the Nodes'
-/// reports, then the Discovery Server's other `sources` as 2-channel guesses) and
-/// receivers with their routes.
+/// `reports`, under the names [`crate::machines::named`] gave them, then the Discovery
+/// Server's other `sources` as 2-channel guesses) and receivers with their routes.
 pub(super) fn audio_json(
     reports: &[idn_authority::NodeReport],
     sources: &[String],

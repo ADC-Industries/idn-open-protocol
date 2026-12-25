@@ -7,6 +7,7 @@
 use super::*;
 use crate::iem::{FlowChannel, IemConfig};
 use idn_iem::wire::{self, Packet, Status};
+use idn_open_protocol::discovery::extra_source_name;
 use idn_open_protocol::trust::token::{self, Claims, Scope, TokenError};
 use idn_web::{TokenCheck, Who};
 use std::collections::HashMap;
@@ -571,7 +572,8 @@ impl Hub {
 
     /// The full name desk `desk`'s IDN output for the flow has, made or not.
     pub(super) fn full_name(&self, desk: &str) -> String {
-        self.publisher.full_name(&format!("{desk} {IEM_FLOW_NAME}"))
+        self.publisher
+            .full_name(&extra_source_name(desk, IEM_FLOW_NAME))
     }
 
     /// The sessions `s` (held) changed: where the frames go, built again and swapped in.
@@ -708,7 +710,7 @@ impl Flow {
             self.out = None;
             *sh.iem.source.lock_ok() = None;
             if !self.chans.is_empty() {
-                let name = format!("{} {IEM_FLOW_NAME}", sh.cfg.name);
+                let name = extra_source_name(&sh.cfg.name, IEM_FLOW_NAME);
                 let cfg = OutputConfig {
                     audio_labels: self.chans.iter().map(FlowChannel::label).collect(),
                     roles: vec![IEM_ROLE.into()],

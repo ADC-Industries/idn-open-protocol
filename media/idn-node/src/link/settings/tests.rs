@@ -468,11 +468,11 @@ fn what_needs_a_restart() {
     let a: crate::link::modules::Settings =
         toml::from_str("name = \"a\"\n[outbox]\nmax_mb = 10").unwrap();
     let mut b = a.clone();
-    assert!(restart_needed(&a, &b, "a", "HOST").is_empty());
+    assert!(restart_needed(&a, &b, Some("a"), "HOST").is_empty());
     b.outbox = None;
     b.name = Some("b".into());
     assert_eq!(
-        restart_needed(&a, &b, "a", "HOST"),
+        restart_needed(&a, &b, Some("a"), "HOST"),
         ["the machine's name", "the outbox's limit"]
     );
 }
@@ -486,24 +486,28 @@ fn the_name_needs_a_restart_only_when_it_differs_from_the_running_one() {
     let other: crate::link::modules::Settings = toml::from_str("name = \"Desk\"").unwrap();
     // Running on the computer's name; the file now names it the same (a `module set
     // node`, `module on node`, the Node saving its document): nothing to restart for.
-    assert!(restart_needed(&none, &node2, "NODE2", "NODE2").is_empty());
+    assert!(restart_needed(&none, &node2, Some("NODE2"), "NODE2").is_empty());
     // Unchanged.
-    assert!(restart_needed(&node2, &node2, "NODE2", "NODE2").is_empty());
-    assert!(restart_needed(&none, &none, "NODE2", "NODE2").is_empty());
+    assert!(restart_needed(&node2, &node2, Some("NODE2"), "NODE2").is_empty());
+    assert!(restart_needed(&none, &none, Some("NODE2"), "NODE2").is_empty());
     // Set to the same with spaces round it: the same name.
     let spaced: crate::link::modules::Settings = toml::from_str("name = \" NODE2 \"").unwrap();
-    assert!(restart_needed(&none, &spaced, "NODE2", "NODE2").is_empty());
+    assert!(restart_needed(&none, &spaced, Some("NODE2"), "NODE2").is_empty());
     // Really another.
     assert_eq!(
-        restart_needed(&node2, &other, "NODE2", "NODE2"),
+        restart_needed(&node2, &other, Some("NODE2"), "NODE2"),
         ["the machine's name"]
     );
     // Changed and changed back.
-    assert!(restart_needed(&other, &node2, "NODE2", "NODE2").is_empty());
+    assert!(restart_needed(&other, &node2, Some("NODE2"), "NODE2").is_empty());
     // Taken out while running on a set name: the computer's at the next start.
     assert_eq!(
-        restart_needed(&other, &none, "Desk", "NODE2"),
+        restart_needed(&other, &none, Some("Desk"), "NODE2"),
         ["the machine's name"]
     );
-    assert!(restart_needed(&node2, &none, "NODE2", "NODE2").is_empty());
+    assert!(restart_needed(&node2, &none, Some("NODE2"), "NODE2").is_empty());
+    // A Node holds the name: never (a site's name for the machine, left with that site,
+    // was said to need a restart).
+    assert!(restart_needed(&other, &none, None, "NODE2").is_empty());
+    assert!(restart_needed(&none, &other, None, "NODE2").is_empty());
 }

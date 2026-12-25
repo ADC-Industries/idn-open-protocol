@@ -255,3 +255,13 @@ fn four_two_zero_chroma_fills_two_rows() {
         }
     }
 }
+
+/// The test switch lowers the limit, never raises it; what isn't a number is passed over.
+#[test]
+fn the_most_bytes_are_the_devices_or_the_switchs() {
+    assert_eq!(at_most(1 << 30, None), 1 << 30);
+    assert_eq!(at_most(1 << 30, Some(" 64 ")), 64 << 20);
+    assert_eq!(at_most(1 << 30, Some("4096")), 1 << 30);
+    assert_eq!(at_most(1 << 30, Some("lots")), 1 << 30);
+    assert_eq!(at_most(1 << 30, Some("18446744073709551615")), 1 << 30);
+}

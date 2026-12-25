@@ -242,7 +242,8 @@ pub(crate) static ROWS: &[Row] = &[
             Ok(())
         }),
         document: ByDocument::Diff(|now, want, c| {
-            if want.name != now.name {
+            // (The default given as a name: set on purpose from then on.)
+            if want.name != now.name || want.name_set != now.name_set {
                 c.name = Some(want.name.clone());
             }
         }),

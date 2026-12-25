@@ -156,6 +156,7 @@ pub(crate) fn apply_to(s: &mut Settings, p: &Prepared) -> io::Result<bool> {
     }
     if let Some(n) = c.name.as_ref().map(|n| n.trim()).filter(|n| !n.is_empty()) {
         s.name = n.to_owned();
+        s.name_set = true;
     }
     if let Some(h) = &p.lan_hash {
         s.lan_password = h.clone();
@@ -321,7 +322,7 @@ impl NodeCore {
 
     /// [`Self::set`] with `changing` held by the caller (a site's message, checked to be
     /// from the active membership under the same hold).
-    fn set_held(&self, mut c: Change) -> io::Result<()> {
+    pub(in crate::server) fn set_held(&self, mut c: Change) -> io::Result<()> {
         // Locked by the site (N4, idn-site-manager.md §SM.3): changes come from the Site Manager only, and the
         // lock itself too.
         if !c.from_site && (c.site_lock.is_some() || self.site_locked()) {
@@ -387,6 +388,13 @@ impl NodeCore {
             base.sitemanager.on = false;
         }
         let s = base;
+        // The hosting program runs this machine's Site Manager: no second one on its ports,
+        // and no password of another written where its folder may be.
+        if (sitemanager_hash.is_some() || (s.sitemanager.on && !before.sitemanager.on))
+            && self.has_hosted_site_manager()
+        {
+            return Err(undo_slots(super::site_here::hosted_already()));
+        }
         // Its folder, and the password in it, before the save: failing after it left a
         // site running with none, and the panel's retry skipped making it.
         if s.sitemanager.on || sitemanager_hash.is_some() {
@@ -605,6 +613,11 @@ impl NodeCore {
         if let Err(e) = table::refused(m) {
             return no(reply, e);
         }
+        // Only the active site's, whatever it asks: one switched away from has no say here
+        // (its commands and update offers were still taken).
+        if self.enrollment().is_none_or(|e| !Arc::ptr_eq(&e, from)) {
+            return no(reply, other_site());
+        }
         // A command from the site (a client's Site page: identify, restart a service, the
         // logs; `idn_open_protocol::node::command`): the one handler, as over the link.
         if let Some(c) = idn_open_protocol::node::command::Command::from_node_set(m) {
@@ -623,10 +636,6 @@ impl NodeCore {
         // The site's settings for this machine over the trust connection (§N.45): taken
         // as the link's are (one push, two ways: idn-site-manager.md §SM.5.3).
         if let Some(v) = m.attr(super::sites::SITE_SETTINGS) {
-            // (Only the active site's: one switched away from has no say here.)
-            if self.enrollment().is_none_or(|e| !Arc::ptr_eq(&e, from)) {
-                return no(reply, other_site());
-            }
             return match serde_json::from_str::<serde_json::Value>(v) {
                 Ok(cfg) if cfg.is_object() => {
                     if self.take_site_settings(cfg) {
@@ -799,11 +808,14 @@ impl NodeCore {
         if let Err(e) = table::refused(m) {
             return no(reply(), e);
         }
+        let switched = || self.settings().site.as_deref() != Some(slot);
         if let Some(v) = m.attr("update_available") {
+            if switched() {
+                return no(reply(), other_site());
+            }
             self.take_update_available(v);
             return ok();
         }
-        let switched = || self.settings().site.as_deref() != Some(slot);
         if let Some(v) = m.attr(super::sites::SITE_SETTINGS) {
             if switched() {
                 return no(reply(), other_site());

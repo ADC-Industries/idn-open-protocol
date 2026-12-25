@@ -65,6 +65,8 @@ impl Service {
             .as_str()
             .filter(|n| !n.is_empty() && n.len() <= 64)
             .ok_or("name: 1–64 characters")?;
+        // (Held from the read to the write: of two templates saved at once, one was lost.)
+        let _saving = self.saving.lock_ok();
         // (One that can't be read is set aside, not saved over.)
         let mut all: serde_json::Map<String, Value> =
             super::super::saved::load_saved_value(TEMPLATES_FILE)

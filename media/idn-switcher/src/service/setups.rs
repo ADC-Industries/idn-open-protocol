@@ -1,6 +1,7 @@
 //! Setups: saved and loaded, inputs restored, undo.
 
 use super::kept_program::Part;
+use super::media::Ready;
 use super::saved::{made_from, new_uid, uid_in};
 use super::*;
 
@@ -9,6 +10,17 @@ type Apply = fn(&Switcher, u32, &Value) -> Result<(), String>;
 
 /// How long after a saved setting couldn't be given back it is tried again.
 const TRY_AGAIN: Duration = Duration::from_secs(4);
+
+/// File `file` of a setup that has none of it: an object for those kept by the inputs'
+/// uids and the multiview, a list for the rest. (A list in one read as an object was set
+/// aside as damaged at each load.)
+fn absent(file: &str) -> Value {
+    if file == MULTIVIEW_FILE || SETTING_FILES.contains(&file) {
+        json!({})
+    } else {
+        json!([])
+    }
+}
 
 /// An input as the state to keep has it.
 struct KeptInput {
@@ -88,21 +100,15 @@ impl Service {
             let v = match files.get(*f) {
                 _ if *f == AUDIO_OFFSETS_FILE => Value::Object(offsets.clone()),
                 Some(v) => v.clone(),
-                None if [FILTERS_FILE, CAMERAS_FILE, MULTIVIEW_FILE, KEEP_ACTIVE_FILE]
-                    .contains(f) =>
-                {
-                    json!({})
-                }
-                None => json!([]),
+                None => absent(f),
             };
             if *f != SHOW_FILE || !v.is_array() {
                 let _ = Self::write_state_file(f, &v);
             }
         }
-        // The last setup's leftovers go (shots waiting for their camera, inputs that
-        // couldn't be made, scenes' layers whose input wasn't here): this one's own take
-        // their place, as at the start.
-        self.unrestored.lock_ok().clear();
+        // The last setup's leftovers go (shots waiting for their camera, scenes' layers whose
+        // input wasn't here): this one's own take their place, as at the start. (Its inputs
+        // still to be made went with the others; one this setup has too waits on.)
         self.unplaced_items.lock_ok().clear();
         // What is kept for each input read again now, before they come (each new one then
         // takes its own as at start). (The count moves with the shots' list held: the
@@ -117,20 +123,7 @@ impl Service {
             let _ = self.sw.timer(&n, TimerAction::Remove);
         }
         self.restore_timers();
-        for x in &left {
-            if let Err(e) = self.restore_input(x) {
-                idn_open_protocol::log::log(&format!(
-                    "switcher: the setup's input {} wasn't made ({e}); kept in the saved inputs",
-                    x["label"].as_str().unwrap_or("?")
-                ));
-                // (Its scenes' layers are kept by `restore_scenes`, as its input isn't
-                // here.)
-                self.unrestored.lock_ok().push(Unmade {
-                    saved: x.clone(),
-                    error: e,
-                });
-            }
-        }
+        self.restore_inputs("setup's", left);
         // (From the setup, not from its files just written: a command that saves the scenes
         // as they are meanwhile, or the mixes' thread, may have written over those.)
         self.restore_globals(list(GLOBALS_FILE));
@@ -152,7 +145,17 @@ impl Service {
                 notes.join("; ")
             ));
         }
-        *self.show.lock_ok() = crate::show::Runner::new(show);
+        // (Its file written again, with the show held: a cue fired meanwhile wrote the old
+        // show over it. As the setup has it, with what this build can't read; a setup
+        // without one: the empty show.)
+        {
+            let mut r = self.show.lock_ok();
+            let _ = match files.get(SHOW_FILE).filter(|v| v.is_object()) {
+                Some(v) => Self::write_state_file(SHOW_FILE, v),
+                None => Self::write_state_file(SHOW_FILE, &show.to_json()),
+            };
+            *r = crate::show::Runner::new(show);
+        }
         self.show_errors.lock_ok().clear();
         *self.undo.lock_ok() = UndoLog::default();
         // (What was saved half loaded goes.)
@@ -214,12 +217,60 @@ impl Service {
     /// had: its id (`None`: a shot waiting for its camera). An error quotes none of its
     /// secrets.
     pub(super) fn restore_input(&self, x: &Value) -> Result<Option<u32>, String> {
-        self.make_saved_input(x).map_err(|e| hide_in_text(&e, x))
+        let ready = self.media.files.make_ready(x, &|| false);
+        let ready = ready.map_err(|e| hide_in_text(&e, x))?;
+        self.restore_ready(x, ready)
     }
 
-    fn make_saved_input(&self, x: &Value) -> Result<Option<u32>, String> {
+    /// [`restore_input`](Self::restore_input), `ready` being what `x` is made from: no
+    /// address, nor the site's library, is waited for.
+    pub(super) fn restore_ready(&self, x: &Value, ready: Ready) -> Result<Option<u32>, String> {
+        self.make_saved_input(x, ready)
+            .map_err(|e| hide_in_text(&e, x))
+    }
+
+    fn make_saved_input(&self, x: &Value, ready: Ready) -> Result<Option<u32>, String> {
         let label = x["label"].as_str().unwrap_or("Title");
         let uid = uid_in(x).map_or_else(new_uid, str::to_owned);
+        match ready {
+            Ready::AsSaved => {}
+            #[cfg(feature = "ffmpeg")]
+            Ready::File(file) => {
+                let r = self.add_saved_file(x, file)?;
+                return Ok(r["id"].as_u64().map(|i| i as u32));
+            }
+            #[cfg(feature = "ffmpeg")]
+            Ready::List(made, items) => {
+                let (addr, made, player) = self.media.play_list(&x["list"], made, items)?;
+                let id = self
+                    .sw
+                    .add_input_as(label, Source::Network(addr), &uid)
+                    .map_err(|e| e.to_string())?;
+                self.media.lists.lock_ok().insert(id, (made, player));
+                return Ok(Some(id));
+            }
+            Ready::Slideshow(show) => {
+                let id = self
+                    .sw
+                    .add_input_as(label, Source::Slideshow(show), &uid)
+                    .map_err(|e| e.to_string())?;
+                return Ok(Some(id));
+            }
+            Ready::Title(title, pictures) => {
+                // (First: one that can't be drawn yet leaves the place held for it as it is.)
+                self.sw.check_title(&title, &pictures)?;
+                let id = self
+                    .sw
+                    .add_input_as(label, Source::Title, &uid)
+                    .map_err(|e| e.to_string())?;
+                if let Err(e) = self.sw.set_title_with(id, *title, pictures) {
+                    // (Not left here empty, to be saved in its place.)
+                    let _ = self.sw.remove_input(id);
+                    return Err(e);
+                }
+                return Ok(Some(id));
+            }
+        }
         // Files, pictures, colours and network sources: as `add_input` adds them.
         if x["file"].is_string() || x["colour"].is_string() || x["network"].is_string() {
             let r = self.add_saved_input(x)?;
@@ -237,42 +288,11 @@ impl Service {
                 .insert(id, (url.to_owned(), ingest));
             return Ok(Some(id));
         }
-        #[cfg(feature = "ffmpeg")]
-        if x["list"].is_object() {
-            let (addr, made, player) = self.media.open_list(&x["list"])?;
-            let id = self
-                .sw
-                .add_input_as(label, Source::Network(addr), &uid)
-                .map_err(|e| e.to_string())?;
-            self.media.lists.lock_ok().insert(id, (made, player));
-            return Ok(Some(id));
-        }
         if x["ptz"].is_object() || x["virtual"].is_object() {
             if !self.make_shot(x) {
                 self.pending_shots.lock_ok().push(x.clone());
             }
             return Ok(None);
-        }
-        if x["title"].is_object() {
-            let t = crate::title::Title::from_json(&x["title"])?;
-            let id = self
-                .sw
-                .add_input_as(label, Source::Title, &uid)
-                .map_err(|e| e.to_string())?;
-            if let Err(e) = self.sw.set_title(id, t) {
-                // (Not left here empty, to be saved in its place.)
-                let _ = self.sw.remove_input(id);
-                return Err(e);
-            }
-            return Ok(Some(id));
-        }
-        if x["slideshow"].is_object() {
-            let show = slideshow_from_json(&x["slideshow"], &self.media)?;
-            let id = self
-                .sw
-                .add_input_as(label, Source::Slideshow(show), &uid)
-                .map_err(|e| e.to_string())?;
-            return Ok(Some(id));
         }
         Err("not an input the setup keeps".into())
     }
@@ -603,7 +623,8 @@ impl Service {
                     step(
                         format!("removing {label}"),
                         "restore_input",
-                        json!({"old_id": id?, "input": body, "delay": offset}),
+                        json!({"old_id": id?, "input": body, "delay": offset,
+                            "waiting": i["source"]["waiting"].is_string()}),
                     )
                 }
             }
@@ -921,7 +942,19 @@ impl Service {
     pub(super) fn run_step(&self, cmd: &str, body: &Value) -> Result<Value, String> {
         match cmd {
             "restore_input" => {
-                let id = self.restore_input(&body["input"])?;
+                // (One still to be made waits again, as it did.)
+                let id = if body["waiting"] == true {
+                    // (Not while one is added: a try from before it was removed, just then
+                    // adding it, took this place for its own, and it went for good.)
+                    let id = {
+                        let _restoring = self.restoring.lock_ok();
+                        self.hold_place(body["input"].clone(), NOT_ANSWERED.to_owned())
+                    };
+                    self.ask_retry();
+                    id
+                } else {
+                    self.restore_input(&body["input"])?
+                };
                 self.save_sources();
                 if let Some(id) = id {
                     let (picture, sound) = delays_from(&body["delay"]);
@@ -1076,5 +1109,23 @@ pub(super) fn saved_delay(v: &Value) -> Value {
     match delays_from(v) {
         (0, 0) => Value::Null,
         (picture_ms, sound_ms) => json!({"picture_ms": picture_ms, "sound_ms": sound_ms}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A setup without one of its files leaves that one empty in the shape it is read in.
+    #[test]
+    fn a_file_a_setup_lacks_is_empty_in_its_own_shape() {
+        for f in SETTING_FILES {
+            assert!(absent(f).is_object(), "{f}");
+        }
+        assert!(absent(SCENE_SNAPSHOTS_FILE).is_object());
+        assert!(absent(MULTIVIEW_FILE).is_object());
+        for f in [SOURCES_FILE, SCENES_FILE, MIXES_FILE, TIMERS_FILE] {
+            assert!(absent(f).is_array(), "{f}");
+        }
     }
 }

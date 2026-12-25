@@ -86,9 +86,29 @@ pub struct Config {
     /// `IDN_SITE_HOST_SPKI` / `IDN_SITE_HOST_NAME` (as the Node sets them for the Site
     /// Manager it runs), after a restore only.
     pub host: Option<(String, String)>,
+    /// The endpoint of this machine's IDN Node, when it isn't where programs look by
+    /// themselves (`idn_node::host::Config::endpoint` of a Node in the same program): given
+    /// as `IDN_NODE` to the programs the Site Manager runs (the site media gateway, Voice's
+    /// feeds). `None`: the link server's own ([`crate::link::server::Config::node`]), else
+    /// as this program's environment says.
+    pub node: Option<String>,
     /// IDN Voice (§SM.12): one per Site Manager, its HTTPS on `IDN_VOICE_HTTPS` (29203;
     /// `off`: none) and at `/voice` on the link component's HTTP port when that runs.
     pub voice: bool,
+    /// Text messages in it: `None` as `voice`. `Some(true)` with `voice` off: Voice runs with
+    /// messages alone. Neither on: it doesn't run ([`voice_options`](Self::voice_options)).
+    pub messaging: Option<bool>,
+    /// IDN's programs folder (`idn-codec`, `rclone`, …) when it isn't the host program's
+    /// own; one for the whole process, set before anything here looks for a program (Voice
+    /// looks for `idn-codec` once, as it starts). The same folder as a Node in the process
+    /// has (`idn_node::host::Config::programs_dir`), whichever starts first: another one
+    /// than is set already fails the start. `None`: as it is.
+    pub programs_dir: Option<PathBuf>,
+    /// The name its log lines start with (`[name] …`), to tell several Site Managers in one
+    /// process apart; its link component's lines too, in place of that one's own
+    /// ([`crate::link::server::Config::log_name`]). `None`: the link component's, when it
+    /// runs and has one.
+    pub log_name: Option<String>,
     /// The link component (§SM.2.5, idn-link.md): machines from outside over the link,
     /// and the `/api/…` API on HTTP, sharing this Site Manager's site authority, folder
     /// and MQTT broker; `None`: none.
@@ -96,10 +116,29 @@ pub struct Config {
 }
 
 impl Config {
-    /// The name the Site Manager's log lines start with: its link component's
-    /// ([`crate::link::server::Config::log_name`]), when it runs and has one.
+    /// What Voice is started with: each option sets the site's switch (`voice_on`,
+    /// `messaging_on`) only where it differs from the last start's, so a switch changed
+    /// while Voice ran stays as it is over a restart.
+    pub fn voice_options(&self) -> idn_voice::model::StartOptions {
+        idn_voice::model::StartOptions {
+            voice: self.voice,
+            messaging: self.messaging,
+        }
+    }
+
+    /// The name the Site Manager's log lines start with: its own ([`Config::log_name`]),
+    /// else its link component's ([`crate::link::server::Config::log_name`]), when it runs
+    /// and has one.
     pub(crate) fn log_name(&self) -> Option<String> {
-        self.link.as_ref().and_then(|l| l.server.log_name.clone())
+        self.log_name
+            .clone()
+            .or_else(|| self.link.as_ref().and_then(|l| l.server.log_name.clone()))
+    }
+
+    /// The Node's endpoint for the programs it runs ([`Config::node`]).
+    pub(crate) fn node_endpoint(&self) -> Option<String> {
+        let link = || self.link.as_ref().and_then(|l| l.server.node.clone());
+        self.node.clone().or_else(link)
     }
 }
 

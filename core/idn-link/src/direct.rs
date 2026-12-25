@@ -16,7 +16,7 @@
 //!
 //! A path that hears nothing from the far side within [`FIRST_ANSWER`] failed (a symmetric
 //! NAT, a firewall): [`Direct::open`]'s port reports it ([`Direct::state`]), and the program falls back to
-//! the site link's compressed copy. Paths idle for [`IDLE`] end.
+//! the site link's compressed copy. Paths that hear nothing for [`IDLE`] end.
 
 use crate::machine::client::LinkClient;
 use crate::punch::{DIRECT_ASK, DIRECT_STUN};
@@ -35,7 +35,8 @@ use tokio::sync::mpsc;
 
 /// A path that heard nothing from the far side in this long failed.
 pub const FIRST_ANSWER: Duration = Duration::from_secs(5);
-/// A path with no datagram either way for this long ends.
+/// A path that hears nothing from the far side for this long ends (whatever this side
+/// still sends into it).
 pub const IDLE: Duration = Duration::from_secs(30);
 /// The most paths at once, each way.
 pub const MAX_PATHS: usize = 64;
@@ -122,6 +123,8 @@ pub struct Direct {
     ports: Mutex<HashMap<SocketAddr, Arc<Port>>>,
     /// Paths running now, both ways.
     running: std::sync::atomic::AtomicUsize,
+    /// Set once by [`Direct::stop`]: the paths running end.
+    ended: tokio::sync::watch::Sender<bool>,
 }
 
 /// A port given for one far source.
@@ -142,7 +145,29 @@ impl Direct {
             asker,
             ports: Mutex::default(),
             running: Default::default(),
+            ended: tokio::sync::watch::Sender::new(false),
         })
+    }
+
+    /// Ends them all: the ports [`Direct::open`] gave closed, the paths both ways ended (the
+    /// program that keeps them stopped). A path asked for after it ends at once.
+    pub fn stop(&self) {
+        self.ended.send_replace(true);
+        // (Let go of outside the lock.)
+        let ports = std::mem::take(&mut *self.ports.lock_ok());
+        drop(ports);
+    }
+
+    /// `path` until it ends or [`Direct::stop`] ends it.
+    async fn until_stopped(&self, path: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+        let mut ended = self.ended.subscribe();
+        let stopped = async {
+            let _ = ended.wait_for(|e| *e).await;
+        };
+        tokio::select! {
+            r = path => r,
+            () = stopped => Ok(()),
+        }
     }
 
     /// How the port for `to` is doing.
@@ -239,7 +264,7 @@ impl Direct {
             self.running
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tokio::spawn(async move {
-                let r = me.path_here(&sock, from, to, rx).await;
+                let r = me.until_stopped(me.path_here(&sock, from, to, rx)).await;
                 me.running
                     .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 if let Some(p) = me.ports.lock_ok().get(&to) {
@@ -291,32 +316,31 @@ impl Direct {
             }
         };
         let mut buf = vec![0u8; MAX_DATAGRAM];
-        let mut heard = false;
+        let mut heard = None;
         let start = Instant::now();
         loop {
-            let wait = if heard {
-                IDLE
-            } else {
-                FIRST_ANSWER.saturating_sub(start.elapsed())
-            };
+            let wait = wait_left(start, heard, IDLE);
             tokio::select! {
                 d = rx.recv() => match d {
                     Some(d) => { let _ = sock.send_to(&d, far).await; }
                     None => return Ok(()),
                 },
                 r = sock.recv_from(&mut buf) => {
-                    let (n, from) = r?;
+                    let (n, from) = match r {
+                        Ok(x) => x,
+                        Err(e) if one_datagrams(&e) => continue,
+                        Err(e) => return Err(e),
+                    };
                     if from != far || buf[..n] == PUNCH_PACKET {
                         continue;
                     }
-                    if !heard {
-                        heard = true;
+                    if heard.replace(Instant::now()).is_none() {
                         worked(true);
                     }
                     let _ = port.send_to(&buf[..n], receiver).await;
                 }
                 _ = tokio::time::sleep(wait) => {
-                    return if heard {
+                    return if heard.is_some() {
                         Ok(())
                     } else {
                         worked(false);
@@ -385,8 +409,11 @@ impl Direct {
         };
         let me = self.clone();
         tokio::spawn(async move {
-            punch(&sock, from).await;
-            if let Err(e) = path_there(&sock, from, &local).await {
+            let path = async {
+                punch(&sock, from).await;
+                path_there(&sock, from, &local, IDLE).await
+            };
+            if let Err(e) = me.until_stopped(path).await {
                 idn_open_protocol::log::log(&format!("direct link from {from}: {e}"));
             }
             me.running
@@ -402,32 +429,59 @@ impl Drop for Port {
     }
 }
 
+/// How long a path that began at `start` still waits for a datagram from the far side,
+/// `heard` the last one's time. (Counted anew at each turn, what this side sent alone
+/// kept a dead path open.)
+fn wait_left(start: Instant, heard: Option<Instant>, idle: Duration) -> Duration {
+    match heard {
+        Some(at) => idle.saturating_sub(at.elapsed()),
+        None => FIRST_ANSWER.saturating_sub(start.elapsed()),
+    }
+}
+
+/// Whether a receive error is about one datagram sent before (nobody at its port just
+/// then: the other end not there yet, or starting again), so the path goes on. (It ended
+/// the path.)
+fn one_datagrams(e: &io::Error) -> bool {
+    idn_common::backoff::retry_at_once(e) || e.kind() == io::ErrorKind::ConnectionRefused
+}
+
 /// The path at the source's machine: datagrams from `far` to the source, its answers back.
-async fn path_there(sock: &UdpSocket, far: SocketAddr, local: &UdpSocket) -> io::Result<()> {
+/// Ends once nothing came from `far` for `idle`.
+async fn path_there(
+    sock: &UdpSocket,
+    far: SocketAddr,
+    local: &UdpSocket,
+    idle: Duration,
+) -> io::Result<()> {
     let (mut a, mut b) = (vec![0u8; MAX_DATAGRAM], vec![0u8; MAX_DATAGRAM]);
-    let mut heard = false;
+    let mut heard = None;
     let start = Instant::now();
     loop {
-        let wait = if heard {
-            IDLE
-        } else {
-            FIRST_ANSWER.saturating_sub(start.elapsed())
-        };
+        let wait = wait_left(start, heard, idle);
         tokio::select! {
             r = sock.recv_from(&mut a) => {
-                let (n, from) = r?;
+                let (n, from) = match r {
+                    Ok(x) => x,
+                    Err(e) if one_datagrams(&e) => continue,
+                    Err(e) => return Err(e),
+                };
                 if from != far || a[..n] == PUNCH_PACKET {
                     continue;
                 }
-                heard = true;
+                heard = Some(Instant::now());
                 let _ = local.send(&a[..n]).await;
             }
             r = local.recv(&mut b) => {
-                let n = r?;
+                let n = match r {
+                    Ok(n) => n,
+                    Err(e) if one_datagrams(&e) => continue,
+                    Err(e) => return Err(e),
+                };
                 let _ = sock.send_to(&b[..n], far).await;
             }
             _ = tokio::time::sleep(wait) => {
-                return if heard {
+                return if heard.is_some() {
                     Ok(())
                 } else {
                     Err(io::Error::new(io::ErrorKind::TimedOut, "nothing came through the punched path"))
@@ -575,5 +629,82 @@ mod tests {
         }
         assert_eq!(got.as_deref(), Some(&b"hello"[..]));
         assert_eq!(here.state(to).map(|s| s.0), Some(true), "worked");
+        // Stopped: its port is let go of, and nothing comes through any more.
+        here.stop();
+        assert_eq!(here.state(to), None);
+        let end = Instant::now() + Duration::from_secs(5);
+        while std::net::UdpSocket::bind(port).is_err() {
+            assert!(Instant::now() < end, "the port stays taken");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Two sockets on loopback, and a third connected to `to`.
+    async fn sockets(to: SocketAddr) -> (UdpSocket, UdpSocket, UdpSocket) {
+        let bind = || UdpSocket::bind("127.0.0.1:0");
+        let (sock, far, local) = (
+            bind().await.unwrap(),
+            bind().await.unwrap(),
+            bind().await.unwrap(),
+        );
+        local.connect(to).await.unwrap();
+        (sock, far, local)
+    }
+
+    /// The far side gone while the source here goes on sending: the path ends all the same.
+    #[test]
+    fn a_path_that_only_sends_ends() {
+        crate::machine::client::runtime().block_on(async {
+            let source = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (sock, far, local) = sockets(source.local_addr().unwrap()).await;
+            let (at, from) = (sock.local_addr().unwrap(), far.local_addr().unwrap());
+            let to = local.local_addr().unwrap();
+            let sending = tokio::spawn(async move {
+                loop {
+                    let _ = source.send_to(b"media", to).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            // Heard once, then nothing more.
+            far.send_to(b"hello", at).await.unwrap();
+            let idle = Duration::from_millis(300);
+            let ended = tokio::time::timeout(
+                Duration::from_millis(1800),
+                path_there(&sock, from, &local, idle),
+            )
+            .await;
+            sending.abort();
+            ended.expect("the path ended").unwrap();
+        });
+    }
+
+    /// Nobody at the source's port for a moment (it starts again): the path is still there
+    /// when the source is back.
+    #[test]
+    fn a_path_outlives_a_source_that_starts_again() {
+        crate::machine::client::runtime().block_on(async {
+            let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = gone.local_addr().unwrap();
+            drop(gone);
+            let (sock, far, local) = sockets(port).await;
+            let (at, from) = (sock.local_addr().unwrap(), far.local_addr().unwrap());
+            let path = tokio::spawn(async move { path_there(&sock, from, &local, IDLE).await });
+            far.send_to(b"early", at).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!path.is_finished(), "the path goes on");
+            let source = UdpSocket::bind(port).await.unwrap();
+            let mut b = [0u8; 64];
+            let mut got = None;
+            for _ in 0..10 {
+                far.send_to(b"hello", at).await.unwrap();
+                let wait = Duration::from_millis(100);
+                if let Ok(Ok((n, _))) = tokio::time::timeout(wait, source.recv_from(&mut b)).await {
+                    got = Some(b[..n].to_vec());
+                    break;
+                }
+            }
+            path.abort();
+            assert_eq!(got.as_deref(), Some(&b"hello"[..]));
+        });
     }
 }

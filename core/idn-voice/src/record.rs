@@ -375,6 +375,23 @@ impl<F: Cut> Rec<F> {
     }
 }
 
+/// How old the disk's free space may be when a recording starts.
+const DISK_LOOK: Duration = Duration::from_secs(60);
+
+/// The line for the log when the recordings' disk went from the level `was` to another
+/// ([`idn_web::problems::disk_level`]), kept in `was`.
+fn disk_said(was: &mut &'static str, free: u64, total: u64) -> Option<String> {
+    let now = idn_web::problems::disk_level(free, total, was);
+    if now == std::mem::replace(was, now) {
+        return None;
+    }
+    let gb = free as f64 / 1e9;
+    Some(match now {
+        "" => format!("voice: the recordings' disk has room again ({gb:.1} GB left)"),
+        level => format!("voice: {level}: the recordings' disk is almost full ({gb:.1} GB left)"),
+    })
+}
+
 /// The writer's thread: every recording's file, until the queue's senders are all gone.
 /// A file still open then (a talk the hub never ended, the hub dropped) keeps what it was
 /// given: with no entry, it is listed from its note at the next start. A recording the disk
@@ -395,6 +412,8 @@ fn write_all<F: Cut>(
             &format!("voice: recording {id}: its file can't be written, it ends here: {e}"),
         );
     };
+    // How full the disk was at the last recording's start: each change said once.
+    let mut disk = "";
     // When what waits is given to the files; none: nothing waits.
     let mut due: Option<Instant> = None;
     loop {
@@ -419,6 +438,12 @@ fn write_all<F: Cut>(
         match m {
             Msg::Open(t) => {
                 let id = t.id;
+                if let Some((free, total)) =
+                    idn_open_protocol::diag::free_space_seen(dir, DISK_LOOK)
+                    && let Some(said) = disk_said(&mut disk, free, total)
+                {
+                    crate::log_as(log_name, &said);
+                }
                 let p = path(dir, id);
                 let file = p
                     .parent()
@@ -684,6 +709,20 @@ pub fn remove(dir: &Path, id: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The disk filling up is said once for each level, and that there is room again.
+    #[test]
+    fn a_filling_disk_is_said_once_a_level() {
+        const GB: u64 = 1_000_000_000;
+        let mut was = "";
+        let mut said = |free: u64| disk_said(&mut was, free, 100 * GB);
+        assert_eq!(said(50 * GB), None);
+        assert!(said(4 * GB).unwrap().contains("warning: "));
+        assert_eq!(said(4 * GB), None);
+        assert!(said(GB / 2).unwrap().contains("error: "));
+        assert!(said(50 * GB).unwrap().contains("room again (50.0 GB left)"));
+        assert_eq!(said(50 * GB), None);
+    }
 
     fn packet(b: &[u8]) -> Arc<[u8]> {
         Arc::from(b)

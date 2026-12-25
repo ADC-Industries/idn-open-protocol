@@ -806,6 +806,8 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::Receiver<Job>) {
     // reach, with the tries that failed in a row at each.
     let mut elsewhere: BTreeSet<ClipAt> = BTreeSet::new();
     let mut away: BTreeMap<Option<ClipPlace>, u32> = BTreeMap::new();
+    // Those not in the host's list with removals owed there (said).
+    let mut unlisted: BTreeSet<Option<ClipPlace>> = BTreeSet::new();
     let mut looked = false;
     let mut waiting = Waiting::default();
     // Uploads and removals that failed.
@@ -842,13 +844,13 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::Receiver<Job>) {
             while sending.len() + removing.len() < most {
                 if let Some(id) = uploads.pop_first() {
                     sending.insert(id);
-                    work.spawn(upload(sh.clone(), id));
+                    work.spawn(uploading(sh.clone(), id));
                 } else if let Some(key) = deletes.pop_first() {
                     removing.insert(key.clone());
-                    work.spawn(delete(sh.clone(), key));
+                    work.spawn(deleting(sh.clone(), key));
                 } else if let Some(id) = again.pop_first() {
                     sending.insert(id);
-                    work.spawn(upload(sh.clone(), id));
+                    work.spawn(uploading(sh.clone(), id));
                 } else {
                     break;
                 }
@@ -886,7 +888,7 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::Receiver<Job>) {
                 None => open = false,
             },
             Some(done) = work.join_next(), if !work.is_empty() => {
-                // (A task that panicked: what it held is marked, sent at the next start.)
+                // (Uploads and removals always end with what became of them.)
                 let Ok(done) = done else { continue };
                 match done {
                     Done::Uploaded(id) => {
@@ -940,6 +942,7 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::Receiver<Job>) {
                         removing.remove(&key);
                         tries.remove(&key);
                         away.remove(&key.place);
+                        unlisted.remove(&key.place);
                         *sh.last_error.lock_ok() = None;
                     }
                     Done::DeleteElsewhere(key, why) => {
@@ -965,6 +968,14 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::Receiver<Job>) {
                             let (same, others): (BTreeSet<ClipAt>, BTreeSet<ClipAt>) =
                                 deletes.into_iter().partition(|k| k.place == key.place);
                             deletes = others;
+                            if !not_found(&e) {
+                                unlisted.remove(&key.place);
+                            } else if unlisted.insert(key.place.clone()) {
+                                sh.log(&format!(
+                                    "{} still to be removed where they were put, which isn't in the list now: they wait for it ({e})",
+                                    same.len() + 1
+                                ));
+                            }
                             for k in same.into_iter().chain([key]) {
                                 let n = tries.failed(&k);
                                 tries.wait(k, n, due);
@@ -1097,6 +1108,21 @@ fn prepare(sh: &Shared, id: u64) -> Prepared {
         channel.as_deref(),
     );
     Prepared::Send(key, body)
+}
+
+/// [`upload`], or one that panicked (the host's store is its own code) held until the next
+/// start. (Its place among those at once was lost, and after a few nothing was sent.)
+async fn uploading(sh: Arc<Shared>, id: u64) -> Done {
+    tokio::spawn(upload(sh, id))
+        .await
+        .unwrap_or_else(|e| Done::Held(id, format!("sending it: {e}")))
+}
+
+/// [`delete`], or one that panicked still owed at the next start, as [`uploading`].
+async fn deleting(sh: Arc<Shared>, at: ClipAt) -> Done {
+    tokio::spawn(delete(sh, at.clone()))
+        .await
+        .unwrap_or_else(|e| Done::DeleteElsewhere(at, format!("removing it: {e}")))
 }
 
 /// Sends recording `id`: its entry marked with its object once the bucket confirmed it,
@@ -1413,6 +1439,8 @@ mod tests {
                 latency: None,
                 talkback: false,
                 dispatch_line: false,
+                voice: true,
+                messaging: true,
             })
             .unwrap();
         let id = record(&hub, Some(crew.id), "ann");
@@ -1554,6 +1582,63 @@ mod tests {
         for id in refused {
             assert!(crate::record::path(&d, id).exists(), "kept on disk");
         }
+    }
+
+    /// A bucket whose code panics for the recordings of `mallory`, and at every removal.
+    struct Panics(Arc<MemoryClips>);
+
+    impl ClipStore for Panics {
+        fn put(&self, key: &str, body: Vec<u8>, content_type: &str) -> ClipFuture<'_, ()> {
+            assert!(!key.contains("mallory"), "a test's panic");
+            self.0.put(key, body, content_type)
+        }
+        fn get(&self, key: &str) -> ClipFuture<'_, Option<Vec<u8>>> {
+            self.0.get(key)
+        }
+        fn has(&self, key: &str) -> ClipFuture<'_, bool> {
+            self.0.has(key)
+        }
+        fn delete(&self, _: &str) -> ClipFuture<'_, ()> {
+            panic!("a test's panic")
+        }
+    }
+
+    /// Uploads and removals that panic, more than there are at once, take no place from the
+    /// next: a newer recording is sent, and what they held stays marked for the next start.
+    #[test]
+    fn a_panic_holds_up_no_others() {
+        let d = idn_common::testing::TempDir::new("voice-clips-panic");
+        let hub = Hub::with_recordings(
+            store_in(&d),
+            d.to_path_buf(),
+            Arc::new(NoHost),
+            None,
+            Recordings::Bucket(ClipsConfig {
+                store: Arc::new(Panics(MemoryClips::new())),
+                place: None,
+                settings: quick(),
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(quick().uploads, 2);
+        let held: Vec<u64> = (0..3).map(|_| record(&hub, None, "mallory")).collect();
+        let sent: Vec<u64> = (0..2).map(|_| record(&hub, None, "ann")).collect();
+        wait_until("those after them sent", || {
+            hub.recordings_status().uploaded == 2
+        });
+        assert_eq!(hub.store.clip_uploads().unwrap(), held);
+        for id in sent {
+            let gone = hub.store.remove_transmission(id).unwrap().unwrap();
+            hub.clips().unwrap().delete(gone.clip().unwrap());
+        }
+        wait_until("both removals owed, with why", || {
+            let s = hub.recordings_status();
+            s.delete_waiting == 2 && s.last_error.is_some()
+        });
+        record(&hub, None, "bob");
+        wait_until("a newer one sent", || hub.recordings_status().uploaded == 3);
+        assert_eq!(hub.store.clip_deletes().unwrap().len(), 2);
     }
 
     /// A recording not sent before a stop is sent after the next start.

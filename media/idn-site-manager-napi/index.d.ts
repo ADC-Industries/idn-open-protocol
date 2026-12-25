@@ -66,8 +66,28 @@ export interface EndpointOptions {
    * Voice's QUIC is on the process's door, reached by handsets that send the site's name
    * (voiceInfo()'s `link.server_name`) as the TLS server name. Voice that can't start is
    * logged and voiceInfo() says `enabled: false`; the endpoint runs on.
+   *
+   * Voice runs when `voice` or `messaging` is true. The two are what the site starts with:
+   *
+   * | Given | At the first start |
+   * |---|---|
+   * | neither, or both false | Voice doesn't run |
+   * | `voice: true` | voice and messaging on |
+   * | `messaging: true` | messaging only |
+   * | `voice: true, messaging: false` | voice only |
+   *
+   * setFeatures() (or `POST /voice/api/settings`) changes them while it runs. At a later
+   * start an option counts only where it differs from the one Voice last started with, so a
+   * change made meanwhile outlives a restart with the same options.
    */
   voice?: boolean;
+  /**
+   * Text messages in IDN Voice (default: as `voice`). True without `voice`: Voice runs with
+   * messages alone: no talk, call, recording or feed; sign-in, presence and SOS as always.
+   * False with `voice`: no text is sent or read (those kept stay kept). See `voice` for
+   * when it counts.
+   */
+  messaging?: boolean;
   /**
    * The inbox, the dead letters, what goes down and the tokens kept. Left out: the defaults.
    * Unlike the options around it, the keys inside are snake_case, as in the tenants file.
@@ -418,7 +438,7 @@ export interface EndpointInfo {
   linkHost: string | null;
   linkPort: number | null;
   caFingerprint: string | null;
-  /** The `voice` option: Voice at `/voice` on the link's port. */
+  /** Voice at `/voice` on the link's port: the option `voice` or `messaging` is on. */
   voice: boolean;
   version: string;
 }
@@ -449,9 +469,40 @@ export interface VoiceInfo {
    * picks this endpoint's Voice, and a handset that sends another reaches none.
    */
   link?: { port: number; addrs: string[]; cert_sha256: string; server_name?: string };
+  /** What is on for the site now. */
+  features?: VoiceFeatures;
   latency?: 'standard' | 'low' | 'datagram';
   /** The channels with `talkback` on. */
   talkback?: string[];
+}
+
+/** What is switched on for the site in IDN Voice (its settings `voice_on`, `messaging_on` and `data_on`). */
+export interface VoiceFeatures {
+  /** Talks, calls, feeds and recordings. */
+  voice: boolean;
+  /** Text messages. */
+  messaging: boolean;
+  /** App data: `voice.data` requests and sendData(). On unless switched off, whatever the other two are. */
+  data: boolean;
+}
+
+/**
+ * One of Voice's sessions (`voiceSessions()`). `session` is its number while Voice runs (a
+ * restart begins again); `connected` false: its connection is gone and it may still resume.
+ */
+export interface VoiceSession {
+  /** The person's key (`person:U17`), as sendData() takes it. */
+  key: string;
+  session: number;
+  name: string;
+  connected: boolean;
+}
+
+/** What setFeatures() changes; one left out stays as it is. */
+export interface FeaturesChange {
+  voice?: boolean;
+  messaging?: boolean;
+  data?: boolean;
 }
 
 export type Tags = Record<string, string>;
@@ -581,7 +632,7 @@ export interface ErrorMessage {
 /** Voice's notices on the stream (`VoiceMessage.type`). */
 export type VoiceNoticeType =
   | 'voice.sos' | 'voice.sos_realert' | 'voice.sos_ack' | 'voice.talk_start' | 'voice.talk_end'
-  | 'voice.message' | 'voice.presence';
+  | 'voice.message' | 'voice.presence' | 'voice.data' | 'voice.session';
 
 /**
  * One of Voice's live notices (with `voice`): an SOS, its re-alert and acknowledgement, a
@@ -591,6 +642,9 @@ export type VoiceNoticeType =
  * none of those before it, so read `GET /voice/api/presence` and `GET /voice/api/sos` for the
  * state at its start. A reader that falls behind by more than the room
  * (`inbox.voice_notices`, 1024) loses the oldest (`Health.voice_notices_dropped`).
+ *
+ * `voice.data` and `voice.session` (app data) are on this stream alone, not on MQTT; their
+ * bodies are `VoiceDataBody` and `VoiceSessionBody`.
  */
 export interface VoiceMessage {
   msg: 'voice';
@@ -608,6 +662,40 @@ export interface VoiceMessage {
    * handset and person with `dispatch` (whether they have that permission).
    */
   body: Record<string, unknown>;
+}
+
+/**
+ * `voice.data`'s body: a signed-in person's app asks the application something on Voice's
+ * connection. Answer with answerData(request, …) within the site's `data_timeout_s` (10 s);
+ * after that the app was told `timeout`. At most once: nothing is stored, and a request whose
+ * reader goes away or falls behind is never sent again. An app told `timeout` can't know
+ * whether its request was handled: it asks again with the same `id`, and the application
+ * tells the repeats apart by it (the engine doesn't). With no stream open the app is refused
+ * `not_running` at once; with 4096 requests waiting for their answer, or half the room for
+ * notices (`inbox.voice_notices`) unread, `too_many`.
+ */
+export interface VoiceDataBody {
+  /** For answerData(). */
+  request: number;
+  /** The app's own id for it. */
+  id: string;
+  /** Who asks: told by the engine from the session's sign-in, never by the app. */
+  from: { key: string; session: number; name: string };
+  topic: string;
+  /** The app's text, which the engine doesn't read or log. */
+  payload: string;
+}
+
+/**
+ * `voice.session`'s body: a session started, resumed on a new connection, or ended (signed
+ * out, or not back in its time). Changes from now on only: read voiceSessions() after the
+ * stream's hello for those there are.
+ */
+export interface VoiceSessionBody {
+  what: 'started' | 'resumed' | 'ended';
+  key: string;
+  session: number;
+  name: string;
 }
 
 export type StreamMessage =
@@ -642,7 +730,7 @@ export type RefusalCode =
   | 'bad_request' | 'machine_offline' | 'machine_refused' | 'timeout' | 'code_wrong'
   | 'code_used' | 'code_expired' | 'code_revoked' | 'no_link' | 'no_site' | 'in_site'
   | 'in_use' | 'conflict' | 'busy' | 'too_many' | 'too_large' | 'no_room' | 'not_running'
-  | 'unsupported' | 'outside_failed' | 'archived' | 'ffmpeg_not_found' | 'internal';
+  | 'turned_off' | 'unsupported' | 'outside_failed' | 'archived' | 'ffmpeg_not_found' | 'internal';
 
 /** What every method here rejects with or throws: a refusal, or a failure of its own. */
 export declare class IdnError extends Error {
@@ -956,6 +1044,8 @@ export interface VoiceRecordingsHealth {
  * its database): Voice's `GET /voice/api/status` and the log have it.
  */
 export interface VoiceHealth {
+  /** What is switched on for the site. */
+  features: VoiceFeatures;
   store: VoiceStoreHealth;
   /**
    * The site's Voice settings can't be read: Voice runs on the defaults and removes no
@@ -1270,8 +1360,39 @@ export declare class Endpoint {
   snapshot(dir: string, opts?: { voiceRecordings?: boolean }): Promise<Record<string, unknown>>;
   audit(opts?: { after?: number; n?: number }): Promise<unknown[]>;
 
-  /** Where phones find Voice (`voice` option); `{ enabled: false }` without it. */
+  /** Where phones find Voice (`voice` or `messaging` option); `{ enabled: false }` without. */
   voiceInfo(): Promise<VoiceInfo>;
+  /**
+   * Switches voice, messaging and app data on or off for the site while Voice runs; one left
+   * out stays as it is (`{}` reads them). Resolves to all three as they are now. It counts at
+   * once: talks and calls end when voice goes off, clients are told, texts stay kept. Voice
+   * and messaging off: Voice runs on with sign-in, presence, SOS and app data only. Kept over a restart with the same options.
+   * Audited as `voice.settings`. Refused: `not_running` when Voice doesn't run on this
+   * endpoint, `conflict` while the site's Voice settings can't be read.
+   */
+  setFeatures(change: FeaturesChange): Promise<VoiceFeatures>;
+  /**
+   * Answers a `voice.data` notice (`body.request`), once. `status` is the application's own
+   * word (1 to 32 of a-z, 0-9, _); `payload` at most `data_max_bytes` (16384 bytes of UTF-8).
+   * Resolved: handed on, not that it arrived. Refused: `not_found` when it isn't waiting any
+   * more (answered, or too late), `bad_request` or `too_large` (it still waits after these
+   * two), `not_running` when Voice doesn't run on this endpoint.
+   */
+  answerData(request: number, status: string, payload?: string): Promise<void>;
+  /**
+   * Pushes `payload` under `topic` (1 to 64 of A-Z, a-z, 0-9, `.`, `_`, `/`, `-`) to every
+   * session of the people `keys` that is connected now; `sessions`: how many it was handed to.
+   * At most once: nothing is stored for people who aren't there, and 0 is no error. For more,
+   * send again with an id of the application's own in the payload. Refused: `turned_off`,
+   * `too_large`, `bad_request`, `not_running` when Voice doesn't run on this endpoint.
+   */
+  sendData(keys: string[], topic: string, payload: string): Promise<{ sessions: number }>;
+  /**
+   * Voice's sessions now, for an application that starts: read after its stream's hello
+   * (`voice.session` tells the changes from then on). `not_running` when Voice doesn't run on
+   * this endpoint.
+   */
+  voiceSessions(): Promise<VoiceSession[]>;
 
   /**
    * Hands an `/idn/link` WebSocket upgrade (with `voice`, `/voice/ws` too) from the
@@ -1307,8 +1428,9 @@ export declare class Endpoint {
    *
    * The sockets handed over with handleUpgrade() are closed by the time it resolves:
    * each is ended, what was still buffered for its client is written (1 s at most), and
-   * it is destroyed, so the application's HTTP server can close at once whatever the
-   * clients do.
+   * it is destroyed. So are the responses of handleRequest(); one whose answer isn't whole
+   * is cut, not ended. The application's HTTP server can close at once whatever the clients
+   * do.
    *
    * Memory: by the time it resolves the endpoint's runtime and its threads have ended and
    * what the engine held is freed; on Linux with glibc the allocator is then asked to give
@@ -1359,7 +1481,7 @@ export declare function setLogMode(mode: 'json' | 'plain' | 'off'): void;
  * IDN's programs folder for the whole process: where an endpoint's Voice finds
  * `idn-codec` (its channels as sources, its IEM feeds) as it starts; unless set, the
  * folder of Node.js's own executable. Set it before the first endpoint with `voice`
- * starts. Once per process: false when it was set already.
+ * starts. Once per process: false when another is set already, which stays.
  */
 export declare function setProgramsDir(dir: string): boolean;
 export declare const version: string;

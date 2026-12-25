@@ -39,6 +39,13 @@ pub const SUPPORTED: &[(&str, u32)] = &[
 #[doc(hidden)]
 pub const IDENTIFY: &str = "identify/1";
 
+/// Whether a peer's message lists the extension `token` (`name/version`) in its
+/// `x_idn_ext`.
+pub(crate) fn lists(e: &Element, token: &str) -> bool {
+    e.attr("x_idn_ext")
+        .is_some_and(|l| l.split_whitespace().any(|t| t == token))
+}
+
 /// The most channels a `channels/1` list names (§E.21.1).
 pub const MAX_CHANNEL_LIST: usize = 256;
 
@@ -265,9 +272,7 @@ impl Active {
 
     /// Whether the peer's `ndi_version` makes `secure/1` active with our key id (§E.8.2).
     pub fn secure_with(peer: &crate::control::Element, our_key_id: &str) -> bool {
-        peer.attr("x_idn_ext")
-            .is_some_and(|l| l.split_whitespace().any(|t| t == "secure/1"))
-            && peer.attr("x_idn_keyid") == Some(our_key_id)
+        lists(peer, "secure/1") && peer.attr("x_idn_keyid") == Some(our_key_id)
     }
 
     pub fn has(&self, name: &str) -> bool {

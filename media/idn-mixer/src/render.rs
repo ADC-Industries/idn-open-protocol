@@ -295,7 +295,7 @@ impl Spec {
             Value::String(s) => {
                 let s = s.trim();
                 // (A hidden name: a folder the library's look never lists.)
-                if s.is_empty() || !plain_name(s) || s.starts_with('.') {
+                if !plain_name(s) {
                     return Err("name: a plain name (no folders, no leading dot)".into());
                 }
                 Some(s.to_owned())
@@ -347,40 +347,20 @@ impl Spec {
     }
 }
 
-/// Whether `s` can name a file or folder on every system: no separators, no control
-/// characters, none of Windows' reserved characters, not `.` or `..`, 120 bytes at most.
+/// The longest name an export takes, bytes: room is left for what is put around it.
+const NAME_MOST: usize = 120;
+
+/// Whether `s` can name a file or folder on every system
+/// ([`idn_common::fsutil::safe_name`]), 120 bytes at most.
 pub fn plain_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 120
-        && s != "."
-        && s != ".."
-        && !s.ends_with(['.', ' '])
-        && !s.chars().any(|c| {
-            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-        })
+    s.len() <= NAME_MOST && idn_common::fsutil::safe_name(s)
 }
 
-/// `s` made a plain name: what [`plain_name`] refuses replaced by `_`.
+/// `s` made a plain name: what [`plain_name`] refuses replaced by `_`, dots before it
+/// taken off; `export` when nothing is left.
 pub fn to_plain_name(s: &str) -> String {
-    let mut out: String = s
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    while out.len() > 120 {
-        out.pop();
-    }
-    let out = out.trim().trim_end_matches('.').to_owned();
-    if out.is_empty() || out == ".." {
-        "export".to_owned()
-    } else {
-        out
-    }
+    let s = s.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
+    idn_common::fsutil::to_safe_name(s, NAME_MOST).unwrap_or_else(|| "export".to_owned())
 }
 
 #[cfg(test)]
@@ -474,6 +454,10 @@ mod tests {
     fn names_made_plain() {
         assert!(plain_name("Sunday 9am"));
         assert!(!plain_name("a/b") && !plain_name("..") && !plain_name("x."));
+        assert!(!plain_name(".hidden") && !plain_name("con"));
+        assert!(plain_name(&"a".repeat(120)) && !plain_name(&"a".repeat(121)));
+        assert_eq!(to_plain_name(".hidden"), "hidden");
+        assert!(plain_name(&to_plain_name("aux")));
         assert_eq!(to_plain_name("Sun: 9/12?"), "Sun_ 9_12_");
         assert_eq!(to_plain_name("  ..  "), "export");
     }

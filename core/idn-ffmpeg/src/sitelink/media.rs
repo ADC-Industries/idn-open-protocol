@@ -440,15 +440,14 @@ impl Session {
             return;
         };
         let name = h["source"].as_str().unwrap_or_default().to_owned();
-        let Some((output, receiving)) = self
+        let Some((output, _receiving)) = self
             .offers
             .lock_ok()
             .get(&name)
-            .map(|o| (o.output.clone(), o.receiving.clone()))
+            .map(|o| (o.output.clone(), Receiving::new(&o.receiving)))
         else {
             return;
         };
-        receiving.store(true, Ordering::Relaxed);
         let mut video = FarVideo::default();
         let mut coded = crate::coded::CodedByPts::<CodedPicture>::new(8);
         let mut rate = (0u32, 0u32);
@@ -586,6 +585,5 @@ impl Session {
                 _ => {}
             }
         }
-        receiving.store(false, Ordering::Relaxed);
     }
 }

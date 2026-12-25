@@ -307,10 +307,12 @@ impl LinkClient {
             .clone()
             .ok_or_else(|| err("the Site Manager's CA wasn't seen"))?;
         let ca_spki = idn_open_protocol::trust::pki::Anchor::new(ca_der.clone())?.ca_der_spki()?;
+        // (Its name now, for that site: one another site gave it is not offered there.)
+        let name = self.name_for(&token.ca_fingerprint);
         let body = serde_json::json!({
             "token": token.id_hex(),
-            // Its name now: one set since the link started is the one it joins under.
-            "name": self.name_now(),
+            "name": name.name,
+            "name_default": !name.set,
             "key": b64(&spki),
             "mac": b64(token.mac("device", &spki, &ca_spki)),
         });
@@ -366,12 +368,23 @@ impl LinkClient {
             .get("tags")
             .and_then(|t| serde_json::from_value(t.clone()).ok())
             .unwrap_or_default();
+        // (Its certificate's is the token's label.)
+        let at_site = Some(field("name"))
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(info.name);
+        // (A Site Manager that doesn't say: given unless it is the default this machine
+        // offered, come back.)
+        let name_given = a
+            .get("name_given")
+            .and_then(|g| g.as_bool())
+            .unwrap_or(name.set || at_site.trim() != name.name.trim());
         Ok(JoinAnswer::Joined(Joined {
             urls: token.urls.clone(),
             ca: ca_der,
             cert,
             crl: unb64(&field("crl")).unwrap_or_default(),
-            name: info.name,
+            name: at_site,
+            name_given,
             site_name: Some(field("site")).filter(|s| !s.is_empty()),
             tags,
         }))

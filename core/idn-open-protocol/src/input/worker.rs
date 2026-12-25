@@ -126,7 +126,7 @@ impl Worker {
             .as_ref()
             .and_then(|s| s.site.as_ref())
             .is_some_and(|s| s.ca_id().is_some());
-        let full_name = format!("{} ({})", hostname(), cfg.receiver_name);
+        let full_name = crate::discovery::full_name(&hostname(), &cfg.receiver_name);
         // Monitoring only: no `connect` command, so the app keeps control of its input.
         let monitor = match (&cfg.discovery_server, cfg.monitoring) {
             (Some(sv), true) => match crate::discovery::ds::server_addr(sv) {

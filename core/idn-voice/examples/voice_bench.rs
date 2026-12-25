@@ -90,6 +90,8 @@ fn server(port: u16, dir: &str) {
                     latency: None,
                     talkback: false,
                     dispatch_line: false,
+                    voice: true,
+                    messaging: true,
                 })
                 .unwrap();
         }

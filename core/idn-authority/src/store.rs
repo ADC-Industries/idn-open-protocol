@@ -352,11 +352,7 @@ impl Authority {
             self.0.sessions.lock_ok().online.clone()
         };
         drop(made);
-        let failed: Vec<u64> = online
-            .iter()
-            .filter(|(_, _, w)| proto::send(&mut *w.lock_ok(), &msg).is_err())
-            .map(|(_, id, _)| *id)
-            .collect();
+        let failed = send_to_all(&online, &msg);
         if !failed.is_empty() {
             let mut st = self.0.sessions.lock_ok();
             st.online.retain(|(_, id, _)| !failed.contains(id));

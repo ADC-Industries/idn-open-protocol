@@ -56,7 +56,9 @@ pub(crate) type Abort = Arc<dyn Fn() -> bool + Send + Sync>;
 unsafe extern "C" fn abort_trampoline(data: *mut std::ffi::c_void) -> bool {
     // SAFETY: set by `Local::pass` to a live `&Abort` for the pass's length.
     let a = unsafe { &*(data as *const Abort) };
-    a()
+    // (A panic kept inside: out of an extern function it ends the program. The pass is
+    // then ended.)
+    idn_common::entry::guarded(idn_common::log::log, "captions: abort", true, || a())
 }
 
 /// whisper's settings for a pass.

@@ -398,6 +398,69 @@ fn a_mix_version_plays_over_the_recorded_moves() {
     assert!(mv::versions(&dir).is_empty());
 }
 
+/// A recording started while a touch is under way has its moves written with it: the
+/// touch ends first, and a touch's end leaves the recording's writer alone.
+#[test]
+fn a_recording_started_during_a_touch_has_its_moves() {
+    let root = TempDir::new("mixer-moves-touch-record");
+    let c = Console::start_offline(OfflineConfig {
+        recording: recording(root.path(), "Service", 48_000),
+        state_dir: Some(root.path().join("state")),
+        exports: Some(root.path().join("exports")),
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    c.moves_record(true).unwrap();
+    assert_eq!(c.moves_state()["record"], true);
+    let t = c.record_start(Some(vec![1]), Some("Take")).unwrap();
+    let dir = c.shared.recorder.lock_ok().as_ref().unwrap().dir.clone();
+    assert_eq!(c.moves_state()["recording"], t.as_str());
+    assert!(c.moves_record(true).unwrap_err().contains("recording"));
+    assert!(c.moves_writer_end(false).is_none());
+    c.moves_record(false).unwrap();
+    assert_eq!(c.moves_state()["recording"], t.as_str());
+    c.set_fader(1, -10.0).unwrap();
+    c.record_stop().unwrap();
+    assert_eq!(c.moves_state()["record"], false);
+    let moves = fader_moves(&dir, 0);
+    assert!(moves.iter().any(|m| m.1 == -10.0), "{moves:?}");
+}
+
+/// A touch doesn't start between a recording's start and its moves' writer: it waits for a
+/// start under way, and is refused while the desk records, its writer there or not yet.
+#[test]
+fn a_touch_waits_for_a_recordings_start_and_is_refused_by_it() {
+    let root = TempDir::new("mixer-moves-touch-gap");
+    let c = Console::start_offline(OfflineConfig {
+        recording: recording(root.path(), "Service", 48_000),
+        state_dir: Some(root.path().join("state")),
+        exports: Some(root.path().join("exports")),
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let capturing = || c.shared.moves.capturing.load(Ordering::Acquire);
+    std::thread::scope(|s| {
+        let starting = crate::engine::recording::STARTING.lock_ok();
+        let touch = s.spawn(|| c.moves_record(true));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!capturing(), "started during a recording's start");
+        drop(starting);
+        touch.join().unwrap().unwrap();
+    });
+    assert!(capturing());
+    c.moves_record(false).unwrap();
+    // The recorder there, its moves' writer not: as in a recording's start.
+    c.record_start(Some(vec![1]), Some("Take")).unwrap();
+    assert!(c.moves_writer_end(true).is_some());
+    assert!(c.moves_record(true).unwrap_err().contains("recording"));
+    assert!(!capturing());
+    c.record_stop().unwrap();
+    c.moves_record(true).unwrap();
+    c.moves_record(false).unwrap();
+}
+
 /// Channel 1's fader values a mix version's lines set, in order.
 fn version_faders(dir: &Path, name: &str) -> Vec<f64> {
     let v = Version::load(dir, name, 0).unwrap().expect("the version");

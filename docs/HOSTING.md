@@ -14,8 +14,9 @@ handle offers, backups, remote access, and which calls block.
 The HTTP APIs, the push channels and every command body are in
 [MEDIA-API.md](MEDIA-API.md). The protocol library itself (outputs, inputs, discovery) is
 in [INTEGRATION.md](INTEGRATION.md). The examples below are short sketches, not complete
-programs. Runnable ones are `media/idn-mixer/examples/desk_integration.rs` and
-`media/idn-node/examples/hosted_link.rs`.
+programs. Runnable ones are `media/idn-mixer/examples/desk_integration.rs`,
+`media/idn-node/examples/hosted_link.rs` and, for a Site Manager and a Node in one program,
+`media/idn-node/examples/hosted_site.rs`.
 
 ## 1. Hosting the Site Manager
 
@@ -45,7 +46,11 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
 | `password` | `Option<String>` | The site password, set at the start. One that is refused (too short) is logged; the site keeps its own. |
 | `restored` | `bool` | A backup was put in the folder just before. This machine's certificate is made from the restored keys for its Node. |
 | `host` | `Option<(String, String)>` | This machine for that certificate: its device key's SPKI (hex) and its name. `None`: read from `IDN_SITE_HOST_SPKI` / `IDN_SITE_HOST_NAME`. |
+| `node` | `Option<String>` | The endpoint of this machine's Node, when it isn't where programs look by themselves (a Node in the same program): the `IDN_NODE` of the programs the Site Manager runs. `None`: as the environment says. |
 | `voice` | `bool` | IDN Voice (§SM.12): its HTTPS on `IDN_VOICE_HTTPS` (default port 29203; `off`: none), and at `/voice` on the link's HTTP port when the link runs. |
+| `messaging` | `Option<bool>` | Text messages in IDN Voice. `None`: as `voice`. `Some(true)` with `voice` off: Voice runs with messages alone ("Voice and messaging" below). |
+| `programs_dir` | `Option<PathBuf>` | IDN's programs folder (`idn-codec`, `rclone`) when it isn't your program's own; one a process, set before Voice looks. The same as a hosted Node's. Another than is set already fails the start. |
+| `log_name` | `Option<String>` | The name its log lines start with (`[name] …`), with or without the link component. `None`: the link component's `log_name`, when it has one. |
 | `link` | `Option<LinkComponent>` | The link component (§SM.2.5): machines from outside, and the `/api/…` API on HTTP. `None`: none. |
 
 `LinkComponent` has three fields:
@@ -93,8 +98,65 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
   file); a value out of range is refused with a text naming the field
   (`inbox.max_items: 0: items, 1 to …`).
 
+**Voice and messaging.** IDN Voice runs when `voice` or `messaging` is on, in `host::Config`,
+in an endpoint's `SidecarOptions`, in the Node.js binding's options and as `IDN_VOICE` and
+`IDN_MESSAGING`:
+
+| Given | At the first start |
+|---|---|
+| neither, or both off | Voice isn't run |
+| `voice` on | voice and messaging on |
+| `messaging` on alone | messaging only |
+| `voice` on, `messaging` off | voice only |
+
+They set the site's switches `voice_on` and `messaging_on` (docs/VOICE-CLIENT.md §11,
+"Switches"). At a later start an option counts only where it differs from the one Voice last
+started with, so a switch changed while it ran outlives a restart with the same options; a
+start without Voice doesn't count as one. To change them while it runs, both off included:
+`Handle::set_voice_features(voice, messaging, data, by)`, an endpoint's
+`SiteManager::set_voice_features`, the binding's `setFeatures({ voice, messaging, data })`, or
+`POST /voice/api/settings`. What isn't given stays; the answer is all as they are now.
+`data` is app data's switch (`data_on`, on by default; below): it has no option at the start.
+Audited as `voice.settings`; refused with `not_running` while Voice isn't running, and with
+`conflict` while the site's Voice settings can't be read. From async Rust, call it on a
+blocking thread. `voice_info()`, `GET /api/v1/voice` and the health say them as `features`.
+
+**App data on Voice's connection.** The host's program and a signed-in person's app can
+exchange small texts of their own on the connection the app has to Voice. The engine doesn't
+read, log or store them. It works while Voice runs, with voice and messaging both switched off
+too; the site's switch is `data_on`, the limits are Voice settings (`data_max_bytes`,
+`data_per_min`, `data_timeout_s`).
+
+- **A request of the app** comes on the endpoint's event stream (the binding's `stream()`,
+  `SiteManager::event_pump` in Rust) as `{"msg": "voice", "type": "voice.data", "body":
+  {request, id, from: {key, session, name}, topic, payload}}`. `from` is told by the engine
+  from the session's sign-in, never by the app. The program answers with `answerData(request,
+  status, payload)` (`answer_data`), `status` a word of its own. The app is told `timeout`
+  when no answer came in `data_timeout_s` (10 s), and a later answer is refused `not_found`;
+  `not_running` at once when no stream is open; `too_many` when 4096 requests wait or the
+  reader has left half its room for notices (`inbox.voice_notices`) unread.
+- **A push of the program**: `sendData(keys, topic, payload)` (`send_data`) to every session
+  of those people connected now. It answers how many sessions it was handed to, not that it
+  arrived.
+- **Who is there**: `voiceSessions()` (`voice_sessions`), then `voice.session` notices
+  `{what, key, session, name}`, `what` `started`, `resumed` or `ended`. A program that starts
+  opens its stream first and reads the sessions after the stream's hello.
+- **Over HTTP**: an application that reads the endpoint's stream there (`GET /api/stream`)
+  answers with `POST /api/voice/data/{request}/answer`, pushes with `POST /api/voice/data` and
+  lists the sessions with `GET /api/voice/sessions`, with the API key: the same checks and
+  refusals (MEDIA-API.md §5, "App data on Voice's connection"). The stream takes no answers.
+
+Everything is at most once and nothing is stored: neither notice is journaled, sent again to a
+stream that connects later, audited, published on the broker or in a backup. An app told
+`timeout` can't know whether its request was handled. It asks again with the same `id`; the
+engine doesn't remove repeats, so the program does, by that id. A push that must arrive has an
+id of the program's own in its payload, and is sent again until the app says it has it.
+
+A whole Site Manager (`Handle`) has `send_data`, `voice_sessions` and `answer_data` too; its
+requests come to a reader of its link component (`Handle::link()`, `event_pump`).
+
 **Voice in the health.** `GET /api/health` has `voice` (null while Voice isn't running),
-whatever the recordings' store: `store` (`waiting`: messages, recordings' entries and SOS
+whatever the recordings' store: `features` (`voice`, `messaging`, `data`: what is on for the site), `store` (`waiting`: messages, recordings' entries and SOS
 records not written yet; `failing_since_ms`: since when writing fails, null while it works;
 `lost`: entries and SOS records lost since the start), `settings_unread` (true while the
 site's Voice settings can't be read: Voice runs on the defaults and removes no recording by
@@ -271,7 +333,11 @@ let site = host::start(
         password: None,
         restored: false,
         host: None,
+        node: None,
         voice: true,
+        messaging: None,
+        programs_dir: None,
+        log_name: None,
         link: Some(link),
     },
     |line| eprintln!("site manager: {line}"),
@@ -307,6 +373,8 @@ HTTP port, `Handle::link_error()` says why.
 | `api_keys()`, `withdraw_tokens(user)`, `set_password(p)` | Named API keys (needs the API); a user's tokens withdrawn; the site password (every API session ends). |
 | `remote_access()`, `set_remote_access(ra)`, `reach()` | Off-site reach (§SM.17.2). `None` / `NotConnected` without the link component. |
 | `voice_port()`, `voice_info()` | IDN Voice's HTTPS port, and the answer of `GET /api/v1/voice` for this machine, with or without the API. |
+| `set_voice_features(voice, messaging, data, by)` | IDN Voice's three switches for the site changed while it runs ("Voice and messaging" above). |
+| `send_data(keys, topic, payload)`, `answer_data(request, status, payload)`, `voice_sessions()` | App data on Voice's connection ("Voice and messaging" above). `not_running` while Voice isn't running. |
 | `log(line)` | A line for the Site Manager's log. |
 | `backup(passphrase)`, `stage_restore(…)` | See "Backup and restore". |
 | `stop()` | Stops it and waits for its database to close. |
@@ -454,7 +522,13 @@ pub fn stage_restore(&self, backup: &[u8], passphrase: &str,
   Manager leaves in its folder.
 - At the next start it is put in place before anything in the folder is opened. It is
   **not** used, but set aside as `restore-pending.not-used-…` and logged, when a machine
-  joined after it was staged, or when it was staged over a week ago.
+  joined after it was staged, or when it was staged over a week ago. This machine's own
+  members don't count here either: a service joined with `join_own_site` after the staging
+  doesn't stop it. A staged site that wasn't used is said: a line to the host's log at
+  that start ("the staged restore was NOT used (…)"), and `unused` in the answer of
+  `restore/sources` (`RestoreSources`): `{at, reason, kept}`, `reason` one of
+  `machines_joined`, `too_old`, `failed`, `kept` the folder it was set aside in; `null`
+  otherwise, and again once another is staged.
 - The storage locations entered in this Site Manager until that start are kept, also those
   added or changed after the backup was staged. They win over the backup's with the same
   id, whose sign-ins only the machine it was made on can open.
@@ -706,7 +780,7 @@ process hosts at most one: its log, crash reports and programs folder are the pr
 `diagnostics`, `panel`, `product`, `release_key`, `product_version`, `auto_switch`,
 `link`, `local_api`, `own_site_manager` (the Site Manager this program runs beside the
 Node: its folder and its Discovery Server's address, said before anything can join a
-site; see the restore above). `start` refuses a `local_api` that isn't a loopback
+site; see the restore above, and below what it changes). `start` refuses a `local_api` that isn't a loopback
 address, a `product` that isn't a release product's name (a-z, 0-9, -), and a
 `programs_dir` that differs from one already set in the process.
 
@@ -810,6 +884,71 @@ with `spawn_blocking`. Until the link has started they answer `NotConnected`. Se
 `media/idn-node/examples/hosted_link.rs` and MEDIA-API.md, "Embedding the Node in a
 product".
 
+### A Site Manager and a Node in one program
+
+`media/idn-node/examples/hosted_site.rs` is a whole program that runs both in one process:
+
+```text
+cargo run -p idn-node --example hosted_site -- STATE_DIR [--restart N] [--help]
+```
+
+What it does, in order:
+
+1. `idn_common::memory::tune()` and the process's one logger, before any thread (the first
+   one set stays). A program that ships IDN's programs in a folder of its own gives it to both
+   parts, `Config::programs_dir` of each (`--programs DIR`): whichever starts first sets it,
+   the same one said again is no change, and another one is refused with both named.
+2. `idn_node::host::device_spki_hex(&place)`: this machine's key, before the Node runs.
+3. `idn_site_manager::host::start` with `Config::host = Some((spki, name))`, in a folder of
+   its own beside the Node's, never inside it. `start` succeeds without the API or the link
+   component when their port is taken: it asks `api_error()` and `link_error()`.
+4. `idn_node::host::start` with `Config::own_site_manager` naming that folder and
+   `127.0.0.1:` with `Handle::discovery_port()`. The Node is in the site with no code and no
+   approval. (The Node may also be started first, when the Discovery Server's port is a fixed
+   one.)
+5. It waits until both sides agree: `site_status()` says `enrolled` and `connected`, and
+   `device_health()` has the machine `online`.
+6. At Ctrl+C or SIGTERM (the program's to watch: neither hosted part takes signals) it stops
+   the Node, then the Site Manager. `--restart N` does all of this again in the same process.
+
+Every one of these calls is made on a plain thread with a longest wait; each part has its own
+runtimes. A new Node's `node.toml` is written with `auto_site = false`, so it never asks to
+join another site on the network.
+
+With `own_site_manager` set, the Node runs no Site Manager of its own: `[sitemanager] on` in
+its settings is ignored (one line in the log says so), and switching it on, giving it a
+password or making a new site is refused (`conflict`). It touches nothing of the hosted one's
+folder but the certificate issued to it. Its local MQTT endpoint is on 127.0.0.1:1885 by
+default, as the site's broker has 1883. That is decided as the Node starts: a program that
+says its Site Manager later (`set_own_site_manager`) sets `[mqtt] loopback` itself, and keeps
+the Site Manager's folder elsewhere than `site-manager` in the Node's state folder (on
+Windows, `IDN Site Manager` beside it).
+
+What the Node gives the process goes with it at `stop()`: the site clock, the machine's rate
+and video settings (your own senders are back on the defaults until a Node runs again), its
+direct links to other machines, and your program as the carrier of its releases. The installer
+given with `host::on_host_release` stays, and is called only while a Node runs; call it again
+before the next start to put another in its place.
+
+**Transfers paused while the site is live.** Each part follows its own order (`storage.live`),
+kept in its own state folder, as two programs would: the Node stopping, leaving its site or
+being told to go on changes nothing for the Site Manager's transfers, and the other way round.
+An order for the whole site reaches both. A stopped part's order holds for nothing else in the
+program; started again on the same folder, it follows it on until it lifts. A location's speed
+limit is still the machine's: both parts share it.
+
+**The Node's endpoint for the Site Manager's programs.** The Node tells its own programs where
+it listens. Those of the Site Manager (the site media gateway, the programs of Voice's
+channels) look where every program does (`IDN_NODE`, else the service's endpoint, else the
+user's): with a Node on an endpoint of its own, name that endpoint in the Site Manager's
+`Config::node`.
+
+**Settings from the environment.** `idn_site_manager::host::start` reads them at each start and
+never reads the folder's `settings.env`. `idn_site_manager::config::load_settings_file` puts
+that file into the environment of the whole process, once: it is for a program that is one Site
+Manager and nothing else. A program that starts more than one part, or another folder later,
+gives the settings in `Config` instead.
+
 ## 4. A TV over HDMI-CEC
 
 `idn-cec` (`core/idn-cec`, nothing else of IDN's) turns the TV on the computer's HDMI
@@ -851,6 +990,8 @@ them before you start the part that reads them. The ones a host most likely meet
 | `IDN_STORE_KEY`, `IDN_STORE_KEY_OLD` | On Postgres: a key (64 hex digits) the state folder's files are sealed under in the database, and the key before it when changing or removing one. |
 | `IDN_TOKENS_PER_USER` | The Site Manager; out of range (10 to 10000) fails `start`. |
 | `IDN_SITE_HOST_SPKI`, `IDN_SITE_HOST_NAME` | This machine for a restore, when `Config::host` is `None`. |
+| `IDN_VOICE`, `IDN_MESSAGING` | The program's `voice` and `messaging` (a host gives them in `Config`). |
+| `IDN_LOGIN_HOURS` | How long a login lasts, in hours, in every program and on Voice's page (default 12; 1 to 720). |
 | `IDN_VOICE_HTTPS` | IDN Voice's HTTPS listener. |
 | `IDN_VOICE_REC_STORE`, `IDN_VOICE_REC_LOCATION`, `IDN_VOICE_REC_FOLDER` | Where Voice's recordings are kept (`database`, or `location`: a storage location's id and the folder in it), through `link_from_env` or read at `start` without the link component; `location` with no id fails `start`. |
 | `IDN_STORAGE_FOLDERS`, `IDN_STORAGE_RAW_RCLONE` | What storage locations made over an endpoint's `/api/storage` may be, through `link_from_env`: the folders they may lie in, and raw rclone remotes (section 1). |
@@ -870,9 +1011,9 @@ location that is a Google Drive, an SMB share or a raw rclone remote runs rclone
 A location that is a folder or an S3 store is written
 by IDN's own code: no rclone needed. `idn-codec` is looked for in IDN's programs folder
 only (not the `PATH`): the folder set with `idn_common::paths::set_programs_dir(dir)` (the hosted
-Node's `Config::programs_dir` sets it; the Node.js binding's `setProgramsDir(dir)`), else
+Site Manager's and the hosted Node's `Config::programs_dir` set it; the Node.js binding's `setProgramsDir(dir)`), else
 the folder of your process's executable.
-Voice looks once, when it starts: set the folder before `host::start`. Build `idn-codec`
+Voice looks once, when it starts: set the folder before `host::start`, or in its `Config`. Build `idn-codec`
 as the component guides say (`cargo build --release -p idn-ffmpeg --bins --features gpu,sound`)
 and ship it with FFmpeg's shared libraries where it loads them: `lib/` beside `bin/` on
 Linux (docs/LINUX-COMPONENTS.md), the DLLs beside it on Windows

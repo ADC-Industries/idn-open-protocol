@@ -141,8 +141,9 @@ pub async fn serve(
 type Ready = std::sync::mpsc::Sender<(Arc<NodeCore>, u16, Option<crate::link::handle::LinkHandle>)>;
 
 /// What every way out of [`serve_with`] after its endpoint is taken undoes: the endpoint
-/// (a socket file left behind), the Node's background work once it started, and the site
-/// clock this process's senders and receivers read (an early error, an update
+/// (a socket file left behind), the Node's background work once it started, what this
+/// process's senders and receivers read of it (the site clock, the machine's rate and video
+/// settings), and the host as its carrier (an early error, an update
 /// installed at the start or the panel's port taken skipped all of it).
 struct Ending<'a> {
     place: &'a Place,
@@ -156,6 +157,9 @@ impl Drop for Ending<'_> {
             core.shutdown();
         }
         idn_open_protocol::node::clock::clear_here();
+        idn_open_protocol::node::rate::clear_here();
+        idn_open_protocol::node::video::clear_here();
+        crate::update::clear_host();
         ipc::cleanup(self.place);
     }
 }
@@ -174,18 +178,19 @@ async fn serve_with(
     if cfg.diagnostics {
         idn_open_protocol::diag::init_in("idn-node", &place.state.join("logs"));
     }
-    // The host program as the Node's carrier: its releases offered here and installed by
-    // it (idn-site-manager.md §SM.9). Set at every start: none for the `idn-node` program.
-    crate::update::set_host(
-        cfg.product.clone(),
-        cfg.release_key,
-        cfg.product_version.clone(),
-    );
     // The endpoint first: with another Node on it, nothing of this one starts (its clock,
     // enrollment and ports were up before the refusal).
     let listener = ipc::listen(place)?;
     // From here, every way out cleans up (the endpoint; the core once it runs).
     let mut ending = Ending { place, core: None };
+    // The host program as the Node's carrier: its releases offered here and installed by
+    // it (idn-site-manager.md §SM.9). Set at every start: none for the `idn-node` program.
+    // (After the endpoint is taken: a start refused leaves the running Node's as it is.)
+    crate::update::set_host(
+        cfg.product.clone(),
+        cfg.release_key,
+        cfg.product_version.clone(),
+    );
     let crashes = place.state.join("crashes");
     for p in idn_open_protocol::diag::crash_reports() {
         if let Some(name) = p.file_name() {
@@ -250,6 +255,9 @@ async fn serve_with(
     if let Some(l) = &link {
         core.set_sql_states(l.sql_reader());
     }
+    // Direct links to sources on other machines of the site (idn-link.md §L.4.6).
+    // (Every Node: one on the site's LAN, with no link, takes offers for its sources.)
+    let direct = crate::link::direct::start(link.as_ref().map(|l| l.handle()));
     // As the Windows service: the session agent (`idn-session`, §N.12.2) kept running in
     // every session someone is logged on in, as that user. (Off Windows the desktop's
     // autostart starts it.)
@@ -285,9 +293,6 @@ async fn serve_with(
     let link_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // The site link reaches the main site on the machine link, through this relay
     // (idn-node.md §N.14.2).
-    // Direct links to sources on other machines of the site (idn-link.md §L.4.6).
-    // (Every Node: one on the site's LAN, with no link, takes offers for its sources.)
-    crate::link::direct::start(link.as_ref().map(|l| l.handle()));
     let relay = link.as_ref().and_then(|l| {
         crate::link::site_relay::SiteLinkRelay::start(l.handle())
             .inspect_err(|e| core.log(&format!("the site link's relay didn't start: {e}")))
@@ -345,11 +350,24 @@ async fn serve_with(
     drop(panel);
     link_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = link_thread.join();
+    drop(direct);
     // The link to the Site Manager, its modules and the local API for programs.
     drop(link);
-    // The core's shutdown, the endpoint's cleanup and the clock cleared: `ending`.
+    // The core's shutdown, the endpoint's cleanup, the clock and the rest cleared: `ending`.
     drop(ending);
     Ok(())
+}
+
+/// The services settings `s` name that this machine may run: with a Site Manager of the
+/// hosting program's beside the Node (`hosted`), not the Node's own (the same ports, and
+/// maybe the same folder).
+fn services_here(
+    s: &crate::server::Settings,
+    hosted: bool,
+) -> Vec<idn_node_support::bridges::Service> {
+    let mut all = s.services();
+    all.retain(|x| !(hosted && x.kind == "sitemanager"));
+    all
 }
 
 /// Runs the services the Node runs itself (the site link, AES67 streams, its routers)
@@ -361,7 +379,7 @@ fn node_services(
     relay: Option<(std::net::SocketAddr, String)>,
 ) {
     use crate::supervisor::Supervisor;
-    use idn_node_support::bridges::Runs;
+    use idn_node_support::bridges::{Runs, Service};
     use std::collections::BTreeMap;
     use std::sync::atomic::Ordering;
     // A bridge's messages in the log under its service's title (by its arguments).
@@ -400,6 +418,8 @@ fn node_services(
     let mut said: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
     let mut awake = awake::Awake::default();
+    // The Node's own Site Manager left off beside the hosting program's: said once.
+    let mut said_hosted = false;
     // The routers run here too, in a thread of their own (§N.29).
     let routers = crate::routers::start(core.clone(), stop.clone())
         .inspect_err(|e| core.log(&format!("Routers: {e}")))
@@ -414,26 +434,31 @@ fn node_services(
         // The machine's rate worked out now, before the commands carry it (
         // at the start they had 48 kHz, then started again at the real rate).
         core.audio_rate();
-        let services: Vec<_> = core
-            .settings()
-            .services()
-            .into_iter()
-            .filter(|s| s.runs == Runs::Node)
-            .collect();
+        let hosted = core.has_hosted_site_manager();
+        let settings = core.settings();
+        if hosted && settings.sitemanager.on && !said_hosted {
+            said_hosted = true;
+            core.log(
+                "site manager: [sitemanager] on is ignored: the program hosting this Node runs \
+                 this machine's Site Manager",
+            );
+        }
+        let all = services_here(&settings, hosted);
+        let services: Vec<_> = all.iter().filter(|s| s.runs == Runs::Node).collect();
         let want: BTreeMap<String, Vec<String>> = services
             .iter()
             .filter(|s| s.on)
             .filter_map(|s| Some((s.id.clone(), s.args.clone()?)))
             .collect();
         if want != said {
-            let label = |s: &idn_node_support::bridges::Service| match s.kind {
+            let label = |s: &Service| match s.kind {
                 "sitelink" => "site link".to_owned(),
                 "aes67_send" => format!("AES67 send {:?}", s.title),
                 "aes67_recv" => format!("AES67 receive {:?}", s.title),
                 "listen" => "listening on phones".to_owned(),
                 _ => s.id.clone(),
             };
-            for s in &services {
+            for &s in &services {
                 labels.insert(s.id.clone(), label(s));
             }
             for (id, args) in &want {
@@ -446,18 +471,16 @@ fn node_services(
             }
             *titles.lock_ok() = services
                 .iter()
-                .filter_map(|s| Some((s.args.clone()?, label(s))))
+                .filter_map(|&s| Some((s.args.clone()?, label(s))))
                 .collect();
             said = want.clone();
         }
         sup.supervise(&want.values().cloned().collect::<Vec<_>>());
         // Awake while any service or router runs, here or in someone's session (unless
         // turned off).
-        let settings = core.settings();
         let busy = settings.keep_awake
             && (core.routers_running() > 0
-                || settings
-                    .services()
+                || all
                     .iter()
                     .any(|s| s.on && s.args.is_some() && s.unsupported.is_none()));
         awake.hold(busy, &|l| core.log(l));
@@ -486,7 +509,9 @@ pub struct Config {
     /// the machine's, [`Place::user`] for a user's, or one of the host's own).
     pub place: Place,
     /// IDN's programs folder (`idn`, `idn-aoip`, …) when it isn't the host program's own:
-    /// the services the Node runs are started from there.
+    /// the services the Node runs are started from there. One for the process: a Site
+    /// Manager hosted beside it is given the same (`idn_site_manager::host::Config::
+    /// programs_dir`); another than is set already fails the start.
     pub programs_dir: Option<PathBuf>,
     /// The HTTP API's port, and its port on the network (default: the Node's settings').
     pub panel_port: Option<u16>,
@@ -532,7 +557,10 @@ pub struct Config {
     /// as [`Handle::set_own_site_manager`] takes them, said before anything of the Node
     /// can join or pick a site. Start the Node with it, then the Site Manager with this
     /// machine as its host ([`device_spki_hex`] and a name). `None`: none, or one started
-    /// later ([`Handle::set_own_site_manager`] then).
+    /// later ([`Handle::set_own_site_manager`] then). With one, the Node runs no Site Manager
+    /// of its own (`[sitemanager] on` in its settings is ignored, with a line in the log, and
+    /// refused when set), and its local MQTT endpoint is on 127.0.0.1:1885 unless
+    /// `[mqtt] loopback` says (the site's broker has 1883).
     pub own_site_manager: Option<(PathBuf, String)>,
 }
 
@@ -782,7 +810,9 @@ impl Handle {
     /// restore in the restored site at the next start, with the same key; leaving it,
     /// switching away from it and joining another by token are refused. Said at each
     /// start ([`Config::own_site_manager`]), or here for a Site Manager started later;
-    /// `None`: none.
+    /// `None`: none. (The local MQTT endpoint keeps the port it took at the Node's start: one
+    /// started before its Site Manager is said has `[mqtt] loopback` set, or the site's
+    /// broker another port.)
     pub fn set_own_site_manager(&self, sm: Option<(&std::path::Path, &str)>) {
         self.core
             .set_own_site_manager(sm.map(|(d, s)| (d.to_owned(), s.to_owned())));
@@ -910,13 +940,8 @@ pub fn start(cfg: Config) -> std::io::Result<Handle> {
             format!("the host's product {p:?} isn't a release product's name (a-z, 0-9, -)"),
         ));
     }
-    if let Some(d) = cfg.programs_dir.clone()
-        && !idn_common::paths::set_programs_dir(d.clone())
-        && idn_common::paths::programs_dir().as_ref() != Some(&d)
-    {
-        return Err(std::io::Error::other(
-            "IDN's programs folder is already set to another in this process",
-        ));
+    if let Some(d) = &cfg.programs_dir {
+        idn_common::paths::take_programs_dir(d)?;
     }
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -1066,6 +1091,23 @@ pub fn problems_now(core: &NodeCore) -> Vec<Notice> {
 
 #[cfg(test)]
 mod start_tests {
+    /// Beside the hosting program's Site Manager the Node's own isn't among what it runs,
+    /// whatever its settings say.
+    #[test]
+    fn no_site_manager_of_its_own_beside_a_hosted_one() {
+        let dir = idn_common::testing::TempDir::new("idn-node-services-hosted");
+        let file = dir.join(crate::server::SETTINGS_FILE);
+        std::fs::write(&file, "[sitemanager]\non = true\n").unwrap();
+        let s = crate::server::Settings::peek(&file);
+        assert!(s.sitemanager.on);
+        let has = |hosted: bool| {
+            super::services_here(&s, hosted)
+                .iter()
+                .any(|x| x.kind == "sitemanager")
+        };
+        assert!(has(false) && !has(true));
+    }
+
     #[test]
     fn a_product_that_is_not_a_name_is_refused_at_start() {
         let mut cfg = super::Config::hosted(super::Place {

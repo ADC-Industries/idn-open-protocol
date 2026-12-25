@@ -2,7 +2,7 @@
 //! encoder's size (bilinear): the step both ways into an encoder that can't be drawn into
 //! directly share (NVENC through CUDA, Vulkan Video through FFmpeg's own device).
 
-use idn_open_protocol::gpu::{GpuHandIn, GpuPicture};
+use idn_open_protocol::gpu::{Bind, GpuHandIn, GpuPicture, compute_pipeline};
 use std::io;
 
 const NV12_WGSL: &str = r#"
@@ -68,49 +68,12 @@ pub(crate) fn nv12_size(dh: u32, pitch: u32) -> u64 {
 impl Nv12Draw {
     pub(crate) fn new(hand: &GpuHandIn) -> Nv12Draw {
         let d = &hand.device;
-        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("into NVENC"),
-            source: wgpu::ShaderSource::Wgsl(super::shader(NV12_WGSL).into()),
-        });
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        };
-        let storage = |read_only| wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        };
-        let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("into NVENC"),
-            entries: &[
-                entry(0, storage(true)),
-                entry(1, storage(false)),
-                entry(
-                    2,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
-            ],
-        });
-        let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("into NVENC"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("into NVENC"),
-            layout: Some(&pl),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let (pipeline, layout) = compute_pipeline(
+            d,
+            "into NVENC",
+            super::shader(NV12_WGSL),
+            &[Bind::Read, Bind::Write, Bind::Uniform],
+        );
         let params = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("into NVENC"),
             size: 48,

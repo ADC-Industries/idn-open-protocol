@@ -240,8 +240,31 @@ fn retry(svc: &Arc<Service>) {
     Service::retry_unrestored(&Arc::downgrade(svc));
 }
 
-/// A saved input that couldn't be made at the start is made when tried again, and its layer
-/// is in its scene at its place.
+/// Whether the input saved as `uid` holds its place and is still to be made, as the state
+/// says too.
+fn waits(svc: &Service, uid: &str) -> bool {
+    let Some(id) = svc.sw.input_by_uid(uid) else {
+        return false;
+    };
+    let st = svc.state();
+    let mut inputs = st["inputs"].as_array().unwrap().iter();
+    let input = inputs.find(|i| i["id"] == id).unwrap();
+    let said = input["source"]["waiting"]
+        .as_str()
+        .is_some_and(|why| !why.is_empty());
+    let kept = svc.unrestored.lock_ok().iter().any(|u| u.id == id);
+    assert_eq!(said, kept, "{input}");
+    kept
+}
+
+/// The uids in the saved inputs, in their order.
+fn saved_uids() -> Vec<Value> {
+    let saved = super::saved::load_saved_list(SOURCES_FILE).unwrap_or_default();
+    saved.iter().map(|x| x["uid"].clone()).collect()
+}
+
+/// A saved input that couldn't be made at the start holds its place, its layer in its scene
+/// too, and comes in there when tried again.
 #[test]
 fn an_input_that_could_not_be_made_is_tried_again() {
     let dir = idn_common::testing::TempDir::new("switcher-retry");
@@ -263,8 +286,9 @@ fn an_input_that_could_not_be_made_is_tried_again() {
     let svc = small_service(&dir);
     let scene = svc.sw.input_by_uid("scene").unwrap();
     let ids = || -> Vec<u32> { svc.sw.scene(scene).unwrap().iter().map(|l| l.id).collect() };
-    assert_eq!(ids(), [1, 3]);
-    assert!(svc.sw.input_by_uid("late").is_none());
+    assert_eq!(ids(), [1, 2, 3]);
+    let late = svc.sw.input_by_uid("late").unwrap();
+    assert!(waits(&svc, "late"));
     // Said in the state, not only in the log.
     let problem = || {
         svc.state()["problems"]
@@ -275,12 +299,15 @@ fn an_input_that_could_not_be_made_is_tried_again() {
             .cloned()
     };
     let p = problem().expect("no problem said");
+    assert_eq!(p["input"], late);
     assert_eq!((&p["label"], &p["uid"]), (&json!("Late"), &json!("late")));
     assert!(!p["error"].as_str().unwrap().is_empty(), "{p}");
-    // Still not there: kept, in its place in the saved scene too.
+    // Still not there: kept, in its place in the saved inputs and the saved scene.
     retry(&svc);
     assert_eq!(svc.unrestored.lock_ok().len(), 1);
     assert!(problem().is_some());
+    svc.save_sources();
+    assert_eq!(saved_uids(), ["low", "late", "top"]);
     svc.save_scenes();
     let saved: Value =
         serde_json::from_slice(&std::fs::read(dir.join(SCENES_FILE)).unwrap()).unwrap();
@@ -290,14 +317,133 @@ fn an_input_that_could_not_be_made_is_tried_again() {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("a.png"), b"x").unwrap();
     retry(&svc);
-    assert!(svc.sw.input_by_uid("late").is_some());
+    assert_eq!(svc.sw.input_by_uid("late"), Some(late));
+    assert!(!waits(&svc, "late"));
     assert_eq!(ids(), [1, 2, 3]);
+    assert_eq!(saved_uids(), ["low", "late", "top"]);
     assert!(svc.unrestored.lock_ok().is_empty());
     assert!(problem().is_none());
     assert!(svc.unplaced_items.lock_ok().is_empty());
     // Without a Node, a front's token check refuses all, and there is none of its own.
     assert!(svc.token_check().is_none());
     assert!(!svc.token_check_to_come().available());
+    svc.close(Duration::from_secs(1));
+}
+
+/// A saved shot whose camera isn't here stays in the list and in the saved inputs, however
+/// often it is looked at while the inputs are saved; it is made once its camera comes, and is
+/// in its scene then.
+#[test]
+fn a_waiting_shot_is_never_out_of_the_saved_inputs() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = idn_common::testing::TempDir::new("switcher-waiting-shot");
+    let shot = json!([{"uid": "shot", "label": "Shot", "virtual": {"input": "cam", "view": null}}]);
+    std::fs::write(dir.join(SOURCES_FILE), shot.to_string()).unwrap();
+    let scene = json!([{"uid": "scene", "label": "Scene",
+        "items": [{"id": 1, "source": {"input": "shot"}, "rect": [0.0, 0.0, 1.0, 1.0]}]}]);
+    std::fs::write(dir.join(SCENES_FILE), scene.to_string()).unwrap();
+    let svc = small_service(&dir);
+    let scene = svc.sw.input_by_uid("scene").unwrap();
+    assert!(svc.sw.scene(scene).unwrap().is_empty());
+    assert_eq!(svc.pending_shots.lock_ok().len(), 1);
+    let done = AtomicBool::new(false);
+    let kept = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                svc.make_pending_shots();
+            }
+        });
+        let kept = (0..30).all(|_| {
+            svc.save_sources();
+            let saved = super::saved::load_saved_list(SOURCES_FILE).unwrap_or_default();
+            saved.iter().any(|x| x["uid"] == "shot")
+        });
+        done.store(true, Ordering::Relaxed);
+        kept
+    });
+    assert!(kept, "saved without the waiting shot");
+    svc.restore_input(&json!({"uid": "cam", "label": "Cam", "colour": "#ff0000"}))
+        .unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !svc.pending_shots.lock_ok().is_empty() {
+        assert!(std::time::Instant::now() < until, "the shot wasn't made");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(svc.sw.input_by_uid("shot").is_some());
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(10),
+        || svc.sw.scene(scene).is_some_and(|l| l.len() == 1)
+    ));
+    svc.close(Duration::from_secs(1));
+}
+
+/// Every save of what the folder keeps waits for the one under way: none writes an older
+/// look over a newer one.
+#[test]
+fn saves_wait_for_the_one_under_way() {
+    let dir = idn_common::testing::TempDir::new("switcher-saves");
+    let svc = small_service(&dir);
+    type Save = (&'static str, fn(&Service));
+    let saves: [Save; 8] = [
+        ("multiview", Service::save_multiview),
+        ("mixes", Service::save_mixes),
+        ("sources", Service::save_sources),
+        ("screens", Service::save_screens),
+        ("monitor", Service::save_monitor),
+        ("chroma", Service::save_chroma),
+        ("clock", Service::save_clock),
+        ("timers", Service::save_timers),
+    ];
+    std::thread::scope(|s| {
+        let under_way = svc.saving.lock_ok();
+        let svc = &svc;
+        let all: Vec<_> = saves
+            .iter()
+            .map(|(name, save)| (*name, s.spawn(move || save(svc))))
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let early: Vec<&str> = all
+            .iter()
+            .filter(|(_, t)| t.is_finished())
+            .map(|(name, _)| *name)
+            .collect();
+        drop(under_way);
+        assert!(early.is_empty(), "didn't wait: {early:?}");
+    });
+    svc.close(Duration::from_secs(1));
+}
+
+/// The show's file is the show here: under the name it was saved by, and a setup's own
+/// after it is loaded; shows saved at once are all kept.
+#[test]
+fn the_shows_files_are_the_shows_here() {
+    let dir = idn_common::testing::TempDir::new("switcher-show-files");
+    std::fs::create_dir_all(dir.join(SETUPS_DIR)).unwrap();
+    std::fs::write(
+        dir.join(SETUPS_DIR).join("Bare.json"),
+        json!({"name": "Bare", "files": {}}).to_string(),
+    )
+    .unwrap();
+    let svc = small_service(&dir);
+    let cmd = |name: &str, v: Value| svc.command(name, &v).unwrap();
+    let kept = || super::saved::load_saved_value(SHOW_FILE).unwrap();
+    cmd("show_new", json!({"name": "One"}));
+    assert_eq!(kept()["name"], "One");
+    cmd("show_save", json!({"name": "Two"}));
+    assert_eq!(kept()["name"], "Two");
+    std::thread::scope(|s| {
+        for side in ["a", "b"] {
+            let cmd = &cmd;
+            s.spawn(move || {
+                for k in 0..10 {
+                    cmd("show_save", json!({"name": format!("{side}{k}")}));
+                }
+            });
+        }
+    });
+    assert_eq!(svc.saved_shows().len(), 21);
+    cmd("setup_load", json!({"name": "Bare"}));
+    assert_eq!(kept(), svc.show.lock_ok().show.to_json());
     svc.close(Duration::from_secs(1));
 }
 
@@ -350,20 +496,22 @@ fn a_retry_never_runs_into_a_setup_being_loaded() {
         // (Before any assert: a failed one would wait for that thread for ever.)
         done.store(true, Ordering::Relaxed);
         for l in loads {
-            assert_eq!(l, Ok((vec![1, 3], vec![1], vec![3, 1])));
+            assert_eq!(l, Ok((vec![1, 2, 3], vec![1], vec![3, 1])));
         }
     });
     // Why it can't be made: said when it is another reason, once.
-    let late = svc.unrestored.lock_ok()[0].saved.clone();
-    assert!(svc.still_unmade(&late, "another reason".into()));
-    assert!(!svc.still_unmade(&late, "another reason".into()));
+    let late = svc.unrestored.lock_ok()[0].id;
+    assert!(svc.still_unmade(late, "another reason".into()));
+    assert!(!svc.still_unmade(late, "another reason".into()));
     // Its folder is there: not made while a setup is loaded, then once by two tries.
     let folder = super::files_dir_in(&dir).join("Late");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("a.png"), b"x").unwrap();
     let made = || {
-        let all = svc.sw.input_names();
-        all.iter().filter(|i| i.label == "Late").count()
+        let st = svc.sw.state();
+        let all = st["inputs"].as_array().unwrap().iter();
+        all.filter(|i| i["label"] == "Late" && i["source"]["slideshow"].is_object())
+            .count()
     };
     std::thread::scope(|s| {
         let loading = svc.restoring.lock_ok();
@@ -376,6 +524,7 @@ fn a_retry_never_runs_into_a_setup_being_loaded() {
         assert_eq!(early, 0);
     });
     assert_eq!(made(), 1);
+    assert_eq!(svc.sw.input_by_uid("late"), Some(late));
     assert_eq!(layers("one"), [1, 2, 3]);
     assert!(svc.unrestored.lock_ok().is_empty());
     svc.close(Duration::from_secs(1));
@@ -408,12 +557,12 @@ fn a_service_dropped_during_a_retry_goes_at_once() {
     let service = weak.clone();
     let trying = std::thread::spawn(move || {
         let tries = std::cell::Cell::new(0);
-        Service::retry_with(&service, |_, _| {
+        Service::retry_with(&service, |files, x| {
             tries.set(tries.get() + 1);
             let _ = begin.send(());
             // (Until `go_on` is dropped.)
             let _ = wait.recv_timeout(Duration::from_secs(60));
-            Ok(())
+            files.make_ready(x, &|| false)
         });
         tries.get()
     });
@@ -445,11 +594,11 @@ fn a_retry_makes_nothing_of_an_older_setup_or_once_closed() {
     std::fs::write(dir.join(SETUPS_DIR).join("New.json"), setup.to_string()).unwrap();
     let svc = small_service(&dir);
     let loaded = std::cell::Cell::new(None);
-    Service::retry_with(&Arc::downgrade(&svc), |_, x| {
+    Service::retry_with(&Arc::downgrade(&svc), |files, x| {
         assert_eq!(x["uid"], "old");
         make_folder(&dir, "old");
         loaded.set(Some(svc.setup_load("New")));
-        Ok(())
+        files.make_ready(x, &|| false)
     });
     assert_eq!(loaded.take(), Some(Ok(())));
     assert!(svc.sw.input_by_uid("old").is_none());
@@ -463,14 +612,392 @@ fn a_retry_makes_nothing_of_an_older_setup_or_once_closed() {
     // What is waited for stops being so between two files.
     let files = &svc.media.files;
     let list = json!({"list": {"items": [{"path": "library:a.mp4"}]}});
-    let e = files.make_ready(&list, &|| true).unwrap_err();
+    let e = files.make_ready(&list, &|| true).err().unwrap();
     assert!(e.contains("no longer"), "{e}");
     // Closed: its folder there now, but no longer tried; still kept.
     make_folder(&dir, "new");
     svc.close(Duration::from_secs(1));
     retry(&svc);
-    assert!(svc.sw.input_by_uid("new").is_none());
+    let new = svc.sw.input_by_uid("new").unwrap();
+    let ids: Vec<u32> = svc.unrestored.lock_ok().iter().map(|u| u.id).collect();
+    assert_eq!(ids, [new]);
+}
+
+/// An input still to be made is renamed, removed and brought back by an undo as any other;
+/// one removed while it is tried isn't made.
+#[test]
+fn a_waiting_input_is_renamed_and_removed_as_any() {
+    let dir = idn_common::testing::TempDir::new("switcher-waiting-edits");
+    std::fs::write(
+        dir.join(SOURCES_FILE),
+        json!([saved_folder("one")]).to_string(),
+    )
+    .unwrap();
+    let svc = small_service(&dir);
+    let id = || svc.sw.input_by_uid("one").unwrap();
+    let saved = || super::saved::load_saved_list(SOURCES_FILE).unwrap_or_default();
+    svc.command("rename_input", &json!({"id": id(), "label": "New"}))
+        .unwrap();
+    let mut renamed = saved_folder("one");
+    renamed["label"] = json!("New");
+    assert_eq!(saved(), std::slice::from_ref(&renamed));
+    svc.command("remove_input", &json!({"id": id()})).unwrap();
+    assert!(svc.unrestored.lock_ok().is_empty());
+    assert!(saved().is_empty());
+    svc.command("undo", &json!({})).unwrap();
+    assert!(waits(&svc, "one"));
+    assert_eq!(saved(), std::slice::from_ref(&renamed));
+    // Removed while its files are waited for.
+    Service::retry_with(&Arc::downgrade(&svc), |files, x| {
+        svc.command("remove_input", &json!({"id": id()})).unwrap();
+        make_folder(&dir, "one");
+        files.make_ready(x, &|| false)
+    });
+    assert!(svc.sw.input_by_uid("one").is_none());
+    assert!(svc.unrestored.lock_ok().is_empty() && saved().is_empty());
+    svc.close(Duration::from_secs(1));
+}
+
+/// An input removed and brought back by an undo while it is tried is there after it, and
+/// comes in; the undo puts it back only once an input being added is.
+#[test]
+fn an_input_brought_back_while_it_is_tried_stays() {
+    let dir = idn_common::testing::TempDir::new("switcher-waiting-undo");
+    std::fs::write(
+        dir.join(SOURCES_FILE),
+        json!([saved_folder("one")]).to_string(),
+    )
+    .unwrap();
+    let svc = small_service(&dir);
+    let id = || svc.sw.input_by_uid("one");
+    let remove = || {
+        svc.command("remove_input", &json!({"id": id().unwrap()}))
+            .unwrap()
+    };
+    // Not while one is being added.
+    remove();
+    std::thread::scope(|s| {
+        let adding = svc.restoring.lock_ok();
+        let undo = s.spawn(|| svc.command("undo", &json!({})));
+        std::thread::sleep(Duration::from_millis(200));
+        let early = id();
+        drop(adding);
+        assert!(undo.join().unwrap().is_ok());
+        assert_eq!(early, None);
+    });
+    let first = id().unwrap();
+    assert!(waits(&svc, "one"));
+    // Both while its files are waited for.
+    Service::retry_with(&Arc::downgrade(&svc), |files, x| {
+        remove();
+        svc.command("undo", &json!({})).unwrap();
+        make_folder(&dir, "one");
+        files.make_ready(x, &|| false)
+    });
+    let now = id().expect("gone for good");
+    assert_ne!(now, first);
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(20),
+        || {
+            retry(&svc);
+            svc.unrestored.lock_ok().is_empty()
+        }
+    ));
+    assert_eq!(id(), Some(now));
+    assert_eq!(saved_uids(), ["one"]);
+    svc.close(Duration::from_secs(1));
+}
+
+/// What was opened while an input was waited for is what it is made from: its address isn't
+/// opened again as it is added (its server is gone by then).
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn an_address_is_opened_once() {
+    let dir = idn_common::testing::TempDir::new("switcher-opened-once");
+    let svc = small_service(&dir);
+    let (server, url) = silent_server("a.jpg");
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let picture = Frame::solid(64, 36, Ycc(120, 128, 128)).jpeg(90);
+    answer_until(server, picture, gone.clone());
+    let film = json!({"uid": "film", "label": "Film", "file": url});
+    let logo = json!({"uid": "logo", "label": "Logo", "title": {"layers":
+        [{"type": "picture", "file": url, "rect": [0.0, 0.0, 1.0, 1.0]}]}});
+    let ready = [&film, &logo].map(|x| svc.media.files.make_ready(x, &|| false));
+    gone.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        idn_common::testing::wait_until(Duration::from_secs(10), || {
+            let at = url.trim_start_matches("http://").trim_end_matches("/a.jpg");
+            std::net::TcpStream::connect(at).is_err()
+        }),
+        "the server is still there"
+    );
+    for (x, ready) in [&film, &logo].into_iter().zip(ready) {
+        let made = ready.and_then(|r| svc.restore_ready(x, r));
+        assert!(matches!(made, Ok(Some(_))), "{made:?}");
+    }
+    svc.close(Duration::from_secs(1));
+}
+
+/// Trying the inputs again doesn't wait for one whose server never answers: another is made
+/// at once, at the next try too, and the one waited for isn't tried twice at once.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_try_under_way_holds_up_no_other() {
+    let dir = idn_common::testing::TempDir::new("switcher-try-under-way");
+    let (_server, url) = silent_server("a.mp4");
+    let film = json!({"uid": "film", "label": "Film", "file": url});
+    let saved = json!([film, saved_folder("one"), saved_folder("two")]);
+    std::fs::write(dir.join(SOURCES_FILE), saved.to_string()).unwrap();
+    let svc = small_service(&dir);
+    let film = svc.sw.input_by_uid("film").unwrap();
+    let trying = &svc.media.files.trying;
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(30),
+        || {
+            retry(&svc);
+            trying.begin(film).is_none()
+        }
+    ));
+    for uid in ["one", "two"] {
+        make_folder(&dir, uid);
+        let t = Instant::now();
+        // (The service's own thread may just be trying it.)
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(5),
+            || {
+                retry(&svc);
+                !waits(&svc, uid)
+            }
+        ));
+        assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    }
+    assert!(waits(&svc, "film"));
+    svc.close(Duration::from_secs(1));
+}
+
+/// A server that takes connections and never answers one, for as long as it is kept, and
+/// the address of its file `name`. (They wait in its queue, taken by the system.)
+#[cfg(feature = "ffmpeg")]
+fn silent_server(name: &str) -> (std::net::TcpListener, String) {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/{name}", server.local_addr().unwrap());
+    (server, url)
+}
+
+/// A [`silent_server`] answers from now on, those that wait first: each with `body`.
+#[cfg(feature = "ffmpeg")]
+fn answer(server: std::net::TcpListener, body: Vec<u8>) {
+    answer_until(server, body, Arc::default());
+}
+
+/// As [`answer`], until `gone` is set: the server is gone with the next connection.
+#[cfg(feature = "ffmpeg")]
+fn answer_until(
+    server: std::net::TcpListener,
+    body: Vec<u8>,
+    gone: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::io::{Read, Write};
+    std::thread::spawn(move || {
+        for mut c in server.incoming().flatten() {
+            if gone.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = c.read(&mut [0u8; 4096]);
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = c.write_all(&body);
+        }
+    });
+}
+
+/// Saved inputs whose server takes the connection and never answers hold up nothing: not
+/// the start, the state, an input that can be made, a setup's load nor the stop. Each is
+/// there in its place, with why it waits.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_silent_server_holds_up_nothing() {
+    // (Less than one such server is waited for.)
+    let quick = Duration::from_secs(8);
+    let dir = idn_common::testing::TempDir::new("switcher-silent-server");
+    let (_server, url) = silent_server("a.mp4");
+    let logo = json!({"layers": [{"type": "picture", "file": format!("{url}.png")}]});
+    let saved = json!([
+        {"uid": "film", "label": "Film", "file": url},
+        {"uid": "logo", "label": "Logo", "title": logo},
+        {"uid": "red", "label": "Red", "colour": "#ff0000"},
+    ]);
+    std::fs::write(dir.join(SOURCES_FILE), saved.to_string()).unwrap();
+    let setup = json!({"name": "Other", "files": {SOURCES_FILE: [
+        {"uid": "other", "label": "Other", "file": url},
+        {"uid": "blue", "label": "Blue", "colour": "#0000ff"},
+    ]}});
+    std::fs::create_dir_all(dir.join(SETUPS_DIR)).unwrap();
+    std::fs::write(dir.join(SETUPS_DIR).join("Other.json"), setup.to_string()).unwrap();
+    let t = Instant::now();
+    let svc = small_service(&dir);
+    assert!(t.elapsed() < quick, "the start: {:?}", t.elapsed());
+    // Tried by now: the state answers at once all the same.
+    std::thread::sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    let st = svc.state();
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "the state: {:?}",
+        t.elapsed()
+    );
+    let labels = |of: &Value| -> Vec<Value> {
+        let all = of.as_array().unwrap().iter();
+        all.map(|x| x["label"].clone()).collect()
+    };
+    assert_eq!(labels(&st["inputs"]), ["Film", "Logo", "Red"]);
+    assert!(waits(&svc, "film") && waits(&svc, "logo") && !waits(&svc, "red"));
+    let problems = st["problems"].as_array().unwrap().iter();
+    let said: Vec<&Value> = problems
+        .filter(|p| p["problem"] == "input_not_restored")
+        .map(|p| &p["label"])
+        .collect();
+    assert_eq!(said, ["Film", "Logo"]);
+    // Saved meanwhile: as they were, in their places.
+    svc.save_sources();
+    let kept = super::saved::load_saved_list(SOURCES_FILE).unwrap_or_default();
+    assert_eq!(kept[..2], saved.as_array().unwrap()[..2]);
+    assert_eq!(saved_uids(), ["film", "logo", "red"]);
+    // A setup with such an input.
+    let t = Instant::now();
+    assert_eq!(svc.setup_load("Other"), Ok(()));
+    assert!(t.elapsed() < quick, "the load: {:?}", t.elapsed());
+    assert!(svc.sw.input_by_uid("film").is_none());
+    assert!(waits(&svc, "other") && !waits(&svc, "blue"));
     assert_eq!(svc.unrestored.lock_ok().len(), 1);
+    // Stopped while it is tried.
+    let t = Instant::now();
+    svc.close(Duration::from_secs(1));
+    let weak = Arc::downgrade(&svc);
+    drop(svc);
+    while weak.strong_count() > 0 && t.elapsed() < quick {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(t.elapsed() < quick, "the stop: {:?}", t.elapsed());
+}
+
+/// Everything that names an input whose server answers late names it while it waits and
+/// once it is here: a scene's layer, a global layer, a multiview tile, the program's and a
+/// mix's luma wipe, a stinger, the sound. A setup saved while it waits has it all.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn an_input_whose_server_answers_late_comes_in_at_its_place() {
+    let dir = idn_common::testing::TempDir::new("switcher-late-server");
+    let write = |name: &str, v: &Value| std::fs::write(dir.join(name), v.to_string()).unwrap();
+    let (server, url) = silent_server("a.jpg");
+    let film = json!({"uid": "film", "label": "Film", "file": url});
+    write(
+        SOURCES_FILE,
+        &json!([film, {"uid": "red", "label": "Red", "colour": "#ff0000"}]),
+    );
+    let whole = [0.0, 0.0, 1.0, 1.0];
+    write(
+        SCENES_FILE,
+        &json!([{"uid": "scene", "label": "Scene", "items": [
+            {"id": 1, "source": {"input": "film"}, "rect": whole},
+            {"id": 2, "source": {"input": "red"}, "rect": whole},
+        ]}]),
+    );
+    write(
+        GLOBALS_FILE,
+        &json!([{"id": 1, "name": "Corner", "source": {"input": "film"}, "rect": whole}]),
+    );
+    write(
+        MULTIVIEW_FILE,
+        &json!({"output": false, "tiles": [
+            {"kind": "program", "id": null, "rect": [0.0, 0.0, 0.5, 0.5]},
+            {"kind": "input", "id": "film", "rect": [0.5, 0.0, 0.5, 0.5]},
+        ]}),
+    );
+    let luma = json!({"pattern": "film", "soft": 0.25, "invert": true});
+    write(
+        MIXES_FILE,
+        &json!([{"name": "Second", "width": 320, "height": 180, "follow": false,
+            "kind": "luma", "duration": 1.0, "luma": luma}]),
+    );
+    write(
+        "program.json",
+        &json!({
+            "transition": {"kind": "luma", "duration": 1.0, "luma": luma},
+            "stingers": [{"input": "film", "duration": 1.0, "cut": 0.5}],
+            "audio": {"source": {"input": "film"}, "gain_db": 0.0, "delay_ms": 0},
+        }),
+    );
+    let svc = small_service(&dir);
+    let id = svc.sw.input_by_uid("film").unwrap();
+    let all_name_it = |when: &str| {
+        let st = svc.state();
+        let scene = svc.sw.input_by_uid("scene").unwrap();
+        let mut inputs = st["inputs"].as_array().unwrap().iter();
+        let scene = inputs.find(|i| i["id"] == scene).unwrap();
+        for (what, at) in [
+            ("the first input", &st["inputs"][0]["id"]),
+            ("the scene", &scene["source"]["scene"]["items"][0]["source"]),
+            ("the global layer", &st["global_layers"][0]["source"]),
+            ("the tile", &st["multiview"]["tiles"][1]["id"]),
+            ("the wipe", &st["transition"]["luma"]["pattern"]),
+            (
+                "the mix's wipe",
+                &st["mixes"][0]["transition"]["luma"]["pattern"],
+            ),
+            ("the stinger", &st["stingers"][0]["input"]),
+            ("the sound", &st["audio"]["source"]["input"]),
+        ] {
+            assert_eq!(*at, id, "{when}: {what}");
+        }
+    };
+    assert!(waits(&svc, "film"));
+    all_name_it("waiting");
+    assert_eq!(svc.setup_save("Kept"), Ok(()));
+    let kept: Value =
+        serde_json::from_slice(&std::fs::read(dir.join(SETUPS_DIR).join("Kept.json")).unwrap())
+            .unwrap();
+    let files = &kept["files"];
+    assert_eq!(files[SOURCES_FILE][0], film);
+    for (what, at) in [
+        (
+            "the scene",
+            &files[SCENES_FILE][0]["items"][0]["source"]["input"],
+        ),
+        (
+            "the global layer",
+            &files[GLOBALS_FILE][0]["source"]["input"],
+        ),
+        ("the tile", &files[MULTIVIEW_FILE]["tiles"][1]["id"]),
+        ("the mix's wipe", &files[MIXES_FILE][0]["luma"]["pattern"]),
+        ("the wipe", &kept["transition"]["luma"]["pattern"]),
+        ("the stinger", &kept["stingers"][0]["input"]),
+    ] {
+        assert_eq!(*at, "film", "saved: {what}");
+    }
+    // It answers: the try under way has its picture, or the next one does.
+    answer(server, Frame::solid(64, 36, Ycc(120, 128, 128)).jpeg(90));
+    assert!(
+        idn_common::testing::wait_until(Duration::from_secs(60), || {
+            svc.unrestored.lock_ok().is_empty()
+        }),
+        "{:?}",
+        svc.unrestored_problems()
+    );
+    assert_eq!(svc.sw.input_by_uid("film"), Some(id));
+    all_name_it("here");
+    let st = svc.state();
+    let source = &st["inputs"][0]["source"];
+    assert!(source["picture"].is_string(), "{source}");
+    assert!(source["waiting"].is_null(), "{source}");
+    assert!(svc.unrestored_problems().is_empty());
+    svc.save_sources();
+    assert_eq!(saved_uids(), ["film", "red"]);
+    svc.close(Duration::from_secs(1));
 }
 
 /// Saved inputs just like one here (the same source and label) but with uids of their own
@@ -492,10 +1019,9 @@ fn inputs_that_look_the_same_are_each_made() {
 
     let dir = idn_common::testing::TempDir::new("switcher-retry-same");
     let write = |name: &str, v: Value| std::fs::write(dir.join(name), v.to_string()).unwrap();
-    write(
-        SOURCES_FILE,
-        json!([{"uid": "a", "label": "Same", "colour": "#ff0000"}]),
-    );
+    let uids = ["a", "b", "c"];
+    let folder = |uid: &str| json!({"uid": uid, "label": "Same", "slideshow": {"folder": "Same", "every": 0.0}});
+    write(SOURCES_FILE, uids.iter().map(|u| folder(u)).collect());
     let layer = |id: u32, uid: &str| json!({"id": id, "source": {"input": uid}, "rect": [0.0, 0.0, 1.0, 1.0]});
     write(
         SCENES_FILE,
@@ -503,28 +1029,18 @@ fn inputs_that_look_the_same_are_each_made() {
             "items": [layer(1, "a"), layer(2, "b"), layer(3, "c")]}]),
     );
     let svc = small_service(&dir);
-    let saved = || super::saved::load_saved_list(SOURCES_FILE).unwrap_or_default();
-    svc.save_sources();
-    // The two others, saved just as the one here is, wait to be made.
-    let here = saved();
-    assert_eq!(here.len(), 1, "{here:?}");
-    for uid in ["b", "c"] {
-        let mut x = here[0].clone();
-        x["uid"] = json!(uid);
-        svc.unrestored.lock_ok().push(Unmade {
-            saved: x,
-            error: "not there".into(),
-        });
-    }
     // Kept in the file while they wait.
     svc.save_sources();
-    assert_eq!(saved().len(), 3);
+    assert!(uids.iter().all(|uid| waits(&svc, uid)));
+    assert_eq!(saved_uids(), uids);
+    make_folder(&dir, "Same");
     retry(&svc);
     assert!(svc.unrestored.lock_ok().is_empty());
-    for uid in ["a", "b", "c"] {
-        assert!(svc.sw.input_by_uid(uid).is_some(), "{uid}");
-        assert!(saved().iter().any(|x| x["uid"] == uid), "{uid}");
-    }
+    assert!(
+        uids.iter()
+            .all(|uid| svc.sw.input_by_uid(uid).is_some() && !waits(&svc, uid))
+    );
+    assert_eq!(saved_uids(), uids);
     let scene = svc.sw.input_by_uid("scene").unwrap();
     let ids: Vec<u32> = svc.sw.scene(scene).unwrap().iter().map(|l| l.id).collect();
     assert_eq!(ids, [1, 2, 3]);

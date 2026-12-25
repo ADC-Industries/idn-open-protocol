@@ -297,7 +297,7 @@ room or the stage monitors.
 
 With the machine's IDN Node, every switcher output with sound on the network (the
 program, its mixes, Preview, and the switcher's monitor) comes onto two free desk inputs
-by itself, named after it (`Switcher (Monitor) L`/`R`), on no channel: patch it where you
+by itself, named after it (`Switcher Monitor L`/`R`), on no channel: patch it where you
 want it (the monitor to the headphones, say). The state's `switcher_inputs` lists them;
 `switcher_input` brings one in or takes it off, and one taken off stays off. A channel you patch an input to stays
 on the desk until you park it, even while that input is silent or unrouted.
@@ -452,7 +452,7 @@ one):
 | `desk` (feedback) | `{"feedback": {"min_level_db": -50, "above_neighbours_db": 15, "above_average_db": 10, "harmonics_db": 25, "rise_db": 3, "persist_ms": 250, "release_ms": 1000, "notch_db": 9, "notch_max_db": 18, "notch_q": 30, "notch_hold_s": 0, "notches": 6}}` |
 | `feedback_clear` | `{}` (every bus) or a bus as `insert` names it (`{"bus": 2}`, `{"matrix": 1}`): its notches lifted, its rings ended |
 | `switcher_feed` | `{"name": "HOST (Switcher)", "bus": "matrix:1"}` (`main`, `matrix:N`, `group:N`, `aux:N`; `null`: the switcher's own sound) (§M.18) |
-| `switcher_inputs`, `switcher_input` | `{"on": true}`; `{"name": "HOST (Switcher (Monitor))", "on": false}` (§M.17) |
+| `switcher_inputs`, `switcher_input` | `{"on": true}`; `{"name": "HOST (Switcher Monitor)", "on": false}` (§M.17) |
 
 ### Clip editing (§M.37)
 

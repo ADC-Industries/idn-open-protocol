@@ -77,6 +77,16 @@ pub trait Plugin {
     fn editor_gone(&mut self) -> bool {
         false
     }
+    /// Whether it asked since last asked to be stopped and started: its latency or its
+    /// ports are others from then on.
+    fn take_restart(&mut self) -> bool {
+        false
+    }
+    /// Stopped and started again, its ports read anew: its new audio side. Called once
+    /// the audio side before is dropped.
+    fn restart(&mut self) -> Result<Box<dyn Processor>, String> {
+        Err("it can't be started again".into())
+    }
     /// A timer or descriptor it registered (CLAP).
     fn on_timer(&mut self, _id: u32) {}
     fn on_fd(&mut self, _fd: i32, _flags: u32) {}
@@ -86,6 +96,13 @@ pub trait Plugin {
 pub trait Processor: Send {
     /// Processes `io` (planar, `frames` per channel) in place.
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize);
+}
+
+/// In a plugin's place while it is stopped: the sound passes as it came.
+struct Dry;
+
+impl Processor for Dry {
+    fn process(&mut self, _io: &mut [Vec<f32>], _frames: usize) {}
 }
 
 /// Parameter changes waiting for a plugin's audio side, from the desk and from the
@@ -111,6 +128,19 @@ impl ToAudio {
         if let Some(mut q) = self.0.try_lock_ok() {
             pending.append(&mut q);
         }
+    }
+}
+
+/// Buffers of `block` samples for a plugin's ports (VST3: buses) of these `sizes`, by port
+/// and channel: the first is the main one, the others (a sidechain) stay silent.
+pub fn port_buffers(sizes: &[usize], block: usize) -> Vec<Vec<Vec<f32>>> {
+    sizes.iter().map(|&n| vec![vec![0.0; block]; n]).collect()
+}
+
+/// The ports after the main one silent again (a plugin may have written in them).
+pub fn silence_others(ports: &mut [Vec<Vec<f32>>], frames: usize) {
+    for b in ports.iter_mut().skip(1).flatten() {
+        b[..frames].fill(0.0);
     }
 }
 
@@ -166,14 +196,31 @@ struct Slot {
     owner: u64,
     bypass: bool,
     window: Option<HostWindow>,
+    restart: Restart,
 }
 
+/// A plugin's restart it asked for ([`Plugin::take_restart`]).
+#[derive(Default)]
+struct Restart {
+    asked: bool,
+    last: Option<Instant>,
+    /// Its audio side being let go by the audio thread, told here once it is.
+    stopping: Option<Receiver<()>>,
+    /// Why it couldn't be started again, while its chain plays without it.
+    failed: Option<String>,
+}
+
+/// A plugin is stopped and started at most this often (one that asks each time it is
+/// started would never play).
+const RESTART_EVERY: Duration = Duration::from_secs(1);
+
 impl Chain {
-    /// Samples of latency the chain adds (bypassed plugins add none).
+    /// Samples of latency the chain adds (bypassed plugins add none, nor do those that
+    /// couldn't be started again).
     fn latency(&mut self) -> u32 {
         self.plugins
             .iter_mut()
-            .filter(|p| !p.bypass)
+            .filter(|p| !p.bypass && p.restart.failed.is_none())
             .map(|p| p.plugin.latency())
             // (Saturating: two plugins' latencies past u32 panicked a debug build and
             // wrapped a release one; the desk takes at most a second.)
@@ -218,6 +265,10 @@ enum AudioJob {
     /// New processors (old ones dropped there first), with the chain's channels.
     Install(usize, Vec<(Box<dyn Processor>, bool)>, Sender<()>),
     Bypass(usize, bool),
+    /// Plugin `.0`'s processor dropped there ([`Dry`] in its place), then told.
+    Take(usize, Sender<()>),
+    /// Plugin `.0`'s new processor.
+    Put(usize, Box<dyn Processor>),
 }
 
 /// Starts a chain's audio thread; it notes the plugin it processes in `note`.
@@ -252,6 +303,19 @@ fn audio_worker(
                     AudioJob::Bypass(i, on) => {
                         if let Some(p) = procs.get_mut(i) {
                             p.1 = on;
+                        }
+                    }
+                    AudioJob::Take(i, ack) => {
+                        if let Some(p) = procs.get_mut(i) {
+                            mark_busy(cell, busy_mark(id, Some(i), false));
+                            p.0 = Box::new(Dry);
+                            mark_busy(cell, 0);
+                        }
+                        let _ = ack.send(());
+                    }
+                    AudioJob::Put(i, new) => {
+                        if let Some(p) = procs.get_mut(i) {
+                            p.0 = new;
                         }
                     }
                     AudioJob::Block(seq, b) => {
@@ -389,6 +453,7 @@ fn main_worker(
                 }
                 if let Some(c) = chain.as_mut() {
                     service(id, c, &rl, &events, cell);
+                    restarts(id, c, &audio, &events, cell);
                 }
             }
             // The audio side goes first, then the plugins (CLAP deactivates with it back).
@@ -464,6 +529,69 @@ fn service(id: u32, c: &mut Chain, rl: &RunLoop, events: &Sender<Msg>, cell: Opt
         }
     }
     mark_busy(cell, 0);
+}
+
+/// The plugins that asked for it stopped and started, their chain playing on without them
+/// meanwhile; the desk reads the chain's latency again by itself. (Not acted on, a plugin
+/// whose look-ahead was changed kept the old one, or its sound was out of line.) One that
+/// couldn't be started again is told to the desk by its place, and told again once a later
+/// restart of it works.
+fn restarts(
+    id: u32,
+    c: &mut Chain,
+    audio: &Sender<AudioJob>,
+    events: &Sender<Msg>,
+    cell: Option<&AtomicU64>,
+) {
+    for (i, s) in c.plugins.iter_mut().enumerate() {
+        let r = &mut s.restart;
+        r.asked |= s.plugin.take_restart();
+        if r.stopping.is_none() && r.asked && r.last.is_none_or(|t| t.elapsed() >= RESTART_EVERY) {
+            let (ack, stopping) = channel();
+            if audio.send(AudioJob::Take(i, ack)).is_ok() {
+                (r.asked, r.last, r.stopping) = (false, Some(Instant::now()), Some(stopping));
+            }
+        }
+        let Some(stopping) = &r.stopping else {
+            continue;
+        };
+        match stopping.recv_timeout(Duration::from_millis(100)) {
+            Ok(()) => r.stopping = None,
+            // (The audio thread is busy in a plugin: looked at again next time.)
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                r.stopping = None;
+                continue;
+            }
+        }
+        mark_busy(cell, busy_mark(id, Some(i), true));
+        match s.plugin.restart() {
+            Ok(p) => {
+                let _ = audio.send(AudioJob::Put(i, p));
+                if s.restart.failed.take().is_some() {
+                    let _ = events.send(Msg::Json(
+                        json!({"event": "plugin_running", "chain": id, "index": i}),
+                    ));
+                }
+            }
+            // (Not "failed": the chain goes on, and the desk would set it aside.)
+            Err(e) => {
+                let e = format!(
+                    "{} couldn't be started again ({e}): this strip plays without it",
+                    s.plugin.name()
+                );
+                // (Said once while it goes on failing for the same reason.)
+                if s.restart.failed.as_ref() != Some(&e) {
+                    eprintln!("idn-plugin-host: chain {id}: {e}");
+                    let _ = events.send(Msg::Json(
+                        json!({"event": "plugin_failed", "chain": id, "index": i, "error": e}),
+                    ));
+                }
+                s.restart.failed = Some(e);
+            }
+        }
+        mark_busy(cell, 0);
+    }
 }
 
 /// How long a block may take before its slow chains are left out of the answer: the desk
@@ -872,6 +1000,7 @@ fn command(
                     owner,
                     bypass: p["bypass"].as_bool().unwrap_or(false),
                     window: None,
+                    restart: Restart::default(),
                 });
             }
             mark_busy(cell, busy_mark(id, None, true));
@@ -1076,6 +1205,173 @@ mod tests {
         let out = t.join().unwrap();
         assert_eq!(out.data, vec![0.5; 4]);
         assert_eq!(levels.lock().unwrap()[0], 0.5);
+    }
+
+    /// What it does to the sound, and that it is alive.
+    struct Gain {
+        by: f32,
+        _alive: Arc<()>,
+    }
+
+    impl Processor for Gain {
+        fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+            for x in io.iter_mut().flat_map(|c| &mut c[..frames]) {
+                *x *= self.by;
+            }
+        }
+    }
+
+    /// A plugin that always asks to be restarted; its first `refuses` restarts fail.
+    #[derive(Default)]
+    struct Asks {
+        alive: Arc<()>,
+        starts: u32,
+        refuses: u32,
+    }
+
+    impl Asks {
+        fn gain(&self, by: f32) -> Gain {
+            Gain {
+                by,
+                _alive: self.alive.clone(),
+            }
+        }
+    }
+
+    impl Plugin for Asks {
+        fn name(&self) -> String {
+            "Asks".into()
+        }
+        fn latency(&mut self) -> u32 {
+            self.starts * 64
+        }
+        fn params(&mut self) -> Vec<Param> {
+            Vec::new()
+        }
+        fn set_param(&mut self, _: u32, _: f64) {}
+        fn save(&mut self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn load(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn processor(&mut self) -> Box<dyn Processor> {
+            Box::new(self.gain(2.0))
+        }
+        fn edits(&mut self) -> Vec<(u32, f64)> {
+            Vec::new()
+        }
+        fn has_editor(&mut self) -> bool {
+            false
+        }
+        fn open_editor(&mut self, _: &HostWindow) -> Result<(u32, u32), String> {
+            Err("none".into())
+        }
+        fn close_editor(&mut self) {}
+        fn take_restart(&mut self) -> bool {
+            true
+        }
+        fn restart(&mut self) -> Result<Box<dyn Processor>, String> {
+            assert_eq!(Arc::strong_count(&self.alive), 1, "the old one is gone");
+            self.starts += 1;
+            if self.starts <= self.refuses {
+                return Err("not now".into());
+            }
+            Ok(Box::new(self.gain(3.0)))
+        }
+    }
+
+    /// `plugin` alone in chain 5 (mono), its processor on `audio`.
+    fn chain_of(mut plugin: Asks, audio: &Sender<AudioJob>) -> Chain {
+        let (ack, installed) = channel();
+        let first = vec![(plugin.processor(), false)];
+        audio.send(AudioJob::Install(1, first, ack)).unwrap();
+        installed.recv_timeout(Duration::from_secs(5)).unwrap();
+        Chain {
+            plugins: vec![Slot {
+                plugin: Box::new(plugin),
+                owner: 1,
+                bypass: false,
+                window: None,
+                restart: Restart::default(),
+            }],
+        }
+    }
+
+    /// Block 1 of 0.5 through chain 5.
+    fn half_through(audio: &Sender<AudioJob>, results: &Receiver<(u64, ChainAudio)>) -> Vec<f32> {
+        let block = ChainAudio {
+            chain: 5,
+            channels: 1,
+            frames: 4,
+            data: vec![0.5; 4],
+        };
+        audio.send(AudioJob::Block(1, block)).unwrap();
+        results.recv_timeout(Duration::from_secs(5)).unwrap().1.data
+    }
+
+    /// A plugin that asks to be restarted is stopped (its processor dropped first), started
+    /// again and played with its new latency; asking again at once, it waits its turn.
+    #[test]
+    fn a_plugin_that_asks_is_restarted() {
+        let (done, results) = channel();
+        let audio = audio_worker(5, done, Levels::default(), None);
+        let mut c = chain_of(Asks::default(), &audio);
+        let (events, heard) = channel();
+        // (Its audio side is let go within a try's wait; on a busy machine, a later one's.)
+        let until = Instant::now() + Duration::from_secs(5);
+        while c.latency() == 0 && Instant::now() < until {
+            restarts(5, &mut c, &audio, &events, None);
+        }
+        assert_eq!(c.latency(), 64);
+        restarts(5, &mut c, &audio, &events, None);
+        assert!(c.plugins[0].restart.asked, "kept for its turn");
+        assert_eq!(c.latency(), 64, "not again at once");
+        assert_eq!(
+            half_through(&audio, &results),
+            [1.5; 4],
+            "the new one plays"
+        );
+        assert!(heard.try_recv().is_err(), "nothing failed");
+    }
+
+    /// A plugin that can't be started again is told by its place, not as its chain's end;
+    /// the sound passes without it and its latency isn't counted, until a later restart of
+    /// it works, which is told too.
+    #[test]
+    fn a_plugin_that_cant_start_again_is_left_out_until_it_can() {
+        let (done, results) = channel();
+        let audio = audio_worker(5, done, Levels::default(), None);
+        let plugin = Asks {
+            refuses: 1,
+            ..Default::default()
+        };
+        let mut c = chain_of(plugin, &audio);
+        let (events, heard) = channel();
+        let next = |c: &mut Chain| -> Value {
+            let until = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < until {
+                restarts(5, c, &audio, &events, None);
+                if let Ok(Msg::Json(v)) = heard.try_recv() {
+                    return v;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("nothing told");
+        };
+        let e = next(&mut c);
+        assert_eq!(e["event"], "plugin_failed");
+        assert_eq!((&e["chain"], &e["index"]), (&json!(5), &json!(0)));
+        assert!(e["error"].as_str().unwrap().contains("not now"), "{e}");
+        assert_eq!(c.latency(), 0, "not counted while it doesn't play");
+        assert_eq!(half_through(&audio, &results), [0.5; 4], "without it");
+        let e = next(&mut c);
+        assert_eq!(
+            e,
+            json!({"event": "plugin_running", "chain": 5, "index": 0})
+        );
+        assert_eq!(c.latency(), 128);
+        assert_eq!(half_through(&audio, &results), [1.5; 4], "it plays again");
     }
 
     /// A mono chain feeds both inputs of a stereo plugin; a mono plugin's output goes on

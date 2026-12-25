@@ -115,6 +115,55 @@ never go in a URL. `signIn` is exactly one of:
 
 Everything after `hello` is the same in all three.
 
+## Voice and messaging switched on or off
+
+A site can switch voice (talk, calls, sound) and messaging (texts and their history) on and
+off, for everyone, a channel, a role or a person. `voice.features` is `{voice, messaging, data}` for
+this person, from `hello.features` and each live change (a `features` event, also after the
+first `hello`); a `hello` without it means both are on. Each entry of `voice.channels` has
+`voice` and `messaging` of its own.
+
+- **With voice off the library makes no sound and never asks for the microphone.** The sound
+  is made once a `hello` or a live change says that voice is on (unless `audio: null`), so
+  `voice.audio` is null and `audioState` is `unavailable` until then; `startTalk()` and
+  `unlockAudio()` reject with code `turned_off`. `startTalk()` to a channel whose `voice` is
+  false does too.
+- **Switched off live**: a talk ends (`why`: `voice switched off`), the microphone and the
+  sound are let go; the connection, the channels and presence stay. Switched on again, `audio`
+  says `locked` until `unlockAudio()` is called from a click, and a `capabilities` event says
+  what the browser can do now. A backend the application gave as `audio` is not closed: its
+  `stopMic` is called, and it is used again.
+- **With messaging off** the server refuses texts and history with code `turned_off`. Such a
+  refusal is final: the library does not send them again.
+
+## App data
+
+The application and the site's program (the one that embeds Voice) can exchange small texts
+on the connection Voice already has. Voice stores none of them and reads none of them.
+
+```js
+voice.onData((topic, payload) => show(topic, JSON.parse(payload)));   // or the `data` event
+const { status, payload } = await voice.requestData('orders/open', JSON.stringify({ day: 1 }));
+```
+
+- `requestData(topic, payload, {id, timeoutMs})` resolves with the program's answer: its own
+  `status` word and `payload` (null where it gave none). `topic` is 1 to 64 of
+  `A-Z a-z 0-9 . _ / -`; `payload` is a text, 16384 bytes of UTF-8 at most unless the server
+  says another limit (`data_max_bytes`).
+- It rejects with a `code`: `turned_off` (`features.data` is false), `too_large`, `too_many`,
+  `bad_request`, `not_running` (no program is listening), `timeout` (no answer from the
+  program in the server's time, or none within `timeoutMs`, default 15000), `machine_offline` (not
+  connected, or the connection dropped before the answer), `closed`.
+- **At most once**: the library never sends a request again. After `machine_offline` or `timeout`
+  the program may or may not have had it. To try again, give both tries the same `id` (a text
+  of 1 to 64 bytes, told to the program); Voice does not remove repeats. An `id` still
+  waiting for its answer is refused here (`bad_request`).
+- A push reaches only a session that is connected then; nothing is queued for later.
+- A long message goes in pieces (`data_part`), with sound and other commands (an SOS) between
+  them; the library cuts and joins them. One goes at a time, the others in order.
+
+App data does not depend on voice or messaging being on; it has its own site switch.
+
 ## Connecting and reconnecting
 
 `connect()` resolves with the first `hello`, or rejects if that first try fails (the
@@ -134,6 +183,12 @@ Keep-alive: a `ping` every `hello.link.ping_s`; a ping unanswered for `link_conn
 (2 s at least) with nothing else from the server, or nothing at all for
 `idle_timeout_s`, is a dead link: closed and connected again.
 
+**After a sleep.** A phone with its screen off loses its connection without a word. When the
+page is seen or shown again, or the network is back (`visibilitychange`, `pageshow`,
+`online`), the library sends a ping at once, and without its pong within 3 s
+(`wakePongMs`) opens a new connection; if it was waiting for the next try, it tries now.
+`wake: false` turns this off.
+
 ## Events
 
 Every server message comes as an event of its own type with the message as its
@@ -141,24 +196,31 @@ argument: `hello`, `channels`, `presence`, `joined`, `left`, `rejoined`, `member
 `talkers`, `talking`, `busy`, `taken`, `instant`, `ring`, `call`, `message`, `history`,
 `missed`, `replay_end`, `settings` (two shapes: the answer to `setInstantFrom` has a
 `settings` object; the site-wide one has `latency`, `frame_ms` and `link` instead),
-`users`, `sos`, `sos_sent`, `sos_ack`, `error`, `bye`, `pong`, `link`. The library's own:
+`users`, `sos`, `sos_sent`, `sos_ack`, `error`, `bye`, `pong`, `link`. (App data's answers and
+pieces are not events.) The library's own:
 
 | Event | Argument | When |
 |---|---|---|
 | `state` | `state`, `{why, attempt, delayMs}` | the connection changed |
 | `rejoin` | `{channels}` | channels joined again on a new session |
+| `features` | `{voice, messaging, data}` | what is on for this person: after the first `hello`, then at each change |
+| `capabilities` | `{talk, listen}` | what the browser can do, after voice was switched on or off |
+| `data` | `{topic, payload}` | a push of the site's program |
 | `talk` | `{on, n, target, latency, frame_ms, why, held}` | this client's talk started or ended (`held`: the button is still down, it starts again by itself) |
 | `audio` | `locked`, `running`, `unavailable`, `closed` | the sound output; `locked` needs `unlockAudio()` from a click |
 | `audio_error` | the error | the browser's sound failed |
 | `stats` | `{streams, bufferedMs, targetMs, lost, stalls, late, duplicates, dropped, skipped, spliced}` | about once a second while sound plays |
 
-A command the server refuses also rejects its promise; one dropped unsent (it waited
+A command the server refuses also rejects its promise, with the server's `code` (`refused`
+where it gave none), its text as `error` and the command as `what`. Each command carries a
+`ref` (a number) which the server's `error` gives back, so the right one is refused when
+several wait; the answers themselves are the messages above. One dropped unsent (it waited
 past its hold: 30 s, a text message 600 s, an SOS 3600 s) comes as an `error` event
-whose `error` starts "not sent".
+whose `error` starts "not sent" (`code` `not-sent`).
 
 State to read at any time: `state`, `me`, `sid`, `channels`, `joined`, `users`,
 `presence`, `talkers`, `members`, `link`, `latency`, `frameMs`, `instantFrom`,
-`instantFixed`, `talkDefault`, `capabilities`, `audioState`, `talk`.
+`instantFixed`, `talkDefault`, `features`, `capabilities`, `audioState`, `talk`.
 
 ## Talking
 
@@ -170,8 +232,8 @@ sends `talk` with a new number `n`, and resolves once the server's `talking` on 
 no sound goes before it (what was said meanwhile is held, then sent). The frame length
 is the channel's `frame_ms`, and the one `talking` gives wins. It rejects with `code`:
 `mic-refused`, `no-mic`, `mic-busy`, `mic-failed`, `no-audio` (this client has no sound),
-`no-target`, `bad-target`, `busy` (half duplex: someone has the floor; `e.by`), `refused`
-(the server's `error`), `ended`. `mic-failed`: the microphone could not start for a reason
+`turned_off` (voice is switched off), `no-target`, `bad-target`, `busy` (half duplex: someone has the floor; `e.by`), `refused`
+(the server's `error`, or the `code` it came with), `ended`. `mic-failed`: the microphone could not start for a reason
 the other codes don't name, most often a browser with no WebCodecs Opus encoder
 (`capabilities.talk` is false there); `e.cause` is the browser's error.
 
@@ -527,7 +589,8 @@ user's click or key press. Call `voice.unlockAudio()` (with `{microphone: true}`
 for the microphone at the same time) from a click before relying on sound: until then
 the `audio` state is `locked` and sound that comes is dropped, not queued. `startTalk()`
 also starts the sound output first thing, so a talk button press unlocks it too. Call
-both straight from the event handler, before any `await` of your own. Called outside a
+both straight from the event handler, before any `await` of your own, and after the first
+`hello`: before it there is no sound to unlock (`no-audio`). Called outside a
 user's gesture, `unlockAudio()` rejects with code `audio-locked` after 3 s
 (`audioOptions.unlockTimeoutMs`): the state stays `locked`; call it again from a click.
 
@@ -575,7 +638,9 @@ fake server (an injected WebSocket class): each way of signing in, keep-alive, a
 link noticed, reconnect and joining again, commands kept until confirmed, a second
 `hello`, both `settings` shapes, SOS and its acknowledgement, a talk's start and end,
 `busy`, `taken`, a talk held through a drop, the default talk channel, a refused
-microphone.
+microphone, voice and messaging switched on and off, refusals by `ref` and `code`, waking
+after a sleep; app data (answers, refusals, time-out, a dropped link, pushes, pieces both
+ways).
 
 **Not covered: real microphones and speakers.** The browser's sound (getUserMedia,
 WebCodecs, the AudioWorklet) has no stand-in in these tests and needs a person at a
@@ -599,6 +664,10 @@ against a Voice server with two clients in one channel:
 10. A replay (`missed`, then `replay`) plays at normal speed.
 11. Leave the tab in the background for 5 minutes, listening and not: it stays online or
     reconnects by itself.
+
+With voice switched off for the site, on a phone: the page connects and sends texts, and the
+browser never asks for the microphone. Lock the phone for a few minutes and unlock it: the
+page is online again within about 4 s.
 
 The recordings timeline, against a site with recordings in two channels (some talks
 overlapping), in each browser:

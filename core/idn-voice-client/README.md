@@ -35,6 +35,7 @@ trucks that change networks all day); any native app can use it.
   dropped, counted. A session on the WebSocket keeps the reliable way (held through a
   dead zone) on a `datagram` site too. Datagrams from the server are taken in always on
   QUIC; the jitter buffer treats a gap as loss.
+- **App data**: small texts between the app and the site's program: see "App data" below.
 - **Talk only** (a phone's talkback): see "A talk-only app" below.
 - **Everything else** (channels, talk, messages, SOS, calls, drivers) as commands and
   events, in the protocol's own JSON.
@@ -78,9 +79,9 @@ client.close();
 ```
 
 Commands: `join`, `leave`, `talk_start`/`talk_stop`, `message`, `sos`, `call`, `answer`,
-`hangup`, `send_json` (anything else in VOICE-CLIENT.md §4.3), `set_channel_volume`,
+`hangup`, `request_data`, `send_json` (anything else in VOICE-CLIENT.md §4.3), `set_channel_volume`,
 `network_changed`. State: `transport`, `resume_state`, `stats` (with `latency`,
-`frame_ms`, `datagrams_out`, `datagrams_in`), `channels`, `channel_id`.
+`frame_ms`, `datagrams_out`, `datagrams_in`), `channels`, `channel_id`, `data_on`.
 
 Channels the app joined (`join`, or a `join` through `send_json`) are remembered once
 the server answers `joined`: a session that has to start afresh (its resume window
@@ -89,6 +90,37 @@ before anything else, a held talk included (a join still waiting to go is sent o
 its turn). A join the server refuses (`error`, `what` "join") is not remembered; a
 channel the server takes the session out of (`left`), one no longer in the channel list
 (deleted), or one a resumed session no longer has (`hello`'s `joined`) is forgotten.
+
+## App data
+
+The app and the site's program (the one that embeds Voice) exchange small texts on the
+connection Voice has. What is in them is theirs alone: neither the library nor the server
+stores or logs one, and `Debug` says only how long one is.
+
+```rust
+client.request_data("orders/accept", r#"{"order": 12}"#, Some("accept-12"),
+    Duration::from_secs(10), |r| match r {
+        Ok(a) => { /* a.status: the program's word; a.payload */ }
+        Err(why) => { /* why.code: Code::Timeout, …; why.text for a person */ }
+    });
+// What the program pushes: Event::Data { topic, payload }
+```
+
+- **At most once.** A request goes on the connection there is now; it is not held through a
+  dead zone nor sent again, unlike the commands. Not connected, or the connection gone
+  before the answer (a move from the WebSocket to QUIC too): `machine_offline`. No answer
+  within the time given, or the program gave none in the site's: `timeout`. After either the
+  program may have handled it: try again with the same `id` (told to the program), by which
+  it knows the request. Without an `id` the library makes one, a number.
+- **Refused at once**: `turned_off` (off at the site: `data_on`), `too_large` (over the site's
+  `data_max_bytes`, 16 KiB unless it says otherwise; or, on QUIC, a message that coded as JSON
+  is longer than a frame, 64 KiB), `too_many` (32 waiting to be sent), `bad_request` (a topic
+  that isn't 1 to 64 of `A-Z a-z 0-9 . _ / -`, an `id` that isn't 1 to 64 bytes or is still
+  waiting). By the server: `not_running` (no program listens), and the same codes.
+- **Sound and commands go first.** On QUIC app data has a stream of its own, of a lower
+  priority; where the server doesn't give it (within 2 s) or ends it, it goes on the commands'
+  stream. On the WebSocket a message longer than the site's `data_piece_bytes` (4 KiB) goes in
+  pieces, one message at a time, and whatever else waits goes before the next piece.
 
 ## A dispatch line
 
@@ -150,6 +182,9 @@ configuration JSON, `idn_voice_channel_id`, `idn_voice_send_json` with a `join`,
 IdnVoiceClient *idn_voice_connect(const char *config_json, IdnVoiceEventCallback callback,
                                   void *user_data);
 int32_t idn_voice_send_json(const IdnVoiceClient *client, const char *json);
+int32_t idn_voice_request_data(const IdnVoiceClient *client, const char *id,
+                               const char *topic, const char *payload,
+                               uint32_t timeout_ms);
 int32_t idn_voice_talk(const IdnVoiceClient *client, uint32_t channel, int32_t on);
 int32_t idn_voice_push_mic_i16(const IdnVoiceClient *client, const int16_t *pcm,
                                size_t samples, uint32_t rate);
@@ -171,7 +206,9 @@ Events are JSON, `{"event": NAME, …}`: `connected` (`transport`), `reconnectin
 (`channel`, `talkers`: each `sid`, `name`, `key`, and in a dispatch line `conversation`
 and `conversation_name`), `talk` (`on`, `why`; `why` `busy` when half duplex refused the
 start, with the server's `busy` after it as `other`), `message`, `sos`, `error` (`what`,
-`error`), `closed` (`why`: the session ended for good, e.g. revoked), `other` (any other
+`error`), `closed` (`why`: the session ended for good, e.g. revoked), `data`
+(`topic`, `payload`: app data pushed), `data_answer` (`id`, and `status` and `payload` or
+`error` and `code`: a request's end), `other` (any other
 server message, whole). The string is valid during the callback only.
 
 ## JNI (the app's wrapper)
@@ -383,7 +420,7 @@ A truck drives into a dead zone while its driver talks. Nothing of the talk is l
   against the certificate. No client
   certificate is needed (a throwaway Ed25519 one is shown if a listener asks); the first
   frame signs in: `{"t": "auth", "credential", "resume", "have", "app", "version"}`.
-  One bidirectional stream; frames are a u32 little-endian length, a kind byte (0 JSON,
+  One bidirectional stream, and a second for app data; frames are a u32 little-endian length, a kind byte (0 JSON,
   1 sound) and the payload (64 KiB at most). An `auth` refused for the credential ends
   the client; any other refusal (QUIC off) means the WebSocket. The site turning its
   link off or on again is told to sessions on the WebSocket (a `link` message, as
@@ -413,7 +450,8 @@ From `hello`'s `link` block (the configuration's values until the first `hello`)
 `link_connect_ms` (also how long a ping may go unanswered), `link_retry_s`, `link_keepalive_ms`, `quic` (where the link is, or
 off), and the jitter
 buffer's `jitter_start_ms`/`jitter_max_ms` (each channel's own winning; 10 ms at the
-least). From `hello` and `settings`: `latency` and `frame_ms`. Fixed in the
+least). App data's `data_max_bytes` and `data_piece_bytes`
+(16384 and 4096 where not told). From `hello` and `settings`: `latency` and `frame_ms`. Fixed in the
 library: Opus at 24 kbit/s with FEC; the buffer grows by a stall's length (100 ms at
 most a stall), shrinks 4 ms a second while steady and halfway back to its start after a
 talk, jumps a gap that a reliable link will never fill (one concealment, from the next

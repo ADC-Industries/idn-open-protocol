@@ -140,7 +140,7 @@ impl OrCpu {
     }
 
     /// The picture's samples read back from the GPU; `None`: this one is the CPU's.
-    pub fn reconstruct(&mut self, c: &CoefPicture) -> Option<Picture> {
+    pub fn reconstruct(&mut self, c: &Arc<CoefPicture>) -> Option<Picture> {
         if self.policy.failed {
             return None;
         }

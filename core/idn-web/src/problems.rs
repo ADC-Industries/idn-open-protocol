@@ -14,11 +14,32 @@
 //!
 //! Not MQTT.
 
+use crate::ring::Ring;
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// An engine overloaded (frames or blocks late, pictures skipped) is no longer after this
+/// long without: the same in every engine.
+pub const CALM_AFTER: Duration = Duration::from_secs(10);
+
+/// How full a recording's disk is, the same for every recorder: `error` under 1 GB free,
+/// `warning` under 5 GB or a twentieth of it, `""` over 10 GB and a tenth; between those,
+/// `was` (what it was last, so that it doesn't come and go at a limit).
+pub fn disk_level(free: u64, total: u64, was: &'static str) -> &'static str {
+    const GB: u64 = 1_000_000_000;
+    if free < GB {
+        "error"
+    } else if free < 5 * GB || free < total / 20 {
+        "warning"
+    } else if free > 10 * GB && free > total / 10 {
+        ""
+    } else {
+        was
+    }
+}
 
 /// The same event about the same thing goes to the Site Manager's log at most this often.
 pub const LOG_EVERY: Duration = Duration::from_secs(60);
@@ -193,17 +214,11 @@ impl LogForward {
     }
 }
 
-#[derive(Default)]
-struct Inner {
-    seq: u64,
-    recent: VecDeque<(u64, Value)>,
-}
-
 /// An engine's (a Node's, the Site Manager's) typed events: kept for its push channels,
 /// and offered to the Site Manager's log.
 #[derive(Default)]
 pub struct Events {
-    inner: Mutex<Inner>,
+    inner: Mutex<Ring<Value, KEPT>>,
     /// Told when an event is put (for [`Events::wait`]).
     put_cv: std::sync::Condvar,
     /// The log's rate limit, and where its lines go.
@@ -233,14 +248,7 @@ impl Events {
     /// An event to the push channels only (one the log has already, e.g. another
     /// program's passed on by the Node).
     pub fn put(&self, ev: Value) {
-        let mut g = self.inner.lock_ok();
-        g.seq += 1;
-        let s = g.seq;
-        g.recent.push_back((s, ev));
-        while g.recent.len() > KEPT {
-            g.recent.pop_front();
-        }
-        drop(g);
+        self.inner.lock_ok().put(ev);
         self.put_cv.notify_all();
     }
 
@@ -252,15 +260,10 @@ impl Events {
     /// again): all the events kept, and lost (missed silently otherwise).
     pub fn since_numbered(&self, seq: u64) -> (Vec<(u64, Value)>, u64, bool) {
         let g = self.inner.lock_ok();
-        if seq > g.seq {
-            return (g.recent.iter().cloned().collect(), g.seq, true);
+        if seq > g.seq() {
+            return (g.since(0).cloned().collect(), g.seq(), true);
         }
-        let oldest = g.recent.front().map_or(g.seq + 1, |(s, _)| *s);
-        (
-            g.recent.iter().filter(|(s, _)| *s > seq).cloned().collect(),
-            g.seq,
-            seq + 1 < oldest && seq < g.seq,
-        )
+        (g.since(seq).cloned().collect(), g.seq(), g.lost(seq))
     }
 
     /// [`since_numbered`](Self::since_numbered), waiting up to `timeout` for one when
@@ -269,7 +272,7 @@ impl Events {
         let end = Instant::now() + timeout;
         let mut g = self.inner.lock_ok();
         // (A place past the newest: answered at once, as lost.)
-        while g.seq == seq {
+        while g.seq() == seq {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -286,32 +289,18 @@ impl Events {
 
     /// The place of the newest event.
     pub fn seq(&self) -> u64 {
-        self.inner.lock_ok().seq
+        self.inner.lock_ok().seq()
     }
 
     /// The events after place `seq`, oldest first, and the place now.
     pub fn since(&self, seq: u64) -> (Vec<Value>, u64) {
         let g = self.inner.lock_ok();
-        (
-            g.recent
-                .iter()
-                .filter(|(s, _)| *s > seq)
-                .map(|(_, v)| v.clone())
-                .collect(),
-            g.seq,
-        )
+        (g.since(seq).map(|(_, v)| v.clone()).collect(), g.seq())
     }
 
     /// The newest `n` events, newest first (`GET …/events/recent`).
     pub fn newest(&self, n: usize) -> Vec<Value> {
-        self.inner
-            .lock_ok()
-            .recent
-            .iter()
-            .rev()
-            .take(n)
-            .map(|(_, v)| v.clone())
-            .collect()
+        self.inner.lock_ok().newest().take(n).cloned().collect()
     }
 
     /// A push channel's new events since `seen` (each a message), `seen` moved on.
@@ -382,6 +371,27 @@ mod tests {
     }
 
     use super::*;
+
+    /// A disk's level changes at its limits, and between them stays what it was.
+    #[test]
+    fn a_disks_level_does_not_come_and_go() {
+        const GB: u64 = 1_000_000_000;
+        let small = 50 * GB;
+        for (free, was, now) in [
+            (20 * GB, "", ""),
+            (9 * GB, "", ""),
+            (4 * GB, "", "warning"),
+            (9 * GB, "warning", "warning"),
+            (GB - 1, "warning", "error"),
+            (6 * GB, "error", "error"),
+            (11 * GB, "error", ""),
+        ] {
+            assert_eq!(disk_level(free, small, was), now, "{free} {was:?}");
+        }
+        // A share of a large disk.
+        assert_eq!(disk_level(90 * GB, 2000 * GB, ""), "warning");
+        assert_eq!(disk_level(150 * GB, 2000 * GB, "warning"), "warning");
+    }
 
     /// The same event about the same thing reaches the log once a minute, the next one
     /// with how many were held back; another subject or another event goes at once; the

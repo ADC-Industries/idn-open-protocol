@@ -90,6 +90,7 @@ impl Hub {
         for (id, target, n) in roll {
             let _ = self.talk_start(id, target, n);
         }
+        self.tell_data_host();
     }
 }
 

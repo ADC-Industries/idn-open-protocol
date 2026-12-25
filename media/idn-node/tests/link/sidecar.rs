@@ -43,6 +43,7 @@ impl Hub {
                 endpoint: Some(SidecarOptions {
                     revocations_first,
                     voice: false,
+                    messaging: None,
                     voice_https: None,
                 }),
                 snapshot_dirs: vec![snapshots.to_owned()],

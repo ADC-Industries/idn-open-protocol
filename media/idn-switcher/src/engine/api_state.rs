@@ -242,6 +242,7 @@ fn input_state(
             .map(|(d, s)| json!({"desk": d, "snapshot": s})),
         width: w as u32,
         height: h as u32,
+        small: i.link.small(),
         fps: i.status.fps.load(Ordering::Relaxed) as f64 / 100.0,
         grid_skipped: i.status.off_grid.load(Ordering::Relaxed),
         frame_sync_ms: f64::from(i.pics.sync_us.load(Ordering::Relaxed)) / 1000.0,
@@ -343,7 +344,7 @@ fn input_state(
 
 /// Where an input's pictures come from, with what its source is doing now.
 fn input_source(sh: &Shared, i: &Arc<Slot>) -> t::InputSource {
-    match &i.source {
+    match i.source() {
         Source::Network(n) => t::InputSource {
             network: Some(n.clone()),
             ..Default::default()
@@ -358,6 +359,11 @@ fn input_source(sh: &Shared, i: &Arc<Slot>) -> t::InputSource {
         },
         Source::Feed => t::InputSource {
             feed: Some(true),
+            ..Default::default()
+        },
+        // (Why is the service's to say.)
+        Source::Waiting => t::InputSource {
+            waiting: Some(String::new()),
             ..Default::default()
         },
         Source::Delay { input, by_ms } => t::InputSource {

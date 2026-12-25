@@ -274,18 +274,11 @@ pub fn title_summary(title: &Value) -> String {
     cut(&out, 40)
 }
 
-/// Whether a network source is this switcher's own output: one of `outputs` (full names),
-/// or `HOST (NAME)` / `HOST (NAME (…))` for the switcher's `name` on this machine (`host`,
-/// any case): another machine's switcher of the same name is a source like any other.
-pub fn own_source(source: &str, name: &str, host: &str, outputs: &[String]) -> bool {
-    if outputs.iter().any(|o| o == source) {
-        return true;
-    }
-    let Some((from, inner)) = source.split_once(" (") else {
-        return false;
-    };
-    let inner = inner.strip_suffix(')').unwrap_or(inner);
-    from.eq_ignore_ascii_case(host) && (inner == name || inner.starts_with(&format!("{name} (")))
+/// Whether a network source is one of this switcher's own, `own` their full names
+/// ([`Switcher::own_names`](crate::engine::Switcher::own_names)), in any case: another
+/// machine's switcher of the same name is a source like any other.
+pub fn own_source(source: &str, own: &[String]) -> bool {
+    own.iter().any(|o| o.eq_ignore_ascii_case(source))
 }
 
 /// A length in seconds: a number, or text as `"m:ss"`, `"h:mm:ss"` or seconds (`"90"`).
@@ -381,13 +374,7 @@ pub fn iso_file_name(label: &str) -> String {
     if out.trim_matches('_').is_empty() {
         out = "input".into();
     }
-    // Windows reads the stem before the first dot (trailing dots and spaces dropped).
-    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit());
-    if reserved {
+    if idn_common::fsutil::windows_device(out.split('.').next().unwrap_or("")) {
         let at = out.find('.').unwrap_or(out.len());
         out.insert(at, '_');
     }
@@ -507,15 +494,16 @@ mod tests {
 
     #[test]
     fn own_outputs_are_known() {
-        let outs = vec!["PC (Desk (Program))".to_owned()];
-        assert!(own_source("PC (Desk (Program))", "Desk", "PC", &outs));
-        assert!(own_source("PC (Desk)", "Desk", "pc", &[]));
-        assert!(own_source("PC (Desk (Preview))", "Desk", "PC", &[]));
-        assert!(!own_source("PC (Desktop)", "Desk", "PC", &[]));
-        assert!(!own_source("PC (Camera 1)", "Desk", "PC", &[]));
+        let own = ["PC (Desk)", "PC (Desk Preview)", "PC (Lobby)"].map(str::to_owned);
+        assert!(own_source("PC (Desk)", &own));
+        assert!(own_source("pc (Desk Preview)", &own));
+        assert!(own_source("PC (Lobby)", &own));
+        assert!(!own_source("PC (Desktop)", &own));
+        assert!(!own_source("PC (Desk Camera)", &own));
+        assert!(!own_source("PC (Camera 1)", &own));
         // Another machine's switcher of the same name.
-        assert!(!own_source("LOBBY (Desk)", "Desk", "PC", &[]));
-        assert!(!own_source("LOBBY (Desk (Program))", "Desk", "PC", &outs));
+        assert!(!own_source("LOBBY (Desk)", &own));
+        assert!(!own_source("LOBBY (Desk Preview)", &own));
     }
 
     #[test]

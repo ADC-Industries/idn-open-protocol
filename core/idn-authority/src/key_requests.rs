@@ -259,7 +259,7 @@ impl Authority {
         } else {
             refused(Code::NotAllowed, &grant.error, &p.req)
         };
-        proto::send(&mut *w.lock_ok(), &answer.to_xml())?;
+        proto::send_or_shut(&mut w.lock_ok(), &answer.to_xml())?;
         // Kept a while: its client may have taken the request back as it went (then the
         // key is nobody's).
         if grant.approved && !grant.id.is_empty() {
@@ -318,7 +318,7 @@ impl Authority {
                     "ended unanswered (10 minutes): pair again",
                     &p.req,
                 );
-                let _ = proto::send(&mut *w.lock_ok(), &no.to_xml());
+                let _ = proto::send_or_shut(&mut w.lock_ok(), &no.to_xml());
             }
             self.event(AuthorityEvent::KeyRequestCancelled(id));
         }

@@ -11,6 +11,7 @@
 
 use crate::client::Client;
 use crate::config::Config;
+use serde_json::json;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -30,6 +31,8 @@ pub type IdnVoiceEventCallback =
 /// The handle C holds.
 pub struct IdnVoiceClient {
     client: Client,
+    /// For the answers to its requests of app data (they come as events do).
+    callback: Option<std::sync::Arc<Callback>>,
 }
 
 /// The app's callback and its pointer, called from the library's threads (the app says
@@ -102,7 +105,7 @@ pub unsafe extern "C" fn idn_voice_connect(
             Ok(c) => c,
             Err(e) => {
                 if let Some(cb) = &cb {
-                    let ev = serde_json::json!({"event": "error", "what": "config", "error": e});
+                    let ev = json!({"event": "error", "what": "config", "error": e});
                     cb.call(&ev.to_string());
                 }
                 return std::ptr::null_mut();
@@ -117,7 +120,10 @@ pub unsafe extern "C" fn idn_voice_connect(
             }
         };
         match Client::connect(cfg, events) {
-            Ok(client) => Box::into_raw(Box::new(IdnVoiceClient { client })),
+            Ok(client) => Box::into_raw(Box::new(IdnVoiceClient {
+                client,
+                callback: cb,
+            })),
             Err(e) => {
                 if let Some(cb) = &cb {
                     let what = if e.kind() == std::io::ErrorKind::InvalidInput {
@@ -125,7 +131,7 @@ pub unsafe extern "C" fn idn_voice_connect(
                     } else {
                         "start"
                     };
-                    let ev = serde_json::json!({"event": "error", "what": what, "error": e.to_string()});
+                    let ev = json!({"event": "error", "what": what, "error": e.to_string()});
                     cb.call(&ev.to_string());
                 }
                 std::ptr::null_mut()
@@ -170,6 +176,51 @@ pub unsafe extern "C" fn idn_voice_talk(h: *const IdnVoiceClient, channel: u32, 
         } else {
             c.talk_stop();
         }
+        IDN_VOICE_OK
+    })
+}
+
+/// Asks the site's program (app data; `Client::request_data`). The answer comes to the
+/// callback, once: `{"event": "data_answer", "id", "status", "payload"}` (`payload` null
+/// where the program gave none), or, where there is none, `{"event": "data_answer", "id",
+/// "error", "code"}` (`machine_offline`, `timeout`, `turned_off`, `too_large`, `too_many`,
+/// `bad_request`, `not_running`). `id`: 1 to 64 bytes, the app's own; none other waiting has
+/// it. At most once: never sent again by the library.
+///
+/// # Safety
+/// `h` from `idn_voice_connect`, not closed; `id`, `topic` and `payload` NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_voice_request_data(
+    h: *const IdnVoiceClient,
+    id: *const c_char,
+    topic: *const c_char,
+    payload: *const c_char,
+    timeout_ms: u32,
+) -> i32 {
+    guard(|| {
+        // SAFETY: as the caller promises.
+        let (h, id, topic, payload) = unsafe { (h.as_ref(), text(id), text(topic), text(payload)) };
+        let (Some(h), Some(id), Some(topic), Some(payload)) = (h, id, topic, payload) else {
+            return IDN_VOICE_BAD_ARGUMENT;
+        };
+        let (cb, key) = (h.callback.clone(), id.to_owned());
+        let within = std::time::Duration::from_millis(timeout_ms.into());
+        let done = move |r: Result<crate::DataAnswer, crate::Refusal>| {
+            let Some(cb) = cb else { return };
+            let ev = match r {
+                Ok(a) => json!({
+                    "event": "data_answer", "id": key, "status": a.status,
+                    "payload": a.payload.as_ref().map(|p| p.as_str()),
+                }),
+                Err(e) => json!({
+                    "event": "data_answer", "id": key, "error": e.text,
+                    "code": e.code.as_str(),
+                }),
+            };
+            cb.call(&ev.to_string());
+        };
+        h.client
+            .request_data(topic, payload, Some(id), within, done);
         IDN_VOICE_OK
     })
 }
@@ -291,7 +342,7 @@ pub unsafe extern "C" fn idn_voice_stats_json(h: *const IdnVoiceClient) -> *mut 
             return std::ptr::null_mut();
         };
         let s = c.stats();
-        let v = serde_json::json!({
+        let v = json!({
             "transport": s.transport.map(|t| t.name()),
             "talking": s.talking,
             "latency": s.latency.name(),
@@ -331,7 +382,7 @@ pub unsafe extern "C" fn idn_voice_resume_state(h: *const IdnVoiceClient) -> *mu
         let r = unsafe { handle(h) }.and_then(Client::resume_state);
         match r {
             Some(r) => {
-                let v = serde_json::json!({"resume": r.token, "have": r.have});
+                let v = json!({"resume": r.token, "have": r.have});
                 CString::new(v.to_string())
                     .map(CString::into_raw)
                     .unwrap_or(std::ptr::null_mut())
@@ -522,6 +573,26 @@ mod tests {
                 idn_voice_send_json(h, not_json.as_ptr()),
                 IDN_VOICE_BAD_JSON
             );
+            // App data asked for before it connects: told so through the callback.
+            let (id, word) = (CString::new("ask-1").unwrap(), CString::new("t").unwrap());
+            assert_eq!(
+                idn_voice_request_data(h, id.as_ptr(), word.as_ptr(), word.as_ptr(), 1000),
+                IDN_VOICE_OK
+            );
+            assert_eq!(
+                idn_voice_request_data(h, std::ptr::null(), word.as_ptr(), word.as_ptr(), 1000),
+                IDN_VOICE_BAD_ARGUMENT
+            );
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let told = || {
+                SEEN.lock_ok()
+                    .iter()
+                    .any(|s| s.contains("ask-1") && s.contains("machine_offline"))
+            };
+            while !told() {
+                assert!(std::time::Instant::now() < until, "no answer to ask-1");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             assert_eq!(idn_voice_talk(h, 3, 1), IDN_VOICE_OK);
             assert_eq!(
                 idn_voice_push_mic_i16(h, [0i16; 960].as_ptr(), 960, 48_000),

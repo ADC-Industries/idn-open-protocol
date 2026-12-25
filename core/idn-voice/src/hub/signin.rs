@@ -4,6 +4,7 @@
 
 use super::handsets::{CREDENTIAL_PREFIX, expired, same};
 use super::{FrameQueue, HandsetTag, Hub, Out, Sid, State, Who, is_dispatch, may, now_ms, send};
+use crate::data::SessionEvent;
 use crate::model::{Handset, UserSettings};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::hash::sha256_hex;
@@ -230,6 +231,8 @@ impl Hub {
         s.datagram = None;
         let frames = Arc::new(FrameQueue::take_from(&s.frames, have));
         s.frames = frames.clone();
+        s.data = Default::default();
+        self.data_event(SessionEvent::Resumed, sid, &who);
         // The token it came with is the one it is known to have; those sent after it
         // stay good too, with the new one: two of the client's tries resuming with the
         // same token (overlapping reconnects, a lab check), the first's `hello` token is
@@ -287,6 +290,7 @@ impl Hub {
             if let Some(s) = st.sessions.get_mut(&sid) {
                 s.away = Some(Instant::now());
                 s.datagram = None;
+                s.data.clear();
             }
             Self::presence_changed(&mut st);
         }
@@ -383,6 +387,11 @@ impl Hub {
         settings: &UserSettings,
         dispatch: bool,
     ) {
+        // (Its record says nothing of its switches: those are its key's.)
+        let who = &Who {
+            switches: Self::switches_now(st, who.key(), settings.switches),
+            ..who.clone()
+        };
         {
             let old = st.sessions[&sid].who.clone();
             let same_person = old.key() == who.key();
@@ -476,10 +485,21 @@ impl Hub {
             for c in assigned {
                 self.leave_locked(st, sid, c, given_again);
             }
+            // (Told in the `hello` below; its talk and calls have ended already.)
+            let features = Self::features(st, who);
             if let Some(s) = st.sessions.get_mut(&sid) {
                 s.who = who.clone();
+                s.features = features;
+                if !features.voice {
+                    s.frames.forget(|_| true);
+                }
                 if !same_person {
                     s.by_driver.clear();
+                    // (What waits was for the one before; the program knows sessions by
+                    // whose they are.)
+                    s.data.clear();
+                    self.data_event(SessionEvent::Ended, sid, &old);
+                    self.data_event(SessionEvent::Started, sid, who);
                 }
             }
             let mine: Vec<u32> = st.sessions[&sid].channels.keys().copied().collect();

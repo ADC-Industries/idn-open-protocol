@@ -13,7 +13,7 @@ pub const SETTINGS_FILE: &str = "node.toml";
 pub const OWN_SETTINGS_FILE: &str = "own.toml";
 
 /// The Node's keys in the settings document: its settings of §N.13–§N.43. `name` is the
-/// machine's, shared with the link (§N.45).
+/// machine's, there only when it was set on purpose (§N.45).
 pub const NODE_KEYS: [&str; 34] = [
     "name",
     "server",
@@ -265,6 +265,7 @@ impl Settings {
     pub(super) fn defaults() -> Self {
         Settings {
             name: idn_open_protocol::discovery::hostname().to_uppercase(),
+            name_set: false,
             server: None,
             site: None,
             interface: None,
@@ -348,7 +349,12 @@ impl Settings {
         for (k, v) in t {
             match k.as_str() {
                 "name" => match as_opt_text(v) {
-                    Some(Some(n)) => s.name = n,
+                    Some(Some(n)) => {
+                        // (Written only when set on purpose: one there was, the
+                        // computer's own name too.)
+                        s.name = n;
+                        s.name_set = true;
+                    }
                     _ => fail(strict, "name: a text, not empty".into())?,
                 },
                 "server" => match as_opt_text(v) {
@@ -558,13 +564,18 @@ impl Settings {
     }
 
     /// The Node's part of the settings document: its keys of [`NODE_KEYS`] (a table's
-    /// keys only where they differ from its defaults; optional settings only when set).
+    /// keys only where they differ from its defaults; optional settings only when set, the
+    /// name only when set on purpose).
     pub fn to_document(&self) -> toml::Table {
         let mut t = toml::Table::new();
         let text = |v: &str| toml::Value::String(v.to_owned());
         let b = toml::Value::Boolean;
         let int = |v: i64| toml::Value::Integer(v);
-        t.insert("name".into(), text(self.name.as_str()));
+        // (The default left out: written, it was taken for a name set on purpose once the
+        // computer had another.)
+        if self.name_set {
+            t.insert("name".into(), text(self.name.as_str()));
+        }
         for (k, v) in [
             ("server", &self.server),
             ("site", &self.site),

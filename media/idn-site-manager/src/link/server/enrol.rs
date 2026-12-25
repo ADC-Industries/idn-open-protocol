@@ -227,6 +227,20 @@ impl SiteManager {
         // machine per token.
         let fp = idn_open_protocol::trust::pki::fingerprint(&spki);
         let asked_name = idn_authority::Authority::clean_name(&field("name"));
+        // The machine's name: its own if set on purpose; else the one the site knows it
+        // by already (a token never renames a machine), else the token's, else the one it
+        // offers. The token's stays the enrolment's label. (Joined under the token's name,
+        // it went by its own from its first hello on: one machine under two names.)
+        let own_name = hello_set_name(&j);
+        let there = self.machine(&fp).filter(|m| !m.revoked && !m.left);
+        let known_as = there
+            .as_ref()
+            .map(|m| m.name.clone())
+            .or_else(|| {
+                let on_site = self.0.authority.has_active_certificate(&fp);
+                on_site.then(|| crate::machines::name_on_site(&self.0.authority, &fp, None))
+            })
+            .filter(|n| !n.is_empty());
         let redeemed = self.0.store.write(|w| {
             let mut rec: TokenRecord = w
                 .get(TOKENS, id.as_str())?
@@ -344,7 +358,15 @@ impl SiteManager {
                 return serde_json::to_vec(&answer).map_err(err);
             }
         };
-        let name = rec.0.name.clone().unwrap_or_else(|| field("name"));
+        let name_given = own_name.is_none()
+            && (known_as.as_ref().is_some_and(|k| *k != asked_name) || rec.0.name.is_some());
+        let name = rec
+            .0
+            .name
+            .clone()
+            .or_else(|| own_name.clone())
+            .or_else(|| known_as.clone())
+            .unwrap_or_else(|| field("name"));
         let (cert, dev) = match self.0.authority.enrol_approved(&spki, &name, "app") {
             Ok(v) => v,
             Err(e) => {
@@ -402,10 +424,14 @@ impl SiteManager {
             }
         }
         let now = wire::now_ms();
-        let topic = self.unique_topic(&dev.name, &dev.fingerprint);
+        // (A known machine's topic stays as made.)
+        let topic = there
+            .map(|m| m.topic)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| self.unique_topic(&dev.name, &dev.fingerprint));
         let m = Machine {
             fingerprint: dev.fingerprint.clone(),
-            name: dev.name.clone(),
+            name: own_name.or(known_as).unwrap_or_else(|| dev.name.clone()),
             topic,
             tags: rec.0.tags.clone(),
             enrolled_ms: now,
@@ -465,6 +491,10 @@ impl SiteManager {
             "crl": b64(self.0.authority.crl_der()),
             "mac": b64(token::mac(&rec.1, "authority", &spki, &ca_spki)),
             "name": m.name,
+            // The name is the site's own for the machine (its token's, or the one it knew
+            // the machine by), not the one the machine offered: only such a name is the
+            // machine's to keep as given by this site.
+            "name_given": name_given,
             "tags": m.tags,
             // What the machine calls the site it remembers.
             "site": self.site_name(),
@@ -545,7 +575,9 @@ impl SiteManager {
             Ok(Rejoined::TakenBack(m)) => *m,
             Ok(Rejoined::Told) => return,
             Ok(Rejoined::Already) => {
-                self.journal_joined(fp, name, self.topic_of(fp), method);
+                // (By the name it has here: approved again doesn't rename it.)
+                let name = self.name_of(fp).unwrap_or_else(|| name.to_owned());
+                self.journal_joined(fp, &name, self.topic_of(fp), method);
                 return;
             }
             Ok(Rejoined::NoRecord) => {
@@ -1168,6 +1200,13 @@ pub(crate) fn hello_name(hello: &serde_json::Value) -> Option<String> {
         .filter(|n| !n.is_empty())
 }
 
+/// The name a hello or a join gives that was set on purpose ([`hello_name`]): `None` for
+/// the machine's default (`name_default`: the computer's), which never takes the place of
+/// the name the site knows it by.
+pub(crate) fn hello_set_name(hello: &serde_json::Value) -> Option<String> {
+    hello_name(hello).filter(|_| hello["name_default"] != true)
+}
+
 /// A tag's key or value as the site takes it (§SM.6.2): letters, digits, `-`, `_` and
 /// `.`, 64 at most. The one rule (the API's and a recovery's).
 pub(super) fn tag_ok(x: &str) -> bool {
@@ -1207,23 +1246,31 @@ mod tests {
 
     /// A join as a machine with the key `mk` sends it, holding the token `t`.
     fn join(sm: &SiteManager, t: &Token, mk: &idn_open_protocol::trust::pki::KeyFile) -> Item {
+        join_as(sm, t, mk, "booth", false)
+    }
+
+    /// As [`join`], offering the name `name`, only the machine's default or not.
+    fn join_as(
+        sm: &SiteManager,
+        t: &Token,
+        mk: &idn_open_protocol::trust::pki::KeyFile,
+        name: &str,
+        default: bool,
+    ) -> Item {
         let ca = idn_open_protocol::trust::pki::Anchor::new(sm.0.authority.ca_der())
             .and_then(|a| a.ca_der_spki())
             .unwrap();
         let body = serde_json::json!({
-            "token": t.id_hex(), "name": "booth", "key": b64(mk.spki()),
+            "token": t.id_hex(), "name": name, "name_default": default,
+            "key": b64(mk.spki()),
             "mac": b64(t.mac("device", &mk.spki(), &ca)),
         });
         Item::new(wire::OP_JOIN, "idn.join", body.to_string().into_bytes())
     }
 
-    /// Why a join is refused has its code: a token taken back is remembered as such until
-    /// it would have run out, and is gone from every list at once.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_refused_join_says_why() {
-        let d = idn_common::testing::TempDir::new("idn-sm-join-codes");
-        let sm = SiteManager::start(Config {
-            data_dir: d.path().to_owned(),
+    async fn started(dir: &std::path::Path) -> SiteManager {
+        SiteManager::start(Config {
+            data_dir: dir.to_owned(),
             listen: Listen {
                 public_urls: vec!["wss://site.example.com/idn/link".into()],
                 ..Default::default()
@@ -1235,7 +1282,104 @@ mod tests {
             ..Default::default()
         })
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    /// A machine keeps the name it joined by: another token doesn't rename it, nor does the
+    /// default name it offers; a name set on it does. Its topic stays as made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_token_doesnt_rename_a_known_machine() {
+        let d = idn_common::testing::TempDir::new("idn-sm-join-names");
+        let sm = started(d.path()).await;
+        let token = |name: Option<&str>| {
+            let hour = Duration::from_secs(3600);
+            let name = name.map(str::to_owned);
+            let (text, _) = sm.mint_token(name, BTreeMap::new(), hour).unwrap();
+            Token::decode(&text).unwrap()
+        };
+        let mk = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+        let fp = idn_open_protocol::trust::pki::fingerprint(&mk.spki());
+        let joined = async |t: Token, name: &str, default: bool| {
+            sm.redeem(&join_as(&sm, &t, &mk, name, default))
+                .await
+                .unwrap();
+            let m = sm.machine(&fp).expect("its record");
+            (m.name, m.topic)
+        };
+        let (name, topic) = joined(token(Some("Stage")), "HOST-1", true).await;
+        assert_eq!(name, "Stage");
+        for t in [Some("Balcony"), None] {
+            let again = joined(token(t), "HOST-1", true).await;
+            assert_eq!(again, ("Stage".to_owned(), topic.clone()), "{t:?}");
+        }
+        let named = joined(token(Some("Balcony")), "Front desk", false).await;
+        assert_eq!(named, ("Front desk".to_owned(), topic));
+        sm.shutdown().await;
+    }
+
+    /// The answer says whether the name is the site's own for the machine: its token's, or
+    /// the one it knew the machine by; not the one the machine offered, come back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_join_says_whether_the_site_gave_the_name() {
+        let d = idn_common::testing::TempDir::new("idn-sm-join-given");
+        let sm = started(d.path()).await;
+        let token = |name: Option<&str>| {
+            let hour = Duration::from_secs(3600);
+            let name = name.map(str::to_owned);
+            let (text, _) = sm.mint_token(name, BTreeMap::new(), hour).unwrap();
+            Token::decode(&text).unwrap()
+        };
+        let key = || idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+        let said = async |mk: &idn_open_protocol::trust::pki::KeyFile,
+                          t: Option<&str>,
+                          name: &str,
+                          default: bool| {
+            let a = sm
+                .redeem(&join_as(&sm, &token(t), mk, name, default))
+                .await
+                .unwrap();
+            let a: serde_json::Value = serde_json::from_slice(&a).unwrap();
+            (
+                a["name"].as_str().unwrap().to_owned(),
+                a["name_given"].clone(),
+            )
+        };
+        // No name on the token: the machine's default comes back, not given; again so at
+        // a second join.
+        let plain = key();
+        for _ in 0..2 {
+            let a = said(&plain, None, "HOST-1", true).await;
+            assert_eq!(a, ("HOST-1".to_owned(), false.into()));
+        }
+        // The token's name is the site's; so is the one the site knows the machine by.
+        let named = key();
+        let a = said(&named, Some("Stage"), "HOST-2", true).await;
+        assert_eq!(a, ("Stage".to_owned(), true.into()));
+        let a = said(&named, None, "HOST-2", true).await;
+        assert_eq!(a, ("Stage".to_owned(), true.into()));
+        // A name set on the machine is its own.
+        let a = said(&key(), Some("Balcony"), "Front desk", false).await;
+        assert_eq!(a, ("Front desk".to_owned(), false.into()));
+        sm.shutdown().await;
+    }
+
+    /// Only a name set on purpose is a machine's own.
+    #[test]
+    fn a_default_name_is_not_a_set_one() {
+        let hello = |default: serde_json::Value| {
+            hello_set_name(&serde_json::json!({ "name": "HOST-1", "name_default": default }))
+        };
+        assert_eq!(hello(true.into()), None);
+        assert_eq!(hello(false.into()).as_deref(), Some("HOST-1"));
+        assert_eq!(hello(serde_json::Value::Null).as_deref(), Some("HOST-1"));
+    }
+
+    /// Why a join is refused has its code: a token taken back is remembered as such until
+    /// it would have run out, and is gone from every list at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_join_says_why() {
+        let d = idn_common::testing::TempDir::new("idn-sm-join-codes");
+        let sm = started(d.path()).await;
         let mint = |ttl| {
             let (text, _) = sm.mint_token(None, BTreeMap::new(), ttl).unwrap();
             Token::decode(&text).unwrap()

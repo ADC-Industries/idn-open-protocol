@@ -15,9 +15,12 @@ pub mod tenants;
 pub mod tunnel;
 
 use idn_common::switches;
+use idn_common::sync::LockOk as _;
+use std::collections::BTreeSet;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// The Site Manager's folder when nothing names one: `IDN_DATA`, else the service's
 /// (`/var/lib/idn-site-manager`; Windows `%ProgramData%\IDN Site Manager`), §SM.2.1.
@@ -54,11 +57,25 @@ pub fn address(k: &str, d: &str) -> io::Result<Option<SocketAddr>> {
     }
 }
 
-/// A setting that is on or off, its default `d` (a word not understood: `d` too).
+/// A setting that is on or off, its default `d`; a word not understood is `d` too, said in
+/// the log once for each setting ([`crate::config::on_off_layer`] tells the layer it came
+/// from). (It was passed over unsaid.)
 pub fn on_off(k: &str, d: bool) -> bool {
-    switches::value(k)
-        .and_then(|v| idn_common::text::parse_on_off(&v))
-        .unwrap_or(d)
+    on_off_given(k, if d { "on" } else { "off" }).unwrap_or(d)
+}
+
+/// [`on_off`] for a setting whose default is another's: `None` when it isn't given, or its
+/// word isn't understood (said once, with `default`, what then counts).
+pub fn on_off_given(k: &str, default: &str) -> Option<bool> {
+    static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let v = switches::value(k).filter(|v| !v.trim().is_empty())?;
+    let word = idn_common::text::parse_on_off(&v);
+    if word.is_none() && SAID.lock_ok().insert(k.to_owned()) {
+        idn_common::log::log_or_stderr(&format!(
+            "site manager: {k}: neither on nor off; the default is used ({default})"
+        ));
+    }
+    word
 }
 
 /// `IDN_PUBLIC_URLS`: the addresses tokens give machines, comma separated.

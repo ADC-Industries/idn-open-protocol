@@ -100,9 +100,24 @@ pub fn program_dir(name: &str) -> PathBuf {
 /// in another program, `idn_node::host::start`).
 static PROGRAMS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// Sets IDN's programs folder for this process (once; `false` when it was set already).
+/// Sets IDN's programs folder for this process, once: `false` when another is set already
+/// (which stays); the same one again is no change, and `true`.
 pub fn set_programs_dir(dir: PathBuf) -> bool {
-    PROGRAMS_DIR.set(dir).is_ok()
+    PROGRAMS_DIR.get_or_init(|| dir.clone()) == &dir
+}
+
+/// [`set_programs_dir`] for a part hosted in a program that was given the folder (a Site
+/// Manager, a Node: each may be the first to start): refused with why when the process has
+/// another already.
+pub fn take_programs_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    if set_programs_dir(dir.to_owned()) {
+        return Ok(());
+    }
+    Err(crate::err::invalid_input(format_args!(
+        "IDN's programs folder is {} in this process already: one folder a process, not {} too",
+        programs_dir().unwrap_or_default().display(),
+        dir.display()
+    )))
 }
 
 /// IDN's programs folder: the one set ([`set_programs_dir`]), else this program's own.
@@ -363,6 +378,25 @@ mod tests {
         std::fs::remove_dir(&first).unwrap();
         std::os::unix::fs::symlink(tmp, &first).unwrap();
         assert_eq!(temp_state(tmp), second);
+    }
+
+    /// One programs folder a process: the same one again is taken, another refused, both
+    /// named, and the first stays. (This program's own folder: nothing changes for the
+    /// other tests.)
+    #[test]
+    fn the_programs_folder_is_set_once_and_may_be_said_again() {
+        let own = programs_dir().expect("this program's folder");
+        assert!(set_programs_dir(own.clone()));
+        assert!(set_programs_dir(own.clone()));
+        take_programs_dir(&own).unwrap();
+        let other = own.join("another");
+        assert!(!set_programs_dir(other.clone()));
+        let e = take_programs_dir(&other).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        let text = e.to_string();
+        assert!(text.contains(&own.display().to_string()), "{text}");
+        assert!(text.contains(&other.display().to_string()), "{text}");
+        assert_eq!(programs_dir(), Some(own));
     }
 
     #[test]

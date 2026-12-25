@@ -2,7 +2,7 @@
 //! video and audio (`obs_source_output_video`, `obs_source_output_audio`), or the GPU
 //! view's textures for "IDN Source (GPU)".
 
-use super::SourcePtr;
+use crate::audio::{self, SourcePtr};
 use crate::convert::{self, ColorParams};
 use crate::ffi;
 use crate::gpu_view::GpuView;
@@ -67,42 +67,8 @@ impl SourceSink for ObsSink {
     /// A block of sound handed to OBS: its channels in OBS's speaker layout for their
     /// count.
     fn audio(&mut self, a: &AudioFrame<'_>) {
-        let n = a.channels.len();
-        let speakers = match n {
-            1 => ffi::speaker_layout_SPEAKERS_MONO,
-            2 => ffi::speaker_layout_SPEAKERS_STEREO,
-            3 => ffi::speaker_layout_SPEAKERS_2POINT1,
-            4 => ffi::speaker_layout_SPEAKERS_4POINT0,
-            5 => ffi::speaker_layout_SPEAKERS_4POINT1,
-            6 => ffi::speaker_layout_SPEAKERS_5POINT1,
-            8 => ffi::speaker_layout_SPEAKERS_7POINT1,
-            _ => ffi::speaker_layout_SPEAKERS_STEREO,
-        };
-        // The shortest channel's length: OBS reads that many from every one.
-        let mut audio = ffi::obs_source_audio {
-            frames: a.frames() as u32,
-            speakers,
-            format: ffi::audio_format_AUDIO_FORMAT_FLOAT_PLANAR,
-            samples_per_sec: a.sample_rate,
-            timestamp: a.timestamp_ns,
-            ..Default::default()
-        };
-        let take = if speakers == ffi::speaker_layout_SPEAKERS_STEREO {
-            n.min(2)
-        } else {
-            n
-        };
-        for (i, ch) in a
-            .channels
-            .iter()
-            .take(take.min(ffi::MAX_AV_PLANES as usize))
-            .enumerate()
-        {
-            audio.data[i] = ch.as_ptr() as *const u8;
-        }
-        // SAFETY: the source as above; one plane per channel the layout reads, each at least
-        // `frames` long, alive through the call.
-        unsafe { ffi::obs_source_output_audio(self.source.0, &audio) };
+        // SAFETY: the source as above.
+        unsafe { audio::output(self.source, a) };
     }
 
     fn gpu(&self) -> Option<GpuHandIn> {

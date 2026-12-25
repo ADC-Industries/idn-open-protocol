@@ -208,11 +208,16 @@ impl FrameQueue {
     /// Drops the frames of dispatch lines' conversations, sent or not: the session is
     /// another person now (a handset's driver changed), or lost the dispatch permission.
     pub fn forget_private(&self) {
+        self.forget(|e| e.private);
+    }
+
+    /// Drops the frames `which` picks out, sent or not.
+    pub fn forget(&self, which: impl Fn(&Queued) -> bool) {
         let mut r = self.r.lock_ok();
         let old = std::mem::take(&mut *r);
         r.bytes = old.bytes;
         for (i, e) in old.q.into_iter().enumerate() {
-            if e.private {
+            if which(&e) {
                 r.bytes -= e.cost();
                 self.budget.used.fetch_sub(e.cost(), Ordering::Relaxed);
                 continue;

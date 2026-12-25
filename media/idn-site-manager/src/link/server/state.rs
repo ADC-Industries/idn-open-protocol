@@ -168,6 +168,11 @@ impl SiteManager {
     pub(crate) fn log_name(&self) -> Option<String> {
         self.0.cfg.log_name.clone()
     }
+
+    /// The Node's endpoint for the programs it runs ([`Config::node`]).
+    pub(crate) fn node_endpoint(&self) -> Option<String> {
+        self.0.cfg.node.clone()
+    }
 }
 
 /// `msg` in the log after `name` when there is one ([`Config::log_name`]).

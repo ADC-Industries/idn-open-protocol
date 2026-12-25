@@ -344,12 +344,16 @@ fn password_checks_run_so_many_at_once() {
             })
         })
         .collect();
-    let got: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+    let got: usize = threads
+        .into_iter()
+        .map(|t| t.join().unwrap().unwrap())
+        .sum();
     assert_eq!(got, 15);
     assert!(most.load(Ordering::SeqCst) <= 2, "at most two at once");
     // From async code: on a blocking thread, the same cap.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .enable_time()
         .build()
         .unwrap();
     let checks = Arc::new(PasswordChecks::new(1));
@@ -360,16 +364,13 @@ fn password_checks_run_so_many_at_once() {
         a.unwrap() + b.unwrap()
     });
     assert_eq!(ok, 3);
-    assert!(std::ptr::eq(
-        PasswordChecks::shared(),
-        PasswordChecks::shared()
-    ));
 }
 
 #[test]
 fn password_check_keeps_its_turn_when_the_caller_stops_waiting() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
+        .enable_time()
         .build()
         .unwrap();
     let checks = PasswordChecks::new(1);
@@ -390,13 +391,124 @@ fn password_check_keeps_its_turn_when_the_caller_stops_waiting() {
     });
     // The check still runs: its turn is still taken.
     assert_eq!(
-        checks.0.available_permits(),
+        checks.turns.available_permits(),
         0,
         "turn freed while the check runs"
     );
     go_tx.send(()).unwrap();
     // Given back once the check itself ends.
-    while checks.0.available_permits() == 0 {
+    while checks.turns.available_permits() == 0 {
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Holds one turn of `checks` until the sender given back sends or is dropped.
+fn hold_a_turn(
+    checks: &Arc<PasswordChecks>,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let c = checks.clone();
+    let t = std::thread::spawn(move || {
+        c.run_blocking(|| {
+            started_tx.send(()).unwrap();
+            go_rx.recv().ok();
+        })
+        .unwrap();
+    });
+    started_rx.recv().unwrap();
+    (go_tx, t)
+}
+
+#[test]
+fn a_full_queue_refuses_after_the_wait_and_counts_nothing() {
+    let wait = Duration::from_millis(50);
+    let checks = Arc::new(PasswordChecks::new(1).with_wait(wait));
+    let (go, held) = hold_a_turn(&checks);
+    let l = Logins::new(LoginLimits {
+        per_address: 1,
+        per_name: 1,
+        ..LoginLimits::default()
+    });
+    let ip = IpAddr::from([10, 0, 0, 1]);
+    let since = Instant::now();
+    // More tries than either limit: each refused unchecked, and taken back.
+    for _ in 0..2 {
+        let mut checked = false;
+        let r = l.check_as(ip, "sam", || {
+            checks.run_blocking(|| {
+                checked = true;
+                true
+            })
+        });
+        assert_eq!(r, Err(LoginRefused::TooMany));
+        assert!(!checked, "checked without a turn");
+    }
+    assert!(since.elapsed() >= wait * 2, "each waited for a turn");
+    assert!(l.failures.lock_ok().is_empty(), "nothing stays counted");
+    // From async code the same.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let r = rt.block_on(l.check_as_async(ip, "sam", checks.run(|| true)));
+    assert_eq!(r, Err(LoginRefused::TooMany));
+    assert_eq!(rt.block_on(checks.run(|| 1)), Err(NoCheck::Busy));
+    assert!(l.failures.lock_ok().is_empty());
+    // A turn free again: checked, and a wrong one counted.
+    go.send(()).unwrap();
+    held.join().unwrap();
+    assert_eq!(
+        l.check_as(ip, "sam", || checks.run_blocking(|| true)),
+        Ok(())
+    );
+    assert_eq!(
+        l.check_as(ip, "sam", || checks.run_blocking(|| false)),
+        Err(LoginRefused::Wrong)
+    );
+    assert!(!l.allowed(ip));
+}
+
+/// A check that panics is no wrong password: refused as when there is no turn, taken back,
+/// its turn free again, and the caller goes on.
+#[test]
+fn a_check_that_fails_to_run_counts_nothing() {
+    fn broken() -> bool {
+        panic!("the check failed")
+    }
+    let checks = PasswordChecks::new(1);
+    let l = Logins::new(LoginLimits {
+        per_address: 1,
+        per_name: 1,
+        ..LoginLimits::default()
+    });
+    let ip = IpAddr::from([10, 0, 0, 1]);
+    assert_eq!(caught(broken), Err(NoCheck::Failed));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    for _ in 0..2 {
+        let r = l.check_as(ip, "sam", || checks.run_blocking(broken));
+        assert_eq!(r, Err(LoginRefused::TooMany));
+        let r = rt.block_on(l.check_as_async(ip, "sam", checks.run(broken)));
+        assert_eq!(r, Err(LoginRefused::TooMany));
+        let r = rt.block_on(l.check_async(ip, checks.run(broken)));
+        assert_eq!(r, Err(LoginRefused::TooMany));
+    }
+    assert!(l.failures.lock_ok().is_empty(), "nothing stays counted");
+    assert_eq!(checks.run_blocking(|| 1), Ok(1));
+}
+
+#[test]
+fn two_parts_do_not_wait_for_each_other() {
+    let wait = Duration::from_millis(50);
+    let busy = Arc::new(PasswordChecks::new(1).with_wait(wait));
+    let other = PasswordChecks::new(1).with_wait(wait);
+    let (go, held) = hold_a_turn(&busy);
+    assert_eq!(busy.run_blocking(|| 1), Err(NoCheck::Busy));
+    assert_eq!(other.run_blocking(|| 2), Ok(2));
+    go.send(()).unwrap();
+    held.join().unwrap();
+    assert_eq!(busy.run_blocking(|| 3), Ok(3));
 }

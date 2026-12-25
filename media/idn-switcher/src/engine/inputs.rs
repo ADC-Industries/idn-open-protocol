@@ -14,7 +14,20 @@ fn wanted_now(slot: &Slot, idle_after: Duration) -> bool {
             .is_some_and(|t| t.elapsed() < idle_after)
 }
 
+/// What an input that isn't here yet shows.
+static WAITING: Source = Source::Waiting;
+
 impl Slot {
+    /// What it shows; [`Source::Waiting`] until that is known.
+    pub(super) fn source(&self) -> &Source {
+        self.source.get().unwrap_or(&WAITING)
+    }
+
+    /// Whether it only holds the place of an input to come.
+    pub(super) fn waits(&self) -> bool {
+        self.source.get().is_none()
+    }
+
     /// Wakes its worker if it sleeps unused (after `stop` is set: taken through `used_at`'s
     /// lock, so the worker either sees `stop` or is already waiting).
     pub(super) fn wake_unused(&self) {
@@ -28,7 +41,7 @@ impl Slot {
 /// [`SwitcherConfig::idle_after`], its last picture dropped, and connected again when it
 /// comes back into use.
 pub(super) fn connection(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
-    let Some(base) = slot.link.input_cfg.clone() else {
+    let Some(base) = slot.link.input_cfg.get().cloned() else {
         return;
     };
     let idle_after = match shared.upgrade() {
@@ -131,7 +144,7 @@ fn takes_site(cfg: &InputConfig) -> bool {
 /// (a site's source refuses them) are opened again with it. One connected goes on as it is.
 pub(super) fn reopen_waiting(sh: &Shared) {
     for slot in sh.inputs.lock_ok().values() {
-        if slot.link.input_cfg.as_ref().is_some_and(takes_site)
+        if slot.link.input_cfg.get().is_some_and(takes_site)
             && !slot.status.connected.load(Ordering::Relaxed)
         {
             slot.link.reopen.store(true, Ordering::Relaxed);
@@ -1135,7 +1148,7 @@ pub(super) fn release_held(inputs: &BTreeMap<u32, Arc<Slot>>) {
 /// one from `by_ms` ago, so it shows the source late. Video only. Memory is the delay in
 /// frames times a picture, so a long delay on a big picture costs real RAM.
 pub(super) fn delay_worker(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
-    let (src_id, by) = match &slot.source {
+    let (src_id, by) = match slot.source() {
         Source::Delay { input, by_ms } => (*input, Duration::from_millis(*by_ms as u64)),
         _ => return,
     };
@@ -1286,7 +1299,7 @@ pub(super) fn fitted_as(
 /// or the part of them the shot looks at (cut and scaled again when the picture or the
 /// view changes).
 pub(super) fn follow_worker(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
-    let src_id = match &slot.source {
+    let src_id = match slot.source() {
         Source::Ptz { camera, .. } => *camera,
         Source::Virtual { input, .. } => *input,
         _ => return,
@@ -1466,7 +1479,9 @@ pub(super) fn camera_move(sh: &Shared, camera: u32, m: crate::ptz::Move) -> Resu
                 }
                 Ok(())
             }
-            None if slot.link.input_cfg.is_some() => Err("not connected yet".to_owned()),
+            None if slot.link.input_cfg.get().is_some() || slot.waits() => {
+                Err("not connected yet".to_owned())
+            }
             None => Err("not a network input".to_owned()),
         },
         crate::ptz::Control::Visca { .. } => visca
@@ -1493,10 +1508,10 @@ pub(super) fn camera_move(sh: &Shared, camera: u32, m: crate::ptz::Move) -> Resu
 /// program shows); not again when it is there already.
 pub(super) fn recall_for(sh: &Arc<Shared>, id: u32, on_air: &[u32], to_program: bool) {
     let inputs = sh.inputs.lock_ok().clone();
-    let Some(Source::Ptz { camera, preset }) = inputs.get(&id).map(|s| s.source.clone()) else {
+    let Some(Source::Ptz { camera, preset }) = inputs.get(&id).map(|s| s.source().clone()) else {
         return;
     };
-    let camera_of = |i: u32| match inputs.get(&i).map(|s| &s.source) {
+    let camera_of = |i: u32| match inputs.get(&i).map(|s| s.source()) {
         Some(Source::Ptz { camera, .. }) => Some(*camera),
         Some(_) => Some(i),
         None => None,

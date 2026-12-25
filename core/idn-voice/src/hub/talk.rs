@@ -1,6 +1,7 @@
 //! Talking: who talks where (the floor, priority, limits), and forwarding each talker's sound.
 
 use super::*;
+use crate::model::Feature;
 use idn_voice_audio::reason;
 
 impl Hub {
@@ -81,7 +82,9 @@ impl Hub {
 
     /// Starts `id` talking into `target`, the client's talk number `n` (`talk`'s `n`; 0:
     /// none given), which its datagrams carry and `talking` echoes (§V.14).
-    pub fn talk_start(&self, id: Sid, target: Target, n: u32) -> Result<(), String> {
+    /// Refused (`turned_off`) where voice is off for the talker, for the channel, or for
+    /// the one person spoken to.
+    pub fn talk_start(&self, id: Sid, target: Target, n: u32) -> Result<(), Refusal> {
         // Who takes an instant call, read before the hub's lock is taken: on Postgres it
         // is a round trip, and that lock carries every talker's sound.
         // Only where the answer will be used: a `talk` frame has no rate limit, so a
@@ -102,22 +105,23 @@ impl Hub {
         };
         let mut st = self.st.lock_ok();
         if st.stopping {
-            return Err("Voice is stopping".into());
+            return Err(Code::NotRunning.why("Voice is stopping"));
         }
         {
             let Some(me) = st.sessions.get_mut(&id) else {
-                return Err("gone".into());
+                return Err(gone());
             };
             let limit = me.who.feed.is_none().then_some(TALK_STARTS_PER_MINUTE);
             if !me.talks.allow(limit) {
-                return Err("too many talk starts: wait a moment".into());
+                return Err(Code::TooMany.why("too many talk starts: wait a moment"));
             }
         }
         self.stop_talk_locked(&mut st, id, reason::talk::REPLACED);
         let Some(s) = st.sessions.get(&id) else {
-            return Err("gone".into());
+            return Err(gone());
         };
         let who = s.who.clone();
+        Self::need(&st, &who, target.channel(), Feature::Voice)?;
         let dispatch = is_dispatch(&who, &st.settings);
         let mut until = None;
         let mut users: Vec<String> = Vec::new();
@@ -129,13 +133,16 @@ impl Hub {
         match &target {
             Target::Channel(c) | Target::Driver(c, _) => {
                 if s.channels.get(c) != Some(&true) {
-                    return Err("you can't talk in this channel".into());
+                    return Err(Code::NotAllowed.why("you can't talk in this channel"));
                 }
                 let driver = match &target {
                     Target::Driver(_, key) => Some(key.as_str()),
                     _ => None,
                 };
                 conversation = line::conversation(&st, &who, *c, driver)?;
+                if let Some(key) = driver {
+                    Self::need_voice_of(&st, key)?;
+                }
                 if let Some(limit) = st.channels.get(c).and_then(Channel::half_duplex) {
                     // The channel's floor; in a dispatch line the conversation's own, and
                     // none for an announcement (drivers who talk then talk on).
@@ -151,7 +158,7 @@ impl Hub {
                             let mut m = json!({"t": "busy", "channel": c, "by": by});
                             line::tag(&st, &mut m, *c, conversation.as_ref());
                             send(s, m);
-                            return Err("busy".into());
+                            return Err(Code::Busy.why("busy"));
                         }
                         // Priority: the floor taken from the other.
                         self.stop_talk_locked(&mut st, holder, reason::talk::TAKEN);
@@ -171,9 +178,15 @@ impl Hub {
             }
             Target::All => {
                 if !dispatch {
-                    return Err("all-call is for dispatch".into());
+                    return Err(Code::NotAllowed.why("all-call is for dispatch"));
                 }
                 let mut chans = Self::talk_channels(s, &target);
+                // (The channels with their voice off aren't reached; with no other, why.)
+                let one = chans.first().copied();
+                chans.retain(|c| Self::on(&st, &who, Some(*c), Feature::Voice));
+                if chans.is_empty() && one.is_some() {
+                    Self::need(&st, &who, one, Feature::Voice)?;
+                }
                 // (A dispatch line it reaches as an announcement: it has no floor there.)
                 let one_floor = |c: &u32| {
                     let c = st.channels.get(c)?;
@@ -194,7 +207,7 @@ impl Hub {
                     && let Some((c, by)) = left_out.first()
                 {
                     send(s, json!({"t": "busy", "channel": c, "by": by}));
-                    return Err("busy".into());
+                    return Err(Code::Busy.why("busy"));
                 }
                 let floors: Vec<u32> = chans
                     .iter()
@@ -215,14 +228,14 @@ impl Hub {
             }
             Target::User(name) => {
                 if !who.user {
-                    return Err("guests can't talk to a person".into());
+                    return Err(Code::NotAllowed.why("guests can't talk to a person"));
                 }
                 let me = who.key().to_owned();
                 let answering = st.answering(&who, name);
                 // Whom the talker's assignment lets it talk to (the site's program's);
                 // answering back into talk just had from them is always allowed.
                 if !answering && !people::reaches(&st, &who, who.direct.talk_to, name) {
-                    return Err("not allowed to talk to them directly".into());
+                    return Err(Code::NotAllowed.why("not allowed to talk to them directly"));
                 }
                 if !answering {
                     // `None` only where the answer window closed between the read above
@@ -243,12 +256,13 @@ impl Hub {
                         InstantFrom::Never => false,
                     };
                     if !allowed {
-                        return Err(format!("{name} takes calls only"));
+                        return Err(Code::NotAllowed.why(format!("{name} takes calls only")));
                     }
                 }
                 if !st.sessions.values().any(|x| x.who.answers_to(name)) {
-                    return Err(format!("{name} isn't on"));
+                    return Err(Code::Conflict.why(format!("{name} isn't on")));
                 }
+                Self::need_voice_of(&st, name)?;
                 users.push(name.clone());
                 st.answerable
                     .insert((name.clone(), me.clone()), Instant::now());
@@ -261,10 +275,10 @@ impl Hub {
             }
             Target::Call(cid) => {
                 let Some(c) = st.calls.get(cid) else {
-                    return Err("no such call".into());
+                    return Err(Code::NotFound.why("no such call"));
                 };
                 if c.b.is_none() || (c.a != id && c.b != Some(id)) {
-                    return Err("not in that call".into());
+                    return Err(Code::Conflict.why("not in that call"));
                 }
                 let other = if c.a == id { c.b } else { Some(c.a) };
                 if let Some(o) = other.and_then(|o| st.sessions.get(&o)) {
@@ -280,7 +294,9 @@ impl Hub {
         let mut recordings = Vec::new();
         let start_ms = now_ms();
         let mut chans = Self::talk_channels(s, &target);
-        chans.retain(|c| !left_out.iter().any(|(l, _)| l == c));
+        chans.retain(|c| {
+            !left_out.iter().any(|(l, _)| l == c) && Self::on(&st, &who, Some(*c), Feature::Voice)
+        });
         let mut rec_targets: Vec<(Option<u32>, Vec<String>)> = chans
             .iter()
             .filter(|c| st.channels.get(c).is_some_and(|c| c.record))
@@ -604,7 +620,8 @@ impl Hub {
                     chans.retain(|c| t.reach.contains(c));
                 }
                 for (rid, r) in &st.sessions {
-                    if *rid == id {
+                    // (The channel's own switch: a talk isn't in one with its voice off.)
+                    if *rid == id || !r.features.voice {
                         continue;
                     }
                     // (Who hears it there: [`line::hears`]. Each session comes once: one
@@ -618,7 +635,7 @@ impl Hub {
             }
             Target::User(name) => {
                 for (rid, r) in &st.sessions {
-                    if *rid != id && r.who.answers_to(name) {
+                    if *rid != id && r.features.voice && r.who.answers_to(name) {
                         to.push((*rid, 0));
                     }
                 }

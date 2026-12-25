@@ -32,8 +32,8 @@ pub(super) fn every(name: &str) -> Option<Duration> {
 /// A topic's message (its `type` set by the channel): `{name: …}`, as the topic's GET.
 pub(super) fn topic(st: &State, name: &str) -> serde_json::Value {
     let v = match name {
-        "network_devices" => netaudio::devices_json(&st.authority.node_reports()),
-        "matrix" => crate::matrix::build(&st.authority.node_reports(), &st.ds_sources()),
+        "network_devices" => netaudio::devices_json(&st.named_reports()),
+        "matrix" => crate::matrix::build(&st.named_reports(), &st.ds_sources()),
         "levels" => serde_json::from_str(&crate::requests::site_levels(&st.authority, &st.dir))
             .unwrap_or_default(),
         "reports" => st.reports(),

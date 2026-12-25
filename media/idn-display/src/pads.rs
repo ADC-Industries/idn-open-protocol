@@ -56,20 +56,10 @@ fn run(
         sent: Option<(u32, [i16; 6])>,
     }
 
-    const EV_KEY: u16 = 0x01;
-    const EV_ABS: u16 = 0x03;
-    const BTN_SOUTH: u16 = 0x130;
-    const BTN_TL2: u16 = 0x138;
-    const BTN_TR2: u16 = 0x139;
-    const ABS_HAT0X: u16 = 0x10;
-    const ABS_HAT0Y: u16 = 0x11;
-    // The buttons in `PAD_BUTTONS`' order (as the Linux source makes them again).
-    const KEYS: [u16; 15] = [
-        0x130, 0x131, 0x134, 0x133, 0x136, 0x137, 0x13a, 0x13b, 0x13c, 0x13d, 0x13e, 0x220, 0x221,
-        0x222, 0x223,
-    ];
-    // The axes in `<p>`'s order: left x, y, right x, y, left and right triggers.
-    const AXES: [u16; 6] = [0x00, 0x01, 0x03, 0x04, 0x02, 0x05];
+    use idn_input::evdev::{
+        ABS_HAT0X, ABS_HAT0Y, BTN_SOUTH, BTN_TL2, BTN_TR2, EV_ABS, EV_KEY, PAD_AXES as AXES,
+        PAD_KEYS as KEYS,
+    };
     const UP: u32 = 1 << 11;
     const DOWN: u32 = 1 << 12;
     const LEFT: u32 = 1 << 13;

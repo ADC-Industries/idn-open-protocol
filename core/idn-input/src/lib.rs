@@ -14,6 +14,8 @@ use idn_common::sync::LockOk as _;
 pub mod ask;
 pub mod clipboard;
 pub mod control;
+#[cfg(target_os = "linux")]
+pub mod evdev;
 
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -761,6 +763,11 @@ mod win {
 #[cfg(target_os = "linux")]
 mod uinput {
     use super::{Event, Injector};
+    use crate::evdev::{
+        ABS_RX, ABS_RY, ABS_RZ, ABS_X, ABS_Y, ABS_Z, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT,
+        BTN_SIDE, EV_ABS, EV_KEY, EV_REL, EV_SYN, PAD_KEYS, REL_HWHEEL, REL_WHEEL, REL_X, REL_Y,
+        SYN_REPORT,
+    };
     use std::io;
     use std::os::fd::RawFd;
 
@@ -771,21 +778,6 @@ mod uinput {
     const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565;
     const UI_SET_RELBIT: libc::c_ulong = 0x4004_5566;
     const UI_SET_ABSBIT: libc::c_ulong = 0x4004_5567;
-    // Event types and codes (linux/input-event-codes.h).
-    const EV_SYN: u16 = 0x00;
-    const EV_KEY: u16 = 0x01;
-    const EV_REL: u16 = 0x02;
-    const EV_ABS: u16 = 0x03;
-    const SYN_REPORT: u16 = 0;
-    const ABS_X: u16 = 0x00;
-    const ABS_Y: u16 = 0x01;
-    const REL_HWHEEL: u16 = 0x06;
-    const REL_WHEEL: u16 = 0x08;
-    const BTN_LEFT: u16 = 0x110;
-    const BTN_RIGHT: u16 = 0x111;
-    const BTN_MIDDLE: u16 = 0x112;
-    const BTN_SIDE: u16 = 0x113;
-    const BTN_EXTRA: u16 = 0x114;
     const KEY_LEFTCTRL: u16 = 29;
     const KEY_LEFTALT: u16 = 56;
     const KEY_DELETE: u16 = 111;
@@ -840,47 +832,8 @@ mod uinput {
         abs: &'a [(u16, i32, i32)],
     }
 
-    const BTN_SOUTH: u16 = 0x130;
-    const BTN_EAST: u16 = 0x131;
-    const BTN_NORTH: u16 = 0x133;
-    const BTN_WEST: u16 = 0x134;
-    const BTN_TL: u16 = 0x136;
-    const BTN_TR: u16 = 0x137;
-    const BTN_SELECT: u16 = 0x13a;
-    const BTN_START: u16 = 0x13b;
-    const BTN_MODE: u16 = 0x13c;
-    const BTN_THUMBL: u16 = 0x13d;
-    const BTN_THUMBR: u16 = 0x13e;
-    const BTN_DPAD_UP: u16 = 0x220;
-    const BTN_DPAD_DOWN: u16 = 0x221;
-    const BTN_DPAD_LEFT: u16 = 0x222;
-    const BTN_DPAD_RIGHT: u16 = 0x223;
-    const REL_X: u16 = 0x00;
-    const REL_Y: u16 = 0x01;
-    const ABS_Z: u16 = 0x02;
-    const ABS_RX: u16 = 0x03;
-    const ABS_RY: u16 = 0x04;
-    const ABS_RZ: u16 = 0x05;
-    /// A pad's buttons in `remote::PAD_BUTTONS`' order.
-    const PAD_KEYS: [u16; 15] = [
-        BTN_SOUTH,
-        BTN_EAST,
-        BTN_WEST,
-        BTN_NORTH,
-        BTN_TL,
-        BTN_TR,
-        BTN_SELECT,
-        BTN_START,
-        BTN_MODE,
-        BTN_THUMBL,
-        BTN_THUMBR,
-        BTN_DPAD_UP,
-        BTN_DPAD_DOWN,
-        BTN_DPAD_LEFT,
-        BTN_DPAD_RIGHT,
-    ];
-    /// Its axes in `Event::Pad`'s order, with their ranges.
-    const PAD_AXES: [(u16, i32, i32); 6] = [
+    /// [`crate::evdev::PAD_AXES`] with their ranges.
+    const PAD_RANGES: [(u16, i32, i32); 6] = [
         (ABS_X, -32768, 32767),
         (ABS_Y, -32768, 32767),
         (ABS_RX, -32768, 32767),
@@ -1101,7 +1054,7 @@ mod uinput {
                             name: &name,
                             keys: &PAD_KEYS,
                             rels: &[],
-                            abs: &PAD_AXES,
+                            abs: &PAD_RANGES,
                         })?;
                         *slot = Some((Box::new(pad), 0, [0, 0, 0, 0, 0, 0]));
                     }
@@ -1113,7 +1066,7 @@ mod uinput {
                             pad.emit(EV_KEY, key, now as i32)?;
                         }
                     }
-                    for (k, &(abs, min, max)) in PAD_AXES.iter().enumerate() {
+                    for (k, &(abs, min, max)) in PAD_RANGES.iter().enumerate() {
                         if axes[k] != last_a[k] {
                             pad.emit(EV_ABS, abs, (axes[k] as i32).clamp(min, max))?;
                         }

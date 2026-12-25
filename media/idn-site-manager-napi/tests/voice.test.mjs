@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { test } from 'node:test';
-import { idn, tempDir } from './helpers.mjs';
+import { Gathered, collect, idn, tempDir } from './helpers.mjs';
 
 /** An endpoint on its own folder, machines told `wss://HOST/idn/link`. */
 async function open(t, dir, host, voice) {
@@ -17,6 +17,32 @@ async function open(t, dir, host, voice) {
   });
   t.after(() => ep.close());
   return ep;
+}
+
+/** A person's app on the socket, signed in with `credential` as through HTTPS; `got` what it is sent. */
+async function signedIn(t, ep, credential) {
+  const app = http.createServer((req, res) => res.writeHead(404).end());
+  app.on('upgrade', (req, socket, head) => {
+    req.headers['x-forwarded-proto'] = 'https';
+    ep.handleUpgrade(req, socket, head);
+  });
+  await new Promise((r) => app.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    app.closeAllConnections();
+    app.close();
+  });
+  const ws = new WebSocket(`ws://127.0.0.1:${app.address().port}/voice/ws?auth=first`);
+  t.after(() => ws.close());
+  ws.binaryType = 'arraybuffer';
+  ws.got = new Gathered();
+  ws.addEventListener('message', (e) => typeof e.data === 'string' && ws.got.push(JSON.parse(e.data)));
+  await new Promise((done, failed) => {
+    ws.addEventListener('open', done);
+    ws.addEventListener('error', failed);
+  });
+  ws.send(JSON.stringify({ t: 'auth', credential }));
+  await ws.got.waitFor((m) => m.t === 'hello', 10000, 'hello');
+  return ws;
 }
 
 const base = (ep) => `http://127.0.0.1:${ep.linkAddress.port}`;
@@ -49,11 +75,13 @@ test('Voice at /voice on the link port only with the option', { timeout: 60000 }
   assert.equal(info.https, undefined, JSON.stringify(info));
   assert.equal(info.cert_sha256, undefined, JSON.stringify(info));
   assert.equal(info.link, undefined, JSON.stringify(info));
+  assert.deepEqual(info.features, { voice: true, messaging: true, data: true });
   assert.deepEqual(await off.voiceInfo(), { enabled: false });
 
   // In the health: nothing wrong with it; null without Voice.
   const { voice } = await on.health();
   assert.deepEqual(voice.problems, [], JSON.stringify(voice));
+  assert.deepEqual(voice.features, { voice: true, messaging: true, data: true });
   assert.equal(voice.settings_unread, false);
   assert.equal(voice.store.failing_since_ms, null);
   assert.equal((await off.health()).voice, null);
@@ -75,6 +103,105 @@ test('Voice at /voice on the link port only with the option', { timeout: 60000 }
   assert.equal((await fetch(`${base(again)}/voice/api/me`)).status, 200);
   assert.deepEqual(await again.close(), { closed: true });
   assert.deepEqual(await off.close(), { closed: true });
+});
+
+test('voice and messaging as options and while it runs', { timeout: 60000 }, async (t) => {
+  const dataDir = path.join(tempDir(t), 'site');
+  const start = async (given) => {
+    const ep = await idn.Endpoint.open({
+      dataDir,
+      publicUrls: ['wss://voice-f.example.com/idn/link'],
+      ...given,
+    });
+    t.after(() => ep.close());
+    return ep;
+  };
+  const code = (want) => (e) => e.name === 'IdnError' && e.code === want;
+
+  // Messages alone: Voice runs.
+  let ep = await start({ messaging: true });
+  assert.equal(ep.info().voice, true);
+  assert.deepEqual((await ep.voiceInfo()).features, { voice: false, messaging: true, data: true });
+  // One left out stays; both off, Voice runs on.
+  assert.deepEqual(await ep.setFeatures({ voice: true }), { voice: true, messaging: true, data: true });
+  assert.deepEqual(await ep.setFeatures({ messaging: false }), { voice: true, messaging: false, data: true });
+  assert.deepEqual(await ep.setFeatures({ voice: false }), { voice: false, messaging: false, data: true });
+  assert.deepEqual(await ep.setFeatures({}), { voice: false, messaging: false, data: true });
+  assert.equal((await ep.voiceInfo()).enabled, true);
+  // App data by itself, with the other two off.
+  assert.deepEqual(await ep.setFeatures({ data: false }), { voice: false, messaging: false, data: false });
+  await assert.rejects(ep.sendData(['person:U1'], 'orders', 'x'), code('turned_off'));
+  assert.deepEqual(await ep.setFeatures({ data: true }), { voice: false, messaging: false, data: true });
+  assert.deepEqual(await ep.sendData(['person:U1'], 'orders', 'x'), { sessions: 0 });
+  assert.deepEqual(await ep.voiceSessions(), []);
+  await assert.rejects(ep.sendData('person:U1', 'orders', 'x'), code('bad_request'));
+  await assert.rejects(ep.answerData(1, 'ok'), code('not_found'));
+  await assert.rejects(ep.answerData(-1, 'ok'), code('bad_request'));
+  await assert.rejects(ep.setFeatures({ mesaging: true }), code('bad_request'));
+  await assert.rejects(ep.setFeatures({ voice: 'on' }), code('bad_request'));
+  await assert.rejects(ep.setFeatures(), code('bad_request'));
+  assert.deepEqual(await ep.close(), { closed: true });
+  await assert.rejects(ep.setFeatures({ voice: true }), code('not_running'));
+
+  // The same options again: as it was left.
+  ep = await start({ messaging: true });
+  assert.deepEqual((await ep.voiceInfo()).features, { voice: false, messaging: false, data: true });
+  assert.deepEqual(await ep.close(), { closed: true });
+
+  // Both off: no Voice here.
+  ep = await start({ voice: false, messaging: false });
+  assert.equal(ep.info().voice, false);
+  assert.deepEqual(await ep.voiceInfo(), { enabled: false });
+  await assert.rejects(ep.setFeatures({ voice: true }), code('not_running'));
+  await assert.rejects(ep.answerData(1, 'ok'), code('not_running'));
+  await assert.rejects(ep.sendData(['person:U1'], 'orders', 'x'), code('not_running'));
+  await assert.rejects(ep.voiceSessions(), code('not_running'));
+  assert.deepEqual(await ep.close(), { closed: true });
+});
+
+test('app data over the socket: asked, answered, pushed, sessions told', { timeout: 60000, skip: typeof WebSocket !== 'function' && 'no WebSocket in this Node' }, async (t) => {
+  const ep = await open(t, tempDir(t), 'voice-d.example.com', true);
+  const code = (want) => (e) => e.name === 'IdnError' && e.code === want;
+  const { credential } = await ep.request('POST', '/voice/api/person', {
+    person: { id: 'U17', name: 'Lee Ann', channels: [] },
+  });
+  const ws = await signedIn(t, ep, credential);
+  const ask = (id) => ws.send(JSON.stringify({ t: 'data', id, topic: 'orders/new', payload: `p-${id}` }));
+
+  // Nobody reads the stream: refused at once.
+  ask('a');
+  const refused = await ws.got.waitFor((m) => m.t === 'error' && m.ref === 'a');
+  assert.equal(refused.what, 'data');
+  assert.equal(refused.code, 'not_running');
+
+  const s = collect(ep.stream());
+  await s.waitFor((m) => m.msg === 'hello');
+  const [me] = await ep.voiceSessions();
+  assert.deepEqual({ ...me, session: 0 }, { key: 'person:U17', session: 0, name: 'Lee Ann', connected: true });
+  // Who asks is the engine's word, whatever the app says.
+  ws.send(JSON.stringify({ t: 'data', id: 'b', topic: 'orders/new', payload: 'p-b', from: { key: 'person:other' } }));
+  const { body } = await s.waitFor((m) => m.type === 'voice.data');
+  assert.equal(body.id, 'b');
+  assert.equal(body.topic, 'orders/new');
+  assert.equal(body.payload, 'p-b');
+  assert.deepEqual(body.from, { key: 'person:U17', session: me.session, name: 'Lee Ann' });
+  await ep.answerData(body.request, 'ok', 'taken');
+  const answer = await ws.got.waitFor((m) => m.t === 'data_answer' && m.id === 'b');
+  assert.equal(answer.status, 'ok');
+  assert.equal(answer.payload, 'taken');
+  await assert.rejects(ep.answerData(body.request, 'ok'), code('not_found'));
+
+  assert.deepEqual(await ep.sendData(['person:U17', 'person:U18'], 'orders/due', 'now'), { sessions: 1 });
+  const pushed = await ws.got.waitFor((m) => m.t === 'data');
+  assert.deepEqual([pushed.topic, pushed.payload], ['orders/due', 'now']);
+
+  // Withdrawn: its session ends, and the application is told.
+  await ep.request('DELETE', '/voice/api/person/U17');
+  const ended = await s.waitFor((m) => m.type === 'voice.session' && m.body.what === 'ended');
+  assert.deepEqual(ended.body, { what: 'ended', key: 'person:U17', session: me.session, name: 'Lee Ann' });
+  s.stream.close();
+  await s.ended;
+  assert.deepEqual(await ep.close(), { closed: true });
 });
 
 test("Voice through the application's HTTP server", { timeout: 60000 }, async (t) => {

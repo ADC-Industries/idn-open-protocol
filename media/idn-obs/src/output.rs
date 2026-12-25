@@ -2,6 +2,7 @@
 //! sending is the kit's (`OutputSide`); here OBS's callbacks, the format asked of OBS, and
 //! OBS's frames and sound turned into the kit's.
 
+use crate::entry::{guarded, object, on};
 use crate::names::{OUTPUT_ID, OUTPUT_NAME};
 use crate::{ObsSettings, ffi};
 use idn_plugin_kit::keys::{ENCODING, NAME, QUALITY};
@@ -28,13 +29,6 @@ struct IdnOutput {
     height: AtomicU32,
 }
 
-/// The output behind OBS's pointer, shared (see [`IdnOutput`]).
-unsafe fn get<'a>(data: *mut c_void) -> &'a IdnOutput {
-    // SAFETY: `data` is the Box from `create`, alive until `destroy` (after `stop` and the
-    // last media callback); shared, never `&mut`.
-    unsafe { &*(data as *const IdnOutput) }
-}
-
 pub(crate) fn register() {
     let info = Box::leak(Box::new(ffi::obs_output_info {
         id: OUTPUT_ID.as_ptr(),
@@ -46,7 +40,7 @@ pub(crate) fn register() {
         stop: Some(stop),
         raw_video: Some(raw_video),
         raw_audio: Some(raw_audio),
-        update: Some(update),
+        update: Some(output_update),
         get_defaults: Some(get_defaults),
         get_properties: Some(get_properties),
         // No `get_total_bytes`: the network output doesn't count what it sends, and the
@@ -66,31 +60,44 @@ unsafe extern "C" fn create(
     _settings: *mut ffi::obs_data_t,
     output: *mut ffi::obs_output_t,
 ) -> *mut c_void {
-    Box::into_raw(Box::new(IdnOutput {
-        output,
-        side: OutputSide::new(),
-        width: AtomicU32::new(0),
-        height: AtomicU32::new(0),
-    })) as *mut c_void
+    guarded("IDN Output: create", std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(IdnOutput {
+            output,
+            side: OutputSide::new(),
+            width: AtomicU32::new(0),
+            height: AtomicU32::new(0),
+        })) as *mut c_void
+    })
 }
 
 unsafe extern "C" fn destroy(data: *mut c_void) {
+    if data.is_null() {
+        return;
+    }
     // (After `stop`: no media callback runs any more.)
     // SAFETY: `data` is the Box from `create`; OBS calls `destroy` once, after `stop` and
     // the media callbacks. Dropping the kit's side lets the network output go.
-    drop(unsafe { Box::from_raw(data as *mut IdnOutput) });
+    let o = unsafe { Box::from_raw(data as *mut IdnOutput) };
+    guarded("IDN Output: destroy", (), move || drop(o));
 }
 
-unsafe extern "C" fn update(_data: *mut c_void, _settings: *mut ffi::obs_data_t) {
+unsafe extern "C" fn output_update(_data: *mut c_void, _settings: *mut ffi::obs_data_t) {
     // Settings are read at start.
 }
 
 unsafe extern "C" fn get_defaults(settings: *mut ffi::obs_data_t) {
-    // SAFETY: settings OBS gives for the call.
-    unsafe { crate::set_defaults(settings, &OutputSettings::defaults()) };
+    guarded("IDN Output: get_defaults", (), || {
+        // SAFETY: settings OBS gives for the call.
+        unsafe { crate::set_defaults(settings, &OutputSettings::defaults()) };
+    });
 }
 
 unsafe extern "C" fn get_properties(_: *mut c_void) -> *mut ffi::obs_properties_t {
+    guarded("IDN Output: get_properties", std::ptr::null_mut(), page)
+}
+
+/// The output's settings page in OBS.
+fn page() -> *mut ffi::obs_properties_t {
     // SAFETY: a properties page made here and handed to OBS; the list is its own; NUL-ended
     // strings.
     unsafe {
@@ -155,8 +162,26 @@ unsafe fn say_why(o: &IdnOutput, why: &str) {
 }
 
 unsafe extern "C" fn start(data: *mut c_void) -> bool {
-    // SAFETY: `data` is the output from `create`, alive until `destroy`.
-    let o = unsafe { get(data) };
+    // SAFETY: `data` is null or the output from `create`, alive until `destroy`; shared,
+    // never `&mut` (see [`IdnOutput`]), here and in the callbacks below.
+    let o = unsafe { object::<IdnOutput>(data) };
+    let begun = on("IDN Output: start", o, None, |o| Some(begin(o)));
+    begun.unwrap_or_else(|| {
+        // A fault: what had started is let go, and whoever started it told.
+        on("IDN Output: start undone", o, false, |o| {
+            o.side.abort();
+            let why = "an internal error in the IDN plugin (see OBS's log)";
+            // SAFETY: our output, which OBS is starting.
+            unsafe { say_why(o, why) };
+            crate::panel::note(o.side.is_preview(), None, Some(why.into()));
+            false
+        })
+    })
+}
+
+/// The output started: `false` when it can't be, with the reason told to OBS and the
+/// panel.
+fn begin(o: &IdnOutput) -> bool {
     // SAFETY: our output, on OBS's UI thread; its settings are a new reference, read here
     // and released once; the video info is checked non-null before it is read.
     unsafe {
@@ -221,22 +246,31 @@ unsafe extern "C" fn start(data: *mut c_void) -> bool {
 }
 
 unsafe extern "C" fn stop(data: *mut c_void, _ts: u64) {
-    // SAFETY: `data` is the output from `create`, alive until `destroy`; our output, on
-    // OBS's UI thread.
-    let o = unsafe { get(data) };
-    unsafe { ffi::obs_output_end_data_capture(o.output) };
-    o.side.stop();
-    crate::panel::note(o.side.is_preview(), None, None);
+    // SAFETY: `data` is null or the output from `create`, alive until `destroy`.
+    let o = unsafe { object::<IdnOutput>(data) };
+    on("IDN Output: stop", o, (), |o| {
+        // SAFETY: our output, on OBS's UI thread.
+        unsafe { ffi::obs_output_end_data_capture(o.output) };
+        o.side.stop();
+    });
+    // (Apart: the panel is told also after a fault in the stop.)
+    on("IDN Output: stopped", o, (), |o| {
+        crate::panel::note(o.side.is_preview(), None, None);
+    });
 }
 
 unsafe extern "C" fn raw_video(data: *mut c_void, frame: *mut ffi::video_data) {
-    // SAFETY: `data` is the output from `create`, alive until `destroy`.
-    let o = unsafe { get(data) };
-    if frame.is_null() {
+    // SAFETY: `data` is null or the output from `create`, alive until `destroy`.
+    let o = unsafe { object::<IdnOutput>(data) };
+    // SAFETY: null or OBS's frame for this call.
+    let Some(f) = (unsafe { frame.as_ref() }) else {
         return;
-    }
-    // SAFETY: checked non-null; OBS's frame for this call.
-    let f = unsafe { &*frame };
+    };
+    on("IDN Output: raw_video", o, (), |o| picture(o, f));
+}
+
+/// One of OBS's pictures to the network.
+fn picture(o: &IdnOutput, f: &ffi::video_data) {
     if f.data[0].is_null() || f.data[1].is_null() || f.data[2].is_null() {
         return;
     }
@@ -270,13 +304,17 @@ unsafe extern "C" fn raw_video(data: *mut c_void, frame: *mut ffi::video_data) {
 }
 
 unsafe extern "C" fn raw_audio(data: *mut c_void, frames: *mut ffi::audio_data) {
-    // SAFETY: `data` is the output from `create`, alive until `destroy`.
-    let o = unsafe { get(data) };
-    if frames.is_null() {
+    // SAFETY: `data` is null or the output from `create`, alive until `destroy`.
+    let o = unsafe { object::<IdnOutput>(data) };
+    // SAFETY: null or OBS's sound for this call.
+    let Some(a) = (unsafe { frames.as_ref() }) else {
         return;
-    }
-    // SAFETY: checked non-null; OBS's sound for this call.
-    let a = unsafe { &*frames };
+    };
+    on("IDN Output: raw_audio", o, (), |o| sound(o, a));
+}
+
+/// One of OBS's blocks of sound to the network.
+fn sound(o: &IdnOutput, a: &ffi::audio_data) {
     let n = a.frames as usize;
     if n == 0 || a.data[0].is_null() {
         return;
@@ -296,6 +334,7 @@ unsafe extern "C" fn raw_audio(data: *mut c_void, frames: *mut ffi::audio_data) 
 }
 
 unsafe extern "C" fn get_dropped_frames(data: *mut c_void) -> i32 {
-    // SAFETY: `data` is the output from `create`, alive until `destroy`.
-    unsafe { get(data) }.side.dropped()
+    // SAFETY: `data` is null or the output from `create`, alive until `destroy`.
+    let o = unsafe { object::<IdnOutput>(data) };
+    on("IDN Output: get_dropped_frames", o, 0, |o| o.side.dropped())
 }

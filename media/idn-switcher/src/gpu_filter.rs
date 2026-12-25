@@ -10,13 +10,13 @@
 
 use crate::filter::{Chain, GpuStep};
 use crate::frame::Frame;
+use crate::gpu::{PictureUpload, Way, round4, write_planes};
 use idn_common::sync::{CondvarOk as _, LockOk as _};
+use idn_open_protocol::gpu::{Bind, GpuHandIn, compute_pipeline, map_read};
 use idn_open_protocol::shq::Plane;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
 
-const WAIT: Duration = Duration::from_secs(2);
 const GROUP: u32 = 64;
 
 /// Runners a switcher has at most (each with its own buffers, sized to the largest
@@ -141,6 +141,8 @@ impl GpuFilters {
         let runner = taken.runner.as_mut().expect("taken with one");
         match runner.run(&steps, f) {
             Ok(out) => Some(out),
+            // That picture alone on the CPU, the GPU kept for the others.
+            Err(e) if e.starts_with(crate::TOO_LARGE) => None,
             Err(e) => {
                 self.failed.store(true, Ordering::Relaxed);
                 idn_open_protocol::log::log(&format!(
@@ -168,86 +170,42 @@ type TablesUp = Vec<(Arc<Vec<u32>>, wgpu::Buffer)>;
 pub struct FilterGpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    recon: Arc<crate::idct::Recon>,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
-    /// Two picture buffers (a step reads one, writes the other), the read-back copy and
-    /// the coefficients' words, with their size in bytes.
-    bufs: Option<(
-        wgpu::Buffer,
-        wgpu::Buffer,
-        wgpu::Buffer,
-        wgpu::Buffer,
-        u64,
-        u64,
-    )>,
+    /// The picture's way up (coefficients reconstructed there).
+    ways: PictureUpload,
+    /// Two picture buffers (a step reads one, writes the other) and the read-back copy,
+    /// with their size in bytes.
+    bufs: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, u64)>,
     /// Tables up, by the address of the chain's table (a chain keeps its tables); one
     /// list for a runner and the others made from it, each table up once.
     tables: Arc<Mutex<TablesUp>>,
     /// Each step's parameters (a uniform buffer a step, kept).
     params: Vec<wgpu::Buffer>,
-    words: Vec<u32>,
     errors: Arc<Mutex<Option<String>>>,
 }
 
-fn round4(n: usize) -> usize {
-    n.div_ceil(4) * 4
-}
-
 impl FilterGpu {
-    pub fn new(
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        precision: crate::idct::Precision,
+    pub(crate) fn new(
+        GpuHandIn { device, queue }: GpuHandIn,
+        ways: PictureUpload,
         errors: Arc<Mutex<Option<String>>>,
     ) -> FilterGpu {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("filters"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("gpu_filter.wgsl").into()),
-        });
-        let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("filters"),
-            entries: &[
-                entry(0, wgpu::BufferBindingType::Uniform),
-                entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
-                entry(2, wgpu::BufferBindingType::Storage { read_only: false }),
-                entry(3, wgpu::BufferBindingType::Storage { read_only: true }),
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("filters"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("filters"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let recon = Arc::new(crate::idct::Recon::new(&device, precision));
+        let (pipeline, layout) = compute_pipeline(
+            &device,
+            "filters",
+            include_str!("gpu_filter.wgsl"),
+            &[Bind::Uniform, Bind::Read, Bind::Write, Bind::Read],
+        );
         FilterGpu {
             device,
             queue,
-            recon,
             pipeline,
             layout,
+            ways,
             bufs: None,
             tables: Arc::default(),
             params: Vec::new(),
-            words: Vec::new(),
             errors,
         }
     }
@@ -257,13 +215,12 @@ impl FilterGpu {
         FilterGpu {
             device: self.device.clone(),
             queue: self.queue.clone(),
-            recon: self.recon.clone(),
             pipeline: self.pipeline.clone(),
             layout: self.layout.clone(),
+            ways: self.ways.sibling(),
             bufs: None,
             tables: self.tables.clone(),
             params: Vec::new(),
-            words: Vec::new(),
             errors: self.errors.clone(),
         }
     }
@@ -295,24 +252,7 @@ impl FilterGpu {
         let (ly, lc) = (round4(w * h), round4(cw * h));
         let off = [0, ly, ly + lc, ly + 2 * lc];
         let size = (ly + 2 * lc + ly) as u64;
-        // The coefficients' words (a picture that came as them), else the planes go up.
-        self.words.clear();
-        let jobs = f.coefs.as_ref().map(|c| {
-            let dst = off.map(|o| o as u32);
-            let mut jobs = crate::idct::pack_into(c, &mut self.words, dst);
-            if c.fourcc == idn_open_protocol::shq::Fourcc::Shq0 {
-                for j in jobs.iter_mut().skip(1) {
-                    *j = j.doubled(h as u32);
-                }
-            }
-            jobs
-        });
-        let word_bytes = (self.words.len() as u64 * 4).max(4);
-        if self
-            .bufs
-            .as_ref()
-            .is_none_or(|b| b.4 < size || b.5 < word_bytes)
-        {
+        if self.bufs.as_ref().is_none_or(|b| b.3 < size) {
             use wgpu::BufferUsages as U;
             let mk = |label, size: u64, usage| {
                 self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -322,48 +262,29 @@ impl FilterGpu {
                     mapped_at_creation: false,
                 })
             };
-            let (size, word_bytes) = (size * 5 / 4 / 4 * 4 + 4, word_bytes * 5 / 4 / 4 * 4 + 4);
+            let size = size * 5 / 4 / 4 * 4 + 4;
             self.bufs = Some((
                 mk("filter a", size, U::STORAGE | U::COPY_SRC | U::COPY_DST),
                 mk("filter b", size, U::STORAGE | U::COPY_SRC | U::COPY_DST),
                 mk("filter read back", size, U::MAP_READ | U::COPY_DST),
-                mk("filter coefficients", word_bytes, U::STORAGE | U::COPY_DST),
                 size,
-                word_bytes,
             ));
         }
         let tables: Vec<wgpu::Buffer> = steps.iter().map(|s| self.table(&s.table)).collect();
-        let (a, b, back, coefs, _, _) = self.bufs.as_ref().expect("made above");
+        let (a, b, back, _) = self.bufs.as_ref().expect("made above");
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("filters"),
             });
-        match jobs {
-            Some(jobs) => {
-                self.queue
-                    .write_buffer(coefs, 0, bytemuck::cast_slice(&self.words));
-                enc.clear_buffer(a, 0, Some(size));
-                self.recon.record(&self.device, &mut enc, coefs, a, &jobs);
-            }
-            None => {
-                for (k, data) in [Some(f.y()), Some(f.cb()), Some(f.cr()), f.a.as_deref()]
-                    .into_iter()
-                    .enumerate()
-                {
-                    match data.filter(|d| !d.is_empty()) {
-                        // Writes go in whole words: an odd-sized plane padded.
-                        Some(d) if d.len() % 4 == 0 => self.queue.write_buffer(a, off[k] as u64, d),
-                        Some(d) => {
-                            let mut v = d.to_vec();
-                            v.resize(round4(v.len()), 0);
-                            self.queue.write_buffer(a, off[k] as u64, &v);
-                        }
-                        None => {}
-                    }
-                }
-            }
+        // A picture that came as coefficients is made there, else its planes go up.
+        self.ways.clear();
+        if let Way::Planes(read) = self.ways.add(f, 0, (off, size as usize), false) {
+            write_planes(&self.queue, a, 0, off, read.as_deref().unwrap_or(f));
         }
+        self.ways.record(&mut enc, a)?;
+        // (The picture isn't held until the next one.)
+        self.ways.clear();
         // A coefficient picture carries its alpha in the coefficients (its `a` is an empty
         // placeholder): it has alpha when its FourCC says (keyed
         // graphics came out opaque when filtered on the GPU).
@@ -452,29 +373,8 @@ impl FilterGpu {
         let last = if steps.len() % 2 == 1 { b } else { a };
         enc.copy_buffer_to_buffer(last, 0, back, 0, size);
         let submission = self.queue.submit([enc.finish()]);
-        let (done, failed) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
-        {
-            let (done, failed) = (done.clone(), failed.clone());
-            back.slice(..size)
-                .map_async(wgpu::MapMode::Read, move |r| match r {
-                    Ok(()) => done.store(true, Ordering::Release),
-                    Err(_) => failed.store(true, Ordering::Release),
-                });
-        }
-        while !done.load(Ordering::Acquire) {
-            if failed.load(Ordering::Acquire) {
-                return Err("GPU: a filtered picture could not be read back".into());
-            }
-            self.device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: submission.clone(),
-                    timeout: Some(WAIT),
-                })
-                .map_err(|e| format!("GPU: {e}"))?;
-        }
+        map_read(&self.device, back.slice(..size), submission)
+            .map_err(|e| format!("GPU: a filtered picture could not be read back ({e})"))?;
         if let Some(e) = self.errors.lock_ok().clone() {
             back.unmap();
             return Err(format!("GPU: {e}"));

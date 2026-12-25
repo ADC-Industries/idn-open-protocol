@@ -10,7 +10,7 @@ use crate::dmabuf::{Shape, import};
 use crate::ffi;
 use crate::gpu_convert::err;
 use ffmpeg_sys_next as ff;
-use idn_open_protocol::gpu::{GpuHandIn, GpuPicture};
+use idn_open_protocol::gpu::{self, Bind, GpuHandIn, GpuPicture};
 use std::collections::HashMap;
 use std::io;
 
@@ -81,70 +81,23 @@ impl VaWriter {
             return Err(err("this device doesn't import DMA-BUF"));
         }
         let d = &hand.device;
-        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("into the encoder"),
-            source: wgpu::ShaderSource::Wgsl(super::shader(DRAW_WGSL).into()),
-        });
-        let entry = |binding, ty, visibility| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty,
-            count: None,
-        };
-        let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("into the encoder"),
-            entries: &[
-                entry(
-                    0,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    wgpu::ShaderStages::FRAGMENT,
-                ),
-                entry(
-                    1,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    wgpu::ShaderStages::FRAGMENT,
-                ),
+        let label = "into the encoder";
+        let module = gpu::shader(d, label, super::shader(DRAW_WGSL));
+        let layout = gpu::bind_layout(
+            d,
+            Some(label),
+            &[
+                (Bind::Read, wgpu::ShaderStages::FRAGMENT),
+                (Bind::Uniform, wgpu::ShaderStages::FRAGMENT),
             ],
-        });
-        let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("into the encoder"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
+        );
         let pipeline = |fs: &str, format| {
-            d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("into the encoder"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(fs),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+            let target = wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            };
+            gpu::render_pipeline(d, label, &module, &layout, fs, target)
         };
         let luma = pipeline("fs_y", wgpu::TextureFormat::R8Unorm);
         let chroma = pipeline("fs_c", wgpu::TextureFormat::Rg8Unorm);

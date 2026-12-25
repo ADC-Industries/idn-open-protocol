@@ -401,19 +401,17 @@ pub const AUDIT_DEFAULT: usize = 200;
 /// The most audit lines one read gives by default (`IDN_AUDIT_PAGE`).
 pub const AUDIT_PAGE_DEFAULT: u64 = 5000;
 
-/// The most audit lines one read gives (`IDN_AUDIT_PAGE`, at least 10).
-fn audit_page() -> usize {
-    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *PAGE.get_or_init(|| {
-        crate::journal::count_setting("IDN_AUDIT_PAGE", AUDIT_PAGE_DEFAULT, 10) as usize
-    })
+/// The most audit lines one read gives (`IDN_AUDIT_PAGE`, at least 10), read at each start
+/// of a Site Manager ([`Users::new`]).
+pub(crate) fn audit_page() -> usize {
+    crate::journal::count_setting("IDN_AUDIT_PAGE", AUDIT_PAGE_DEFAULT, 10) as usize
 }
 
 /// `GET /api/v1/audit` and `GET /api/audit` (any role): the site's one audit, newest
 /// first, numbered after `after` (each line's `seq`), at most `n` ([`AUDIT_DEFAULT`]
 /// when not given, at most `IDN_AUDIT_PAGE`).
 pub(crate) fn audit(users: &Users, after: u64, n: Option<usize>) -> Vec<serde_json::Value> {
-    let n = n.unwrap_or(AUDIT_DEFAULT).min(audit_page());
+    let n = n.unwrap_or(AUDIT_DEFAULT).min(users.audit_page());
     users.audit_store().newest_after(after, n)
 }
 

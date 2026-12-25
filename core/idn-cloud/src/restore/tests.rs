@@ -465,8 +465,26 @@ fn a_restore_says_what_it_cant_do_and_ends_at_a_stop() {
     // The days a copy can be restored as of.
     // (The run of the 4th moved files away: the copy as it was at the end of the 3rd.)
     assert_eq!(days(&p, "IDN/media/box").unwrap(), ["2030-01-03"]);
+    assert_eq!(beside(&target, "x/a.tar.gz"), "x/a.tar.gz");
+    put(&target, ".notes", "n", 1);
+    put(&target, "x/a.tar.gz", "n", 1);
     assert_eq!(beside(&target, ".notes"), ".notes (2)");
     assert_eq!(beside(&target, "x/a.tar.gz"), "x/a.tar (2).gz");
+}
+
+/// A file coming in beside one of its name passes over a place another file of the copy
+/// comes in at, though nothing is there yet.
+#[test]
+fn a_place_another_file_of_the_copy_takes_is_passed_over() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-among");
+    put(&d, "songs/b.txt", "mine", 1);
+    let taken = HashSet::from(["songs/b (2).txt".to_owned()]);
+    let host = Attached(&d);
+    assert_eq!(free_among(&host, "songs/b.txt", &taken), "songs/b (3).txt");
+    assert_eq!(
+        free_among(&host, "songs/b.txt", &HashSet::new()),
+        "songs/b (2).txt"
+    );
 }
 
 #[test]

@@ -44,6 +44,63 @@ pub fn memory() -> Option<(u64, u64)> {
     imp::memory()
 }
 
+/// The machine's CPU use between two looks (Linux and Android, from `/proc/stat`;
+/// elsewhere never known).
+#[derive(Debug, Default)]
+pub struct CpuUse {
+    /// The busy time and all of it at the last look, in the kernel's ticks.
+    last: Option<(u64, u64)>,
+}
+
+impl CpuUse {
+    pub const fn new() -> CpuUse {
+        CpuUse { last: None }
+    }
+
+    /// The share of all its cores busy since the last call, %; `None` at the first, or
+    /// where it isn't known.
+    pub fn percent(&mut self) -> Option<f64> {
+        if !cfg!(any(target_os = "linux", target_os = "android")) {
+            return None;
+        }
+        let s = std::fs::read_to_string("/proc/stat").ok()?;
+        self.since(cpu_times(s.lines().next()?)?)
+    }
+
+    fn since(&mut self, now: (u64, u64)) -> Option<f64> {
+        let (busy, all) = self.last.replace(now)?;
+        let all = now.1.checked_sub(all).filter(|&t| t > 0)?;
+        Some((now.0.saturating_sub(busy) as f64 * 100.0 / all as f64).min(100.0))
+    }
+}
+
+/// The busy time and all of it from `/proc/stat`'s first line: user, nice, system, idle,
+/// I/O wait, interrupts (two) and stolen; idle and I/O wait are not busy. (The guests'
+/// time after them is in the user's already.)
+fn cpu_times(line: &str) -> Option<(u64, u64)> {
+    let v: Vec<u64> = line
+        .strip_prefix("cpu ")?
+        .split_whitespace()
+        .take(8)
+        .map_while(|x| x.parse().ok())
+        .collect();
+    let idle = v.get(3)? + v.get(4).copied().unwrap_or(0);
+    let all: u64 = v.iter().sum();
+    Some((all - idle, all))
+}
+
+/// The memory, (total, available) in bytes, `/proc/meminfo`'s text `m` says.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn meminfo(m: &str) -> Option<(u64, u64)> {
+    let kb = |k: &str| -> Option<u64> {
+        m.lines().find_map(|l| {
+            let v = l.strip_prefix(k)?.strip_prefix(':')?;
+            v.trim().trim_end_matches("kB").trim().parse::<u64>().ok()
+        })
+    };
+    Some((kb("MemTotal")? * 1024, kb("MemAvailable")? * 1024))
+}
+
 /// A short vendor name from a PCI vendor's full one (`NVIDIA Corporation` → `NVIDIA`,
 /// `Advanced Micro Devices, Inc. [AMD/ATI]` → `AMD`).
 /// An os-release value without its quotes (double or single) and shell escapes.
@@ -214,14 +271,7 @@ mod imp {
     }
 
     pub(super) fn memory() -> Option<(u64, u64)> {
-        let m = fs::read_to_string("/proc/meminfo").ok()?;
-        let kb = |k: &str| -> Option<u64> {
-            m.lines().find_map(|l| {
-                let v = l.strip_prefix(k)?.strip_prefix(':')?;
-                v.trim().trim_end_matches("kB").trim().parse::<u64>().ok()
-            })
-        };
-        Some((kb("MemTotal")? * 1024, kb("MemAvailable")? * 1024))
+        super::meminfo(&fs::read_to_string("/proc/meminfo").ok()?)
     }
 }
 
@@ -410,6 +460,12 @@ mod imp {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub(super) fn memory() -> Option<(u64, u64)> {
+        super::meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub(super) fn memory() -> Option<(u64, u64)> {
         None
     }
@@ -418,6 +474,24 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_and_memory_lines_are_read() {
+        assert_eq!(
+            cpu_times("cpu  100 0 50 800 50 0 0 0 40 0"),
+            Some((150, 1000))
+        );
+        assert_eq!(cpu_times("cpu0 100 0 50 800"), None);
+        assert_eq!(cpu_times("cpu  100 0 50"), None);
+        let mut u = CpuUse::new();
+        assert_eq!(u.since((150, 1000)), None, "nothing to compare with yet");
+        assert_eq!(u.since((200, 1200)), Some(25.0));
+        assert_eq!(u.since((200, 1200)), None, "no time went by");
+        assert_eq!(u.since((300, 1300)), Some(100.0));
+        let m = "MemTotal:        2000000 kB\nMemFree: 1 kB\nMemAvailable:    500000 kB\n";
+        assert_eq!(meminfo(m), Some((2_048_000_000, 512_000_000)));
+        assert_eq!(meminfo("MemTotal: 5 kB\n"), None);
+    }
 
     #[test]
     fn pci_names_short_and_marketing() {

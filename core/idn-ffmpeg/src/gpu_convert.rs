@@ -4,7 +4,7 @@
 //! textures on the application's device.
 
 use idn_open_protocol::color::ColorConfig;
-use idn_open_protocol::gpu::{GpuHandIn, GpuPicture, slot_layout};
+use idn_open_protocol::gpu::{Bind, GpuHandIn, GpuPicture, compute_pipeline, slot_layout};
 use std::io;
 use std::sync::Arc;
 
@@ -104,62 +104,18 @@ pub(crate) struct Converter {
 impl Converter {
     pub(crate) fn new(hand: &GpuHandIn) -> Converter {
         let d = &hand.device;
-        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("decoded to planes"),
-            source: wgpu::ShaderSource::Wgsl(
-                [idn_open_protocol::rgb_gpu::YCC_WGSL, CONVERT_WGSL]
-                    .concat()
-                    .into(),
-            ),
-        });
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        };
-        let tex = wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        };
-        let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("decoded to planes"),
-            entries: &[
-                entry(0, tex),
-                entry(1, tex),
-                entry(2, tex),
-                entry(
-                    3,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
-                entry(
-                    4,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
+        let (pipeline, layout) = compute_pipeline(
+            d,
+            "decoded to planes",
+            [idn_open_protocol::rgb_gpu::YCC_WGSL, CONVERT_WGSL].concat(),
+            &[
+                Bind::Texels,
+                Bind::Texels,
+                Bind::Texels,
+                Bind::Write,
+                Bind::Uniform,
             ],
-        });
-        let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("decoded to planes"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("decoded to planes"),
-            layout: Some(&pl),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        );
         let params = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("decoded to planes"),
             size: PARAM_BYTES,

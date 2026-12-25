@@ -125,11 +125,10 @@ impl RouterSet {
     /// renamed in case only starts again: its network name is the old one until then.
     pub fn apply(&mut self, want: &[(String, String)]) {
         use idn_common::backoff::Backoff;
-        let say = &self.say;
+        let (say, publisher) = (&self.say, &self.publisher);
         let wanted = |k: &str| want.iter().find(|(n, _)| n.to_lowercase() == k);
         self.running.retain(|k, (r, _, _)| {
-            let keep =
-                wanted(k.as_str()).is_some_and(|(n, _)| r.name().ends_with(&format!("({n})")));
+            let keep = wanted(k.as_str()).is_some_and(|(n, _)| r.name() == publisher.full_name(n));
             if !keep {
                 say(&format!("router {} ended", r.name()));
             }

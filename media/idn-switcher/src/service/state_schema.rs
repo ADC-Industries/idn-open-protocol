@@ -131,6 +131,10 @@ pub struct Input {
     /// Its newest picture's size (0 × 0: none yet) and frame rate.
     pub width: u32,
     pub height: u32,
+    /// Its source is asked for smaller pictures (only the multiview shows it): `width` and
+    /// `height` aren't the source's own size.
+    #[serde(default)]
+    pub small: bool,
     pub fps: f64,
     /// Of its pictures, those passed over so far for the site's grid (a source faster
     /// than the program, both on the site's time): every switcher of the site shows the
@@ -253,6 +257,11 @@ pub struct InputSource {
     /// A slideshow: its pictures, timing and where it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slideshow: Option<Value>,
+    /// A saved input that isn't here yet (a file not there, a server that hasn't answered),
+    /// tried again until it is: why. Its id and place are its own already; what it is comes
+    /// here then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
 }
 
 /// A scene: its layers, bottom to top.

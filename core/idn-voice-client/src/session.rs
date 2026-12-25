@@ -11,10 +11,12 @@
 //! - `state`: what the session knows (the link's timings, the channels, the talk held)
 //!   and what the app's calls and the session task share.
 //! - `handle`: each message from the server.
+//! - `data`: app data: the requests waiting for their answers, and the pushes.
 //! - `connect`: connecting (overlapped tries), the back-off, the session's retry loop.
 //! - `drive`: one connection's life: reading, sending, pings, moves to QUIC.
 
 mod connect;
+mod data;
 mod drive;
 mod handle;
 mod state;

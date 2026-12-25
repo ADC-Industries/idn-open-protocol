@@ -311,7 +311,7 @@ impl Authority {
             ));
         };
         let e = msg.with_attr("id", &id.to_string());
-        proto::send(&mut *w.lock_ok(), &e.to_xml())?;
+        proto::send_or_shut(&mut w.lock_ok(), &e.to_xml())?;
         let end = Instant::now() + timeout;
         let (q, cv) = &self.0.events;
         loop {

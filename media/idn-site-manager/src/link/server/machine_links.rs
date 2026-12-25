@@ -5,6 +5,7 @@
 
 use super::*;
 use idn_common::code::Code;
+use idn_common::removed::removed_asks;
 
 mod inbox;
 mod port;
@@ -24,34 +25,6 @@ const MOVE_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How often that wait looks for the new link.
 const MOVE_LOOK: std::time::Duration = std::time::Duration::from_millis(20);
-
-/// How often a removed machine that keeps asking for a link is said in the log.
-const REMOVED_SAID_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
-
-/// A link refused with `why` from `remote`, where that is a removed machine asking again
-/// (its certificate is revoked): the line to say, `Some(None)` when it was said within
-/// [`REMOVED_SAID_EVERY`]; `None` for any other refusal. (A removed machine left on tries
-/// every few seconds, and each try was logged as an unexpected error.)
-fn removed_asks(remote: &str, why: &str) -> Option<Option<String>> {
-    use std::{collections::BTreeMap, sync::Mutex, time::Instant};
-    static SAID: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
-    let of = why.split("certificate of ").nth(1)?;
-    let name = of.strip_suffix(" is revoked")?;
-    let address = remote.rsplit_once(':').map_or(remote, |(a, _)| a);
-    let mut said = SAID.lock_ok();
-    let now = Instant::now();
-    said.retain(|_, at| now.duration_since(*at) < REMOVED_SAID_EVERY);
-    let key = format!("{address} {name}");
-    if said.contains_key(&key) {
-        return Some(None);
-    }
-    said.insert(key, now);
-    Some(Some(format!(
-        "site manager: {name}, removed from this site, still asks for a link from {address}: \
-         refused (said again in {} min at the earliest)",
-        REMOVED_SAID_EVERY.as_secs() / 60
-    )))
-}
 
 impl SiteManager {
     /// A link, either transport: joining, or an enrolled machine.
@@ -112,11 +85,14 @@ impl SiteManager {
         };
         match idn_link::transport::accept_ws(ws, self.tls(), remote.clone()).await {
             Ok(l) => self.link_counted(l).await,
-            Err(e) => match removed_asks(&remote, &e.to_string()) {
-                Some(Some(line)) => self.log(&line),
-                Some(None) => {}
-                None => self.log(&format!("site manager: WebSocket link from {remote}: {e}")),
-            },
+            Err(e) => {
+                let site = self.door_site_name().unwrap_or_default();
+                match removed_asks(&site, &remote, &e.to_string()) {
+                    Some(Some(line)) => self.log(&format!("site manager: {line}")),
+                    Some(None) => {}
+                    None => self.log(&format!("site manager: WebSocket link from {remote}: {e}")),
+                }
+            }
         }
     }
 
@@ -257,10 +233,12 @@ impl SiteManager {
             .to_owned();
         let carrier = super::updates::carrier_of(h);
         let seen = wire::now_ms();
-        // The machine's own name (its Node's set name, else the computer's) is its name
-        // everywhere, as on the LAN; a token's name stays the enrolment's label
-        // (`enrolled_as`). Its topic stays as made.
-        let own_name = super::enrol::hello_name(h);
+        // The name set on the machine is its name everywhere, as on the LAN; a token's name
+        // stays the enrolment's label (`enrolled_as`). One with none set (it offers the
+        // computer's) keeps the name it has here: the one it joined by, or was given since.
+        // Its topic stays as made.
+        let own_name = super::enrol::hello_set_name(h)
+            .or_else(|| super::enrol::hello_name(h).filter(|_| m.name.is_empty()));
         // (A commit: off the runtime's workers.)
         let fp2 = fp.to_owned();
         let updated = sidecar::blocking(self, move |sm| {
@@ -425,6 +403,8 @@ impl SiteManager {
         }
         // (A link that timed out or went silent is closed here too, so its tasks end.)
         link.close("ended");
+        // (Its name now: it may have been renamed while the link was up.)
+        let name = self.name_of(&fp).unwrap_or_else(|| name.to_owned());
         self.log(&format!(
             "site manager: {}'s link ended ({}, {}): {why}",
             name, link.transport, link.remote
@@ -714,28 +694,5 @@ mod tests {
         // No address for the link: refused.
         let e = from_link_source(None, ip("198.51.100.7")).unwrap_err();
         assert!(e.contains("isn't known"), "{e}");
-    }
-}
-
-#[cfg(test)]
-mod removed_tests {
-    use super::removed_asks;
-
-    #[test]
-    fn a_removed_machine_asking_again_is_said_once_in_a_while() {
-        let why = "unexpected error: certificate of Annex PC is revoked";
-        let first = removed_asks("203.0.113.9:50001", why).unwrap().unwrap();
-        assert!(
-            first.contains("Annex PC") && first.contains("203.0.113.9"),
-            "{first}"
-        );
-        assert!(
-            !first.contains("unexpected") && !first.contains("50001"),
-            "{first}"
-        );
-        // Its next tries, from other ports: nothing more for now.
-        assert_eq!(removed_asks("203.0.113.9:50002", why), Some(None));
-        // Any other refusal is said as it is.
-        assert_eq!(removed_asks("203.0.113.9:50003", "TLS took too long"), None);
     }
 }

@@ -30,6 +30,9 @@
 //!   and one too big for the path go on the stream), with no hold and no resend: a packet
 //!   that can't go now, or made while the QUIC link is down, is dropped, counted; while
 //!   on the WebSocket the reliable way is used (held through a dead zone).
+//! - **App data** ([`Client::request_data`], [`Event::Data`]): small texts between the app and
+//!   the site's program, on a QUIC stream of their own or in pieces on the WebSocket, so
+//!   sound and commands go first. At most once: nothing is held or sent again.
 //! - **Threads**: a small tokio runtime of its own (two worker threads); events come on
 //!   them. See the README.
 //!
@@ -77,6 +80,7 @@
 mod client;
 mod config;
 mod conn;
+mod data;
 mod event;
 pub mod ffi;
 mod framing;
@@ -88,9 +92,12 @@ mod tls;
 
 pub use client::{Client, Stats, Target};
 pub use config::{Config, Latency, ResumeState, TransportChoice, parse_fingerprint};
+pub use data::{DataAnswer, Payload};
 pub use event::{Event, Talker, Transport};
 pub use framing::{AudioFrame, MAX_FRAME, MAX_FROM_SERVER, MAX_PACKET};
-
+/// Why a request of app data failed ([`Client::request_data`]): its code, and the text a
+/// person reads.
+pub use idn_common::code::{Code, Refusal};
 
 /// The speaker's sample rate (Opus's): 48 kHz.
 pub const SPEAKER_RATE: u32 = 48_000;

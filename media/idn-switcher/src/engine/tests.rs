@@ -623,6 +623,51 @@ fn desks_feeds_are_routed_again_after_a_failure_and_for_a_new_mix() {
     assert!(!due.due(false, &with_mix, t0), "routed once");
 }
 
+/// A source of text that can't be opened is tried again after a growing wait, and said
+/// once (it was tried four times a second, a captions source's never said).
+#[test]
+fn a_text_source_that_cant_be_opened_is_tried_less_and_said_once() {
+    let t0 = Instant::now();
+    let mut u = Unopened::default();
+    assert!(u.due("Captions", t0));
+    assert!(u.failed("Captions", t0), "said at the first");
+    assert!(!u.due("Captions", t0 + Duration::from_millis(250)));
+    assert!(u.due("Another", t0), "each on its own");
+    let t1 = t0 + Duration::from_secs(1);
+    assert!(u.due("Captions", t1));
+    assert!(!u.failed("Captions", t1), "not said again");
+    assert!(!u.due("Captions", t1 + Duration::from_secs(1)), "longer");
+    assert!(u.due("Captions", t1 + Duration::from_secs(2)));
+}
+
+/// A network input nothing shows yet is asked for small, and says so; the program's own
+/// pictures don't.
+#[test]
+fn a_network_input_asked_for_small_says_so() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "SmallAsked".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let net = sw
+        .add_input("Camera", Source::Network("NOBODY (Camera)".into()))
+        .unwrap();
+    let still = sw.add_input("Red", Source::Colour(Ycc::WHITE)).unwrap();
+    let link = |id: u32| sw.slot(id).unwrap();
+    assert!(link(net).link.small());
+    assert!(!link(still).link.small());
+    // Whole ones asked for: small ones may still come for a moment.
+    *link(net).link.whole_since.lock_ok() = Some(Instant::now());
+    assert!(link(net).link.small());
+    *link(net).link.whole_since.lock_ok() = Instant::now().checked_sub(WHOLE_SETTLES);
+    assert!(!link(net).link.small());
+}
+
 /// A scene saved with a fading layer's visibility changed stops the fade; saved as read,
 /// it goes on (a layer hidden while fading in kept rising, then popped).
 #[test]
@@ -1238,4 +1283,108 @@ fn a_faster_sources_pictures_are_picked_by_the_sites_grid() {
     assert_eq!(picked(&moved, (30, 1)).len(), 6);
     // Its time stepped back: the next picture is taken, and the pick goes on from it.
     assert!(inputs::on_grid(Some(base + 500 * MS), base, (30, 1)));
+}
+
+/// A mix's luma wipe whose pattern has no picture (an input that isn't here yet) runs as a
+/// mix, a following mix's too; by its pattern once that has one.
+#[test]
+fn a_mixs_luma_wipe_without_its_pattern_is_a_mix() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "MixPattern".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let grey = |y: u8| Source::Colour(Ycc(y, 128, 128));
+    let program = sw.add_input("A", grey(40)).unwrap();
+    let preview = sw.add_input("B", grey(200)).unwrap();
+    let pattern = sw.add_input_as("Pattern", Source::Waiting, "late").unwrap();
+    let inputs = sw.shared.inputs.lock_ok().clone();
+    let picture = |kind: Kind, follow: bool| -> Frame {
+        let m = MixState {
+            name: "Mix".into(),
+            slot: 0,
+            width: 160,
+            height: 90,
+            program: Some(program),
+            preview: Some(preview),
+            kind,
+            duration: 1.0,
+            position: 0.25,
+            running: true,
+            follow,
+        };
+        let mut drawer = SceneDrawer::default();
+        let at = (Instant::now(), (320, 180));
+        let (scenes, views) = (BTreeMap::new(), BTreeMap::new());
+        match compose_mix(&m, &inputs, &scenes, &mut drawer, &views, at) {
+            Composed::Shared(f) => (*f).clone(),
+            Composed::Owned(f) => f,
+        }
+    };
+    let wipe = |invert: bool| Kind::Luma {
+        pattern,
+        soft: 0.0,
+        invert,
+    };
+    for follow in [false, true] {
+        let mixed = picture(Kind::Mix, follow);
+        for invert in [false, true] {
+            let same = picture(wipe(invert), follow) == mixed;
+            assert!(same, "follow {follow}, invert {invert}");
+        }
+    }
+    store(
+        &sw.slot(pattern).unwrap(),
+        Arc::new(Frame::solid(320, 180, Ycc::WHITE)),
+        None,
+    );
+    for follow in [false, true] {
+        let wiped = picture(wipe(false), follow) != picture(Kind::Mix, follow);
+        assert!(wiped, "follow {follow}: not by its pattern");
+    }
+}
+
+/// An input that can't have its worker's thread leaves the place held for it as it was,
+/// with what was set on it: it comes in there at the next try.
+#[test]
+fn a_place_waits_on_when_its_worker_cannot_start() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "NoThread".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let cam = sw.add_input("Cam", Source::Colour(Ycc::BLACK)).unwrap();
+    let id = sw.add_input_as("Late", Source::Waiting, "late").unwrap();
+    sw.input_delays(id, 40, 0).unwrap();
+    let delay = || Source::Delay {
+        input: cam,
+        by_ms: 100,
+    };
+    let shot = Source::Virtual {
+        input: cam,
+        view: View::WHOLE,
+    };
+    for source in [Source::Network("127.0.0.1:9".into()), delay(), shot] {
+        let e = sw.add_input_by("Late", source, "late", |_| {
+            Err(io::Error::other("no thread"))
+        });
+        assert!(e.is_err());
+        let slot = sw.slot(id).unwrap();
+        assert!(slot.waits() && slot.link.input_cfg.get().is_none());
+        assert!(!sw.shared.cams.views.lock_ok().contains_key(&id));
+    }
+    assert_eq!(sw.add_input_as("Late", delay(), "late").unwrap(), id);
+    let slot = sw.slot(id).unwrap();
+    assert!(!slot.waits() && slot.link.thread.lock_ok().is_some());
+    assert_eq!(sw.input_delays_now(id), Ok((40, 0)));
 }

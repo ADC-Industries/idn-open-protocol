@@ -1,8 +1,9 @@
 //! The SOS button (§V.13.7): an alert from a handset, or from a person the site's program
 //! signed in, sent to dispatch until it is acknowledged.
 
-use super::{Hub, Sid, State, Who, is_dispatch, now_ms, send};
+use super::{Hub, Sid, State, Who, gone, is_dispatch, now_ms, send};
 use crate::store::{SosFrom, SosRecord};
+use idn_common::code::{Code, Refusal};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -138,7 +139,9 @@ impl Hub {
     /// dispatch permission (and those that connect later) until it is acknowledged, the
     /// audit, the log and MQTT `events`. Presses within the site's `sos_merge_s` of the last are the
     /// same alert; later ones, still unacknowledged, send it again (`count`). Its number.
-    pub fn sos(&self, sid: Sid, position: Option<Value>, text: &str) -> Result<u64, String> {
+    /// Voice and messaging switched off don't touch it, nor its text: an alarm has no
+    /// switch.
+    pub fn sos(&self, sid: Sid, position: Option<Value>, text: &str) -> Result<u64, Refusal> {
         let position = match position {
             None => None,
             Some(p) => match (p["lat"].as_f64(), p["lon"].as_f64()) {
@@ -147,7 +150,7 @@ impl Hub {
                 {
                     Some(json!({"lat": lat, "lon": lon}))
                 }
-                _ => return Err("position: {\"lat\", \"lon\"} in degrees".into()),
+                _ => return Err(Code::BadRequest.why("position: {\"lat\", \"lon\"} in degrees")),
             },
         };
         let text: String = text
@@ -158,10 +161,12 @@ impl Hub {
             .collect();
         let mut st = self.st.lock_ok();
         let Some(s) = st.sessions.get(&sid) else {
-            return Err("gone".into());
+            return Err(gone());
         };
         let Some(raised) = raised_by(&s.who) else {
-            return Err("SOS is for handsets and people the site's program signs in".into());
+            return Err(
+                Code::NotAllowed.why("SOS is for handsets and people the site's program signs in")
+            );
         };
         let from = s.who.name.clone();
         let from_id = s.who.ident.clone();
@@ -243,7 +248,7 @@ impl Hub {
     /// SOS alert `id` acknowledged by `by` (a dispatcher's session `from`, else the API):
     /// taken off every dispatcher's list, the handset or person told, audited. A person
     /// may clear their own alert the same way, dispatch or not; a handset can't.
-    pub fn sos_ack(&self, id: u64, by: &str, from: Option<Sid>) -> Result<(), String> {
+    pub fn sos_ack(&self, id: u64, by: &str, from: Option<Sid>) -> Result<(), Refusal> {
         let mut st = self.st.lock_ok();
         if let Some(sid) = from {
             let ok = st.sessions.get(&sid).is_some_and(|s| {
@@ -252,13 +257,13 @@ impl Hub {
                         && st.alerts.get(&id).is_some_and(|a| a.is_of(&s.who)))
             });
             if !ok {
-                return Err("acknowledging an SOS is for dispatch".into());
+                return Err(Code::NotAllowed.why("acknowledging an SOS is for dispatch"));
             }
         }
         let a = st
             .alerts
             .remove(&id)
-            .ok_or("no such SOS (acknowledged already?)")?;
+            .ok_or_else(|| Code::NotFound.why("no such SOS (acknowledged already?)"))?;
         let now = now_ms();
         let m = json!({"t": "sos_ack", "id": id, "by": by, "time_ms": now});
         for s in st

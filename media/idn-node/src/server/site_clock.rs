@@ -1,8 +1,78 @@
 //! The site clock (PTP) the Node runs.
 
 use super::*;
+use idn_open_protocol::discovery::ifaces::{Interface, ipv4_multicast_interfaces};
+use std::net::Ipv4Addr;
+
+/// Where the site clock joined its multicast group. The system drops the membership with
+/// the interface and doesn't bring it back with it: the clock then heard no leader after
+/// a network adapter was pulled and put back, and led on its own time.
+#[derive(Debug, Default)]
+pub(super) struct JoinedAt {
+    /// The interface's name and address (`None`: none was found).
+    at: Option<(String, Ipv4Addr)>,
+    /// It went since.
+    gone: bool,
+}
+
+impl JoinedAt {
+    /// The interface a clock starting now joins on: the one with the address `set`, else
+    /// the one the system reaches the group from (`route`).
+    fn now(set: Option<Ipv4Addr>, up: &[Interface], route: Option<Ipv4Addr>) -> JoinedAt {
+        let at = set
+            .or(route)
+            .and_then(|a| up.iter().find(|i| i.addr == a))
+            .map(|i| (i.name.clone(), i.addr));
+        JoinedAt { at, gone: false }
+    }
+
+    /// Whether the clock is to start again: its interface went, and it is back or `now`
+    /// has another. One still there is kept when the system's choice moves (a VPN coming
+    /// up would take the clock off its network).
+    fn moved(&mut self, up: &[Interface], now: &JoinedAt) -> bool {
+        self.gone |= !self
+            .at
+            .as_ref()
+            .is_some_and(|(name, addr)| up.iter().any(|i| i.name == *name && i.addr == *addr));
+        self.gone && now.at.is_some()
+    }
+}
+
+/// The interface the settings name for the clock, if any.
+fn clock_interface(s: &Settings) -> Option<Ipv4Addr> {
+    s.interface
+        .as_deref()
+        .and_then(|a| a.parse().ok())
+        .filter(|a: &Ipv4Addr| !a.is_unspecified())
+}
+
+/// Where a clock starting now joins, and the interfaces up.
+fn joins_at(s: &Settings) -> (JoinedAt, Vec<Interface>) {
+    let up = ipv4_multicast_interfaces();
+    let route = idn_common::net::local_v4_towards(idn_open_protocol::ptp::PTP_GROUP);
+    (JoinedAt::now(clock_interface(s), &up, route), up)
+}
 
 impl NodeCore {
+    /// Once a second: starts the clock again when the interface it joined its group on
+    /// went and one is there again ([`JoinedAt`]).
+    pub(super) fn clock_interface_tick(&self) {
+        // (One that couldn't start is tried again by its own waits.)
+        if self.clock.lock_ok().0.is_none() {
+            return;
+        }
+        let (now, up) = joins_at(&self.settings());
+        if !self.clock_joined.lock_ok().moved(&up, &now) {
+            return;
+        }
+        if let Some((name, addr)) = &now.at {
+            self.log(&format!(
+                "site clock: the network changed: starting again on {name} ({addr})"
+            ));
+        }
+        self.restart_clock();
+    }
+
     /// Starts the site clock as the settings say (again after a change of them): PTP on
     /// the standard ports, or 10319/10320 where those need privileges this Node doesn't
     /// have (user mode on Linux and macOS); `IDN_CLOCK_PORTS=EVENT,GENERAL` chooses
@@ -19,8 +89,8 @@ impl NodeCore {
         }
         let fp = self.fingerprint();
         let mut identity = [0u8; 8];
-        for (i, b) in identity.iter_mut().enumerate() {
-            *b = u8::from_str_radix(fp.get(i * 2..i * 2 + 2).unwrap_or("00"), 16).unwrap_or(0);
+        if let Some(b) = fp.get(..16).and_then(idn_common::hex::unhex) {
+            identity.copy_from_slice(&b);
         }
         let priority1 = s
             .clock
@@ -51,9 +121,10 @@ impl NodeCore {
         } else {
             ""
         };
-        if let Some(a) = s.interface.as_deref().and_then(|a| a.parse().ok()) {
+        if let Some(a) = clock_interface(&s) {
             cfg.interface = a;
         }
+        *self.clock_joined.lock_ok() = joins_at(&s).0;
         let ports: Vec<(u16, u16)> =
             match idn_common::switches::value("IDN_CLOCK_PORTS").and_then(|v| {
                 let (a, b) = v.split_once(',')?;
@@ -419,6 +490,51 @@ pub(super) fn auto_step(
         AutoStep::Back
     } else {
         AutoStep::Stay
+    }
+}
+
+#[cfg(test)]
+mod joined_tests {
+    use super::*;
+
+    /// The clock starts again when its interface went and came back, or another took its
+    /// place; not while its own is there, nor while there is none.
+    #[test]
+    fn the_clock_follows_its_interface() {
+        let nic = |name: &str, last: u8| Interface {
+            name: name.into(),
+            addr: Ipv4Addr::new(192, 168, 1, last),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            loopback: false,
+        };
+        let (lan, wifi) = (nic("lan", 10), nic("wifi", 20));
+        let (both, only_wifi) = ([lan.clone(), wifi.clone()], [wifi.clone()]);
+        let now = |up: &[Interface], route: Option<&Interface>| {
+            JoinedAt::now(None, up, route.map(|i| i.addr))
+        };
+
+        let mut j = now(&both, Some(&lan));
+        assert_eq!(j.at, Some(("lan".to_owned(), lan.addr)));
+        // Its own still there: kept, also as the system chooses another.
+        assert!(!j.moved(&both, &now(&both, Some(&lan))));
+        assert!(!j.moved(&both, &now(&both, Some(&wifi))));
+        // Gone with nothing else up: waits. Back at the same address: again.
+        assert!(!j.moved(&[], &now(&[], None)));
+        assert!(j.moved(&both, &now(&both, Some(&lan))));
+
+        // Another in its place.
+        let mut j = now(&both, Some(&lan));
+        assert!(j.moved(&only_wifi, &now(&only_wifi, Some(&wifi))));
+        // Started with none: as soon as there is one.
+        let mut j = now(&[], None);
+        assert!(!j.moved(&[], &now(&[], None)));
+        assert!(j.moved(&only_wifi, &now(&only_wifi, Some(&wifi))));
+
+        // One set by hand: only that one, whatever else is up.
+        let set = |up: &[Interface]| JoinedAt::now(Some(lan.addr), up, Some(wifi.addr));
+        let mut j = set(&both);
+        assert!(!j.moved(&only_wifi, &set(&only_wifi)));
+        assert!(j.moved(&both, &set(&both)));
     }
 }
 

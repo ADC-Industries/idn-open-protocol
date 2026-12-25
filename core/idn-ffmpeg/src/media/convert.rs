@@ -430,7 +430,7 @@ impl Job<'_> {
                 }
             }
             let mut got = false;
-            while let Some((f, ts)) = dec.receive()? {
+            while let Some((f, ts)) = dec.receive_or_skip()? {
                 got = true;
                 self.place(f, ts, start_us)?;
             }

@@ -75,7 +75,7 @@ pub(super) fn channels_message(st: &State, who: &Who) -> Value {
 pub(super) fn settings_json(who: &Who, own: &UserSettings) -> Value {
     match who.direct.instant_from {
         Some(fixed) => json!({"instant_from": fixed, "instant_fixed": true}),
-        None => json!(own),
+        None => json!({"instant_from": own.instant_from}),
     }
 }
 
@@ -184,7 +184,9 @@ impl Hub {
     /// for the same id, it replaces what was given: a new credential (the old one stops
     /// working and its sessions end), or with `keep` the one it had (its sessions stay
     /// and become who it is now). Audited. The answer, as the driver route's, with the
-    /// credential (none where kept).
+    /// credential (none where kept). Switches given with the person are theirs once the
+    /// record is stored; `Err` too when those alone can't be kept (the person is, and is to
+    /// be given again: a new credential isn't told).
     pub fn person_put(
         &self,
         given: Driver,
@@ -202,6 +204,7 @@ impl Hub {
         if !(60..=set.person_ttl_max_s as u64).contains(&ttl) {
             return Err(format!("ttl_s: 60 to {}", set.person_ttl_max_s));
         }
+        let switches = a.take_switches();
         let expires_ms = now + ttl as i64 * 1000;
         let (p, credential, before) = {
             let mut people = self.people.lock_ok();
@@ -232,6 +235,13 @@ impl Hub {
             (p, credential, before)
         };
         let id = p.assigned.id.clone();
+        // (Stored, and before any session follows it: a refused assignment changes no switch.
+        // Not kept, the assignment is followed first, then said.)
+        let switched = if switches.is_empty() {
+            Ok(Switches::default())
+        } else {
+            self.set_switches(&format!("person:{id}"), switches, by)
+        };
         if credential.is_some() && before.is_some() {
             self.person_end(&id, Some(&p.secret_sha256), REPLACED);
         }
@@ -248,6 +258,7 @@ impl Hub {
                 "credential": if credential.is_some() { "new" } else { "kept" },
             }),
         );
+        switched.map_err(|e| format!("the person is kept, their switches aren't: {e}"))?;
         Ok(json!({
             "person": {"id": id, "name": p.assigned.name, "key": format!("person:{id}")},
             "credential": credential,
@@ -498,6 +509,39 @@ mod tests {
         assert!(h.who(sid).is_none());
         assert!(h.store.people().unwrap().is_empty());
         assert!(h.people_list().is_empty());
+    }
+
+    /// An assignment refused changes no switch, whichever of the two it was for.
+    #[test]
+    fn a_refused_assignment_changes_no_switch() {
+        let d = idn_common::testing::TempDir::new("voice-people-refused");
+        let h = hub(&d);
+        let who = |id: &str| -> crate::model::Driver {
+            let v = serde_json::json!({"id": id, "name": "Kim", "voice": false});
+            serde_json::from_value(v).unwrap()
+        };
+        h.person_put(given("K1"), false, None, false, "test")
+            .unwrap();
+        let one = h.people.lock_ok()["K1"].clone();
+        for i in 1..super::MAX_PEOPLE {
+            h.people.lock_ok().insert(format!("n{i}"), one.clone());
+        }
+        let e = h.person_put(who("K2"), false, None, false, "test");
+        assert!(e.unwrap_err().contains("people at most"));
+        assert!(h.assign_driver("nowhere", Some(who("D1")), "test").is_err());
+        let own = |key: &str| h.store.try_user_settings(key).unwrap().switches;
+        assert_eq!(own("person:K2").voice, None);
+        assert_eq!(own("driver:D1").voice, None);
+        // Taken, they are kept with it.
+        h.person_put(who("K1"), false, None, true, "test").unwrap();
+        assert_eq!(own("person:K1").voice, Some(false));
+        // The switches alone not kept: said, and the assignment stands.
+        h.store.damage_user_settings("person:K1");
+        let mut p = who("K1");
+        p.name = "Kim B".into();
+        let e = h.person_put(p, false, None, true, "test").unwrap_err();
+        assert!(e.starts_with("the person is kept"), "{e}");
+        assert_eq!(h.people.lock_ok()["K1"].assigned.name, "Kim B");
     }
 
     /// A person's session isn't made once its credential is replaced, and the `user`

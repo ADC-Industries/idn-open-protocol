@@ -487,7 +487,7 @@ impl Capture {
                         // the device's clock), else this (it was the moment it was sent).
                         let (arrived, wall) = (idn_open_protocol::ptp::mono_ns(), wall_ns());
                         dec.send_or_skip(&p)?;
-                        while let Some((frame, ts)) = dec.receive()? {
+                        while let Some((frame, ts)) = dec.receive_or_skip()? {
                             let pts = ts.or(p.pts).and_then(|t| pts_ns(t, time_base));
                             let taken = Some(stamps.stamp(pts, arrived, wall));
                             // A screen's RGB made planar on the GPU while what takes its
@@ -837,6 +837,9 @@ struct OnGpu {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     hand: idn_open_protocol::gpu::GpuHandIn,
     conv: idn_open_protocol::rgb_gpu::RgbToPlanes,
+    /// Its pictures' read-back buffers.
+    #[cfg(target_os = "linux")]
+    down: idn_open_protocol::gpu::ReadBuffers,
     on: bool,
 }
 
@@ -864,6 +867,8 @@ impl OnGpu {
         Some(OnGpu {
             conv: idn_open_protocol::rgb_gpu::RgbToPlanes::new(&hand),
             hand,
+            #[cfg(target_os = "linux")]
+            down: Default::default(),
             on: false,
         })
     }
@@ -881,7 +886,7 @@ impl OnGpu {
         taken: Option<i64>,
     ) {
         if output.samples_wanted() {
-            match pic.read_planes(&self.hand) {
+            match pic.read_planes_kept(&self.hand, &self.down) {
                 Ok(data) => {
                     let planes = pic
                         .planes

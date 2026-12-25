@@ -2,6 +2,7 @@
 //! and its preview output in one JSON object, their defaults, the settings each output is
 //! made with ([`crate::OutputSettings`]'s keys), and a change checked before it is taken.
 
+use idn_open_protocol::discovery::extra_source_name;
 use serde_json::{Value, json};
 
 /// The settings as first saved: both outputs off, named after the host.
@@ -9,7 +10,7 @@ pub fn defaults() -> Value {
     let name = crate::host().name;
     json!({
         "enabled": false, "name": name, "quality": 92, "encoding": "machine",
-        "preview_enabled": false, "preview_name": format!("{name} Preview"),
+        "preview_enabled": false, "preview_name": extra_source_name(name, "Preview"),
         "video_threads": 0, "use_node": true, "passphrase": "", "server": "", "trust_dir": "",
     })
 }
@@ -33,7 +34,7 @@ pub fn for_output(settings: &Value, preview: bool) -> Value {
             let name = m
                 .get("preview_name")
                 .cloned()
-                .unwrap_or_else(|| json!(format!("{} Preview", crate::host().name)));
+                .unwrap_or_else(|| json!(extra_source_name(crate::host().name, "Preview")));
             m.insert("name".into(), name);
         }
         for k in ["enabled", "preview_enabled", "preview_name"] {

@@ -583,7 +583,7 @@ impl LastSeen {
                     // link record, as enrolled): a token's name is only the enrolment's
                     // label.
                     name: crate::machines::name_now(
-                        rep.and_then(|r| r.attr("name")),
+                        rep.and_then(crate::machines::reported_name),
                         side.and_then(|l| l.record["name"].as_str()),
                         &d.name,
                     )

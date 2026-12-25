@@ -8,22 +8,17 @@
 //! as planes with alpha.
 
 use crate::frame::{Frame, Ycc};
+use crate::gpu::{PictureUpload, Way, layout_of, round4, write_planes};
 use crate::scene::{Blend, Item, ItemSource};
 use idn_common::sync::LockOk as _;
+use idn_open_protocol::gpu::{Bind, GpuHandIn, compute_pipeline, map_read};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Duration;
 
 /// An item and its border: two operations each.
 const MAX_OPS: usize = 2 * crate::scene::MAX_ITEMS;
 /// Ten vec4 an operation.
 const OP_BYTES: usize = 176;
 const WORKGROUP: u32 = 8;
-const WAIT: Duration = Duration::from_secs(2);
-
-fn round4(n: usize) -> usize {
-    n.div_ceil(4) * 4
-}
 
 /// What an operation draws.
 enum Paint {
@@ -63,15 +58,9 @@ pub struct SceneGpu {
     outs: Vec<(wgpu::Buffer, wgpu::Buffer, (usize, usize))>,
     /// Scenes made, written again once nothing else holds them.
     made: Vec<Arc<Frame>>,
-    recon: crate::idct::Recon,
-    /// The scene's pictures as coefficients, on their way up.
-    coefs: crate::idct::Upload,
-    jobs: Vec<crate::idct::PlaneJob>,
-    clears: Vec<(u64, u64)>,
-    /// Pictures kept on the GPU (§E.27), copied into the buffer there: each one's buffer
-    /// and its planes' copies.
-    gpu_jobs: Vec<(Arc<wgpu::Buffer>, [idn_open_protocol::gpu::PlaneJob; 3])>,
-    plane_copy: idn_open_protocol::gpu::PlaneCopy,
+    /// The scene's pictures as coefficients or kept on the GPU (§E.27), on their way into
+    /// `pics`.
+    ways: PictureUpload,
     /// Buffers scenes kept on the GPU are drawn into ([`render`](Self::render) with
     /// `keep`), handed out as their pictures and taken back once nothing holds them.
     kept: idn_open_protocol::gpu::Buffers,
@@ -82,48 +71,16 @@ pub struct SceneGpu {
 
 impl SceneGpu {
     pub(crate) fn new(
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        precision: crate::idct::Precision,
+        GpuHandIn { device, queue }: GpuHandIn,
+        ways: PictureUpload,
         errors: Arc<std::sync::Mutex<Option<String>>>,
     ) -> SceneGpu {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scene"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("scene.wgsl").into()),
-        });
-        let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let entries = [
-            entry(0, wgpu::BufferBindingType::Uniform),
-            entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
-            entry(2, wgpu::BufferBindingType::Storage { read_only: false }),
-            entry(3, wgpu::BufferBindingType::Storage { read_only: true }),
-        ];
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("scene"),
-            entries: &entries,
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("scene"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("scene"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let (pipeline, layout) = compute_pipeline(
+            &device,
+            "scene",
+            include_str!("scene.wgsl"),
+            &[Bind::Uniform, Bind::Read, Bind::Write, Bind::Read],
+        );
         let buffer = |label, size: usize, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -138,8 +95,6 @@ impl SceneGpu {
         let pics = buffer("scene pictures", 4, U::STORAGE | U::COPY_DST);
         let l = device.limits();
         let limit = l.max_storage_buffer_binding_size.min(l.max_buffer_size) as usize;
-        let recon = crate::idct::Recon::new(&device, precision);
-        let plane_copy = idn_open_protocol::gpu::PlaneCopy::new(&device);
         SceneGpu {
             device,
             queue,
@@ -152,12 +107,7 @@ impl SceneGpu {
             limit,
             outs: Vec::new(),
             made: Vec::new(),
-            recon,
-            coefs: Default::default(),
-            jobs: Vec::new(),
-            clears: Vec::new(),
-            gpu_jobs: Vec::new(),
-            plane_copy,
+            ways,
             kept: idn_open_protocol::gpu::Buffers::new(
                 "scene kept",
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
@@ -265,31 +215,7 @@ impl SceneGpu {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("scene"),
             });
-        if !self.coefs.is_empty() {
-            let hand = idn_open_protocol::gpu::GpuHandIn {
-                device: self.device.clone(),
-                queue: self.queue.clone(),
-            };
-            let (coef_buf, jobs) = self.coefs.upload(&hand).map_err(|e| {
-                // Too large for its buffers: that frame alone.
-                if e.kind() == std::io::ErrorKind::FileTooLarge {
-                    format!("{}{e}", crate::TOO_LARGE)
-                } else {
-                    format!("GPU: {e}")
-                }
-            })?;
-            self.jobs = jobs;
-            for &(at, size) in &self.clears {
-                enc.clear_buffer(&self.pics, at, Some(size));
-            }
-            self.recon
-                .record(&self.device, &mut enc, coef_buf, &self.pics, &self.jobs);
-        }
-        for (src, jobs) in &self.gpu_jobs {
-            self.plane_copy
-                .encode(&self.device, &mut enc, src, &self.pics, jobs)
-                .map_err(|e| e.to_string())?;
-        }
+        self.ways.record(&mut enc, &self.pics)?;
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scene"),
             layout: &self.layout,
@@ -331,7 +257,7 @@ impl SceneGpu {
             if let Some(e) = self.errors.lock_ok().take() {
                 return Err(format!("GPU: {e}"));
             }
-            use idn_open_protocol::gpu::{GpuHandIn, GpuPicture, PlaneAt};
+            use idn_open_protocol::gpu::{GpuPicture, PlaneAt};
             let plane = |offset: usize, row: usize, width: usize| PlaneAt {
                 offset: offset as u64,
                 row_bytes: (row * 4) as u32,
@@ -355,29 +281,16 @@ impl SceneGpu {
         }
         enc.copy_buffer_to_buffer(out, 0, down, 0, bytes);
         let submission = self.queue.submit([enc.finish()]);
-        // 0 waiting, 1 mapped, 2 failed.
-        let mapped = Arc::new(AtomicU8::new(0));
-        {
-            let mapped = mapped.clone();
-            down.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                mapped.store(if r.is_ok() { 1 } else { 2 }, Ordering::Release)
-            });
-        }
         let t1 = std::time::Instant::now();
-        while mapped.load(Ordering::Acquire) == 0 {
-            self.device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: submission.clone(),
-                    timeout: Some(WAIT),
-                })
-                .map_err(|e| format!("GPU: {e}"))?;
-        }
+        let mapped = map_read(&self.device, down.slice(..), submission);
         if let Some(e) = self.errors.lock_ok().take() {
+            if mapped.is_ok() {
+                // (Left mapped, the next scene's copy into it would fail too.)
+                down.unmap();
+            }
             return Err(format!("GPU: {e}"));
         }
-        if mapped.load(Ordering::Acquire) != 1 {
-            return Err("GPU: the scene could not be read back".into());
-        }
+        mapped.map_err(|e| format!("GPU: the scene could not be read back ({e})"))?;
         let t2 = std::time::Instant::now();
         // A scene made before and no longer held anywhere is written again: a new one's
         // first touch of 33 MB at 2160p cost more than the copy.
@@ -443,28 +356,8 @@ impl SceneGpu {
     /// Puts the sources up (those held from the last scene stay where they are) and gives
     /// each one's planes' byte offsets.
     fn upload(&mut self, sources: &[Arc<Frame>]) -> Result<Vec<[u32; 4]>, String> {
-        // Coefficients past the GPU's buffers: refused before anything here changes (bug
-        // runs).
-        let words: usize = sources
-            .iter()
-            .filter_map(|p| p.coefs.as_ref())
-            .map(|c| idn_open_protocol::shq::gpu_idct::words_len(c))
-            .sum();
-        let limits = self.device.limits();
-        let most = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size);
-        if (words as u64) * 4 > most {
-            return Err(format!(
-                "{}{} MB of coefficients in one scene",
-                crate::TOO_LARGE,
-                (words * 4) >> 20
-            ));
-        }
-        self.coefs.clear();
-        self.jobs.clear();
-        self.clears.clear();
-        self.gpu_jobs.clear();
+        self.ways.fit(sources, "scene")?;
+        self.ways.clear();
         // Kept: the held pictures drawn again; the rest of the buffer is free.
         let mut placed: Vec<(usize, usize)> = Vec::new();
         let mut at: Vec<Option<usize>> = sources
@@ -480,7 +373,7 @@ impl SceneGpu {
             if at[k].is_some() {
                 continue;
             }
-            let size = round4(layout_of(p).1);
+            let size = round4(layout_of(p, false).1);
             // The first gap big enough between the pictures placed.
             placed.sort_unstable();
             let mut base = 0;
@@ -517,92 +410,28 @@ impl SceneGpu {
         }
         for k in fresh {
             let base = at[k].expect("placed");
-            let (offs, size) = layout_of(&sources[k]);
-            // Kept on the GPU (§E.27): copied into its place there, as the compositor
-            // does; rows not whole words can't be copied so: read back.
-            let px;
-            let p = match &sources[k] {
-                p if let Some(g) = &p.gpu => {
-                    let (w, cw) = (p.width, Frame::chroma_width(p.width));
-                    if w.is_multiple_of(4) && cw.is_multiple_of(4) {
-                        use idn_open_protocol::gpu::{PlaneAt, PlaneJob};
-                        let from = &g.picture.planes;
-                        let job = |k: usize, width: usize| PlaneJob {
-                            from: from[k],
-                            to: PlaneAt {
-                                offset: (base + offs[k]) as u64,
-                                row_bytes: width as u32,
-                                width: width as u32,
-                                height: p.height as u32,
-                            },
-                            double_rows: (from[k].height as usize) < p.height,
-                        };
-                        self.gpu_jobs.push((
-                            g.picture.buffer.clone(),
-                            [job(0, w), job(1, cw), job(2, cw)],
-                        ));
-                        continue;
-                    }
-                    px = Arc::new(p.pixels());
-                    &px
-                }
-                p => p,
-            };
-            if let Some(c) = &p.coefs {
-                let dst = offs.map(|o| (base + o) as u32);
-                let doubled =
-                    (c.fourcc == idn_open_protocol::shq::Fourcc::Shq0).then_some(p.height as u32);
-                self.coefs.add(c.clone(), dst, doubled);
-                self.clears.push((base as u64, round4(size) as u64));
-                continue;
-            }
-            for (k, data) in [Some(p.y()), Some(p.cb()), Some(p.cr()), p.a.as_deref()]
-                .into_iter()
-                .enumerate()
-            {
-                if let Some(data) = data.filter(|d| !d.is_empty()) {
-                    let at = base + offs[k];
-                    // Whole words: the last few bytes padded.
-                    let whole = data.len() & !3;
-                    if whole > 0 {
-                        self.queue
-                            .write_buffer(&self.pics, at as u64, &data[..whole]);
-                    }
-                    if whole < data.len() {
-                        let mut tail = [0u8; 4];
-                        tail[..data.len() - whole].copy_from_slice(&data[whole..]);
-                        self.queue
-                            .write_buffer(&self.pics, (at + whole) as u64, &tail);
-                    }
-                }
+            let p = &sources[k];
+            let (offs, size) = layout_of(p, false);
+            if let Way::Planes(read) = self.ways.add(p, base, (offs, size), false) {
+                let p = read.as_ref().unwrap_or(p);
+                write_planes(&self.queue, &self.pics, base, offs, p);
             }
         }
         self.held = sources
             .iter()
             .zip(&at)
-            .map(|(p, a)| (p.clone(), a.expect("placed"), round4(layout_of(p).1)))
+            .map(|(p, a)| (p.clone(), a.expect("placed"), round4(layout_of(p, false).1)))
             .collect();
         Ok(sources
             .iter()
             .zip(&at)
-            .map(|(p, a)| layout_of(p).0.map(|o| (a.expect("placed") + o) as u32))
+            .map(|(p, a)| {
+                layout_of(p, false)
+                    .0
+                    .map(|o| (a.expect("placed") + o) as u32)
+            })
             .collect())
     }
-}
-
-/// A picture's planes' offsets within its place, and the bytes it takes (as the
-/// compositor lays them out).
-fn layout_of(pic: &Frame) -> ([usize; 4], usize) {
-    let (w, h) = (pic.width, pic.height);
-    // (As coefficients, or kept on the GPU: its sizes from its dimensions.)
-    let coefs = pic.deferred();
-    let len = |v: &[u8], n: usize| if coefs { n } else { v.len() };
-    let (ly, lc) = (
-        round4(len(pic.y(), w * h)),
-        round4(len(pic.cb(), Frame::chroma_width(w) * h)),
-    );
-    let la = pic.a.as_ref().map_or(0, |a| round4(len(&a[..], w * h)));
-    ([0, ly, ly + lc, ly + 2 * lc], ly + 2 * lc + la)
 }
 
 /// The scene's operations, bottom to top, as `scene::render` draws them: each visible
@@ -972,7 +801,7 @@ mod tests {
             })
         };
         // Room for the small picture, not the big one.
-        sg.limit = round4(layout_of(&small).1) * 4;
+        sg.limit = round4(layout_of(&small, false).1) * 4;
         let items = vec![item(ItemSource::Input(1), (0.0, 0.0, 1.0, 1.0))];
         let Err(e) = sg.render(w, h, &items, &pic, false, false) else {
             panic!("drawn, not refused");

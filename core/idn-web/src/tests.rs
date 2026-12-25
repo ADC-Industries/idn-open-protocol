@@ -4,6 +4,16 @@ use super::server::read_request;
 use super::*;
 
 #[test]
+fn a_logins_life_is_a_number_of_hours() {
+    let of = |v| crate::sessions::login_life_of(v).map(|d| d.as_secs() / 3600);
+    assert_eq!(of(None), Some(12));
+    assert_eq!((of(Some("1")), of(Some(" 720 "))), (Some(1), Some(720)));
+    for bad in ["0", "721", "-1", "12h", "1.5"] {
+        assert_eq!(of(Some(bad)), None, "{bad}");
+    }
+}
+
+#[test]
 fn hand_off_tokens_are_good_once_and_only_with_the_key() {
     let a = HandOff::random();
     let b = HandOff::from_hex(&a.key_hex()).unwrap();

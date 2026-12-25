@@ -48,7 +48,7 @@ impl Endpoints {
 
     /// The IDN source name endpoint `name` of desk `desk` publishes as.
     pub(super) fn output_name(desk: &str, name: &str) -> String {
-        format!("{desk} {name}")
+        idn_open_protocol::discovery::extra_source_name(desk, name)
     }
 
     /// The full name receivers see for endpoint `name` of desk `desk`: `HOST (<desk> <name>)`.

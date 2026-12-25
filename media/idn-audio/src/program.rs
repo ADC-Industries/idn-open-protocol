@@ -245,8 +245,42 @@ fn level(st: &idn_open_protocol::audio::LaneStats) -> String {
 }
 
 /// Passing through (`IDN_LANE_THROUGH`), for the end of a status line: `, through, fixed
-/// 0 ms` or `, filtering (drift 12.0 ppm)`; nothing when there is nothing to say.
+/// 0 ms` or `, filtering (drift 12.0 ppm, not passed through yet)`; nothing when there is
+/// nothing to say.
 fn through(st: &idn_open_protocol::audio::LaneStats) -> String {
     let t = st.through_line();
     if t.is_empty() { t } else { format!(", {t}") }
+}
+
+/// A lane's steps in time put right at once and its source's changes of rate or channel
+/// count, as the status lines say them: `jumps 0, streams 1`, or `jumps 2 (last +12.0
+/// ms), streams 1` (+: late, cut; −: early, silence put in).
+fn jumps(st: &idn_open_protocol::audio::LaneStats) -> String {
+    let last = if st.jumps > 0 {
+        format!(" (last {:+.1} ms)", st.last_jump_ms)
+    } else {
+        String::new()
+    };
+    format!("jumps {}{last}, streams {}", st.jumps, st.streams)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::jumps;
+    use idn_open_protocol::audio::LaneStats;
+
+    /// The status line counts a lane's jumps, with the last one's ms once there was one,
+    /// and its source's changes.
+    #[test]
+    fn the_status_line_gives_jumps_and_streams() {
+        let mut st = LaneStats {
+            streams: 1,
+            ..Default::default()
+        };
+        assert_eq!(jumps(&st), "jumps 0, streams 1");
+        st.jumps = 2;
+        st.last_jump_ms = -7.5;
+        st.streams = 3;
+        assert_eq!(jumps(&st), "jumps 2 (last -7.5 ms), streams 3");
+    }
 }

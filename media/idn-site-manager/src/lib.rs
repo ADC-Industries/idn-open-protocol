@@ -11,7 +11,7 @@ pub use idn_common::code::Code;
 /// person.
 pub use idn_common::code::Refusal as SiteError;
 use idn_open_protocol::trust::OptionScope;
-use idn_web::{self as web, Logins, Request, Response, Sessions};
+use idn_web::{self as web, Logins, PasswordChecks, Request, Response, Sessions};
 use std::collections::VecDeque;
 use std::io;
 use std::net::TcpListener;
@@ -54,6 +54,7 @@ pub use tokens::{
     mark_logins_off, restore_note, revoke_pending, revoke_tokens_stopped, switch_off_api_keys,
     token_lines, utc_text,
 };
+pub use voice::{VoiceFeatures, VoiceSession};
 
 mod commands;
 pub mod config;
@@ -619,11 +620,12 @@ impl SiteManagerPanel {
             authority,
             dir: dir.to_owned(),
             ds_port,
-            sessions: Sessions::new(Duration::from_secs(12 * 3600)),
+            sessions: Sessions::new(idn_web::login_life()),
             password_seen: Mutex::new(std::fs::read(dir.join(PASSWORD_FILE)).ok()),
             admin_tokens_owed: Mutex::new(false),
             marks_said: Mutex::default(),
             logins: Arc::new(Logins::default()),
+            checks: PasswordChecks::default(),
             log: Mutex::new(VecDeque::new()),
             sources: Arc::default(),
             updates,
@@ -752,6 +754,7 @@ impl SiteManagerPanel {
                                 &s.authority,
                                 &s.dir,
                                 held,
+                                s.watch.linked.now(),
                                 s.log_name.clone(),
                             );
                         }
@@ -810,6 +813,9 @@ struct State {
     marks_said: Mutex<String>,
     /// Failed logins by address and by name (Voice's sign-ins count in them too).
     logins: Arc<Logins>,
+    /// This API's password checks running at once (Voice has its own: a flood of sign-ins
+    /// there doesn't hold these up).
+    checks: PasswordChecks,
     log: Mutex<VecDeque<String>>,
     /// The Discovery Server's source names, and when they were asked for (the routing
     /// matrix's transmitters not on a Node machine).

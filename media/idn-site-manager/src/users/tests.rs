@@ -267,6 +267,24 @@ fn the_audit_keeps_who_did_what_without_secrets_newest_first() {
     assert_eq!(u.audit_log(1).len(), 1);
 }
 
+/// The most lines one read gives are each Site Manager's own, read as it starts: one started
+/// later in the same program takes what is set then.
+#[test]
+fn the_most_audit_lines_of_a_read_are_each_ones_own() {
+    let (d, e) = (dir("audit-page"), dir("audit-page-other"));
+    let (mut few, many) = (Users::new(&d, None), Users::new(&e, None));
+    few.audit_page = 2;
+    for u in [&few, &many] {
+        for i in 0..4 {
+            let n = json!({"n": i});
+            // (Refused ones: each is a line of its own.)
+            u.audit("sam", "10.0.0.5", "/api/v1/route", &n, Some("no"));
+        }
+    }
+    let read = |u: &Users| crate::site_api::audit(u, 0, Some(50)).len();
+    assert_eq!((read(&few), read(&many)), (2, 4));
+}
+
 #[test]
 fn operators_route_and_switch_routers_administrators_do_the_rest() {
     assert_eq!(needs("/api/v1/route", &json!({})), Role::Operator);

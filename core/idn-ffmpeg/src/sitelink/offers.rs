@@ -1,7 +1,7 @@
 //! What each side offers the other: the catalogue sent, offers taken in, outputs made for the far side's sources.
 
 use super::*;
-use idn_open_protocol::discovery::Source;
+use idn_open_protocol::discovery::{Source, split_full_name};
 
 /// The catalogue of `found`, each with the Discovery Server it was found on (`None`:
 /// mDNS). One source may be found twice: on the Discovery Server and on mDNS; the first
@@ -78,7 +78,7 @@ impl Session {
             if offers.contains_key(full) {
                 continue;
             }
-            let Some((host, name)) = split_name(full) else {
+            let Some((host, name)) = split_full_name(full) else {
                 continue;
             };
             let groups: Vec<String> = s["groups"]

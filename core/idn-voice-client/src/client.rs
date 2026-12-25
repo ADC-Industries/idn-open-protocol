@@ -2,10 +2,12 @@
 
 use crate::LockOk as _;
 use crate::config::{Config, Latency, ResumeState};
+use crate::data::DataAnswer;
 use crate::event::{Event, Transport};
 use crate::mic::to_f32;
 use crate::outbox::{Cmd, Item};
 use crate::session::{self, Shared};
+use idn_common::code::Refusal;
 use serde_json::{Value, json};
 use std::io;
 use std::sync::atomic::Ordering;
@@ -290,10 +292,45 @@ impl Client {
         self.send(json!({"t": "hangup", "call": call}));
     }
 
+    /// Asks the site's program (app data): `payload`, a text only the app and the program
+    /// know the meaning of, under `topic` (1–64 of `A-Z a-z 0-9 . _ / -`). `done` gets the
+    /// program's answer, or why there is none, once, on the library's threads, as events
+    /// come (never inside this call; it must not block for long).
+    ///
+    /// At most once: the request goes on the connection there is now, is never held nor sent
+    /// again, and ends with it. The refusal's code: `machine_offline` (not connected, or
+    /// the link lost before the answer), `timeout` (no answer within `timeout`, or the
+    /// program gave none in the site's time), `turned_off` ([`Client::data_on`]),
+    /// `too_large`, `too_many`, `bad_request`, `not_running` (no program listens). After
+    /// `timeout` or a lost link the program may have handled it: to try again, give the same
+    /// `id`, by which the program knows it.
+    ///
+    /// `id`: the request's, 1–64 bytes, told to the program; refused (`bad_request`) while
+    /// another with it waits. `None`: the library makes one. Once the client is closed from
+    /// inside a callback, `done` is dropped, not run.
+    pub fn request_data(
+        &self,
+        topic: &str,
+        payload: &str,
+        id: Option<&str>,
+        timeout: Duration,
+        done: impl FnOnce(Result<DataAnswer, Refusal>) + Send + 'static,
+    ) {
+        self.sh
+            .request_data(&self.handle, (topic, payload), id, timeout, Box::new(done));
+    }
+
+    /// Whether app data is on at this site (`features.data` of `hello`, and as it changes;
+    /// true until told otherwise).
+    pub fn data_on(&self) -> bool {
+        self.sh.data_on()
+    }
+
     /// Any command as JSON (VOICE-CLIENT.md §4.3): an object with `t`. A `talk` goes as
     /// [`Client::talk_start`]/[`Client::talk_stop`] do (the microphone follows it); a
     /// `talk` on needs its target (`channel`, `user`, `all` or `call`). `bye` is refused:
-    /// use [`Client::close`]. A `ping` is ignored: the library pings (its pongs confirm
+    /// use [`Client::close`]; so is `data` (it would be sent again after a drop): use
+    /// [`Client::request_data`]. A `ping` is ignored: the library pings (its pongs confirm
     /// what was sent). Commands are kept until confirmed and sent again after a drop,
     /// within the configuration's limits (`hold_cmd_s` and the others: one dropped is
     /// told as an [`Event::Error`]).
@@ -308,6 +345,9 @@ impl Client {
         }
         if t == "bye" {
             return Err(bad("sign off with close, not bye"));
+        }
+        if matches!(t, "data" | "data_part" | "data_stream") {
+            return Err(bad("app data goes by request_data"));
         }
         let targeted = talk_target_ok(&v);
         match (t, v["on"].as_bool()) {

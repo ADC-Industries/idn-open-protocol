@@ -82,6 +82,51 @@ impl Host for StampHost {
     }
 }
 
+/// A host whose password checks panic until it is mended.
+#[derive(Default)]
+struct BrokenHost {
+    mended: std::sync::atomic::AtomicBool,
+}
+
+impl Host for BrokenHost {
+    fn session_user(&self, _: &axum::http::HeaderMap) -> Option<User> {
+        None
+    }
+    fn login(
+        &self,
+        name: &str,
+        password: &str,
+        from: std::net::IpAddr,
+    ) -> Result<User, idn_voice::LoginRefused> {
+        if !self.mended.load(std::sync::atomic::Ordering::Relaxed) {
+            panic!("the check failed");
+        }
+        TestHost.login(name, password, from)
+    }
+    fn users(&self) -> Vec<User> {
+        users()
+    }
+    fn audit(&self, _: &str, _: &str, _: Value) {}
+}
+
+/// A sign-in whose check fails to run is answered as one with no turn, never as a wrong
+/// password, and isn't counted: more of them than the limit are all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_that_cannot_be_checked_is_not_a_wrong_password() {
+    let host = Arc::new(BrokenHost::default());
+    let (addr, _v) = server_with(host.clone()).await;
+    for _ in 0..7 {
+        let body = json!({"user": "bob", "password": "pw-bob"});
+        let (st, _, r) = http(addr, "POST", "/voice/api/login", "", &body).await;
+        assert_eq!(st, 429, "{r}");
+        assert_eq!(r["code"], "too_many");
+    }
+    // None stayed counted.
+    host.mended
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    login(addr, "bob").await;
+}
+
 async fn server() -> (SocketAddr, Voice) {
     server_with(Arc::new(TestHost)).await
 }
@@ -585,6 +630,113 @@ async fn access_changes_and_floors_held_by_an_all_call() {
     while b.wait("talking").await["on"] != true {}
     // Posts are messages: 1 to 2,000 characters.
     assert!(v.hub.post(crew as u32, "cue", "  ").is_err());
+}
+
+/// The switches over the API: a channel posted again without them keeps them (its other
+/// fields change), as do the site's settings and a person's; a client is told what is on
+/// for it, and a refusal has its code and the command's `ref`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_posted_again_keeps_its_switches() {
+    let (addr, _v) = server().await;
+    let ann = login(addr, "ann").await;
+    let bob = login(addr, "bob").await;
+    let post = |body: Value| {
+        let ann = ann.clone();
+        async move { http(addr, "POST", "/voice/api/channels", &ann, &body).await }
+    };
+    let whole = json!({"name": "Hall", "kind": "walkie", "access": "open"});
+    let hall = make_channel(addr, &ann, whole.clone()).await;
+    let read = || {
+        let ann = ann.clone();
+        async move {
+            let (st, _, v) = http(addr, "GET", "/voice/api/channels", &ann, &Value::Null).await;
+            assert_eq!(st, 200, "{v}");
+            let list = v.as_array().unwrap();
+            list.iter().find(|c| c["id"] == hall).unwrap().clone()
+        }
+    };
+    let c = read().await;
+    assert_eq!((&c["voice"], &c["messaging"]), (&json!(true), &json!(true)));
+    let with = |more: Value| {
+        let mut b = whole.clone();
+        b["id"] = json!(hall);
+        for (k, v) in more.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+    assert_eq!(post(with(json!({"messaging": false}))).await.0, 200);
+    assert_eq!(post(with(json!({"description": "again"}))).await.0, 200);
+    let c = read().await;
+    assert_eq!(c["description"], "again");
+    assert_eq!(
+        (&c["voice"], &c["messaging"]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(post(with(json!({"voice": false}))).await.0, 200);
+    assert_eq!(post(with(json!({"messaging": true}))).await.0, 200);
+    let c = read().await;
+    assert_eq!(
+        (&c["voice"], &c["messaging"]),
+        (&json!(false), &json!(true))
+    );
+
+    // Joined for its texts; a talk refused, with what the client numbered it.
+    let mut b = Client::connect(addr, &bob, "").await;
+    assert_eq!(
+        b.hello["features"],
+        json!({"voice": true, "messaging": true, "data": true})
+    );
+    b.send(json!({"t": "join", "channel": hall, "ref": 1}))
+        .await;
+    b.wait("joined").await;
+    b.send(json!({"t": "talk", "on": true, "channel": hall, "ref": 2}))
+        .await;
+    assert_eq!(
+        b.wait("error").await,
+        json!({"t": "error", "what": "talk", "ref": 2, "code": "turned_off",
+               "error": "voice is switched off for this channel"})
+    );
+    // One person's, then the site's.
+    let switches = "/voice/api/switches/bob";
+    let (st, _, v) = http(addr, "PUT", switches, &ann, &json!({"messaging": false})).await;
+    assert_eq!((st, &v["messaging"]), (200, &json!(false)), "{v}");
+    assert_eq!(b.wait("features").await["messaging"], false);
+    b.send(json!({"t": "history", "channel": hall, "ref": "h"}))
+        .await;
+    let e = b.wait("error").await;
+    assert_eq!((&e["ref"], &e["code"]), (&json!("h"), &json!("turned_off")));
+    let (st, _, _) = http(addr, "PUT", switches, &bob, &json!({"messaging": null})).await;
+    assert_eq!(st, 403, "administrators only");
+    let (st, _, v) = http(addr, "PUT", switches, &ann, &json!({})).await;
+    assert_eq!(
+        (st, v),
+        (
+            200,
+            json!({"key": "bob", "voice": null, "messaging": false})
+        )
+    );
+    let nobody = "/voice/api/switches/nobody";
+    let (st, _, v) = http(addr, "PUT", nobody, &ann, &json!({})).await;
+    assert_eq!((st, &v["code"]), (404, &json!("not_found")));
+    let settings = "/voice/api/settings";
+    let (st, _, v) = http(
+        addr,
+        "POST",
+        settings,
+        &ann,
+        &json!({"messaging_on": false}),
+    )
+    .await;
+    assert_eq!((st, &v["messaging_on"]), (200, &json!(false)), "{v}");
+    let text = json!({"channel": hall, "text": "hi"});
+    let (st, _, v) = http(addr, "POST", "/voice/api/messages", &ann, &text).await;
+    assert_eq!((st, &v["code"]), (403, &json!("turned_off")), "{v}");
+    assert_eq!(v["error"], "messaging is switched off for this site");
+    // (Not a setting, so not taken as one.)
+    let start = json!({"start_options": {"voice": true}});
+    let (st, _, _) = http(addr, "POST", settings, &ann, &start).await;
+    assert_eq!(st, 400);
 }
 
 /// A message of type `t` within `secs` seconds (others skipped), however quiet the link is

@@ -20,7 +20,7 @@
 //!   or a keepalive whose token no longer holds).
 
 use super::*;
-use idn_web::problems::{loss_cause, problem};
+use idn_web::problems::{disk_level, loss_cause, problem};
 use std::collections::BTreeSet;
 
 /// A source heard before and silent this long is lost (the router's own "fresh").
@@ -41,7 +41,7 @@ pub const CLOCK_GRACE: Duration = Duration::from_secs(6);
 /// Blocks a round (about 1 s) over their time that make the DSP overloaded.
 pub const SLOW_PER_ROUND: u64 = 10;
 /// Overloaded ends after this long without a late or slow block.
-pub const CALM_AFTER: Duration = Duration::from_secs(10);
+pub use idn_web::problems::CALM_AFTER;
 /// The desk is on time again (`behind` told) after this long within its threshold.
 pub const BEHIND_SETTLE: Duration = Duration::from_secs(1);
 
@@ -443,18 +443,9 @@ impl Watcher {
             Some(_) => {}
             None => self.record_error = None,
         }
-        // Its disk: 5 GB or 5% left, a warning; 1 GB, an error; 10 GB and 10%, fine again
-        // (as the switcher's recordings).
+        // Its disk.
         if let Some((free, total)) = r.free {
-            let disk = if free < 1_000_000_000 {
-                "error"
-            } else if free < 5_000_000_000 || free < total / 20 {
-                "warning"
-            } else if free > 10_000_000_000 && free > total / 10 {
-                ""
-            } else {
-                self.disk
-            };
+            let disk = disk_level(free, total, self.disk);
             if disk != self.disk {
                 self.disk = disk;
                 let gb = (free as f64 / 1e8).round() / 10.0;

@@ -1,7 +1,8 @@
 //! The broker (the `broker` feature); the crate's own documentation says what it does.
 
 use idn_common::sync::LockOk as _;
-use idn_web::{Logins, PasswordChecks};
+use idn_web::limits::caught;
+use idn_web::{LoginRefused, Logins, NoCheck, PasswordChecks};
 mod v311;
 
 use bytes::{Bytes, BytesMut};

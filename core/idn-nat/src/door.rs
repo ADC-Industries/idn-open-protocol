@@ -472,7 +472,18 @@ async fn accepting(
             let conn = match r {
                 Ok(c) => c,
                 Err(e) => {
-                    idn_common::log::log(&format!("door: from {peer}: {e}"));
+                    // (The site the hello named, if it came that far.)
+                    let site = (*chosen.lock_ok())
+                        .and_then(|k| offered.get(k))
+                        .and_then(|(i, _)| entries.get(*i))
+                        .and_then(|(s, _)| s.site.as_deref())
+                        .unwrap_or("");
+                    let (from, why) = (peer.to_string(), e.to_string());
+                    match idn_common::removed::removed_asks(site, &from, &why) {
+                        Some(Some(line)) => idn_common::log::log(&format!("door: {line}")),
+                        Some(None) => {}
+                        None => idn_common::log::log(&format!("door: from {peer}: {e}")),
+                    }
                     return;
                 }
             };

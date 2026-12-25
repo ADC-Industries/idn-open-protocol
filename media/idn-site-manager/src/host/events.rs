@@ -492,10 +492,13 @@ impl EventsThread {
             let e = a.recv(Duration::from_secs(1));
             let reports = a.node_reports();
             seen.note(&reports);
-            // Each reporting Node's name as it says it now.
+            // Each reporting Node's name as it says it now (one set on purpose).
             let reported_names: std::collections::BTreeMap<String, String> = reports
                 .iter()
-                .filter_map(|r| Some((r.fingerprint.clone(), r.report.attr("name")?.to_owned())))
+                .filter_map(|r| {
+                    let name = crate::machines::reported_name(&r.report)?;
+                    Some((r.fingerprint.clone(), name.to_owned()))
+                })
                 .collect();
             let now: std::collections::BTreeSet<String> =
                 reports.into_iter().map(|r| r.fingerprint).collect();

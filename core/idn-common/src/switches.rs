@@ -608,6 +608,11 @@ pub const ALL: &[Switch] = &[
         "idn codec listen: the listeners' password",
     ),
     s(
+        "IDN_LOGIN_HOURS",
+        Value,
+        "every program with a panel or an API session, and Voice's page: hours a login lasts (default 12; 1 to 720)",
+    ),
+    s(
         "IDN_LOGS_WAIT_S",
         Value,
         "Site Manager: seconds a machine has to send its logs when asked, either way (default 20; §SM.7.6)",
@@ -651,6 +656,11 @@ pub const ALL: &[Switch] = &[
         "IDN_MEDIA_PORTS",
         Value,
         "media ports, one per connection: FIRST-LAST (default 29300-29499), or off (the system picks)",
+    ),
+    s(
+        "IDN_MESSAGING",
+        Value,
+        "Site Manager: text messages in IDN Voice (on/off; unset: as IDN_VOICE); on with IDN_VOICE off: Voice runs with messages alone",
     ),
     s("IDN_MQTT", Value, "Site Manager: its MQTT address"),
     s(

@@ -3,13 +3,16 @@
 //! site's `idle_timeout_s`. Both carry the same JSON and the same binary sound messages.
 
 use crate::Voice;
+use crate::data::{DataQueue, Joiner, pieces};
 use crate::hub::{Out, Target, Who};
 use crate::model::UserSettings;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use idn_common::code::{Code, Refusal};
 use idn_voice_audio::reason;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -22,6 +25,10 @@ const LINGER: Duration = Duration::from_secs(2);
 
 /// How often a write that waits checks the JSON queued behind it.
 const CHECK_EVERY: Duration = Duration::from_millis(250);
+
+/// How long app data on a WebSocket waits for the answer to a ping before it goes on
+/// without one (a client, or a proxy, that answers none).
+const PONG_WITHIN: Duration = Duration::from_secs(2);
 
 /// A connection's sending half.
 pub(crate) enum Writer {
@@ -59,6 +66,8 @@ pub(crate) enum In {
     Json(String),
     /// A sound message: a kind byte (1), then the Opus packet.
     Sound(Vec<u8>),
+    /// The answer to one of [`AppOut`]'s pings.
+    Pong(u64),
     Close,
     Other,
 }
@@ -94,6 +103,29 @@ impl Writer {
         match self {
             Writer::Ws(w) => w.send(Message::Binary(b.into())).await.is_ok(),
             Writer::Link(s, _) => match crate::link::frame(crate::link::KIND_SOUND, &b) {
+                Ok(f) => s.write_all(&f).await.is_ok(),
+                Err(_) => false,
+            },
+        }
+    }
+
+    /// One frame of app data (a message, or a piece of one), then `ping`.
+    async fn app(&mut self, text: String, ping: Option<u64>) -> bool {
+        match self {
+            Writer::Ws(w) => {
+                if w.send(Message::Text(text.into())).await.is_err() {
+                    return false;
+                }
+                match ping {
+                    Some(n) => {
+                        let n = n.to_be_bytes().to_vec();
+                        w.send(Message::Ping(n.into())).await.is_ok()
+                    }
+                    None => true,
+                }
+            }
+            Writer::Link(s, _) => match crate::link::frame(crate::link::KIND_JSON, text.as_bytes())
+            {
                 Ok(f) => s.write_all(&f).await.is_ok(),
                 Err(_) => false,
             },
@@ -152,17 +184,83 @@ async fn watched(
     }
 }
 
+/// The app data a connection's writer sends, a frame at a time: a WebSocket's long
+/// messages in pieces, and once a piece's worth is out nothing more until the client has
+/// answered a ping, so what lies in the network ahead of sound stays that little.
+#[derive(Default)]
+struct AppOut {
+    /// What is left of the message under way, and the piece size it was cut to.
+    parts: VecDeque<String>,
+    piece: usize,
+    /// [`DataQueue::cleared`] when it was taken: emptied since, the rest is dropped.
+    cleared: u64,
+    /// The next message in pieces.
+    n: u32,
+    /// Bytes sent since the last ping, that ping's number, and until when its answer is
+    /// waited for.
+    sent: usize,
+    pings: u64,
+    waits: Option<tokio::time::Instant>,
+}
+
+impl AppOut {
+    /// The next frame to send now, with the ping that goes after it.
+    fn next(&mut self, data: &DataQueue, ws: bool) -> Option<(String, Option<u64>)> {
+        if let Some(until) = self.waits {
+            if data.ponged() < self.pings && tokio::time::Instant::now() < until {
+                return None;
+            }
+            self.waits = None;
+        }
+        if self.cleared != data.cleared() {
+            self.parts.clear();
+        }
+        if self.parts.is_empty() {
+            self.cleared = data.cleared();
+            let item = data.take(false)?;
+            self.piece = item.piece;
+            if ws {
+                self.parts = pieces(&item.text, self.n, item.piece);
+                self.n = self.n.wrapping_add(1);
+            } else {
+                self.parts.push_back(item.text.to_string());
+            }
+        }
+        let text = self.parts.pop_front()?;
+        self.sent += text.len();
+        if !ws || self.sent < self.piece {
+            return Some((text, None));
+        }
+        self.sent = 0;
+        self.pings += 1;
+        self.waits = Some(tokio::time::Instant::now() + PONG_WITHIN);
+        Some((text, Some(self.pings)))
+    }
+}
+
+/// Done at `at`; never without one.
+async fn until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// A connection's writer: replies and events first, each time round; between them one
 /// sound frame at a time, oldest first (a slow link gets it late, not lost, within its
-/// window; a long backlog never holds replies up). `Ok` once the session is over (a
+/// window; a long backlog never holds replies up); app data where neither waits, a frame
+/// at a time ([`AppOut`]). `Ok` once the session is over (a
 /// `bye` sent, the connection gone); `Err` for a client that stopped reading.
 async fn write_out(
     wr: &mut Writer,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Out>,
     sound: &crate::hub::FrameQueue,
+    data: &DataQueue,
     stall: Duration,
     log_name: Option<&str>,
 ) -> Result<(), Stall> {
+    let ws = matches!(wr, Writer::Ws(_));
+    let mut app = AppOut::default();
     loop {
         // A client that stopped reading: closed, nothing dropped (a handset resumes).
         // Its `bye` only if that goes within a moment (else the link is closed with the
@@ -186,10 +284,18 @@ async fn write_out(
                     }
                     continue;
                 }
+                if let Some((text, ping)) = app.next(data, ws) {
+                    if !watched(wr.app(text, ping), rx, stall).await? {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 tokio::select! {
                     biased;
                     o = rx.recv() => o,
                     _ = sound.ready.notified() => continue,
+                    _ = data.ready.notified() => continue,
+                    _ = until(app.waits) => continue,
                 }
             }
         };
@@ -220,6 +326,8 @@ impl Reader {
             Reader::Ws(r) => Some(match r.next().await?.ok()? {
                 Message::Text(t) => In::Json(t.as_str().to_owned()),
                 Message::Binary(b) => In::Sound(b.to_vec()),
+                Message::Pong(b) => <[u8; 8]>::try_from(&b[..])
+                    .map_or(In::Other, |n| In::Pong(u64::from_be_bytes(n))),
                 Message::Close(_) => In::Close,
                 _ => In::Other,
             }),
@@ -289,19 +397,24 @@ pub(crate) async fn run(
         Some(r) => r,
         None => {
             // (Refused: a handset revoked or enrolled again since its credential was
-            // checked, or a guest past the site's limits.)
+            // checked, or a guest past the site's limits: `bye`, final. A fault here, the
+            // store's: an `error`, after which clients try again.)
             let connected = {
                 let (hub, tx) = (hub.clone(), tx.clone());
                 tokio::task::spawn_blocking(move || hub.connect(who, tx))
                     .await
-                    .unwrap_or_else(|_| Err("the session couldn't be made".into()))
+                    .unwrap_or_else(|_| Err(Code::Internal.why("the session couldn't be made")))
             };
             let (sid, frames) = match connected {
                 Ok(c) => c,
                 Err(why) => {
-                    let bye = json!({"t": "bye", "why": why});
+                    let last = if why.code == Code::Internal {
+                        err("auth", &why)
+                    } else {
+                        json!({"t": "bye", "why": why.text})
+                    };
                     let _ =
-                        tokio::time::timeout(LINGER, wr.json(&bye, voice.cfg.log_name.as_deref()))
+                        tokio::time::timeout(LINGER, wr.json(&last, voice.cfg.log_name.as_deref()))
                             .await;
                     wr.close().await;
                     return;
@@ -324,6 +437,9 @@ pub(crate) async fn run(
             (sid, frames, 0)
         }
     };
+    // (Its program knows of the session before anything it sends.)
+    hub.tell_data_host();
+    let data = hub.data_queue(sid, generation).unwrap_or_default();
     if let Some(h) = &handset {
         seen(&hub, h);
     }
@@ -360,6 +476,11 @@ pub(crate) async fn run(
     if let Some(c) = link.as_ref().filter(|c| c.max_datagram_size().is_some()) {
         hub.set_datagrams(sid, generation, Some(c.clone()));
     }
+    // App data on a stream of its own, where the client opens one (§V.14).
+    let data_stream = link.clone().map(|c| {
+        let (hub, data) = (hub.clone(), data.clone());
+        tokio::spawn(crate::link::data_streams(hub, c, sid, generation, data))
+    });
     let datagrams_in = link.map(|c| {
         let hub = hub.clone();
         tokio::spawn(async move {
@@ -376,13 +497,23 @@ pub(crate) async fn run(
         })
     });
     let sound = frames.clone();
+    let app_data = data.clone();
     let writer_name = name.clone();
     let writer_log = voice.cfg.log_name.clone();
     // A write that takes nothing for the idle timeout: the client is as gone as one that
     // sends nothing for it (the session ends; a handset resumes).
     let stall = idle;
     let mut writer = tokio::spawn(async move {
-        match write_out(&mut wr, &mut rx, &sound, stall, writer_log.as_deref()).await {
+        match write_out(
+            &mut wr,
+            &mut rx,
+            &sound,
+            &app_data,
+            stall,
+            writer_log.as_deref(),
+        )
+        .await
+        {
             Ok(()) => wr.close().await,
             Err(s) => {
                 crate::log_as(
@@ -408,6 +539,7 @@ pub(crate) async fn run(
     // Sound on the stream, as datagrams: at most `MAX_STREAM_SOUND_PER_S` a second go on
     // to the hub (each takes its lock); the rest are dropped here, counted.
     let mut sound_rate = PerSecond::new(crate::hub::MAX_STREAM_SOUND_PER_S);
+    let mut joiner = Joiner::default();
     loop {
         // (The writer ending, the server closed the session — a revoked handset, one that
         // connected again — or the connection went: this ends too.)
@@ -431,7 +563,7 @@ pub(crate) async fn run(
         };
         match m {
             In::Json(t) => {
-                let Ok(v) = serde_json::from_str::<Value>(&t) else {
+                let Ok(mut v) = serde_json::from_str::<Value>(&t) else {
                     continue;
                 };
                 // Ended by the server (revoked, taken over), or resumed on another
@@ -444,10 +576,32 @@ pub(crate) async fn run(
                     bye = true;
                     break;
                 }
-                if let Some(reply) = command(&voice, sid, &v, client).await
-                    && tx.send(Out::Json(reply)).is_err()
-                {
-                    break;
+                // App data: a piece of it, or a message whole. Its answer comes by itself
+                // (the commands after it don't wait for the site's program).
+                if v["t"] == "data_part" {
+                    match joiner.add(&v) {
+                        None => continue,
+                        Some(Ok(whole)) => v = whole,
+                        Some(Err(e)) => {
+                            hub.data_refused(sid, None, None, &e);
+                            continue;
+                        }
+                    }
+                }
+                if v["t"] == "data" {
+                    hub.data_request(sid, &v);
+                    continue;
+                }
+                if let Some(mut reply) = command(&voice, sid, &v, client).await {
+                    // Which command it answers, where the client numbered it.
+                    if reply["t"] == "error"
+                        && let Some(r) = reference(&v)
+                    {
+                        reply["ref"] = r;
+                    }
+                    if tx.send(Out::Json(reply)).is_err() {
+                        break;
+                    }
                 }
             }
             In::Sound(b) if b.first() == Some(&1) => {
@@ -457,11 +611,13 @@ pub(crate) async fn run(
                     hub.stream_sound_dropped();
                 }
             }
+            In::Pong(n) => data.pong(n),
             In::Close => break,
             _ => {}
         }
     }
     hub.detach(sid, generation, bye);
+    hub.tell_data_host();
     if let Some(h) = &handset {
         seen(&hub, h);
     }
@@ -474,7 +630,7 @@ pub(crate) async fn run(
     }
     drop(tx);
     writer.abort();
-    if let Some(t) = datagrams_in {
+    for t in [datagrams_in, data_stream].into_iter().flatten() {
         t.abort();
     }
 }
@@ -537,13 +693,32 @@ fn target(v: &Value) -> Option<Target> {
     v["call"].as_u64().map(Target::Call)
 }
 
-pub(crate) fn err(what: &str, e: impl ToString) -> Value {
-    json!({"t": "error", "what": what, "error": e.to_string()})
+/// An error as a client is told it: what was refused, why in words, and its code.
+pub(crate) fn err(what: &str, e: &Refusal) -> Value {
+    json!({"t": "error", "what": what, "error": e.text, "code": e.code})
+}
+
+/// The longest text a command's `ref`, or an app data request's `id`, may be, bytes.
+const MAX_REF: usize = 64;
+
+/// A command's `ref`, its client's own mark for it (a number or a short text), given back
+/// in the error that answers it; anything else isn't one.
+fn reference(v: &Value) -> Option<Value> {
+    mark(&v["ref"])
+}
+
+/// A client's own mark for a message, as it is given back: a number or a short text.
+pub(crate) fn mark(v: &Value) -> Option<Value> {
+    match v {
+        Value::String(s) if s.len() > MAX_REF => None,
+        r @ (Value::Number(_) | Value::String(_)) => Some(r.clone()),
+        _ => None,
+    }
 }
 
 /// A `join` refused: the error names its channel, so a client that sent several joins
 /// knows which (§V.8).
-fn join_err(channel: u32, e: impl ToString) -> Value {
+fn join_err(channel: u32, e: &Refusal) -> Value {
     let mut v = err("join", e);
     v["channel"] = json!(channel);
     v
@@ -563,26 +738,30 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             // (§V.3), checked off the runtime, a few at once. Only a wrong
             // password stays counted: a full or missing channel isn't a guess.
             if password.is_some() {
-                use idn_web::LoginRefused;
-                let mut other: Option<String> = None;
+                use idn_web::{LoginRefused, NoCheck};
+                let mut other: Option<Refusal> = None;
                 let h = hub.clone();
                 let r = voice
                     .logins
                     .fails
                     .check_as_async(client, &format!("channel:{c}"), async {
-                        match crate::http::checks()
+                        match voice
+                            .logins
+                            .checks
                             .run(move || h.join(sid, c, password.as_deref()))
                             .await
                         {
-                            Some(Ok(())) => Ok(()),
-                            Some(Err(e)) if e == "wrong password" => Err(LoginRefused::Wrong),
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(e)) if e.code == Code::CodeWrong => Err(LoginRefused::Wrong),
                             // Taken back, unchecked as far as the limits go.
-                            Some(Err(e)) => {
+                            Ok(Err(e)) => {
                                 other = Some(e);
                                 Err(LoginRefused::TooMany)
                             }
-                            None => {
-                                other = Some("join failed".into());
+                            // No turn in time: answered as too many tries.
+                            Err(NoCheck::Busy) => Err(LoginRefused::TooMany),
+                            Err(NoCheck::Failed) => {
+                                other = Some(Code::Internal.why("join failed"));
                                 Err(LoginRefused::TooMany)
                             }
                         }
@@ -590,14 +769,17 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
                     .await;
                 return match r {
                     Ok(()) => None,
-                    Err(LoginRefused::Wrong) => Some(join_err(c, "wrong password")),
+                    Err(LoginRefused::Wrong) => {
+                        Some(join_err(c, &Code::CodeWrong.why("wrong password")))
+                    }
                     Err(LoginRefused::TooMany) => Some(join_err(
                         c,
-                        other.unwrap_or_else(|| "too many tries; wait a minute".into()),
+                        &other
+                            .unwrap_or_else(|| Code::TooMany.why("too many tries; wait a minute")),
                     )),
                 };
             }
-            hub.join(sid, c, None).err().map(|e| join_err(c, e))
+            hub.join(sid, c, None).err().map(|e| join_err(c, &e))
         }
         "leave" => {
             hub.leave(sid, u32::try_from(v["channel"].as_u64()?).ok()?);
@@ -613,8 +795,8 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
                     .unwrap_or(0);
                 hub.talk_start(sid, to, n)
                     .err()
-                    .filter(|e| e != "busy")
-                    .map(|e| err("talk", e))
+                    .filter(|e| e.code != Code::Busy)
+                    .map(|e| err("talk", &e))
             } else {
                 hub.talk_stop(sid);
                 None
@@ -623,7 +805,7 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
         "call" => hub
             .call(sid, v["user"].as_str()?)
             .err()
-            .map(|e| err("call", e)),
+            .map(|e| err("call", &e)),
         "answer" => hub
             .answer(
                 sid,
@@ -631,7 +813,7 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
                 v["accept"].as_bool().unwrap_or(true),
             )
             .err()
-            .map(|e| err("answer", e)),
+            .map(|e| err("answer", &e)),
         "hangup" => {
             hub.hangup(sid, v["call"].as_u64()?);
             None
@@ -645,9 +827,9 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             );
             tokio::task::spawn_blocking(move || h.message(sid, &to, &text))
                 .await
-                .unwrap_or_else(|_| Err("the message couldn't be sent".into()))
+                .unwrap_or_else(|_| Err(Code::Internal.why("the message couldn't be sent")))
                 .err()
-                .map(|e| err("message", e))
+                .map(|e| err("message", &e))
         }
         // History, missed talks and replays read the store (a scan, a recording's file):
         // off the runtime's threads, so a few sockets asking again and again can't stall
@@ -657,12 +839,12 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             let h = hub.clone();
             let found = tokio::task::spawn_blocking(move || h.history(sid, &to))
                 .await
-                .unwrap_or_else(|_| Err("the history couldn't be read".into()));
+                .unwrap_or_else(|_| Err(Code::Internal.why("the history couldn't be read")));
             Some(match found {
                 Ok(m) => {
                     json!({"t": "history", "to": {"channel": v["channel"], "user": v["user"]}, "messages": m})
                 }
-                Err(e) => err("history", e),
+                Err(e) => err("history", &e),
             })
         }
         "missed" => {
@@ -678,27 +860,30 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             let h = hub.clone();
             tokio::task::spawn_blocking(move || h.replay(sid, tid))
                 .await
-                .unwrap_or_else(|_| Err("the recording couldn't be read".into()))
+                .unwrap_or_else(|_| Err(Code::Internal.why("the recording couldn't be read")))
                 .err()
-                .map(|e| err("replay", e))
+                .map(|e| err("replay", &e))
         }
         // (A store write, the site's users: off the runtime's threads, as the store's reads.)
         "settings" => {
             let s: UserSettings = serde_json::from_value(v["settings"].clone()).ok()?;
-            let (h, put) = (hub.clone(), s.clone());
-            let done = tokio::task::spawn_blocking(move || h.set_user_settings(sid, put))
+            let (h, from) = (hub.clone(), s.instant_from);
+            let done = tokio::task::spawn_blocking(move || h.set_instant_from(sid, from))
                 .await
-                .unwrap_or_else(|_| Err("the settings couldn't be kept".into()));
+                .unwrap_or_else(|_| Err(Code::Internal.why("the settings couldn't be kept")));
             Some(match done {
-                Ok(()) => json!({"t": "settings", "settings": s}),
-                Err(e) => err("settings", e),
+                Ok(()) => json!({"t": "settings", "settings": {"instant_from": from}}),
+                Err(e) => err("settings", &e),
             })
         }
         "users" => {
             // Signed-in users only: a guest got every site account's name (a bug
             // round).
             if !hub.who(sid).is_some_and(|w| w.user) {
-                return Some(err("users", "sign in to see the site's people"));
+                return Some(err(
+                    "users",
+                    &Code::NotSignedIn.why("sign in to see the site's people"),
+                ));
             }
             let host = hub.host.clone();
             let mut names: Vec<String> = tokio::task::spawn_blocking(move || host.users())
@@ -717,7 +902,7 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             Some(
                 match hub.sos(sid, position, v["text"].as_str().unwrap_or_default()) {
                     Ok(id) => json!({"t": "sos_sent", "id": id}),
-                    Err(e) => err("sos", e),
+                    Err(e) => err("sos", &e),
                 },
             )
         }
@@ -726,7 +911,7 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             let by = hub.who(sid)?.name;
             hub.sos_ack(id, &by, Some(sid))
                 .err()
-                .map(|e| err("sos_ack", e))
+                .map(|e| err("sos_ack", &e))
         }
         _ => None,
     }
@@ -734,7 +919,63 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
 
 #[cfg(test)]
 mod tests {
-    use super::PerSecond;
+    use super::{AppOut, PerSecond, err, reference};
+    use crate::data::{DataQueue, Item};
+    use idn_common::code::Code;
+    use serde_json::json;
+
+    /// An error has its code beside its words, and the command's `ref` where it is a number
+    /// or a short text.
+    #[test]
+    fn errors_have_a_code_and_the_commands_ref() {
+        assert_eq!(
+            err("join", &Code::NotFound.why("no such channel")),
+            json!({"t": "error", "what": "join", "error": "no such channel", "code": "not_found"})
+        );
+        assert_eq!(reference(&json!({"ref": 7})), Some(json!(7)));
+        assert_eq!(reference(&json!({"ref": "a-7"})), Some(json!("a-7")));
+        for v in [
+            json!({}),
+            json!({"ref": null}),
+            json!({"ref": {"a": 1}}),
+            json!({"ref": "x".repeat(65)}),
+        ] {
+            assert_eq!(reference(&v), None);
+        }
+    }
+
+    /// On a WebSocket a long message goes in pieces, one unanswered at a time; what was
+    /// emptied meanwhile takes its rest with it. On the link's stream it goes whole.
+    #[tokio::test]
+    async fn app_data_goes_a_piece_at_a_time() {
+        let item = |n: usize| Item {
+            text: "x".repeat(n).into(),
+            piece: 1024,
+        };
+        let q = DataQueue::default();
+        let mut out = AppOut::default();
+        q.push(item(10));
+        q.push(item(2500));
+        q.push(item(20));
+        // A short one asks for nothing.
+        assert_eq!(out.next(&q, true), Some(("x".repeat(10), None)));
+        let (first, ping) = out.next(&q, true).unwrap();
+        assert!(first.contains("data_part") && ping == Some(1));
+        assert!(out.next(&q, true).is_none(), "its ping not answered");
+        q.pong(1);
+        assert_eq!(out.next(&q, true).unwrap().1, Some(2));
+        // No answer ever: it goes on after a while.
+        tokio::time::sleep(super::PONG_WITHIN).await;
+        assert!(out.next(&q, true).unwrap().0.contains("\"i\":2"));
+        assert_eq!(out.next(&q, true).unwrap().0.len(), 20);
+        q.push(item(2500));
+        assert!(out.next(&q, true).is_some());
+        q.clear();
+        q.pong(9);
+        assert!(out.next(&q, true).is_none());
+        q.push(item(2500));
+        assert_eq!(AppOut::default().next(&q, false).unwrap().0.len(), 2500);
+    }
 
     /// A channel number past 32 bits is no target, not the channel it wraps onto.
     #[test]

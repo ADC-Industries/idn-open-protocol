@@ -5,6 +5,7 @@
 
 use crate::receive::{Kind, Picture};
 use crate::view::{Placement, View};
+use idn_open_protocol::gpu::{self, Bind};
 
 /// The view's part of the turned picture over the viewport (`area`: left, top, width,
 /// height of it, 0 to 1) and its turn (`turn.x`: 0, 1, 2 or 3 quarter turns clockwise),
@@ -167,48 +168,18 @@ impl Pipes {
         layout: &wgpu::BindGroupLayout,
         layout_yuv: &wgpu::BindGroupLayout,
     ) -> Pipes {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("display"),
-            source: wgpu::ShaderSource::Wgsl(format!("{VIEW}{SHADER}").into()),
-        });
-        let module_yuv = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("display yuv"),
-            source: wgpu::ShaderSource::Wgsl(format!("{VIEW}{SHADER_YUV}").into()),
-        });
+        let module = gpu::shader(device, "display", format!("{VIEW}{SHADER}"));
+        let module_yuv = gpu::shader(device, "display yuv", format!("{VIEW}{SHADER_YUV}"));
         let pipe = |module: &wgpu::ShaderModule,
                     layout: &wgpu::BindGroupLayout,
                     fs: &str,
                     blend: Option<wgpu::BlendState>| {
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &[Some(layout)],
-                immediate_size: 0,
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("display"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some(fs),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+            let target = wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            };
+            gpu::render_pipeline(device, "display", module, layout, fs, target)
         };
         Pipes {
             rgba: pipe(&module, layout, "fs", None),
@@ -349,51 +320,28 @@ impl Renderer {
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&device, &config);
-        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            count: None,
-        };
-        let uniform_entry = |binding, visibility| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[
-                tex_entry(0),
-                sampler_entry(1),
-                uniform_entry(2, wgpu::ShaderStages::VERTEX),
+        use wgpu::ShaderStages as S;
+        let layout = gpu::bind_layout(
+            &device,
+            None,
+            &[
+                (Bind::Sampled, S::FRAGMENT),
+                (Bind::Sampler, S::FRAGMENT),
+                (Bind::Uniform, S::VERTEX),
             ],
-        });
-        let layout_yuv = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[
-                tex_entry(0),
-                tex_entry(1),
-                tex_entry(2),
-                sampler_entry(3),
-                uniform_entry(4, wgpu::ShaderStages::FRAGMENT),
-                uniform_entry(5, wgpu::ShaderStages::VERTEX),
+        );
+        let layout_yuv = gpu::bind_layout(
+            &device,
+            None,
+            &[
+                (Bind::Sampled, S::FRAGMENT),
+                (Bind::Sampled, S::FRAGMENT),
+                (Bind::Sampled, S::FRAGMENT),
+                (Bind::Sampler, S::FRAGMENT),
+                (Bind::Uniform, S::FRAGMENT),
+                (Bind::Uniform, S::VERTEX),
             ],
-        });
+        );
         let pipes = Pipes::new(&device, format, &layout, &layout_yuv);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,

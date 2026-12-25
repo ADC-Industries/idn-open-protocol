@@ -24,7 +24,7 @@ mod session;
 mod site;
 mod upgrade;
 
-use crate::machine::sites::{Joined, LinkSite, SiteStore};
+use crate::machine::sites::{Joined, LinkSite, MachineName, SiteStore};
 use crate::punch::{self, LinkTimings, Offer, Retry};
 use crate::store::Outbox;
 use crate::transport::{self, Link};
@@ -530,22 +530,29 @@ impl LinkClient {
         self.0.down.set.notify_waiters();
     }
 
-    /// The machine's name the link started with: its own, set at the start (what a
-    /// change of its files' name is measured against).
+    /// The machine's name now, as it is offered to its active site.
     pub fn machine_name(&self) -> String {
-        self.0.cfg.name.clone()
+        self.name_offered(self.0.sites.machine_name()).name
     }
 
-    /// The machine's name offered now, at a join and at each hello ([`name_to_offer`]):
-    /// a Node renamed while the link runs (`idn-node set name=U4`, then `idn-node join
-    /// --token …`) joined under the name it started with, its host name (lab
-    /// 2026-12-12). The link's status says it from then on.
-    pub(crate) fn name_now(&self) -> String {
-        let files = self.0.cfg.settings.as_ref().and_then(|s| s.name.clone());
-        let node = self.0.sites.machine_name();
-        let name = name_to_offer(files.as_deref(), node.as_deref(), &self.0.cfg.name);
-        self.0.status.lock_ok().name = name.clone();
+    /// The machine's name offered now at a hello to the site in `slot` ([`name_to_offer`]).
+    /// The link's status says it from then on.
+    pub(crate) fn name_in(&self, slot: &str) -> MachineName {
+        let name = self.name_offered(self.0.sites.machine_name_in(slot));
+        self.0.status.lock_ok().name = name.name.clone();
         name
+    }
+
+    /// The machine's name offered now as it joins the site whose CA has the fingerprint
+    /// `ca_fingerprint` ([`name_to_offer`]).
+    pub(crate) fn name_for(&self, ca_fingerprint: &[u8; 32]) -> MachineName {
+        self.name_offered(self.0.sites.machine_name_for(ca_fingerprint))
+    }
+
+    /// `node`: the name the sites' store gives, if one is held there.
+    fn name_offered(&self, node: Option<MachineName>) -> MachineName {
+        let files = self.0.cfg.settings.as_ref().and_then(|s| s.name.as_deref());
+        name_to_offer(node, files, &self.0.cfg.name)
     }
 
     /// The link's live streams: the cap, the services (idn-link.md §L.9.3).
@@ -792,17 +799,22 @@ impl LinkClient {
     }
 }
 
-/// The name a join or a hello offers: the machine's own files' name (`files`, as the link
-/// started: it wins, as it did at the start), else the Node's name now (`node`), else the
-/// one the link started with (`started`). Blank ones don't count.
-fn name_to_offer(files: Option<&str>, node: Option<&str>, started: &str) -> String {
-    [files, node]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .find(|n| !n.is_empty())
-        .unwrap_or(started)
-        .to_owned()
+/// The name a join or a hello offers: the Node's (`node`), a default said to be one;
+/// without a Node, the one in the machine's own files (`files`), else the one the link
+/// started with (`started`). Blank ones don't count. (The files' name, as read at the
+/// start, was offered as set on purpose where the Node's was a default: the name one site
+/// had given the machine went to the next site.)
+fn name_to_offer(node: Option<MachineName>, files: Option<&str>, started: &str) -> MachineName {
+    let given = |n: &str| Some(n.trim().to_owned()).filter(|n| !n.is_empty());
+    if let Some(n) = node
+        && let Some(name) = given(&n.name)
+    {
+        return MachineName { name, set: n.set };
+    }
+    MachineName {
+        name: files.and_then(given).unwrap_or_else(|| started.to_owned()),
+        set: true,
+    }
 }
 
 /// The active site, when the link can reach it (it has link addresses).
@@ -913,7 +925,7 @@ pub async fn connect_any_at(
 
 /// An item's id as the logs show it: its first 8 hex digits.
 fn short_id(id: &[u8; 16]) -> String {
-    id[..4].iter().map(|b| format!("{b:02x}")).collect()
+    idn_common::hex::hex(&id[..4])
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 //! what the app's calls and the session task share: the outbox, the microphone, the
 //! speaker, where a microphone packet goes.
 
+use super::data::{AppData, DataLink};
 use crate::Config;
 use crate::LockOk as _;
 use crate::config::{
@@ -208,6 +209,8 @@ pub(crate) struct Shared {
     /// Sound messages sent and received as QUIC datagrams.
     pub datagrams_out: AtomicU64,
     pub datagrams_in: AtomicU64,
+    /// App data: the requests waiting, and where the connection takes it.
+    pub(super) data: Mutex<AppData>,
 }
 
 impl Shared {
@@ -266,17 +269,24 @@ impl Shared {
             path: Mutex::new(Path::default()),
             datagrams_out: AtomicU64::new(0),
             datagrams_in: AtomicU64::new(0),
+            data: Mutex::new(AppData::default()),
         }
     }
 
     /// To the app, unless closed; a panic in its callback is caught.
     pub fn emit(&self, e: Event) {
+        self.in_turn(|| (self.events)(e));
+    }
+
+    /// The app's code `f` (its event callback, or what it gave for an answer) run in turn:
+    /// one at a time, not once closed, a panic in it caught.
+    pub(super) fn in_turn(&self, f: impl FnOnce()) {
         let _g = self.cb.lock_ok();
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
         let before = IN_CALLBACK.with(|c| c.replace(self as *const Shared as usize));
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.events)(e)));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         IN_CALLBACK.with(|c| c.set(before));
     }
 
@@ -369,6 +379,8 @@ impl Shared {
         p.quic_last = conn.transport == Transport::Quic;
         drop(p);
         self.connected.store(true, Ordering::SeqCst);
+        let quic = conn.transport == Transport::Quic;
+        self.data_link(Some(DataLink::new(conn.data.clone(), quic)));
     }
 
     pub(super) fn disconnected(&self) {
@@ -378,6 +390,7 @@ impl Shared {
         drop(st);
         self.path.lock_ok().quic = None;
         self.connected.store(false, Ordering::SeqCst);
+        self.data_link(None);
     }
 
     /// One microphone packet of talk `talk`. In a `datagram` talk on QUIC: on the stream

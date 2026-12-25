@@ -9,7 +9,7 @@ use crate::{Location, Space, Speed, WORK_DIR};
 use idn_common::code::Code;
 use idn_common::sync::LockOk as _;
 use idn_rclone::Remote;
-use idn_rclone::place::{PutAs, Trouble, told};
+use idn_rclone::place::{PutAs, Trouble, sign_in_refused, told};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -34,8 +34,10 @@ const LIVE_FILE: &str = "live.json";
 type Sink = Arc<dyn Fn(&Event) + Send + Sync>;
 
 /// A program's storage locations: the list, opening and testing them, their health, their
-/// users, their speeds. One for each state folder in a program ([`Storage::at`]), so all its
-/// features share what is to be shared.
+/// users, their speeds, and whether transfers are paused. One for each state folder in a
+/// program ([`Storage::at`]), so all the features of the part that keeps its state there
+/// share what is to be shared. Parts with folders of their own in one program (a Site Manager
+/// and a Node) share only a location's speed, as the machine's other programs do.
 pub struct Storage {
     /// Where work files go ([`WORK_DIR`] in the state folder).
     work: PathBuf,
@@ -55,6 +57,8 @@ pub struct Storage {
     sink: Mutex<Option<Sink>>,
     /// The locations being tested now.
     testing: Mutex<HashSet<String>>,
+    /// Those that refuse the sign-in while removals are owed there, by their ids: said.
+    owed_refused: Mutex<BTreeSet<String>>,
 }
 
 impl Storage {
@@ -69,7 +73,7 @@ impl Storage {
         if let Some(s) = all.get(dir).and_then(Weak::upgrade) {
             return s;
         }
-        let s = Storage::with(dir, None, Live::this(), Machine::this());
+        let s = Storage::with(dir, None, Live::new(), Machine::this());
         all.insert(dir.to_owned(), Arc::downgrade(&s));
         s
     }
@@ -97,6 +101,7 @@ impl Storage {
             machine,
             sink: Mutex::new(None),
             testing: Mutex::default(),
+            owed_refused: Mutex::default(),
             work,
         });
         let me = Arc::downgrade(&s);
@@ -143,6 +148,9 @@ impl Storage {
             limits.contains_key(id.as_str()) || Arc::strong_count(s) > 1
         });
         self.health.keep(|id| limits.contains_key(id));
+        self.owed_refused
+            .lock_ok()
+            .retain(|id| limits.contains_key(id.as_str()));
     }
 
     // -----------------------------------------------------------------------------------
@@ -340,7 +348,33 @@ impl Storage {
         e
     }
 
+    /// A removal `feature` owes in the location `id` failed with `e`: where the location
+    /// refuses the sign-in, that is said in the log once, and once more when it works again
+    /// ([`Storage::report_ok`]); not at each try. Whether it was said now.
+    pub fn removal_failed(&self, feature: &str, id: &str, e: &io::Error) -> bool {
+        if !sign_in_refused(e) {
+            return false;
+        }
+        let Some(l) = self.locations.listed(id) else {
+            return false;
+        };
+        if !self.owed_refused.lock_ok().insert(id.to_owned()) {
+            return false;
+        }
+        idn_open_protocol::log::log(&format!(
+            "storage locations: {} refuses the sign-in: what {feature} has still to delete there waits until it has the right one",
+            l.name
+        ));
+        true
+    }
+
     fn worked(&self, l: &Listed) -> Option<Event> {
+        if self.owed_refused.lock_ok().remove(&l.id) {
+            idn_open_protocol::log::log(&format!(
+                "storage locations: {} takes the sign-in again: what is still to be deleted there goes on",
+                l.name
+            ));
+        }
         let began = self.health.ok(&l.id)?;
         let h = self.health_of(&l.id, Some(l));
         self.tell(Event::of(&l.id, &l.name, &l.kind, &h, Some(began)))
@@ -468,8 +502,9 @@ impl Storage {
     // -----------------------------------------------------------------------------------
     // While the site is live.
 
-    /// Transfers paused or slowed from now on (`None`: neither), all of this program's: those
-    /// under way too, and those to places that are no location. Kept over a restart.
+    /// Transfers paused or slowed from now on (`None`: neither), all that are opened here:
+    /// those under way too, and those to places that are no location. Those of another state
+    /// folder in the same program go on as their own order says. Kept over a restart.
     pub fn set_live(&self, rule: Option<LiveRule>) -> io::Result<()> {
         if let Some(r) = &rule {
             r.check()?;
@@ -502,7 +537,7 @@ impl Storage {
         Ok(())
     }
 
-    /// The order the program followed before it was started again, followed on.
+    /// The order followed here before the start, followed on.
     fn keep_order(&self) {
         let kept = idn_common::fsutil::load_json::<Value>(&self.work.join(LIVE_FILE));
         let Ok(Some(v)) = kept else { return };

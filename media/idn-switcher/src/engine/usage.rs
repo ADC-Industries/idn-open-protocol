@@ -32,7 +32,7 @@ pub(super) struct InputFacts {
 impl InputFacts {
     /// The facts of `slot` now; `network_camera`: a camera moved over its own connection.
     fn of(slot: &Slot, network_camera: bool) -> InputFacts {
-        let (follows, delay) = match &slot.source {
+        let (follows, delay) = match slot.source() {
             Source::Ptz { camera, .. } => (Some(*camera), false),
             Source::Virtual { input, .. } => (Some(*input), false),
             Source::Delay { input, .. } => (Some(*input), true),

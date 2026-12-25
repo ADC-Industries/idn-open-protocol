@@ -156,7 +156,7 @@ pub(super) fn fire(sh: &Arc<Shared>, action: &TriggerAction) {
             .inputs
             .lock_ok()
             .get(id)
-            .is_some_and(|sl| matches!(sl.source, Source::Scene))
+            .is_some_and(|sl| matches!(sl.source(), Source::Scene))
     {
         return;
     }

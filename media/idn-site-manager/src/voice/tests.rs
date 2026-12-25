@@ -1,5 +1,11 @@
 use super::Running;
 
+/// Voice started with both, as `voice` alone asks for.
+const BOTH: idn_voice::model::StartOptions = idn_voice::model::StartOptions {
+    voice: true,
+    messaging: None,
+};
+
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -233,6 +239,7 @@ fn phones_are_told_where_a_running_voice_is() {
     })
     .unwrap();
     let parts = super::Parts {
+        node: None,
         public_urls: None,
         dir: dir.join("sm"),
         users: Arc::new(crate::users::Users::new(&dir, None)),
@@ -240,6 +247,7 @@ fn phones_are_told_where_a_running_voice_is() {
         logins: Default::default(),
         broker: None,
         notices: None,
+        data: None,
         backend: None,
         caller: None,
         sessions: None,
@@ -253,6 +261,7 @@ fn phones_are_told_where_a_running_voice_is() {
         log_name: None,
         recordings: Default::default(),
         transcripts: Default::default(),
+        options: BOTH,
     };
     let mut cfg = idn_voice::VoiceConfig::new(dir.join("voice"));
     std::fs::create_dir_all(&cfg.dir).unwrap();
@@ -375,6 +384,7 @@ fn recordings_waiting_for_their_location_are_told_from_older_ones() {
     })
     .unwrap();
     let parts = super::Parts {
+        node: None,
         public_urls: None,
         dir: dir.join("sm"),
         users: Arc::new(crate::users::Users::new(&dir, None)),
@@ -382,6 +392,7 @@ fn recordings_waiting_for_their_location_are_told_from_older_ones() {
         logins: Default::default(),
         broker: None,
         notices: None,
+        data: None,
         backend: None,
         caller: None,
         sessions: None,
@@ -395,6 +406,7 @@ fn recordings_waiting_for_their_location_are_told_from_older_ones() {
         log_name: None,
         recordings: Default::default(),
         transcripts: Default::default(),
+        options: BOTH,
     };
     let mut cfg = idn_voice::VoiceConfig::new(dir.join("voice"));
     std::fs::create_dir_all(cfg.dir.join("rec")).unwrap();
@@ -538,6 +550,7 @@ fn the_link_is_served_on_the_door_without_https() {
     let port = door.local_addr().unwrap().port();
     let site = idn_link::tls::site_name_of(&a.ca_der()).unwrap();
     let parts = super::Parts {
+        node: None,
         public_urls: Some(Arc::new(|| {
             vec!["wss://hub.example.com/idn/link".to_owned()]
         })),
@@ -553,6 +566,7 @@ fn the_link_is_served_on_the_door_without_https() {
         logins: Default::default(),
         broker: None,
         notices: None,
+        data: None,
         backend: None,
         caller: None,
         sessions: None,
@@ -565,6 +579,7 @@ fn the_link_is_served_on_the_door_without_https() {
         log_name: Some("acme".into()),
         recordings: Default::default(),
         transcripts: Default::default(),
+        options: BOTH,
     };
     let running = super::start_inner(parts).unwrap();
     assert_eq!(running.port, None, "no HTTPS port");
@@ -778,6 +793,7 @@ fn two_sites_voices_share_a_door_each_by_its_name() {
         .unwrap();
         let name = idn_link::tls::site_name_of(&a.ca_der()).unwrap();
         let parts = super::Parts {
+            node: None,
             public_urls: None,
             door_addrs: None,
             dir: dir.join(n).join("sm"),
@@ -786,6 +802,7 @@ fn two_sites_voices_share_a_door_each_by_its_name() {
             logins: Default::default(),
             broker: None,
             notices: None,
+            data: None,
             backend: None,
             caller: None,
             sessions: None,
@@ -798,6 +815,7 @@ fn two_sites_voices_share_a_door_each_by_its_name() {
             log_name: Some(n.into()),
             recordings: Default::default(),
             transcripts: Default::default(),
+            options: BOTH,
         };
         let running = super::start_inner(parts).unwrap();
         let crt =
@@ -1110,6 +1128,7 @@ fn recordings_kept_here_outlive_a_change_of_the_setting() {
             folder_location(&dir, &base.join("dest"), None);
             let kept = crate::files::keep_store(&dir, &store, None);
             let running = super::start_inner(super::Parts {
+                node: None,
                 public_urls: None,
                 door_addrs: None,
                 dir: dir.clone(),
@@ -1118,6 +1137,7 @@ fn recordings_kept_here_outlive_a_change_of_the_setting() {
                 logins: Default::default(),
                 broker: None,
                 notices: None,
+                data: None,
                 backend: Some(backend.clone()),
                 caller: None,
                 sessions: None,
@@ -1130,6 +1150,7 @@ fn recordings_kept_here_outlive_a_change_of_the_setting() {
                 log_name: None,
                 recordings: set,
                 transcripts: Default::default(),
+                options: BOTH,
             })
             .unwrap();
             f(&running.voice.as_ref().unwrap().hub, &dir.join("voice"));
@@ -1211,4 +1232,207 @@ fn how_recordings_are_sent_comes_from_the_site_managers_settings() {
         fp,
     );
     assert_eq!(c.site, "north-campus");
+}
+
+/// Voice started on `dir` as the Site Manager does, with the options `voice` and
+/// `messaging`; what is audited goes to `audited`.
+fn started(
+    dir: &std::path::Path,
+    a: &idn_authority::Authority,
+    (voice, messaging): (bool, Option<bool>),
+    audited: &Arc<std::sync::Mutex<Vec<(String, String)>>>,
+) -> Option<Running> {
+    use idn_common::sync::LockOk as _;
+    let audited = audited.clone();
+    super::start(super::Parts {
+        public_urls: None,
+        door_addrs: None,
+        dir: dir.to_owned(),
+        users: Arc::new(crate::users::Users::new(dir, None)),
+        authority: a.clone(),
+        logins: Default::default(),
+        broker: None,
+        notices: None,
+        data: None,
+        backend: None,
+        caller: None,
+        sessions: None,
+        node: None,
+        audit: Arc::new(move |who: &str, what: &str, _: serde_json::Value| {
+            audited.lock_ok().push((who.to_owned(), what.to_owned()));
+        }),
+        trust: Default::default(),
+        api_port: None,
+        https: Some(None),
+        door: None,
+        door_site: None,
+        log_name: None,
+        recordings: Default::default(),
+        transcripts: Default::default(),
+        options: idn_voice::model::StartOptions { voice, messaging },
+    })
+}
+
+/// `running` stopped, its database closed: the folder is free for the next start.
+fn stopped(running: Running) {
+    let store = running.store.clone().unwrap();
+    drop(running);
+    idn_common::testing::wait_for(
+        "Voice's store closed",
+        std::time::Duration::from_secs(20),
+        || store.is_closed(),
+    );
+}
+
+/// What is on for the site, as phones and the health are told it.
+fn features(running: &Running) -> (bool, bool) {
+    let found = running.found().unwrap();
+    let told = super::info(Some(&found), None, None)["features"].clone();
+    let health = serde_json::to_value(found.health().unwrap()).unwrap();
+    assert_eq!(health["features"], told);
+    (
+        told["voice"].as_bool().unwrap(),
+        told["messaging"].as_bool().unwrap(),
+    )
+}
+
+fn authority_in(dir: &std::path::Path) -> idn_authority::Authority {
+    idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: Some("voice".into()),
+    })
+    .unwrap()
+}
+
+/// What Voice runs with at its first start, for each way to give the two options.
+#[test]
+fn the_options_say_what_voice_starts_with() {
+    let dir = idn_common::testing::TempDir::new("idn-sm-voice-options");
+    let a = authority_in(&dir);
+    let audited = Arc::default();
+    let rows = [
+        ((false, None), None),
+        ((false, Some(false)), None),
+        ((true, None), Some((true, true))),
+        ((false, Some(true)), Some((false, true))),
+        ((true, Some(false)), Some((true, false))),
+    ];
+    for (i, (given, want)) in rows.into_iter().enumerate() {
+        let r = started(&dir.join(format!("sm{i}")), &a, given, &audited);
+        assert_eq!(r.as_ref().map(features), want, "{given:?}");
+        if let Some(r) = r {
+            stopped(r);
+        }
+    }
+}
+
+/// A switch changed while Voice ran stays as it is over a restart with the same options, a
+/// start without Voice in between or not; an option given otherwise sets its own alone.
+#[test]
+fn a_switch_changed_live_outlives_a_restart() {
+    let dir = idn_common::testing::TempDir::new("idn-sm-voice-live");
+    let a = authority_in(&dir);
+    let audited = Arc::default();
+    let sm = dir.join("sm");
+    let r = started(&sm, &a, (true, None), &audited).unwrap();
+    super::set_features(r.voice(), Some(false), None, None, "ann").unwrap();
+    stopped(r);
+    let r = started(&sm, &a, (true, None), &audited).unwrap();
+    assert_eq!(features(&r), (false, true));
+    stopped(r);
+    assert!(started(&sm, &a, (false, None), &audited).is_none());
+    let r = started(&sm, &a, (true, None), &audited).unwrap();
+    assert_eq!(features(&r), (false, true), "a start without Voice counts");
+    stopped(r);
+    let r = started(&sm, &a, (true, Some(false)), &audited).unwrap();
+    assert_eq!(features(&r), (false, false));
+    stopped(r);
+}
+
+/// The switches changed while Voice runs: one not given stays, both off leave it running,
+/// each change is audited as one of the settings, and there is nothing to change without it.
+#[test]
+fn the_switches_are_changed_while_voice_runs() {
+    use idn_common::sync::LockOk as _;
+    let dir = idn_common::testing::TempDir::new("idn-sm-voice-features");
+    let a = authority_in(&dir);
+    let audited = Arc::default();
+    let r = started(&dir.join("sm"), &a, (true, None), &audited).unwrap();
+    let set = |voice, messaging| {
+        let now = super::set_features(r.voice(), voice, messaging, None, "ann").unwrap();
+        assert_eq!(features(&r), (now.voice, now.messaging));
+        (now.voice, now.messaging)
+    };
+    assert_eq!(set(None, None), (true, true));
+    assert_eq!(set(None, Some(false)), (true, false));
+    assert_eq!(set(Some(true), None), (true, false));
+    assert_eq!(set(Some(false), None), (false, false));
+    assert_eq!(set(None, Some(true)), (false, true));
+    let changes = audited
+        .lock_ok()
+        .iter()
+        .filter(|(who, what)| who == "ann" && what == "voice.settings")
+        .count();
+    assert_eq!(changes, 3, "a call that changes nothing isn't one");
+    // App data's by itself, whatever the other two are.
+    let now = super::set_features(r.voice(), None, None, Some(false), "ann").unwrap();
+    assert_eq!((now.voice, now.messaging, now.data), (false, true, false));
+    let e = super::send_data(r.voice(), &["person:ann".into()], "t", "p").unwrap_err();
+    assert_eq!(e.code, crate::Code::TurnedOff);
+    let now = super::set_features(r.voice(), Some(false), Some(false), Some(true), "ann").unwrap();
+    assert_eq!((now.voice, now.messaging, now.data), (false, false, true));
+    let sent = super::send_data(r.voice(), &["person:ann".into()], "t", "p").unwrap();
+    assert_eq!(sent, 0, "nobody is connected");
+    let e = super::send_data(r.voice(), &["person:ann".into()], "no spaces", "p").unwrap_err();
+    assert_eq!(e.code, crate::Code::BadRequest);
+    assert!(super::sessions(r.voice()).unwrap().is_empty());
+    let e = super::set_features(None, Some(true), None, None, "ann").unwrap_err();
+    assert_eq!(e.code, crate::Code::NotRunning);
+    stopped(r);
+}
+
+/// Voice dropped by the site's program within a call to it (the last handle let go there)
+/// stops, and that call returns.
+#[test]
+fn voice_may_be_dropped_in_a_call_to_the_program() {
+    use idn_common::sync::LockOk as _;
+    use idn_voice::data::{DataFrom, DataHost, DataReply, DataRequest, SessionEvent};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[derive(Default)]
+    struct Holds {
+        running: std::sync::Mutex<Option<Running>>,
+        dropped: AtomicBool,
+    }
+    impl DataHost for Holds {
+        fn request(&self, _: DataRequest, _: DataReply) {}
+        fn session(&self, _: SessionEvent, _: DataFrom) {
+            let r = self.running.lock_ok().take();
+            if r.is_some() {
+                drop(r);
+                self.dropped.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    let dir = idn_common::testing::TempDir::new("idn-sm-voice-dropped-within");
+    let a = authority_in(&dir);
+    let r = started(&dir.join("sm"), &a, (true, None), &Arc::default()).unwrap();
+    let store = r.store.clone().unwrap();
+    let v = r.voice().unwrap();
+    let holds = Arc::new(Holds::default());
+    *holds.running.lock_ok() = Some(r);
+    v.set_data_host(Some(holds.clone()));
+    let ann = idn_voice::hub::Who {
+        name: "ann".into(),
+        user: true,
+        ..Default::default()
+    };
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    // (Told at the next tick.)
+    v.hub.connect(ann, tx).unwrap();
+    drop(v);
+    let within = std::time::Duration::from_secs(20);
+    idn_common::testing::wait_for("Voice dropped", within, || {
+        holds.dropped.load(Ordering::Relaxed)
+    });
+    idn_common::testing::wait_for("its store closed", within, || store.is_closed());
 }

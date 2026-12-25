@@ -691,19 +691,9 @@ pub fn rel(dir: &Path, path: &Path) -> Option<String> {
 
 /// A free name for `name` in `folder`: itself, else "NAME (2).EXT", "NAME (3).EXT"…
 pub fn free_place(folder: &Path, name: &str) -> PathBuf {
-    let p = folder.join(name);
-    if !p.exists() {
-        return p;
-    }
-    // (A name that begins with a dot and has no other is all stem: ".notes (2)".)
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
-        _ => (name.to_owned(), String::new()),
-    };
-    (2..)
-        .map(|n| folder.join(format!("{stem} ({n}){ext}")))
-        .find(|p| !p.exists())
-        .expect("a free name")
+    folder.join(idn_common::fsutil::free_name(name, |n| {
+        folder.join(n).exists()
+    }))
 }
 
 pub(crate) fn mtime_of(m: &std::fs::Metadata) -> u64 {

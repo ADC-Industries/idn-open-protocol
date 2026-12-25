@@ -55,7 +55,7 @@ impl State {
         if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
             return Err("a preset's name: 1 to 60 characters".into());
         }
-        let receivers = presets::snapshot(&self.authority.node_reports());
+        let receivers = presets::snapshot(&self.named_reports());
         if receivers.is_empty() {
             return Err(Code::Conflict.why("no receivers in the site to save"));
         }
@@ -96,7 +96,7 @@ impl State {
             .into_iter()
             .find(|p| p["name"].as_str() == Some(name))
             .ok_or_else(|| no_preset(name))?;
-        let reports = self.authority.node_reports();
+        let reports = self.named_reports();
         // The changes, by machine.
         let mut by_fp: std::collections::BTreeMap<
             String,
@@ -119,8 +119,14 @@ impl State {
         }
         let mut results = Vec::new();
         let mut total = 0;
-        for (fp, (machine, changes)) in by_fp {
-            let result = if !reports.iter().any(|r| r.fingerprint == fp) {
+        for (fp, (saved_as, changes)) in by_fp {
+            let report = reports.iter().find(|r| r.fingerprint == fp);
+            // (Its name now; one that doesn't report, as it was saved.)
+            let machine = report
+                .and_then(|r| r.report.attr("name"))
+                .filter(|n| !n.is_empty())
+                .map_or(saved_as, str::to_owned);
+            let result = if report.is_none() {
                 "offline".to_owned()
             } else if changes.is_empty() {
                 "unchanged".to_owned()

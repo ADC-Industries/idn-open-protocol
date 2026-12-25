@@ -31,6 +31,7 @@ use crate::ffi::{
     address_wait,
 };
 use ffmpeg_sys_next as ff;
+use idn_common::backoff::Backoff;
 use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, PlanarFrame, Publisher};
 use idn_open_protocol::audio::pace::SiteRate;
 use idn_open_protocol::codec::{
@@ -159,6 +160,8 @@ pub enum PlayerState {
     Paused,
     /// At the end (not looping): the last picture stays on.
     Ended,
+    /// The file can't be read. A looped one ([`PlayerConfig::looped`]) is opened again
+    /// until it can, and is then playing again; any other has ended.
     Failed(String),
 }
 
@@ -215,24 +218,20 @@ struct Control {
     gpu: Mutex<Option<idn_open_protocol::gpu::GpuHandIn>>,
 }
 
-/// A file playing as an output. Dropping it stops the output.
-pub struct FilePlayer {
-    out: Arc<Output>,
-    ctl: Arc<Control>,
-    thread: Option<std::thread::JoinHandle<()>>,
+/// A media file opened, for [`FilePlayer::play`]: what an address may be waited for is
+/// over, and nothing plays or is sent yet.
+pub struct MediaFile {
+    path: String,
+    demux: Demuxer,
+    video: Option<usize>,
+    audio: Option<usize>,
+    pass: Result<PassThrough, String>,
 }
 
-impl FilePlayer {
-    /// Opens `path` and starts an output for it (`out_cfg`, whose frame rate becomes
-    /// the file's). With pass-through, the output offers the file's codec besides the
-    /// GPU's (`out_cfg.codec`'s policy is kept).
-    pub fn open(
-        publisher: &Publisher,
-        mut out_cfg: OutputConfig,
-        path: impl AsRef<Path>,
-        ff: Arc<Ffmpeg>,
-        mut cfg: PlayerConfig,
-    ) -> io::Result<Self> {
+impl MediaFile {
+    /// Opens `path` and reads what it holds; whether its own pictures can go out as they
+    /// are is looked at when `cfg` has pass-through (the rest of `cfg` isn't used here).
+    pub fn open(path: impl AsRef<Path>, cfg: &PlayerConfig) -> io::Result<Self> {
         let path = path.as_ref().to_string_lossy().into_owned();
         let mut demux = Demuxer::open(&path)?;
         // (Read a little before it plays: not waited for longer than the opening.)
@@ -249,6 +248,58 @@ impl FilePlayer {
         };
         demux.rewind()?;
         demux.set_read_timeout(None);
+        Ok(MediaFile {
+            path,
+            demux,
+            video,
+            audio,
+            pass,
+        })
+    }
+
+    /// Its path or address, as opened.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+/// A file playing as an output. Dropping it stops the output.
+pub struct FilePlayer {
+    out: Arc<Output>,
+    ctl: Arc<Control>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FilePlayer {
+    /// Opens `path` and starts an output for it (`out_cfg`, whose frame rate becomes
+    /// the file's). With pass-through, the output offers the file's codec besides the
+    /// GPU's (`out_cfg.codec`'s policy is kept).
+    pub fn open(
+        publisher: &Publisher,
+        out_cfg: OutputConfig,
+        path: impl AsRef<Path>,
+        ff: Arc<Ffmpeg>,
+        cfg: PlayerConfig,
+    ) -> io::Result<Self> {
+        Self::play(publisher, out_cfg, MediaFile::open(path, &cfg)?, ff, cfg)
+    }
+
+    /// Starts an output for `file`, opened before (with the same pass-through as `cfg` has),
+    /// as [`open`](Self::open) does: no address is waited for here.
+    pub fn play(
+        publisher: &Publisher,
+        mut out_cfg: OutputConfig,
+        file: MediaFile,
+        ff: Arc<Ffmpeg>,
+        mut cfg: PlayerConfig,
+    ) -> io::Result<Self> {
+        let MediaFile {
+            demux,
+            video,
+            audio,
+            pass,
+            ..
+        } = file;
         if let Some(v) = video {
             let (n, d) = demux.streams[v].frame_rate;
             if n > 0 && d > 0 {
@@ -313,6 +364,7 @@ impl FilePlayer {
             .spawn(move || {
                 let mut p = Play::new(demux, video, audio, pass.ok(), o, c.clone(), cfg, ff);
                 p.describe = own_colour;
+                p.comes_back = p.cfg.looped;
                 if let Err(e) = p.run() {
                     c.status.lock_ok().state = PlayerState::Failed(e.to_string());
                 }
@@ -502,7 +554,27 @@ struct Play {
     /// The output is still to be described as the first decoded picture says
     /// ([`Play::say_colour`]).
     describe: bool,
+    /// A read error doesn't end it: the file is opened again ([`Play::lost`]).
+    comes_back: bool,
+    /// The file can't be read now.
+    away: Option<Away>,
+    /// The waits before opening it again, from the start after each whole pass.
+    away_waits: Backoff,
 }
+
+/// A looped file that can't be read, on a network share that went away, say.
+#[derive(Debug, Clone, Copy)]
+struct Away {
+    /// When to open it again.
+    again: Instant,
+    /// Where it then starts (µs from the file's start).
+    at: i64,
+}
+
+/// The first wait before a looped file that couldn't be read is opened again, and the
+/// longest.
+const AWAY_FIRST: Duration = Duration::from_millis(500);
+const AWAY_MOST: Duration = Duration::from_secs(10);
 
 /// Decoding behind a file's sound ([`Play::picture_late`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -691,6 +763,9 @@ impl Play {
             last_picture: None,
             still: None,
             describe: false,
+            comes_back: false,
+            away: None,
+            away_waits: Backoff::new(AWAY_FIRST, AWAY_MOST),
         }
     }
 
@@ -701,6 +776,7 @@ impl Play {
     fn run(&mut self) -> io::Result<()> {
         let mut first_frame = true;
         while !self.ctl.stop.load(Ordering::Relaxed) {
+            self.open_again()?;
             self.commands()?;
             // Read ahead: about 300 ms of media decoded and waiting, and a few pictures on
             // their way to the download helpers at most (each holds a GPU surface). Never
@@ -711,16 +787,21 @@ impl Play {
             // waits behind fewer queued without them (300 ms of them was the 0.5 s a
             // SpeedHQ receiver waited for its first picture).
             let read_ahead = if self.warm_idle() { 80_000 } else { 300_000 };
-            while self.ahead() < read_ahead
+            while self.away.is_none()
+                && self.ahead() < read_ahead
                 && self.queue.len() < 64
                 && !self.downloads_full()
                 && !self.due_soon()
                 && (self.pictures_fit() || self.sound_short())
             {
-                if self.at_end && (!self.cfg.looped || !self.loop_around()?) {
-                    break;
+                match self.read_on() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        self.lost(e, 0)?;
+                        break;
+                    }
                 }
-                self.read_one()?;
             }
             if self.paused {
                 // The GPU's pictures reach the queue only from the download helpers: taken
@@ -748,9 +829,21 @@ impl Play {
                     self.collect_downloads(Some(Duration::from_millis(20)));
                     continue;
                 }
+                if self.away.is_some() {
+                    // (The output keeps its last picture.)
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
                 if self.at_end {
-                    if self.cfg.looped && self.loop_around()? {
-                        continue;
+                    if self.cfg.looped {
+                        match self.loop_around() {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(e) => {
+                                self.lost(e, 0)?;
+                                continue;
+                            }
+                        }
                     }
                     self.ctl.status.lock_ok().state = PlayerState::Ended;
                     std::thread::sleep(Duration::from_millis(50));
@@ -831,6 +924,16 @@ impl Play {
     /// `wall0`.
     fn now_media(&mut self) -> i64 {
         self.media0 + self.clock.since(self.wall0).as_micros() as i64
+    }
+
+    /// The next packet, a looped file's from its start again after the last. `false` at
+    /// the end.
+    fn read_on(&mut self) -> io::Result<bool> {
+        if self.at_end && (!self.cfg.looped || !self.loop_around()?) {
+            return Ok(false);
+        }
+        self.read_one()?;
+        Ok(true)
     }
 
     fn read_one(&mut self) -> io::Result<()> {

@@ -417,7 +417,7 @@ impl Worker {
             }
         }
         let mut any = false;
-        while let Some((f, ts, gpu)) = self.dec.receive_owned()? {
+        while let Some((f, ts, gpu)) = self.dec.receive_owned_or_skip()? {
             any = true;
             if !gpu && self.dec.uses_device() && !self.told_software {
                 // Opened on the GPU, decoded in software: FFmpeg's own fallback for a
