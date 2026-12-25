@@ -517,7 +517,7 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
     // Manager: a container would only start again and again.
     if let Some(pw) = idn_site_manager::env_site_password() {
         let replaced = idn_site_manager::users::replaces_another(sm.data_dir(), &pw);
-        match sm.set_admin_password(&pw) {
+        match sm.reset_admin_password(&pw) {
             Ok(()) => idn_open_protocol::log::log(idn_site_manager::users::env_password_set_line(
                 replaced,
             )),

@@ -74,8 +74,9 @@ pub(super) fn note_talkers(talkers: &Mutex<super::Talkers>, tx: &str, xml: &str)
 }
 
 /// Watches the plugin host: started again when it stops (the strips pass on dry
-/// meanwhile, and their plugins come back with their last state); plugins' states read
-/// about once a second while they change.
+/// meanwhile, and their plugins come back with their last state); plugins that couldn't be
+/// loaded tried again now and then; plugins' states read about once a second while they
+/// change.
 pub(super) fn watch_plugins(sh: &Arc<Shared>) {
     let mut tick = 0u64;
     let mut last_restart: Option<Instant> = None;
@@ -133,11 +134,18 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>) {
         {
             restarts.reset();
         }
+        // A plugin that couldn't be loaded, tried again in its turn (its strip plays on
+        // without its plugins until it loads). Not while an export runs: its sound would
+        // change in the middle.
+        if !sh.plugins.stopped() && !sh.render.running() && sh.plugins.retry_due() {
+            sync_plugins(sh, false);
+        }
         if tick.is_multiple_of(4) {
             // The failure watch (§M.27), each second.
             super::problems::watch(sh);
             store_states(sh, false, None);
             save_desk(sh, &mut saved);
+            save_again(sh);
             rate_moved(sh, &mut saved, &mut rate_said);
             // (A lost output card is opened again in place, as the input is: card.rs.)
             // `restart` (§M.28): saved, then started again at once by the supervisor (a
@@ -242,17 +250,73 @@ pub(super) fn save_desk(sh: &Shared, last: &mut SavedDesk) {
         return;
     };
     if b == last.bytes {
+        // (Changed back to what the file holds since a save that failed.)
+        note_saved(sh, DESK_FILE, Ok(()));
         last.from = Some(s);
         return;
     }
-    let ok = idn_common::fsutil::write_atomic(&dir.join(DESK_FILE), &b);
-    match ok {
-        Ok(()) => {
-            last.bytes = b;
-            last.from = Some(s);
-        }
-        Err(e) => idn_open_protocol::log::log(&format!("mixer: can't save the desk: {e}")),
+    let done = idn_common::fsutil::write_atomic(&dir.join(DESK_FILE), &b);
+    if done.is_ok() {
+        last.bytes = b;
+        last.from = Some(s);
     }
+    note_saved(sh, DESK_FILE, done);
+}
+
+/// Keeps what saving `file` came to: one that couldn't be saved is a problem
+/// (`state_not_saved`) until it is, said in the log once and once more when it is saved.
+fn note_saved(sh: &Shared, file: &'static str, done: io::Result<()>) {
+    let mut unsaved = sh.unsaved.lock_ok();
+    match done {
+        Ok(()) => {
+            if unsaved.remove(file).is_none() {
+                return;
+            }
+            idn_open_protocol::log::log(&format!("mixer: {file} is saved again"));
+        }
+        Err(e) => {
+            let e = e.to_string();
+            let was = unsaved.insert(file, e.clone());
+            if was.as_ref() == Some(&e) {
+                return;
+            }
+            if was.is_none() {
+                idn_open_protocol::log::log(&format!(
+                    "mixer: {file} couldn't be saved: {e} (what is kept there is out of date)"
+                ));
+            }
+        }
+    }
+    drop(unsaved);
+    sh.version.bump();
+}
+
+/// The small files that couldn't be saved, tried again (the desk's settings are by
+/// [`save_desk`], each second).
+fn save_again(sh: &Shared) {
+    let unsaved: Vec<&str> = sh.unsaved.lock_ok().keys().copied().collect();
+    if unsaved.contains(&SWITCHERS_FILE) {
+        save_switchers(sh);
+    }
+    if unsaved.contains(&SNAPSHOT_FILE) {
+        save_snapshot_name(sh);
+    }
+}
+
+/// Writes the name of the snapshot last saved or recalled.
+pub(super) fn save_snapshot_name(sh: &Shared) {
+    let Some(dir) = &sh.cfg.state_dir else {
+        return;
+    };
+    // One writer at a time, the name read inside it, as `save_desk`.
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _one = SAVING.lock_ok();
+    let Some(name) = sh.snapshot.lock_ok().clone() else {
+        return;
+    };
+    let done = std::fs::create_dir_all(dir)
+        .and_then(|()| idn_common::fsutil::write_atomic(&dir.join(SNAPSHOT_FILE), name.as_bytes()));
+    note_saved(sh, SNAPSHOT_FILE, done);
 }
 
 pub(super) fn save_switchers(sh: &Shared) {
@@ -265,8 +329,9 @@ pub(super) fn save_switchers(sh: &Shared) {
     let _one = SAVING.lock_ok();
     let body = serde_json::to_vec_pretty(&*sh.switchers.lock_ok()).unwrap_or_default();
     // (Whole or not at all: a cut-off file lost every switcher.)
-    let _ = std::fs::create_dir_all(dir)
+    let done = std::fs::create_dir_all(dir)
         .and_then(|()| idn_common::fsutil::write_atomic(&dir.join(SWITCHERS_FILE), &body));
+    note_saved(sh, SWITCHERS_FILE, done);
 }
 
 /// Plugins' states read into the settings (those changed, or all), without a new version

@@ -123,8 +123,8 @@ pub(super) fn within(
 }
 
 /// Where a recording goes (§S.7): a name without a folder, or a relative path, in the
-/// recordings folder `recordings` (made if missing; none: the switcher's `files` folder);
-/// any file only inside the allowed folders `roots` (the recordings, media or switcher's
+/// recordings folder `base` (made if missing; without one, a caller gives the switcher's own
+/// files' folder, never its folder itself, which holds its credentials); any file only inside the allowed folders `roots` (the recordings, media or switcher's
 /// folder), its folder existing there (any absolute path, and relative ones with `..`,
 /// were written).
 /// A name already taken gets " (2)", " (3)", … before its extension: the muxer opened
@@ -133,16 +133,13 @@ pub(super) fn within(
 #[cfg(feature = "ffmpeg")]
 pub(super) fn recording_path(
     f: &str,
-    recordings: Option<&std::path::Path>,
+    base: &std::path::Path,
     roots: &[std::path::PathBuf],
 ) -> Result<NewFile, String> {
     let p = std::path::Path::new(f.trim());
     if p.as_os_str().is_empty() {
         return Err("file: a .mp4 or .mkv path".into());
     }
-    // (Without a home: the switcher's own files' folder, never its folder itself, which
-    // holds its credentials.)
-    let base = recordings.map_or_else(|| files_dir_in(&state_dir()), std::path::Path::to_path_buf);
     if !p.is_absolute() {
         // Its folder below the recordings folder made, for plain names only.
         let plain = p
@@ -150,15 +147,15 @@ pub(super) fn recording_path(
             .all(|c| matches!(c, std::path::Component::Normal(_)));
         let dir = match p.parent() {
             Some(d) if plain => base.join(d),
-            _ => base.clone(),
+            _ => base.to_path_buf(),
         };
         let _ = std::fs::create_dir_all(dir);
     }
     let mut roots = roots.to_vec();
-    if !roots.contains(&base) {
-        roots.push(base.clone());
+    if !roots.iter().any(|r| r == base) {
+        roots.push(base.to_path_buf());
     }
-    idn_common::fsutil::new_file_inside(&roots, p, Some(&base))
+    idn_common::fsutil::new_file_inside(&roots, p, Some(base))
         .map(free_name)
         .ok_or_else(|| not_allowed(f))
 }
@@ -314,6 +311,35 @@ pub(super) fn number_items(made: &mut Value, playing: &[idn_ffmpeg::player::List
     }
 }
 
+/// The files in `folder` ([`MediaFiles::listing`]) that `wanted` takes, by name (capitals
+/// or not), each named as the folder is: `FOLDER/NAME` for one named inside the media
+/// folder, else a full path.
+fn files_in(
+    folder: &str,
+    media: &MediaFiles,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Vec<String>, String> {
+    let relative = !std::path::Path::new(folder).is_absolute();
+    let mut found: Vec<String> = media
+        .listing(folder)?
+        .into_iter()
+        .map(|e| {
+            if relative {
+                format!(
+                    "{}/{}",
+                    folder.trim_end_matches(['/', '\\']),
+                    e.file_name().to_string_lossy()
+                )
+            } else {
+                e.path().to_string_lossy().into_owned()
+            }
+        })
+        .filter(|p| wanted(p))
+        .collect();
+    found.sort_by_key(|p| p.to_lowercase());
+    Ok(found)
+}
+
 /// A list as kept, from the API's JSON: its items each `{"path", "seconds"}`, with the `id`
 /// it was given with (paths, or such items; a folder's videos, sound files and pictures by
 /// name, read now; `from`: files separated by `|`, or a folder), `loop`, `shuffle`.
@@ -354,8 +380,6 @@ pub(super) fn list_made(v: &Value, media: &MediaFiles) -> Result<Value, String> 
                 "a list from the library: give its items (library:FOLDER/FILE each)".into(),
             );
         }
-        // A folder named inside the media folder keeps its items' names so too.
-        let relative = !std::path::Path::new(folder).is_absolute();
         let is_media = |p: &str| {
             let p = p.to_ascii_lowercase();
             is_picture(&p)
@@ -366,25 +390,8 @@ pub(super) fn list_made(v: &Value, media: &MediaFiles) -> Result<Value, String> 
                 .iter()
                 .any(|e| p.ends_with(e))
         };
-        let mut found: Vec<String> = media
-            .listing(folder)?
-            .into_iter()
-            .map(|e| {
-                if relative {
-                    format!(
-                        "{}/{}",
-                        folder.trim_end_matches(['/', '\\']),
-                        e.file_name().to_string_lossy()
-                    )
-                } else {
-                    e.path().to_string_lossy().into_owned()
-                }
-            })
-            .filter(|p| is_media(p))
-            .collect();
-        found.sort_by_key(|p| p.to_lowercase());
         items.extend(
-            found
+            files_in(folder, media, is_media)?
                 .into_iter()
                 .map(|p| json!({"path": p, "seconds": secs})),
         );
@@ -428,25 +435,7 @@ pub(super) fn slideshow_from_json(v: &Value, media: &MediaFiles) -> Result<Slide
                 "a slideshow from the library: give its pictures (library:FOLDER/FILE each)".into(),
             );
         }
-        let relative = !std::path::Path::new(folder).is_absolute();
-        let mut found: Vec<String> = media
-            .listing(folder)?
-            .into_iter()
-            .map(|e| {
-                if relative {
-                    format!(
-                        "{}/{}",
-                        folder.trim_end_matches(['/', '\\']),
-                        e.file_name().to_string_lossy()
-                    )
-                } else {
-                    e.path().to_string_lossy().into_owned()
-                }
-            })
-            .filter(|p| is_picture(p))
-            .collect();
-        found.sort_by_key(|p| p.to_lowercase());
-        pictures.extend(found);
+        pictures.extend(files_in(folder, media, is_picture)?);
     }
     if pictures.is_empty() {
         return Err("slideshow: no pictures (give pictures or a folder of them)".into());
@@ -511,6 +500,38 @@ mod tests {
             Some(dir.join(idn_common::fsutil::SETTINGS_BACKUPS))
         );
         assert_eq!(own_folders(dir, None).len(), 1);
+    }
+
+    /// A folder's files, for a slideshow (its pictures) and for a list (videos and sound
+    /// files too): by name, capitals or not, other files left out.
+    #[test]
+    fn a_folder_gives_its_files_by_name() {
+        let d = idn_common::testing::TempDir::new("switcher-folder-files");
+        for f in ["b.PNG", "A.jpg", "c.mp4", "notes.txt"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        let media = MediaFiles {
+            node: NodeCell::default(),
+            late: std::sync::atomic::AtomicBool::new(false),
+            roots: vec![d.path().to_path_buf()],
+            own: d.path().to_path_buf(),
+            library: Default::default(),
+            fetching: Arc::default(),
+            trying: Arc::default(),
+            asking: Arc::default(),
+        };
+        let v = json!({"folder": d.path()});
+        let names = |paths: Vec<String>| -> Vec<String> {
+            let name = |p: &String| p.rsplit(['/', '\\']).next().unwrap().to_owned();
+            assert!(paths.iter().all(|p| std::path::Path::new(p).is_absolute()));
+            paths.iter().map(name).collect()
+        };
+        let show = slideshow_from_json(&v, &media).unwrap();
+        assert_eq!(names(show.pictures), ["A.jpg", "b.PNG"]);
+        let list = list_made(&v, &media).unwrap();
+        let items = list["items"].as_array().unwrap();
+        let paths = items.iter().map(|i| i["path"].as_str().unwrap().to_owned());
+        assert_eq!(names(paths.collect()), ["A.jpg", "b.PNG", "c.mp4"]);
     }
 
     #[test]

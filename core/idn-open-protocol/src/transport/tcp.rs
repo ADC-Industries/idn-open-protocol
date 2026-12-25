@@ -1,7 +1,7 @@
 //! Multi-TCP media transport (spec §6.2): 6-byte chunk headers, sequence numbers striped
 //! over two connections per media type, and message reassembly.
 
-use super::udp::parse_owned;
+use super::udp::Assembly;
 use crate::frame::{Frame, FrameError, Limits};
 use std::collections::BTreeMap;
 use std::io::{self, IoSlice, Read, Write};
@@ -175,7 +175,7 @@ pub struct TcpReassembler {
     highest: u64,
     pending: BTreeMap<u64, (u8, Vec<u8>)>,
     pending_bytes: usize,
-    msg: Vec<u8>,
+    msg: Assembly,
     in_msg: bool,
     pub messages: u64,
     pub dropped: u64,
@@ -192,7 +192,7 @@ impl TcpReassembler {
             highest: 0,
             pending: BTreeMap::new(),
             pending_bytes: 0,
-            msg: Vec::new(),
+            msg: Assembly::default(),
             in_msg: false,
             messages: 0,
             dropped: 0,
@@ -261,7 +261,7 @@ impl TcpReassembler {
                 if self.in_msg {
                     self.dropped += 1;
                 }
-                self.msg.clear();
+                self.msg.start(None);
                 self.in_msg = true;
             }
             if !self.in_msg {
@@ -273,12 +273,11 @@ impl TcpReassembler {
                     "multi-TCP message too large",
                 ));
             }
-            self.msg.extend_from_slice(&data);
+            self.msg.push(&data);
             if flags & FLAG_LAST != 0 {
                 self.in_msg = false;
                 self.messages += 1;
-                out.push(parse_owned(std::mem::take(&mut self.msg), &self.limits));
-                self.msg.clear();
+                out.push(self.msg.finish(&self.limits));
             }
         }
         Ok(())
@@ -352,8 +351,7 @@ mod tests {
         let mut order = vec![chunks[1].clone(), chunks[0].clone()];
         order.extend(chunks[2..].iter().cloned());
         for c in &order {
-            r.push(chunk(&c[..]).unwrap().unwrap(), &mut out)
-                .unwrap();
+            r.push(chunk(&c[..]).unwrap().unwrap(), &mut out).unwrap();
         }
         assert_eq!(out.len(), 1);
         assert_eq!(out.pop().unwrap().unwrap(), f);
@@ -396,8 +394,7 @@ mod tests {
         r.push(chunk(&TICK[..]).unwrap().unwrap(), &mut out)
             .unwrap();
         for c in &order {
-            r.push(chunk(&c[..]).unwrap().unwrap(), &mut out)
-                .unwrap();
+            r.push(chunk(&c[..]).unwrap().unwrap(), &mut out).unwrap();
         }
         let got: Vec<Frame> = out.into_iter().map(Result::unwrap).collect();
         assert_eq!(got, frames);

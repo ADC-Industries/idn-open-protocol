@@ -36,8 +36,13 @@ impl Console {
                 .load_errors()
                 .into_iter()
                 .find(|e| e["strip"] == plugins::strip_name(chain))
-                .map(|e| e["error"].clone())
         });
+        // (Its words may differ since: the same plugin's is the same trouble.)
+        let had_already = |e: &Value| {
+            had.as_ref().is_some_and(|h| {
+                h["error"] == e["error"] || h["key"].is_string() && h["key"] == e["key"]
+            })
+        };
         let mut added = None;
         self.edit(false, |s| {
             let (list, chain) = plugins::strip(s, v)?;
@@ -90,8 +95,7 @@ impl Console {
         // and the strip's others, this one too, still run.)
         if let Some((chain, at, key)) = added
             && let Some(e) = self.shared.plugins.load_errors().iter().find(|e| {
-                e["strip"] == "host"
-                    || e["strip"] == plugins::strip_name(chain) && had.as_ref() != Some(&e["error"])
+                e["strip"] == "host" || e["strip"] == plugins::strip_name(chain) && !had_already(e)
             })
         {
             let e = e["error"].as_str().unwrap_or("").to_owned();

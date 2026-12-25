@@ -745,7 +745,8 @@ fn held_back(
 }
 
 /// `removed` days of `base` older than `keep_days` deleted; ended early when `stopped`
-/// says so. What can't be listed or deleted is logged and left for the next time.
+/// says so, asked within a day too where the place can: what is left of that day goes the
+/// next time, as does what can't be listed or deleted, which is logged.
 pub(crate) fn prune(place: &dyn Place, base: &str, keep_days: u32, stopped: &dyn Fn() -> bool) {
     let removed = join(base, "removed");
     // (Looked for first: `removed` is made only when a run first moves something there, and
@@ -773,7 +774,8 @@ pub(crate) fn prune(place: &dyn Place, base: &str, keep_days: u32, stopped: &dyn
             return;
         }
         if crate::backup::days_since_1970(&name).is_some_and(|day| day * 86_400 < keep)
-            && let Err(e) = place.remove_all(&join(&removed, &name))
+            && let Err(e) = place.remove_all_unless(&join(&removed, &name), stopped)
+            && trouble(&e) != Trouble::Stopped
             && !stopped()
         {
             idn_open_protocol::log::log(&format!("backup: {removed}/{name}: {e}"));

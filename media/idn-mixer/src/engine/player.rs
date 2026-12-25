@@ -77,12 +77,15 @@ impl Console {
             return Err(BUSY_SOUNDCHECK.into());
         }
         let events = sh.events.clone();
+        // (Read with the desk let go again: written into the config below, the guard
+        // lived until every file was open and the clock made no block meanwhile.)
+        let block = sh.desk.lock_ok().block();
         let p = Player::open(
             PlayerConfig {
                 root: self.tracks_dir(),
                 tracks: tracks.to_vec(),
                 rate: self.player_rate(),
-                block: sh.desk.lock_ok().block(),
+                block,
                 cache: self.state_or_program_dir().join("player-cache"),
             },
             Box::new(move |e: PlayerEvent| {

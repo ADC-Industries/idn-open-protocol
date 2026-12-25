@@ -1,5 +1,6 @@
 //! Mix versions: where they are kept, edits of their files, and the desk's version calls.
 
+use super::super::recording::To;
 use super::*;
 
 /// The desk's state folder (without one, the desk program's folder), whose `versions`
@@ -21,22 +22,17 @@ pub(super) fn versions_root(sh: &Shared) -> PathBuf {
         .unwrap_or_else(|| state_of(sh).join(mv::LOCAL_FOLDER))
 }
 
-/// The folder that keeps `store`'s mix versions of the recording in `dir`: the
-/// recording's own, or the desk's local one for it ([`mv::local_dir`]).
-pub(super) fn store_dir(sh: &Shared, dir: &Path, store: Store) -> PathBuf {
-    match store {
-        Store::Library => dir.to_owned(),
-        Store::Local => mv::local_dir(&versions_root(sh), dir),
-    }
+/// The two places this machine keeps the mix versions and edit lists of the recording in
+/// `dir` in: the recording's own folder, and the desk's local one for it
+/// ([`mv::local_dir`]).
+pub(in crate::engine) fn places(sh: &Shared, dir: &Path) -> Places {
+    Places::new(dir, mv::local_dir(&versions_root(sh), dir))
 }
 
 /// Where the mix version `name` of the recording in `dir` is kept: the desk's local place
 /// first, then the recording's folder; `None`: in neither.
 pub(super) fn version_found(sh: &Shared, dir: &Path, name: &str) -> Option<Store> {
-    let file = mv::version_file(name)?;
-    [Store::Local, Store::Library]
-        .into_iter()
-        .find(|s| store_dir(sh, dir, *s).join(&file).is_file())
+    places(sh, dir).find(NamedFiles::Mix, name)
 }
 
 /// Where a write of the mix version `name` of the recording in `dir` goes: where it is;
@@ -109,13 +105,14 @@ pub(in crate::engine) fn versions_on_list(
 ) -> usize {
     let _turn = EDITS.lock_ok();
     let mut any = 0;
+    let places = places(sh, dir);
     for store in [Store::Local, Store::Library] {
-        let at = store_dir(sh, dir, store);
-        for name in mv::versions(&at) {
-            let done = match Version::load(&at, &name, rate) {
+        let at = places.dir(store);
+        for name in NamedFiles::Mix.names(at) {
+            let done = match Version::load(at, &name, rate) {
                 Ok(Some(mut v)) if v.edit.as_deref() == Some(edit) => {
                     if f(&mut v) {
-                        v.save(&at)
+                        v.save(at)
                             .map(|()| true)
                             .map_err(|e| format!("mix version {name} couldn't be saved: {e}"))
                     } else {
@@ -185,7 +182,7 @@ impl Console {
     pub fn mix_open(&self, name: Option<&str>, store: Option<Store>) -> Result<(), String> {
         self.offline_only()?;
         if let Some(n) = name
-            && !mv::version_name_ok(n)
+            && !file_name_ok(n)
         {
             return Err("name: 1 to 40 letters, digits, - or _".into());
         }
@@ -244,22 +241,22 @@ impl Console {
     /// `.bak` too). Refused for the one open on the recording loaded.
     pub fn mix_delete(&self, recording: &str, name: &str) -> Result<(), String> {
         let dir = self.recording_dir(recording)?;
-        self.not_moving(&dir)?;
-        let file = mv::version_file(name).ok_or("name: 1 to 40 letters, digits, - or _")?;
+        self.not_in_use(&dir, To::Use)?;
+        if !file_name_ok(name) {
+            return Err("name: 1 to 40 letters, digits, - or _".into());
+        }
         if self.version_open_on(&dir, name) {
             return Err("the mix version is open: open another first (mix_open)".into());
         }
         let _turn = EDITS.lock_ok();
-        let store = version_found(&self.shared, &dir, name)
+        let places = places(&self.shared, &dir);
+        let store = places
+            .find(NamedFiles::Mix, name)
             .ok_or_else(|| format!("name: the recording has no mix version {name}"))?;
-        let at = store_dir(&self.shared, &dir, store);
-        std::fs::remove_file(at.join(&file))
+        NamedFiles::Mix
+            .remove(places.dir(store), name)
             .map_err(|e| format!("the mix version couldn't be deleted: {e}"))?;
-        let _ = std::fs::remove_file(at.join(format!("{file}.bak")));
-        if store == Store::Local {
-            // (The recording's local folder too, when that was its last.)
-            let _ = std::fs::remove_dir(&at);
-        }
+        places.tidy(store);
         self.bump();
         Ok(())
     }
@@ -296,8 +293,8 @@ impl Console {
                 .map(|(_, d)| d.clone())
                 .ok_or("recording: no recording is loaded")?,
         };
-        self.not_moving(&dir)?;
-        if !mv::version_name_ok(name) {
+        self.not_in_use(&dir, To::Use)?;
+        if !file_name_ok(name) {
             return Err("name: 1 to 40 letters, digits, - or _".into());
         }
         // (Under the lock a touch's writes take: none half way through the move.)
@@ -305,18 +302,14 @@ impl Console {
         let open = self.version_open_on(&dir, name);
         // (The one in the other place is the one moved, also when both places have the
         // name: then over the one there, which is refused without `replace`.)
-        let from = match to {
-            Store::Local => Store::Library,
-            Store::Library => Store::Local,
-        };
-        let has = |s: Store| {
-            mv::version_file(name).is_some_and(|f| store_dir(sh, &dir, s).join(f).is_file())
-        };
+        let from = to.other();
+        let places = places(sh, &dir);
+        let has = |s: Store| NamedFiles::Mix.there(places.dir(s), name);
         match (has(from), has(to)) {
             (false, true) => return Ok(()),
             (true, _) => {
-                let (a, b) = (store_dir(sh, &dir, from), store_dir(sh, &dir, to));
-                mv::move_version(name, &a, &b, replace).map_err(|e| {
+                let moved = places.move_to(NamedFiles::Mix, name, to, replace);
+                moved.map_err(|e| {
                     if e.kind() == io::ErrorKind::AlreadyExists {
                         format!(
                             "there is a mix version {name} stored {} already: replace: true \
@@ -327,10 +320,7 @@ impl Console {
                         format!("the mix version couldn't be moved: {e}")
                     }
                 })?;
-                if from == Store::Local {
-                    // (The recording's local folder too, when that was its last.)
-                    let _ = std::fs::remove_dir(&a);
-                }
+                places.tidy(from);
             }
             // (Open and not written yet: its first write goes there.)
             (false, false) if open => {}

@@ -3,7 +3,8 @@
 //! SOS alerts. Every change is audited; credentials and codes are never logged.
 
 use super::{
-    OverTls, admin, asked_here, bad, body_of, needs_https, not_here, safe_for_handsets, says_https,
+    OverTls, as_admin, asked_here, bad, body_of, failed, needs_https, not_here, off_runtime,
+    safe_for_handsets, says_https,
 };
 use crate::Voice;
 use crate::model::{AtExpiry, Driver};
@@ -221,25 +222,30 @@ async fn enrol(
             "too many tries; wait a minute",
         );
     };
-    match v.hub.handset_enrol(&b.code, &b.device) {
-        Ok((h, cred)) => {
-            v.hub.enrols.lock_ok().succeeded(tried);
-            v.hub.host.audit(
-                &format!("handset {}", h.name),
-                "voice.handset.enrol",
-                json!({"handset": h.id, "name": h.name, "device": h.device, "address": from.to_string()}),
-            );
-            credential_answer(&v, &headers, https, None, &h, &cred)
+    // (Its record's write and the host's addresses: off the runtime.)
+    off_runtime(v, headers, move |v, headers| {
+        match v.hub.handset_enrol(&b.code, &b.device) {
+            Ok((h, cred)) => {
+                v.hub.enrols.lock_ok().succeeded(tried);
+                v.hub.host.audit(
+                    &format!("handset {}", h.name),
+                    "voice.handset.enrol",
+                    json!({"handset": h.id, "name": h.name, "device": h.device, "address": from.to_string()}),
+                );
+                credential_answer(v, headers, https, None, &h, &cred)
+            }
+            Err(e) => super::err(StatusCode::FORBIDDEN, e),
         }
-        Err(e) => super::err(StatusCode::FORBIDDEN, e),
-    }
+    })
+    .await
+    .unwrap_or_else(failed)
 }
 
 async fn list(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    if let Err(e) = admin(&v, &headers) {
-        return e;
-    }
-    Json(json!(v.hub.handset_list())).into_response()
+    as_admin(v, headers, move |v, _, _| {
+        Json(json!(v.hub.handset_list())).into_response()
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -271,47 +277,47 @@ async fn add(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    let credential = match b.issue.as_deref().unwrap_or("code") {
-        "code" => false,
-        "credential" => true,
-        _ => return bad("issue: code or credential"),
-    };
-    let at_expiry = match at_expiry_of(b.at_expiry.as_deref()) {
-        Ok(a) => a.unwrap_or_default(),
-        Err(e) => return bad(e),
-    };
-    let https = says_https(&headers, peer.ip(), tls.is_some());
-    if credential && !safe_for_handsets(&v, &headers, peer.ip(), tls.is_some()) {
-        return needs_https(&v);
-    }
-    let h = match v.hub.handset_add_expiring(&b.name, b.expires_ms, at_expiry) {
-        Ok(h) => h,
-        Err(e) => return bad(e),
-    };
-    v.hub.host.audit(
-        &who.name,
-        "voice.handset.add",
-        json!({
-            "handset": h.id, "name": h.name, "issue": if credential { "credential" } else { "code" },
-            "expires_ms": h.expires_ms, "at_expiry": h.at_expiry,
-        }),
-    );
-    if credential {
-        match v.hub.handset_issue(&h.id) {
-            Ok((h, cred)) => credential_answer(&v, &headers, https, b.url, &h, &cred),
-            Err(e) => bad(e),
+    as_admin(v, headers, move |v, headers, who| {
+        let credential = match b.issue.as_deref().unwrap_or("code") {
+            "code" => false,
+            "credential" => true,
+            _ => return bad("issue: code or credential"),
+        };
+        let at_expiry = match at_expiry_of(b.at_expiry.as_deref()) {
+            Ok(a) => a.unwrap_or_default(),
+            Err(e) => return bad(e),
+        };
+        let https = says_https(headers, peer.ip(), tls.is_some());
+        if credential && !safe_for_handsets(v, headers, peer.ip(), tls.is_some()) {
+            return needs_https(v);
         }
-    } else {
-        let hours = v.hub.settings().code_hours as u64;
-        match v.hub.handset_code(&h.id, Duration::from_secs(hours * 3600)) {
-            Ok((h, code)) => code_answer(&v, &headers, https, b.url, &h, &code),
-            Err(e) => bad(e),
+        let h = match v.hub.handset_add_expiring(&b.name, b.expires_ms, at_expiry) {
+            Ok(h) => h,
+            Err(e) => return bad(e),
+        };
+        v.hub.host.audit(
+            &who.name,
+            "voice.handset.add",
+            json!({
+                "handset": h.id, "name": h.name,
+                "issue": if credential { "credential" } else { "code" },
+                "expires_ms": h.expires_ms, "at_expiry": h.at_expiry,
+            }),
+        );
+        if credential {
+            match v.hub.handset_issue(&h.id) {
+                Ok((h, cred)) => credential_answer(v, headers, https, b.url, &h, &cred),
+                Err(e) => bad(e),
+            }
+        } else {
+            let hours = v.hub.settings().code_hours as u64;
+            match v.hub.handset_code(&h.id, Duration::from_secs(hours * 3600)) {
+                Ok((h, code)) => code_answer(v, headers, https, b.url, &h, &code),
+                Err(e) => bad(e),
+            }
         }
-    }
+    })
+    .await
 }
 
 /// `POST /api/handsets/{handset}/code {url}`: a new enrolment code (enrolling with it
@@ -328,26 +334,25 @@ async fn new_code(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    let hours = v.hub.settings().code_hours as u64;
-    match v.hub.handset_code(&key, Duration::from_secs(hours * 3600)) {
-        Ok((h, code)) => {
-            v.hub.host.audit(
-                &who.name,
-                "voice.handset.code",
-                json!({"handset": h.id, "name": h.name}),
-            );
-            // (A body is optional: `{"url"}`.)
-            let url = serde_json::from_slice::<CodeBody>(&body)
-                .unwrap_or_default()
-                .url;
-            code_answer(&v, &headers, https, url, &h, &code)
+    as_admin(v, headers, move |v, headers, who| {
+        let hours = v.hub.settings().code_hours as u64;
+        match v.hub.handset_code(&key, Duration::from_secs(hours * 3600)) {
+            Ok((h, code)) => {
+                v.hub.host.audit(
+                    &who.name,
+                    "voice.handset.code",
+                    json!({"handset": h.id, "name": h.name}),
+                );
+                // (A body is optional: `{"url"}`.)
+                let url = serde_json::from_slice::<CodeBody>(&body)
+                    .unwrap_or_default()
+                    .url;
+                code_answer(v, headers, https, url, &h, &code)
+            }
+            Err(e) => refused(e),
         }
-        Err(e) => refused(e),
-    }
+    })
+    .await
 }
 
 /// `POST /api/handsets/{handset}/credential`: a new credential at once; the old one stops
@@ -366,21 +371,20 @@ async fn new_credential(
     if !safe_for_handsets(&v, &headers, peer.ip(), tls.is_some()) {
         return needs_https(&v);
     }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    match v.hub.handset_issue(&key) {
-        Ok((h, cred)) => {
-            v.hub.host.audit(
-                &who.name,
-                "voice.handset.credential",
-                json!({"handset": h.id, "name": h.name}),
-            );
-            credential_answer(&v, &headers, https, None, &h, &cred)
+    as_admin(v, headers, move |v, headers, who| {
+        match v.hub.handset_issue(&key) {
+            Ok((h, cred)) => {
+                v.hub.host.audit(
+                    &who.name,
+                    "voice.handset.credential",
+                    json!({"handset": h.id, "name": h.name}),
+                );
+                credential_answer(v, headers, https, None, &h, &cred)
+            }
+            Err(e) => refused(e),
         }
-        Err(e) => refused(e),
-    }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -407,83 +411,84 @@ async fn update(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    let expires = match &b.expires_ms {
-        None => None,
-        Some(Value::Null) => Some(None),
-        Some(t) => match t.as_i64() {
-            Some(t) => Some(Some(t)),
-            None => return bad("expires_ms: a time (Unix ms) or null"),
-        },
-    };
-    let at_expiry = match at_expiry_of(b.at_expiry.as_deref()) {
-        Ok(a) => a,
-        Err(e) => return bad(e),
-    };
-    if b.name.is_none() && expires.is_none() && at_expiry.is_none() {
-        return bad("nothing to change: name, expires_ms or at_expiry");
-    }
-    let Some(before) = v.hub.handset_find(&key) else {
-        return not_found("no such handset");
-    };
-    // (An expiry that can't be taken refused before the name changes.)
-    if let Some(Some(t)) = expires
-        && t <= crate::hub::now_ms()
-    {
-        return bad("expires_ms: a time ahead (Unix ms)");
-    }
-    let mut h = before.clone();
-    if let Some(name) = &b.name {
-        match v.hub.handset_rename(&h.id, name) {
-            Ok(n) => {
-                v.hub.host.audit(
-                    &who.name,
-                    "voice.handset.rename",
-                    json!({"handset": n.id, "from": before.name, "to": n.name}),
-                );
-                h = n;
-            }
-            Err(e) => return refused(e),
+    as_admin(v, headers, move |v, _, who| {
+        let expires = match &b.expires_ms {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(t) => match t.as_i64() {
+                Some(t) => Some(Some(t)),
+                None => return bad("expires_ms: a time (Unix ms) or null"),
+            },
+        };
+        let at_expiry = match at_expiry_of(b.at_expiry.as_deref()) {
+            Ok(a) => a,
+            Err(e) => return bad(e),
+        };
+        if b.name.is_none() && expires.is_none() && at_expiry.is_none() {
+            return bad("nothing to change: name, expires_ms or at_expiry");
         }
-    }
-    if expires.is_some() || at_expiry.is_some() {
-        match v.hub.handset_expiry(&h.id, expires, at_expiry) {
-            Ok(n) => {
-                v.hub.host.audit(
-                    &who.name,
-                    "voice.handset.expiry",
-                    json!({"handset": n.id, "name": n.name, "expires_ms": n.expires_ms, "at_expiry": n.at_expiry}),
-                );
-                h = n;
-            }
-            Err(e) => return refused(e),
+        let Some(before) = v.hub.handset_find(&key) else {
+            return not_found("no such handset");
+        };
+        // (An expiry that can't be taken refused before the name changes.)
+        if let Some(Some(t)) = expires
+            && t <= crate::hub::now_ms()
+        {
+            return bad("expires_ms: a time ahead (Unix ms)");
         }
-    }
-    Json(h.public(crate::hub::now_ms())).into_response()
+        let mut h = before.clone();
+        if let Some(name) = &b.name {
+            match v.hub.handset_rename(&h.id, name) {
+                Ok(n) => {
+                    v.hub.host.audit(
+                        &who.name,
+                        "voice.handset.rename",
+                        json!({"handset": n.id, "from": before.name, "to": n.name}),
+                    );
+                    h = n;
+                }
+                Err(e) => return refused(e),
+            }
+        }
+        if expires.is_some() || at_expiry.is_some() {
+            match v.hub.handset_expiry(&h.id, expires, at_expiry) {
+                Ok(n) => {
+                    v.hub.host.audit(
+                        &who.name,
+                        "voice.handset.expiry",
+                        json!({
+                            "handset": n.id, "name": n.name,
+                            "expires_ms": n.expires_ms, "at_expiry": n.at_expiry,
+                        }),
+                    );
+                    h = n;
+                }
+                Err(e) => return refused(e),
+            }
+        }
+        Json(h.public(crate::hub::now_ms())).into_response()
+    })
+    .await
 }
 
 async fn revoke(State(v): State<Voice>, headers: HeaderMap, Path(key): Path<String>) -> Response {
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    match v.hub.handset_revoke(&key) {
-        Ok(h) => {
-            v.hub.host.audit(
-                &who.name,
-                "voice.handset.revoke",
-                json!({"handset": h.id, "name": h.name}),
-            );
-            Json(h.public(crate::hub::now_ms())).into_response()
+    as_admin(v, headers, move |v, _, who| {
+        match v.hub.handset_revoke(&key) {
+            Ok(h) => {
+                v.hub.host.audit(
+                    &who.name,
+                    "voice.handset.revoke",
+                    json!({"handset": h.id, "name": h.name}),
+                );
+                Json(h.public(crate::hub::now_ms())).into_response()
+            }
+            Err(e) => not_found(e),
         }
-        Err(e) => not_found(e),
-    }
+    })
+    .await
 }
 
 /// `POST /api/handsets/{handset}/reinstate`: a revoked handset active again with the
@@ -496,21 +501,20 @@ async fn reinstate(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    match v.hub.handset_reinstate(&key) {
-        Ok(h) => {
-            v.hub.host.audit(
-                &who.name,
-                "voice.handset.reinstate",
-                json!({"handset": h.id, "name": h.name}),
-            );
-            Json(h.public(crate::hub::now_ms())).into_response()
+    as_admin(v, headers, move |v, _, who| {
+        match v.hub.handset_reinstate(&key) {
+            Ok(h) => {
+                v.hub.host.audit(
+                    &who.name,
+                    "voice.handset.reinstate",
+                    json!({"handset": h.id, "name": h.name}),
+                );
+                Json(h.public(crate::hub::now_ms())).into_response()
+            }
+            Err(e) => refused(e),
         }
-        Err(e) => refused(e),
-    }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -529,43 +533,41 @@ async fn talk(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    match v.hub.handset_talk(&key, b.channel, b.on) {
-        Ok(h) => {
-            v.hub.host.audit(
-                &who.name,
-                "voice.handset.talk",
-                json!({"handset": h.id, "name": h.name, "channel": b.channel, "on": b.on}),
-            );
-            Json(h.public(crate::hub::now_ms())).into_response()
+    as_admin(v, headers, move |v, _, who| {
+        match v.hub.handset_talk(&key, b.channel, b.on) {
+            Ok(h) => {
+                v.hub.host.audit(
+                    &who.name,
+                    "voice.handset.talk",
+                    json!({"handset": h.id, "name": h.name, "channel": b.channel, "on": b.on}),
+                );
+                Json(h.public(crate::hub::now_ms())).into_response()
+            }
+            Err(e) if e.starts_with("no handset") || e == "no such channel" => not_found(e),
+            Err(e) => bad(e),
         }
-        Err(e) if e.starts_with("no handset") || e == "no such channel" => not_found(e),
-        Err(e) => bad(e),
-    }
+    })
+    .await
 }
 
 async fn remove(State(v): State<Voice>, headers: HeaderMap, Path(key): Path<String>) -> Response {
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    match v.hub.handset_remove(&key) {
-        Ok(h) => {
-            v.hub.host.audit(
-                &who.name,
-                "voice.handset.remove",
-                json!({"handset": h.id, "name": h.name}),
-            );
-            Json(json!({})).into_response()
+    as_admin(v, headers, move |v, _, who| {
+        match v.hub.handset_remove(&key) {
+            Ok(h) => {
+                v.hub.host.audit(
+                    &who.name,
+                    "voice.handset.remove",
+                    json!({"handset": h.id, "name": h.name}),
+                );
+                Json(json!({})).into_response()
+            }
+            Err(e) => not_found(e),
         }
-        Err(e) => not_found(e),
-    }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -582,24 +584,23 @@ async fn driver(State(v): State<Voice>, headers: HeaderMap, Json(b): Json<Driver
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    if v.hub.handset_find(&b.handset).is_none() {
-        return not_found(format!("no handset {}", b.handset.trim()));
-    }
-    match v.hub.assign_driver(&b.handset, b.driver, &who.name) {
-        Ok(r) => Json(r).into_response(),
-        Err(e) => bad(e),
-    }
+    as_admin(v, headers, move |v, _, who| {
+        if v.hub.handset_find(&b.handset).is_none() {
+            return not_found(format!("no handset {}", b.handset.trim()));
+        }
+        match v.hub.assign_driver(&b.handset, b.driver, &who.name) {
+            Ok(r) => Json(r).into_response(),
+            Err(e) => bad(e),
+        }
+    })
+    .await
 }
 
 async fn sos_list(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    if let Err(e) = admin(&v, &headers) {
-        return e;
-    }
-    Json(json!(v.hub.sos_list())).into_response()
+    as_admin(v, headers, move |v, _, _| {
+        Json(json!(v.hub.sos_list())).into_response()
+    })
+    .await
 }
 
 /// (A field it doesn't know is refused, by its name: a mistyped `by` left unread
@@ -623,20 +624,19 @@ async fn sos_ack(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    let body: AckBody = match body_of(&body) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
-    let by = body
-        .by
-        .filter(|b| crate::model::valid_name(b))
-        .unwrap_or_else(|| who.name.clone());
-    match v.hub.sos_ack(id, &by, None) {
-        Ok(()) => Json(json!({})).into_response(),
-        Err(e) => not_found(e),
-    }
+    as_admin(v, headers, move |v, _, who| {
+        let body: AckBody = match body_of(&body) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
+        let by = body
+            .by
+            .filter(|b| crate::model::valid_name(b))
+            .unwrap_or_else(|| who.name.clone());
+        match v.hub.sos_ack(id, &by, None) {
+            Ok(()) => Json(json!({})).into_response(),
+            Err(e) => not_found(e),
+        }
+    })
+    .await
 }

@@ -252,13 +252,7 @@ impl Drop for Ingest {
         self.stop.store(true, Ordering::Relaxed);
         // Its demuxer is interrupted by `stop` (a listener waiting for its caller too).
         if let Some(t) = self.thread.take() {
-            let until = Instant::now() + Duration::from_secs(2);
-            while !t.is_finished() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if t.is_finished() {
-                let _ = t.join();
-            }
+            idn_common::worker::join_within(t, Duration::from_secs(2));
         }
     }
 }

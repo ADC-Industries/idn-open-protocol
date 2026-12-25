@@ -104,18 +104,54 @@ pub(crate) type Notices = Arc<dyn Fn(&str, &serde_json::Value) + Send + Sync>;
 
 /// Voice's view of the Site Manager. (The API's state only weakly: Voice's tasks never
 /// hold it up, or the last of it could go on Voice's own threads as Voice shut down.)
-struct SiteHost(
-    Parts,
-    std::sync::Mutex<std::collections::HashMap<String, User>>,
-);
+struct SiteHost(Parts, std::sync::Mutex<Kept>);
+
+/// What [`SiteHost`] last read, given while it can't be read: a moment's failure ends
+/// nobody's login or session.
+#[derive(Default)]
+struct Kept {
+    /// Tokens a sign-in was last answered for, with who.
+    tokens: std::collections::HashMap<String, User>,
+    /// The site's users as last listed.
+    users: Option<Vec<(String, Role)>>,
+    /// Each name's password stamp as last read.
+    stamps: std::collections::HashMap<String, u64>,
+}
 
 fn user(name: &str, role: Role) -> User {
     User::with_role(name, role.as_str(), role == Role::Admin)
 }
 
 impl SiteHost {
-    fn site_hash(&self) -> Option<String> {
-        crate::site_password_hash(&self.0.dir)
+    /// The site password's hash read now, its stamp kept.
+    fn site_hash(&self) -> std::io::Result<Option<String>> {
+        let hash = crate::read_site_password_hash(&self.0.dir)?;
+        self.keep_stamp(crate::users::ADMIN, hash.as_deref());
+        Ok(hash)
+    }
+
+    /// The stamp of `name`'s password hash as just read, kept (none: forgotten).
+    fn keep_stamp(&self, name: &str, hash: Option<&str>) -> Option<u64> {
+        use idn_common::sync::LockOk as _;
+        let stamp = hash.map(|h| idn_voice::password_stamp(h.as_bytes()));
+        let mut kept = self.1.lock_ok();
+        match stamp {
+            Some(s) => kept.stamps.insert(name.to_owned(), s),
+            None => kept.stamps.remove(name),
+        };
+        stamp
+    }
+
+    /// The site's users; as last listed while they can't be read.
+    fn listed(&self) -> Vec<(String, Role)> {
+        use idn_common::sync::LockOk as _;
+        match self.0.users.try_list() {
+            Ok(list) => {
+                self.1.lock_ok().users = Some(list.clone());
+                list
+            }
+            Err(_) => self.1.lock_ok().users.clone().unwrap_or_default(),
+        }
     }
 
     fn caller(&self, h: &HeaderMap) -> Option<(Role, String)> {
@@ -147,7 +183,7 @@ pub(crate) fn voice_token_ok(a: &Authority, users: &Users, tok: &str) -> bool {
     matches!(token_user(a, users, tok), Ok(Some(_)))
 }
 
-/// Tokens a sign-in was last answered for, kept so a moment the users can't be read
+/// The most [`Kept::tokens`]: they are kept so a moment the users can't be read
 /// doesn't end every phone's session (the re-check asks again within seconds).
 const TOKENS_KEPT: usize = 4096;
 
@@ -194,18 +230,18 @@ impl Host for SiteHost {
         let mut kept = self.1.lock_ok();
         match found {
             Ok(Some(u)) => {
-                if kept.len() >= TOKENS_KEPT && !kept.contains_key(token) {
-                    kept.clear();
+                if kept.tokens.len() >= TOKENS_KEPT && !kept.tokens.contains_key(token) {
+                    kept.tokens.clear();
                 }
-                kept.insert(token.to_owned(), u.clone());
+                kept.tokens.insert(token.to_owned(), u.clone());
                 Some(u)
             }
             Ok(None) => {
-                kept.remove(token);
+                kept.tokens.remove(token);
                 None
             }
             // As last answered (a token never answered: not now).
-            Err(()) => kept.get(token).cloned(),
+            Err(()) => kept.tokens.get(token).cloned(),
         }
     }
 
@@ -222,17 +258,21 @@ impl Host for SiteHost {
             name
         };
         // The Site Manager's limits (per address and per name): a guess through Voice
-        // counts as one through the API does. (Its turn is Voice's. A check that fails to
-        // run is taken back here and answered `TooMany`, so Voice's own count is too.)
-        let site = self.site_hash();
+        // counts as one through the API does. Its turn is Voice's, so it never waits here
+        // for the API's tries (they could hold all of Voice's turns): `Busy` instead. (So
+        // is a check that fails to run; taken back here and in Voice's own count.)
         let (n, r) = self.0.logins.check_as(from, shown, || {
-            idn_web::limits::caught(|| self.0.users.verify(name, password, site.as_deref()))
+            idn_web::limits::caught(|| {
+                self.0
+                    .users
+                    .check_login(name, password, || self.site_hash())
+            })
         })?;
         Ok(user(&n, r))
     }
 
     fn users(&self) -> Vec<User> {
-        idn_voice::site_users(self.0.users.list(), Role::Admin, user)
+        idn_voice::site_users(self.listed(), Role::Admin, user)
     }
 
     fn audit(&self, who: &str, action: &str, detail: serde_json::Value) {
@@ -251,19 +291,30 @@ impl Host for SiteHost {
     }
 
     fn password_stamp(&self, name: &str) -> Option<u64> {
+        use idn_common::sync::LockOk as _;
         // The built-in administrator's is the site password; anyone else's their own hash.
-        let hash = if name == crate::users::ADMIN {
-            self.site_hash()?
+        let admin = name == crate::users::ADMIN;
+        // (Asked at each sign-in: the users are listed from the first one on, so a later
+        // moment they can't be read has a list to give.)
+        if !admin && self.1.lock_ok().users.is_none() {
+            self.listed();
+        }
+        let hash = if admin {
+            self.site_hash()
         } else {
-            self.0.users.password_hash(name)?
+            self.0.users.password_hash(name)
         };
-        Some(idn_voice::password_stamp(hash.as_bytes()))
+        match hash {
+            Ok(h) => self.keep_stamp(name, h.as_deref()),
+            // As last read.
+            Err(_) => self.1.lock_ok().stamps.get(name).copied(),
+        }
     }
 
     fn publish(&self, topic: &str, body: &serde_json::Value, retain: bool) {
         if let Some(b) = &self.0.broker {
             let msg = idn_mqtt::Msg::new(
-                &format!("idn/site/voice/{topic}"),
+                &idn_mqtt::topic::site_voice(topic),
                 body.to_string().into_bytes(),
                 1,
                 retain,
@@ -522,6 +573,7 @@ impl Found {
                 h.settings_error().is_some(),
                 h.set_aside(),
                 h.recordings_cut_short(),
+                h.recordings_disk_low(),
             )
         })
     }
@@ -854,14 +906,15 @@ fn transcriber(
     let models = set
         .models_dir
         .clone()
-        .unwrap_or_else(|| dir.join(crate::link::server::MODELS_FOLDER));
+        .unwrap_or_else(|| idn_common::speech::models_dir(dir));
     let mut cfg = idn_captions::TranscribeConfig::new(models);
     cfg.engine.worker = set.worker.clone();
     cfg.engine.threads = set.threads;
     if set.in_process {
         cfg.engine.priority = idn_captions::Priority::Normal;
     }
-    idn_captions::Transcriber::start(cfg).map(idn_captions::voice::for_voice)
+    let t = idn_captions::Transcriber::start(cfg)?;
+    Ok(Arc::new(t))
 }
 
 /// Which files under `voice/rec` the store's copy of the state folder has

@@ -7,6 +7,10 @@
 
 use crate::Ffmpeg;
 use crate::ffi::{Demuxer, FileDecoder, Frame, Scaler};
+#[cfg(feature = "gpu")]
+use crate::gpu_planes::plane_sizes;
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+use crate::gpu_planes::read_back;
 use idn_open_protocol::api::{Output, OutputConfig, Publisher};
 use std::io;
 use std::sync::Arc;
@@ -886,18 +890,9 @@ impl OnGpu {
         taken: Option<i64>,
     ) {
         if output.samples_wanted() {
-            match pic.read_planes_kept(&self.hand, &self.down) {
-                Ok(data) => {
-                    let planes = pic
-                        .planes
-                        .iter()
-                        .zip(data)
-                        .map(|(p, d)| idn_open_protocol::shq::Plane {
-                            width: p.width as usize,
-                            height: p.height as usize,
-                            data: d,
-                        })
-                        .collect();
+            let sizes = plane_sizes(pic);
+            match read_back(&sizes, pic, &self.hand, &self.down) {
+                Ok(planes) => {
                     let _ = output.send_planes_gpu(
                         OnGpu::planar(w, h, planes, taken),
                         &pic.buffer,
@@ -907,17 +902,7 @@ impl OnGpu {
                 Err(e) => idn_open_protocol::log::log(&format!("capture: {e}")),
             }
         } else {
-            let sizes = pic
-                .planes
-                .iter()
-                .map(|p| idn_open_protocol::shq::Plane {
-                    width: p.width as usize,
-                    height: p.height as usize,
-                    data: Vec::new(),
-                })
-                .collect();
-            let f = OnGpu::planar(w, h, sizes, taken);
-            let _ = output.send_planes_gpu_sizes(f, &pic.buffer, &pic.planes);
+            OnGpu::send_sizes(output, w, h, pic, taken);
         }
     }
 
@@ -958,19 +943,22 @@ impl OnGpu {
             f.timestamp = taken;
             let _ = output.send_planes_gpu(f, &pic.buffer, &pic.planes);
         } else {
-            let sizes = pic
-                .planes
-                .iter()
-                .map(|p| idn_open_protocol::shq::Plane {
-                    width: p.width as usize,
-                    height: p.height as usize,
-                    data: Vec::new(),
-                })
-                .collect();
-            let f = OnGpu::planar(w, h, sizes, taken);
-            let _ = output.send_planes_gpu_sizes(f, &pic.buffer, &pic.planes);
+            OnGpu::send_sizes(output, w, h, &pic, taken);
         }
         Ok(true)
+    }
+
+    /// `pic` sent from the GPU with its planes' sizes only: nothing takes its samples in
+    /// memory.
+    fn send_sizes(
+        output: &Output,
+        w: usize,
+        h: usize,
+        pic: &idn_open_protocol::gpu::GpuPicture,
+        taken: Option<i64>,
+    ) {
+        let f = OnGpu::planar(w, h, plane_sizes(pic), taken);
+        let _ = output.send_planes_gpu_sizes(f, &pic.buffer, &pic.planes);
     }
 
     /// A 4:2:2 picture of `planes`, timestamped `taken` (`None`: when sent).
@@ -1002,16 +990,9 @@ impl Drop for Capture {
         // the read does.
         if let Some(t) = self.thread.take()
             && t.thread().id() != std::thread::current().id()
+            && !idn_common::worker::join_within(t, Duration::from_secs(3))
         {
-            let until = Instant::now() + Duration::from_secs(3);
-            while !t.is_finished() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if t.is_finished() {
-                let _ = t.join();
-            } else {
-                idn_open_protocol::log::log("capture: the device didn't let go in 3 s: left");
-            }
+            idn_open_protocol::log::log("capture: the device didn't let go in 3 s: left");
         }
     }
 }

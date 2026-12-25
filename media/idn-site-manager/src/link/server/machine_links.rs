@@ -154,13 +154,10 @@ impl SiteManager {
         // A machine connected twice (a reconnect racing the old link): the newer wins.
         static LINKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let me_id = LINKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(replaced) = self.go_online(&link, &fp, online, me_id) else {
-            return;
-        };
         // Counted until this task ends: a stop waits for its `Offline` to be journalled.
         let _running = super::LinkRunning::new(&self.0.life.links_running);
-        if let Some((old, _, _)) = replaced {
-            old.close("replaced by a newer link");
+        if !self.go_online(&link, &fp, online, me_id).await {
+            return;
         }
         self.emit(Event::Online(fp.clone()));
         self.start_link_tasks(&fp, &link, on_ws, me_id);
@@ -181,13 +178,18 @@ impl SiteManager {
         // audit line), off the runtime's workers.
         let (fp2, h2) = (fp.to_owned(), h.clone());
         let admitted = sidecar::blocking(self, move |sm| {
-            Ok(match sm.admit_machine(&fp2) {
-                Err(why) => Err(Some(why)),
-                Ok(()) => sm
-                    .machine(&fp2)
-                    .or_else(|| sm.record_at_link(&fp2, &h2))
-                    .ok_or(None),
-            })
+            if let Err(why) = sm.admit_machine(&fp2) {
+                return Ok(Err(Some(why)));
+            }
+            let m = sm
+                .machine(&fp2)
+                .or_else(|| sm.record_at_link(&fp2, &h2))
+                .ok_or(None);
+            // (Before its hello is answered: from here on it holds its certificate.)
+            if m.is_ok() {
+                sm.token_done(&fp2);
+            }
+            Ok(m)
         })
         .await
         .unwrap_or_else(|e| {
@@ -319,25 +321,46 @@ impl SiteManager {
         }
     }
 
-    /// The link put in the online list (the newer link of a machine wins): the link it
-    /// replaced, or `None` once it is closed for a machine no longer admitted.
-    fn go_online(
-        &self,
-        link: &Link,
-        fp: &str,
-        online: Online,
-        me_id: u64,
-    ) -> Option<Option<(Link, Online, u64)>> {
-        let mut on = self.0.online.lock_ok();
-        // Checked again under the lock: a revoke (or the stop) between the admission
-        // above and here would otherwise leave a revoked machine linked, its link
-        // missed by the revoke's own closing.
-        if let Err(why) = self.still_admitted(fp) {
-            drop(on);
-            link.close(why);
-            return None;
+    /// The link put in the online list (the newer link of a machine wins: the one it
+    /// replaces is closed). `false` once it is closed for a machine no longer admitted.
+    async fn go_online(&self, link: &Link, fp: &str, online: Online, me_id: u64) -> bool {
+        let new = (link.clone(), online, me_id);
+        let replaced = self.0.online.lock_ok().insert(fp.to_owned(), new);
+        let took_over = replaced.is_some();
+        if let Some((old, _, _)) = replaced {
+            old.close("replaced by a newer link");
         }
-        Some(on.insert(fp.to_owned(), (link.clone(), online, me_id)))
+        // Checked again now that it is in the list: a revoke (or the stop) between the
+        // admission above and here would otherwise leave a revoked machine linked. One that
+        // is seen here takes the link out; one after this finds it in the list. (Off the
+        // runtime's workers, and not under the list's lock: with a database that gives no
+        // answer, whoever asked who is online waited with it.)
+        let fp2 = fp.to_owned();
+        let admitted = sidecar::blocking(self, move |sm| Ok(sm.still_admitted(&fp2))).await;
+        let why = match admitted {
+            Ok(Ok(())) => return true,
+            Ok(Err(why)) => why,
+            Err(_) => "the Site Manager is stopping; try again",
+        };
+        self.off_the_list(fp, me_id);
+        link.close(why);
+        // The link it replaced said nothing of its end, this one being there. (With none
+        // replaced, the machine wasn't told online: an offline came from nowhere.)
+        if took_over {
+            self.tell_offline(fp, link.transport == "websocket").await;
+        }
+        false
+    }
+
+    /// The link `me_id` of the machine `fp` taken off the online list: `false` when it isn't
+    /// there (a newer link took over, or a revoke took it out).
+    fn off_the_list(&self, fp: &str, me_id: u64) -> bool {
+        let mut on = self.0.online.lock_ok();
+        let mine = on.get(fp).is_some_and(|(_, _, id)| *id == me_id);
+        if mine {
+            on.remove(fp);
+        }
+        mine
     }
 
     /// The tasks that follow a link while it lasts: what waits to go down, its files,
@@ -390,15 +413,7 @@ impl SiteManager {
     /// A link's end: taken off the online list unless a newer link took over, closed,
     /// and the machine's last-seen time kept and its `Offline` sent.
     async fn link_ended(&self, link: &Link, fp: String, me_id: u64, name: &str, why: String) {
-        let mine = {
-            let mut on = self.0.online.lock_ok();
-            let mine = on.get(&fp).is_some_and(|(_, _, id)| *id == me_id);
-            if mine {
-                on.remove(&fp);
-            }
-            mine
-        };
-        if !mine {
+        if !self.off_the_list(&fp, me_id) {
             return; // a newer link took over; it is still online
         }
         // (A link that timed out or went silent is closed here too, so its tasks end.)
@@ -414,24 +429,30 @@ impl SiteManager {
             sm.update_machine(&fp2, |m| m.last_seen_ms = wire::now_ms())
         })
         .await;
+        self.tell_offline(&fp, link.transport == "websocket").await;
+    }
+
+    /// The machine `fp`'s `Offline`, its link (`on_ws`: on the WebSocket) off the list; none
+    /// while a newer link is there.
+    async fn tell_offline(&self, fp: &str, on_ws: bool) {
         // A machine that moves from its WebSocket to QUIC closes the one and opens the
         // other some milliseconds later: no outage, so its next link is waited for, unless
         // the Site Manager stops (the stop's `Offline` is written before it returns).
-        if link.transport == "websocket" {
+        if on_ws {
             let until = tokio::time::Instant::now() + MOVE_WITHIN;
             while tokio::time::Instant::now() < until
                 && !self.stopping()
-                && !self.0.online.lock_ok().contains_key(&fp)
+                && !self.0.online.lock_ok().contains_key(fp)
             {
                 tokio::time::sleep(MOVE_LOOK).await;
             }
         }
         // (A newer link is its connection now: an `Offline` told after that link's `Online`,
         // which was no news, left the machine offline in the journal for good.)
-        if self.0.online.lock_ok().contains_key(&fp) {
+        if self.0.online.lock_ok().contains_key(fp) {
             return;
         }
-        self.emit(Event::Offline(fp));
+        self.emit(Event::Offline(fp.to_owned()));
     }
 
     pub(super) async fn handle_item(&self, fp: &str, it: Item) -> (u8, Vec<u8>) {

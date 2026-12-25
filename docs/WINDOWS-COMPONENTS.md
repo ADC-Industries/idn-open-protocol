@@ -447,7 +447,9 @@ Each step answers with an exit code (0: done) and a one-line result; run as admi
    `idn-node driver install audio` (section 13).
 8. Join the site, one of:
    - `idn-node join --token IDNJ1-…` (an enrolment token from the Site Manager: for
-     machines nobody will visit again). It waits for the service, up to 30 s.
+     machines nobody will visit again). It waits for the service, up to 30 s. `--token -` reads
+     it from standard input and `--token @FILE` from a file (neither shows in process
+     listings); `join` alone takes `IDN_JOIN_TOKEN`.
    - `idn-node join CODE` (a join code), or approval at the Site Manager (nothing to run
      here).
 9. Secrets a module needs, from standard input, never on a command line:

@@ -7,8 +7,10 @@
 //! sound data), so other audio editors show them; a track in parts has each marker in the
 //! part its sample falls in, at its place in that part.
 
-use super::{SESSION, Session};
+use super::Session;
 use idn_common::sync::LockOk as _;
+use idn_common::wav::{Chunk, WavChunks, WavFmt, chunks_to, marker_chunk_at, said_data};
+use idn_library::recording::RecordingFolder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -24,8 +26,9 @@ pub const FILE: &str = "markers.json";
 pub const DATA_MAX: usize = 1024;
 /// Markers in one recording, at most.
 pub const MARKERS_MAX: usize = 2000;
-/// A name, a colour and a kind, at most (characters).
-const NAME_MAX: usize = 200;
+/// A marker's name, at most (characters): a recording's, and one of an edit list.
+pub const NAME_MAX: usize = 200;
+/// A colour and a kind, at most (characters).
 const COLOR_MAX: usize = 32;
 const KIND_MAX: usize = 64;
 /// `markers.json` read, at most (bytes): the most markers, each with the most data.
@@ -70,7 +73,7 @@ pub struct MarkerFields {
 
 /// Text for a marker: trimmed, `None` when empty; refused when too long or with control
 /// characters (they go into the WAVs' labels).
-fn text(what: &str, v: &str, max: usize) -> Result<Option<String>, String> {
+pub(super) fn text(what: &str, v: &str, max: usize) -> Result<Option<String>, String> {
     let t = v.trim();
     if t.chars().count() > max {
         return Err(format!("{what}: at most {max} characters"));
@@ -331,20 +334,16 @@ pub fn listing(dir: &Path) -> Vec<Marker> {
 /// folder of other WAVs keeps its markers in `markers.json` alone). Every track tried;
 /// the first error said.
 pub fn write_wavs(dir: &Path, list: &MarkerList) -> io::Result<()> {
-    let b = match std::fs::read(dir.join(SESSION)) {
-        Ok(b) => b,
+    let folder = RecordingFolder::new(dir);
+    let manifest = match folder.manifest() {
+        Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let v: Value = serde_json::from_slice(&b).map_err(idn_common::err::invalid_data)?;
     let mut first = None;
-    for t in v["tracks"].as_array().into_iter().flatten() {
-        let file = t["file"].as_str().unwrap_or("");
-        // A file in the recording's folder only.
-        if file.is_empty() || file.contains(['/', '\\', ':', '\0']) || file == ".." {
-            continue;
-        }
-        if let Err(e) = write_track(&dir.join(file), list)
+    for file in manifest.tracks().filter_map(|t| t.file_anywhere()) {
+        let parts: Vec<PathBuf> = folder.parts(file).iter().map(|p| dir.join(p)).collect();
+        if let Err(e) = write_track(&parts, list)
             && first.is_none()
         {
             first = Some(idn_common::err::other(format_args!("{file}: {e}")));
@@ -353,27 +352,9 @@ pub fn write_wavs(dir: &Path, list: &MarkerList) -> io::Result<()> {
     first.map_or(Ok(()), Err)
 }
 
-/// A track's file and its later parts (`<stem> part 2.wav`, …), in order.
-fn track_parts(path: &Path) -> Vec<PathBuf> {
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut parts = vec![path.to_owned()];
-    for n in 2.. {
-        let p = path.with_file_name(format!("{stem} part {n}.wav"));
-        if !p.is_file() {
-            break;
-        }
-        parts.push(p);
-    }
-    parts
-}
-
-/// One track's markers into its parts: each in the part its sample falls in (one at the
-/// very end, in the last).
-fn write_track(path: &Path, list: &MarkerList) -> io::Result<()> {
-    let parts = track_parts(path);
+/// One track's markers into its `parts`, in order: each in the part its sample falls in
+/// (one at the very end, in the last).
+fn write_track(parts: &[PathBuf], list: &MarkerList) -> io::Result<()> {
     let mut start = 0u64;
     for (i, p) in parts.iter().enumerate() {
         let mut f = OpenOptions::new().read(true).write(true).open(p)?;
@@ -454,39 +435,11 @@ fn put_u32(f: &mut File, at: u64, v: u32) -> io::Result<()> {
     f.write_all(&v.to_le_bytes())
 }
 
-/// Chunks: each one's id, start and whole length (with its pad byte, where the file has
-/// it).
-type Chunks = Vec<([u8; 4], u64, u64)>;
-
-/// The chunks from `at` to `end`, if that is what is there (each a four-character id and
-/// a size that fits).
-fn chunks_to(f: &mut File, mut at: u64, end: u64) -> io::Result<Option<Chunks>> {
-    let mut out = Vec::new();
-    while at < end {
-        if at + 8 > end {
-            return Ok(None);
-        }
-        let ch = read_at(f, at, 8)?;
-        let id = [ch[0], ch[1], ch[2], ch[3]];
-        if !id.iter().all(|c| (0x20..0x7f).contains(c)) {
-            return Ok(None);
-        }
-        let len = u64::from(u32_at(&ch, 4));
-        if at + 8 + len > end {
-            return Ok(None);
-        }
-        let whole = (8 + len + len % 2).min(end - at);
-        out.push((id, at, whole));
-        at += whole;
-    }
-    Ok(Some(out))
-}
-
-/// Whether a chunk is a marker chunk of the kind written here (`cue `, `LIST`/`adtl`).
-fn is_marker_chunk(f: &mut File, id: [u8; 4], at: u64, whole: u64) -> io::Result<bool> {
-    Ok(match &id {
+/// Whether `c` is a marker chunk of the kind written here (`cue `, `LIST`/`adtl`).
+fn is_marker_chunk(f: &mut File, c: &Chunk) -> io::Result<bool> {
+    Ok(match &c.id {
         b"cue " => true,
-        b"LIST" if whole >= 12 => read_at(f, at + 8, 4)? == b"adtl",
+        b"LIST" if c.len >= 4 => read_at(f, c.at, 4)? == b"adtl",
         _ => false,
     })
 }
@@ -495,64 +448,55 @@ fn is_marker_chunk(f: &mut File, id: [u8; 4], at: u64, whole: u64) -> io::Result
 fn layout(f: &mut File) -> io::Result<Layout> {
     let bad = |m: &str| idn_common::err::invalid_data(m.to_owned());
     let file_len = f.metadata()?.len();
-    let head = read_at(f, 0, 12)?;
-    if &head[..4] != b"RIFF" || &head[8..12] != b"WAVE" {
-        return Err(bad("not a WAV file"));
-    }
-    let riff = u32_at(&head, 4);
-    let (mut frame, mut fact, mut at) = (None, None, 12u64);
-    let (data_at, said) = loop {
-        if at + 8 > file_len {
-            return Err(bad("no data"));
-        }
-        let ch = read_at(f, at, 8)?;
-        let len = u32_at(&ch, 4);
-        let body = at + 8;
-        match &ch[..4] {
-            b"data" => break (body, len),
-            b"fmt " if (16..=1024).contains(&len) => {
-                let b = read_at(f, body, u64::from(len))?;
-                frame = Some(u64::from(u16::from_le_bytes([b[12], b[13]])));
+    let mut w = WavChunks::open(&mut *f)?.ok_or_else(|| bad("not a WAV file"))?;
+    let riff = w.riff();
+    let (mut frame, mut fact) = (None, None);
+    let data = loop {
+        let c = w.chunk()?.ok_or_else(|| bad("no data"))?;
+        match &c.id {
+            b"data" => break c,
+            b"fmt " if c.len <= 1024 => {
+                if let Some(f) = WavFmt::of(&w.contents(&c, c.len)?) {
+                    frame = Some(u64::from(f.align));
+                }
             }
-            b"fact" if len >= 4 => {
-                fact = Some((body, u32_at(&read_at(f, body, 4)?, 0)));
-            }
+            b"fact" if c.len >= 4 => fact = Some((c.at, u32_at(&w.contents(&c, 4)?, 0))),
             _ => {}
         }
-        at = body + u64::from(len) + u64::from(len % 2);
     };
     let frame = frame
         .filter(|&n| n > 0)
         .ok_or_else(|| bad("no format before the data"))?;
-    let room = file_len - data_at;
+    let room = file_len.saturating_sub(data.at);
     let whole = room / frame * frame;
-    let said64 = u64::from(said);
-    let said_end = data_at + said64 + said64 % 2;
-    let (data_len, chunks) = if said == 0 || said == u32::MAX || said64 > room {
+    let said_end = data.end();
+    let (data_len, chunks) = match said_data(data.len, room) {
         // A file cut off before its header was first brought up to date: the data runs
         // to the end.
-        (whole, Vec::new())
-    } else if said_end >= file_len {
-        (said64, Vec::new())
-    } else if let Some(c) = chunks_to(f, said_end, file_len)? {
-        (said64, c)
-    } else if u64::from(riff) + 8 == said_end
-        && said_end + 4 <= file_len
-        && matches!(&read_at(f, said_end, 4)?[..], b"cue " | b"LIST")
-    {
-        // Markers being written when it was cut off (the RIFF had been brought back to
-        // the data's end first): what follows is theirs, not sound.
-        (said64, Vec::new())
-    } else {
-        // A recording cut off between two updates of its header: its sound goes on past
-        // what the header says, to the end.
-        (whole, Vec::new())
+        None => (whole, Vec::new()),
+        Some(said) if said_end >= file_len => (said, Vec::new()),
+        Some(said) => {
+            if let Some(c) = chunks_to(f, said_end, file_len)? {
+                (said, c)
+            } else if u64::from(riff) + 8 == said_end && marker_chunk_at(f, said_end)? {
+                // Markers being written when it was cut off (the RIFF had been brought back
+                // to the data's end first): what follows is theirs, not sound.
+                (said, Vec::new())
+            } else {
+                // A recording cut off between two updates of its header: its sound goes on
+                // past what the header says, to the end.
+                (whole, Vec::new())
+            }
+        }
     };
     let mut kept = Vec::new();
-    for (id, at, n) in chunks {
-        if is_marker_chunk(f, id, at, n)? {
+    for c in chunks {
+        if is_marker_chunk(f, &c)? {
             continue;
         }
+        // (Whole: from its head to its pad byte, where the file has it.)
+        let at = c.at - 8;
+        let n = c.end().min(file_len) - at;
         if kept.len() as u64 + n > TAIL_MAX {
             return Err(bad("too much after the sound data"));
         }
@@ -565,8 +509,8 @@ fn layout(f: &mut File) -> io::Result<Layout> {
     Ok(Layout {
         file_len,
         riff,
-        data_at,
-        said,
+        data_at: data.at,
+        said: data.len,
         data_len,
         frame,
         fact,
@@ -628,21 +572,23 @@ pub fn wav_cues(path: &Path) -> io::Result<Vec<WavCue>> {
     let riff_end = (u64::from(l.riff) + 8).min(l.file_len);
     let mut points = Vec::new();
     let mut labels = BTreeMap::new();
-    let mut at = 12u64;
-    while at + 8 <= riff_end {
-        if at == l.data_at - 8 {
-            at = l.end();
-            continue;
-        }
-        let ch = read_at(&mut f, at, 8)?;
-        let len = u64::from(u32_at(&ch, 4));
-        let body = at + 8;
-        if body + len > riff_end || len > TAIL_MAX {
+    let mut w =
+        WavChunks::open(&mut f)?.ok_or_else(|| idn_common::err::invalid_data("not a WAV file"))?;
+    while let Some(c) = w.chunk()? {
+        if c.at > riff_end {
             break;
         }
-        match &ch[..4] {
+        if c.at == l.data_at {
+            w.go_on_at(l.end());
+            continue;
+        }
+        let len = u64::from(c.len);
+        if c.at + len > riff_end || len > TAIL_MAX {
+            break;
+        }
+        match &c.id {
             b"cue " if len >= 4 => {
-                let b = read_at(&mut f, body, len)?;
+                let b = w.contents(&c, c.len)?;
                 let n = u32_at(&b, 0) as usize;
                 for k in 0..n {
                     let o = 4 + 24 * k;
@@ -653,7 +599,7 @@ pub fn wav_cues(path: &Path) -> io::Result<Vec<WavCue>> {
                 }
             }
             b"LIST" if len >= 4 => {
-                let b = read_at(&mut f, body, len)?;
+                let b = w.contents(&c, c.len)?;
                 if &b[..4] == b"adtl" {
                     let mut o = 4;
                     while o + 8 <= b.len() {
@@ -672,7 +618,6 @@ pub fn wav_cues(path: &Path) -> io::Result<Vec<WavCue>> {
             }
             _ => {}
         }
-        at = body + len + len % 2;
     }
     Ok(points
         .into_iter()

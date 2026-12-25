@@ -22,6 +22,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 
 /// The timings `hello` gives (`link`), with the configuration's until then.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -118,6 +119,8 @@ pub(crate) struct State {
     /// the server's `joined`, forgotten at its refusal (`error`, `what` "join", naming the
     /// channel).
     pub(super) joining: VecDeque<Joining>,
+    /// The channels whose joining again was refused for now, waiting for their next try.
+    pub(super) rejoining: Vec<Rejoin>,
 }
 
 /// A join of the app's the server hasn't answered yet.
@@ -129,6 +132,20 @@ pub(crate) struct Joining {
     /// The app left the channel since: its answer is still to come (and is taken as
     /// this join's), but it is not remembered.
     pub cancelled: bool,
+    /// Joined again by the library on a fresh session (not the app's own join): how often
+    /// that was refused for now, so far.
+    pub again: Option<u32>,
+}
+
+/// A channel to be joined again after a wait ([`State::rejoining`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Rejoin {
+    pub channel: u32,
+    /// Its `join` command.
+    pub cmd: String,
+    /// How often it was refused for now.
+    pub refused: u32,
+    pub at: Instant,
 }
 
 impl State {
@@ -242,6 +259,7 @@ impl Shared {
             channel_sound: HashMap::new(),
             joined: BTreeMap::new(),
             joining: VecDeque::new(),
+            rejoining: Vec::new(),
         };
         let outbox =
             Mutex::new(Outbox::new(cfg.hold_mic_s, 20).with_cmd_limits(CmdLimits::of(&cfg)));
@@ -468,6 +486,7 @@ impl Shared {
             channel,
             cmd: json,
             cancelled: false,
+            again: None,
         });
         drop(ob);
         self.out_ready.notify_one();
@@ -479,6 +498,7 @@ impl Shared {
     pub fn left(&self, channel: u32) {
         let mut st = self.state.lock_ok();
         st.joined.remove(&channel);
+        st.rejoining.retain(|r| r.channel != channel);
         for j in st.joining.iter_mut().filter(|j| j.channel == channel) {
             j.cancelled = true;
         }
@@ -494,6 +514,8 @@ impl Shared {
             self.emit(Event::Error {
                 what: Some(d.what).filter(|w| !w.is_empty()),
                 error: d.why,
+                code: None,
+                channel: None,
             });
         }
     }
@@ -530,6 +552,7 @@ mod tests {
             channel_sound: HashMap::new(),
             joined: BTreeMap::new(),
             joining: VecDeque::new(),
+            rejoining: Vec::new(),
         };
         assert_eq!(
             st.resume(),

@@ -19,7 +19,7 @@ pub enum KeyStatus {
 
 /// The answer to a relayed request, as the relay gets it ([`super::Enrollment::
 /// key_answer`]): approved with the key, or refused with why.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyGrant {
     /// Approved: the key follows.
     pub approved: bool,
@@ -33,6 +33,29 @@ pub struct KeyGrant {
     pub engine: String,
     /// Why not (refused, or the request ended unanswered).
     pub error: String,
+}
+
+impl std::fmt::Debug for KeyGrant {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            approved,
+            id,
+            key: _,
+            scope,
+            engine,
+            error,
+        } = self;
+        f.debug_struct("KeyGrant")
+            .field("approved", approved)
+            .field("id", id)
+            .field("key", &idn_common::secret::Hidden)
+            .field("scope", scope)
+            .field("engine", engine)
+            .field("error", error)
+            .finish()
+    }
 }
 
 impl KeyGrant {
@@ -74,5 +97,57 @@ impl KeyGrant {
         } else {
             e.with_attr("error", &self.error)
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn a_debug_line_has_no_secret() {
+        let secret = || "hunter2".to_owned();
+        let grant = KeyGrant {
+            key: secret(),
+            ..KeyGrant::refused("no")
+        };
+        let line = format!("{:?}", grant);
+        assert!(!line.contains("hunter2"), "{line}");
+        let issued = crate::trust::IssuedCode {
+            id: 1,
+            code: secret(),
+            expires: 2,
+        };
+        let line = format!("{:?}", issued);
+        assert!(!line.contains("hunter2"), "{line}");
+        let code = crate::trust::codes::OneTimeCode {
+            code: secret(),
+            expires_ms: 2,
+            tries: 3,
+        };
+        let line = format!("{:?}", code);
+        assert!(!line.contains("hunter2"), "{line}");
+        let enrol = crate::trust::EnrollmentConfig {
+            discovery_server: "h:1".into(),
+            state_dir: "d".into(),
+            name: "n".into(),
+            role: crate::trust::DeviceRole::App,
+            passphrase: Some(secret()),
+        };
+        let line = format!("{:?}", enrol);
+        assert!(!line.contains("hunter2"), "{line}");
+        let handoff = crate::link::Handoff {
+            token: secret(),
+            ..Default::default()
+        };
+        let line = format!("{:?}", handoff);
+        assert!(!line.contains("hunter2"), "{line}");
+        let offer = crate::squic::Offer {
+            port: 1,
+            video_id: 2,
+            audio_id: 3,
+            token: [213; 16],
+        };
+        assert!(!format!("{offer:?}").contains("213"));
     }
 }

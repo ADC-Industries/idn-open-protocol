@@ -23,3 +23,5 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Securi
 [dev-dependencies]
 # Decoding what the JPEG encoder made, in its tests (MIT OR Apache-2.0 OR Zlib).
 zune-jpeg = "0.5"
+# The timer and the network of the runtimes `runtime` makes, in its tests.
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }

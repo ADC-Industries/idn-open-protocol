@@ -44,6 +44,7 @@ fn rig(latency_ms: u32) -> (Shared, Inner, LaneConfig, Mutex<LaneStats>) {
     };
     let inner = Inner {
         rate: None,
+        needed: needed::Needed::default(),
         servo: Servo::with_gains(10.0, 0.08, 0.0, 1000.0),
         last: None,
         hold_until: None,
@@ -260,6 +261,7 @@ fn a_lanes_lock_in_plain_words() {
         ("jump", "a jump in time"),
         ("measure", "the site clock came or went"),
         ("level", "the latency held changed"),
+        ("offset", "the sound moved against the clock"),
         ("other", "it has not been locked yet"),
     ] {
         let l = LaneLock {

@@ -41,7 +41,7 @@ cargo build --locked --release -p idn-cli -p idn-node --features idn-node/odbc \
   --example helper_host \
   || echo "lab tools: helper_host left out" >&2
 # A library with whisper as its transcriber, for the lab.
-cargo build --locked --release -p idn-captions --features library --example library_lab \
+cargo build --locked --release -p idn-captions --example library_lab \
   || echo "lab tools: library_lab left out" >&2
 # The Node with the SQL module's ODBC (unixODBC, libodbc2); the helper with remote
 # support's real screen capture (FFmpeg, from lib/). Each in a run of its own, so the Node

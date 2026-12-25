@@ -158,7 +158,7 @@ mod decode {
                 ))?);
             }
             self.pending.clear();
-            self.pending.resize(len as usize, 0.0);
+            self.pending.resize(len, 0.0);
             self.given = 0;
             if let Some(d) = self.dec.as_mut()
                 && d.decode_mono(Some(&p), false, &mut self.pending).is_err()
@@ -169,7 +169,7 @@ mod decode {
                 self.given = self.skip.min(self.pending.len());
                 self.skip -= self.given;
             }
-            self.at += u64::from(len);
+            self.at += len as u64;
             Ok(true)
         }
     }
@@ -204,8 +204,8 @@ mod decode {
         Ok((peaks(per_s, &bytes), lufs))
     }
 
-    /// [`analyse`] and its result kept in recording `id`'s entry: the entry as it is now,
-    /// or none when there is none.
+    /// [`analyse`] and its result kept with recording `id`: its entry as it is now, with its
+    /// waveform, or none when there is none.
     pub fn analyse_and_keep(hub: &Hub, id: u64) -> io::Result<Option<Transmission>> {
         let Some(t) = hub.store.transmission(id)? else {
             return Ok(None);
@@ -213,7 +213,7 @@ mod decode {
         let per_s = hub.settings().peaks_per_s;
         let (p, lufs) = analyse(hub, &t, per_s)?;
         hub.store.set_analysis(id, Some(p), lufs)?;
-        hub.store.transmission(id)
+        hub.store.transmission_with_peaks(id)
     }
 
     /// The thread that analyses each recording once its entry is written ([`Hub`] starts

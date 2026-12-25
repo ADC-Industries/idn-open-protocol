@@ -167,6 +167,7 @@ pub(super) fn shared(
         )),
         out,
         stop: AtomicBool::new(false),
+        unsaved: Mutex::default(),
         late: AtomicU64::new(0),
         start_late: WorstLate::default(),
         behind: Behind::new(behind_ms),
@@ -185,7 +186,8 @@ pub(super) fn shared(
                 .unwrap_or_else(idn_plugin_host::default_host_program),
         )
         .with_block(block)
-        .with_rate(rate),
+        .with_rate(rate)
+        .with_retry(cfg.plugin_retry.0, cfg.plugin_retry.1),
         syncing: Mutex::new(()),
         card_out: Arc::default(),
         card_time: Mutex::new(None),

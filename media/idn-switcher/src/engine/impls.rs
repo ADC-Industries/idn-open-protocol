@@ -28,6 +28,7 @@ impl Default for SwitcherConfig {
             data_timeout: Duration::from_secs(10),
             title_pictures_check: Duration::from_secs(2),
             restart_within: Duration::from_secs(60),
+            local_cue_web: false,
             data_access: crate::data::Access::default(),
         }
     }

@@ -161,6 +161,14 @@ pub trait Place: Send + Sync {
     /// Everything under `dir` removed, and `dir`; never the place's top.
     fn remove_all(&self, dir: &str) -> io::Result<()>;
 
+    /// [`Place::remove_all`], given up when `stop` says so, where the place can (a store
+    /// removes a folder object by object, for as long as there are any): what isn't removed
+    /// yet stays, whole, and the error is [`stopped`]'s.
+    fn remove_all_unless(&self, dir: &str, stop: &dyn Fn() -> bool) -> io::Result<()> {
+        let _ = stop;
+        self.remove_all(dir)
+    }
+
     /// What programs that ended in the middle of a write left under `dir`, a file half
     /// written or an upload not ended, removed when nothing came to it since `before` (Unix
     /// seconds): how many. A younger one may still be on its way. One that was to take the

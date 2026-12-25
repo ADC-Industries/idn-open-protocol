@@ -18,7 +18,7 @@ pub const VOICE_REC_FOLDER: &str = "voice/rec";
 pub const VOICE_REC_WORK: &str = "voice/rec-store";
 /// The folder under the state folder the transcripts' models are read from unless one is
 /// set ([`VoiceTranscripts::models_dir`]).
-pub const MODELS_FOLDER: &str = "models";
+pub use idn_common::speech::MODELS_FOLDER;
 
 /// Where Voice's recordings are kept ([`Config::voice_recordings`](super::Config)).
 #[derive(Debug, Clone, Default)]

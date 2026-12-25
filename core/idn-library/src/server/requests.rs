@@ -93,6 +93,10 @@ impl LibraryServer {
     ///   "path"}`;
     /// - `previews` `{on?, height?, kbps?}`: the preview copies' settings changed (none
     ///   given: as they are) → `{"on", "height", "kbps", "made_here"?, "error"?}`;
+    /// - `file` `{id}` or `{path}` (its library path): where the item's file is on this
+    ///   machine, for a program that plays it from there → `{"id", "path", "file"}`; refused
+    ///   with [`NO_SUCH_ITEM`] (one in the trash too), [`crate::ARCHIVED`] or [`COMING`] when
+    ///   there is none here;
     /// - any other library request by its name without `idn.library.` (`sets`, `merge`,
     ///   `fonts`, `check`…), with its fields.
     ///
@@ -144,6 +148,17 @@ impl LibraryServer {
                     })
             }
             "previews" => self.set_previews(v),
+            // (Only here, never over the site: a full path is of use on this machine only.)
+            "file" => {
+                refuse_unknown_fields("file", v, &["id", "path"])?;
+                match v["path"].as_str() {
+                    Some(p) => {
+                        let id = self.id_of(p).ok_or(NO_SUCH_ITEM)?;
+                        self.file_answer(&id)
+                    }
+                    None => self.file_answer(s("id")),
+                }
+            }
             "import" => {
                 // (Only a file in the uploads folder: the keeper may run as another user,
                 // and would otherwise move any file it can read into the library.)
@@ -168,7 +183,7 @@ impl LibraryServer {
                     .or_else(|| self.extended(&who, &kind, v))
                     .unwrap_or_else(|| {
                         Err(format!(
-                            "op {other:?}: rescan, set, move, delete, import, previews or a library request's name (sets, merge…)"
+                            "op {other:?}: rescan, set, move, delete, import, previews, file or a library request's name (sets, merge…)"
                         ))
                     })
             }

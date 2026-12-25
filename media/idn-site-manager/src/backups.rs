@@ -17,6 +17,7 @@
 //! machine is given it again.
 
 use super::*;
+use crate::saved::{Kept, read_kept, unread};
 use idn_common::code::said_as;
 use std::sync::Weak;
 
@@ -29,6 +30,11 @@ pub(super) const DEFAULT_FOLDER: &str = "backups";
 /// A backup file's name starts and ends so (only those are pruned).
 const PREFIX: &str = "site-backup-";
 const SUFFIX: &str = ".idnsite";
+
+/// How far ahead of now a backup's time may be for the next to be named after it
+/// ([`far_ahead`]), in seconds: the clocks changed, or another time zone (the furthest two
+/// are 26 hours apart).
+const AHEAD_MOST_S: i64 = 26 * 3600;
 
 /// The database's file in the Site Manager's folder: in a backup as a consistent copy of
 /// the open store, not the file as it is written ([`make`]).
@@ -199,15 +205,14 @@ pub(crate) fn stage(
             m.kind
         )));
     }
-    idn_open_protocol::backup::stage_with(
-        &files,
-        dir,
-        &others(dir, &crate::site_lists::devices_now(dir)),
-    )?;
-    idn_open_protocol::backup::stage_note(
-        dir,
-        &crate::tokens::restore_note(keep_api_keys, keep_login_tokens),
-    )?;
+    let devices = crate::site_lists::devices_now(dir)?;
+    idn_open_protocol::backup::stage_with(&files, dir, &others(dir, &devices))?;
+    let note = crate::tokens::restore_note(keep_api_keys, keep_login_tokens);
+    if let Err(e) = idn_open_protocol::backup::stage_note(dir, &note) {
+        // (Said to have failed: not put in place at the next start without that choice.)
+        let _ = idn_open_protocol::backup::unstage(dir);
+        return Err(e);
+    }
     Ok(m)
 }
 
@@ -306,7 +311,7 @@ pub(crate) fn voice_store_copy(vdir: &Path) -> io::Result<Option<Vec<u8>>> {
 
 /// The backups' passphrase in memory: never in a debug line, never in the schedule's file.
 #[derive(Clone, PartialEq, Default)]
-pub(super) struct Passphrase(String);
+pub(super) struct Passphrase(idn_common::secret::Secret);
 
 impl std::fmt::Debug for Passphrase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -336,7 +341,8 @@ fn load_passphrase(dir: &Path) -> Passphrase {
             .and_then(|k| k.open(&sealed))
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or_default(),
+            .unwrap_or_default()
+            .into(),
     )
 }
 
@@ -424,15 +430,19 @@ impl Default for Schedule {
     }
 }
 
-/// The schedule saved, or the default (a damaged file set aside and said, not read as
-/// "no backups" and saved over), after `log_name` when there is one.
-fn load(dir: &Path, log_name: Option<&str>) -> Schedule {
-    let mut s: Schedule = idn_common::fsutil::load_json(&dir.join(SCHEDULE_FILE))
-        .unwrap_or_else(|e| {
-            crate::link::server::log_as(log_name, &format!("backups: {e}"));
-            None
-        })
-        .unwrap_or_default();
+/// The schedule kept in `dir`, or the default when there is none.
+fn load(dir: &Path) -> Kept<Schedule> {
+    let read = read_kept(&dir.join(SCHEDULE_FILE), |b| {
+        serde_json::from_slice::<Schedule>(b).ok()
+    });
+    match read {
+        Kept::Read(s) => Kept::Read(Some(with_passphrase(dir, s.unwrap_or_default()))),
+        other => other,
+    }
+}
+
+/// `s` as read from its file, with the passphrase kept in `dir`.
+fn with_passphrase(dir: &Path, mut s: Schedule) -> Schedule {
     s.passphrase = load_passphrase(dir);
     if s.location.is_empty() {
         // (A folder is one in the location: kept without, it would be used in the next.)
@@ -483,7 +493,7 @@ fn own_prefix(host: &str, site: &str) -> String {
 /// that doesn't keep a file's own time), and its place among those of the same second, when
 /// it is a backup of the site `site` by its whole name: a host's name, whichever, the site's
 /// id ([`own_prefix`]), the time, then nothing (1) or a counter (`-2`, `-3`, …:
-/// [`free_name`]). A name with another site's id there, or with none, is not one.
+/// [`new_name`]). A name with another site's id there, or with none, is not one.
 fn own_made<'a>(name: &'a str, site: &str) -> Option<(&'a str, u32)> {
     let stem = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
     // (The last one: a host may be named anything.)
@@ -504,57 +514,93 @@ fn own_made<'a>(name: &'a str, site: &str) -> Option<(&'a str, u32)> {
     Some((&date[..15], n))
 }
 
-/// A new backup's file name in `folder` for `stamp` (our prefix and its time):
-/// `STAMP.idnsite`, or when that is taken (a second backup within the same second, which
-/// replaced the first) `STAMP-2.idnsite`, `STAMP-3.idnsite`, … (Backups are made one at
-/// a time: nothing takes the name between this look and its rename.)
-fn free_name(folder: &Path, stamp: &str) -> String {
-    let mut name = format!("{stamp}{SUFFIX}");
-    let mut n = 1u32;
-    while folder.join(&name).exists() {
-        n += 1;
-        name = format!("{stamp}-{n}{SUFFIX}");
+/// Now, as a backup's name has it: `YYYYMMDD-HHMMSS`, local time.
+fn stamp_now() -> String {
+    let t = idn_open_protocol::localtime::now();
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
+}
+
+/// The seconds from 1970 to `stamp` (`YYYYMMDD-HHMMSS`), taken as it stands: for the
+/// distance between two of them.
+fn stamp_secs(stamp: &str) -> i64 {
+    let n = |at: std::ops::Range<usize>| {
+        let part = stamp.get(at).and_then(|s| s.parse::<i64>().ok());
+        part.unwrap_or(0)
+    };
+    let days = idn_common::epoch::days_from_civil(n(0..4), n(4..6), n(6..8));
+    days * 86_400 + n(9..11) * 3600 + n(11..13) * 60 + n(13..15)
+}
+
+/// Whether a backup that says it was made at `made` is further ahead of `now` than local
+/// time can go back ([`AHEAD_MOST_S`]): the machine's clock was wrong then, or is now. Such a
+/// one counts as older than every other. (It counted as the newest: it was never removed, and
+/// each later backup was named after it.)
+fn far_ahead(made: &str, now: &str) -> bool {
+    stamp_secs(made) - stamp_secs(now) > AHEAD_MOST_S
+}
+
+/// The file name in `folder` of a new backup of the site `site`, begun with `own`
+/// ([`own_prefix`]) and made at `now` ([`stamp_now`]): always the last of the site's there, as
+/// [`prune`] and [`to_place`] order them. After one of the same second, or of a later one (local time went back:
+/// the clocks changed, another time zone), it has that one's time and the next counter:
+/// `…-2.idnsite`, `…-3.idnsite`. (Named by its own time it counted as older than that one:
+/// it was removed at once, or never sent.) Backups are made one at a time: nothing takes the
+/// name between this look and its rename.
+fn new_name(folder: &Path, site: &str, own: &str, now: &str) -> String {
+    let there = files_in(folder);
+    let last = there
+        .iter()
+        .filter_map(|(n, _, _)| own_made(n, site))
+        .filter(|(made, _)| !far_ahead(made, now))
+        .max();
+    match last {
+        Some((made, n)) if made >= now => format!("{own}{made}-{}{SUFFIX}", n.saturating_add(1)),
+        _ => format!("{own}{now}{SUFFIX}"),
     }
-    name
 }
 
 /// Removes the oldest of the backups of the site `site` in `folder` beyond `keep` (by when
-/// they were made, then the counter of those of one second); no other file is touched.
-fn prune(folder: &Path, site: &str, keep: usize) {
+/// they were made, then the counter of those of one second; one [`far_ahead`] of `now` before
+/// the others); no other file is touched.
+fn prune(folder: &Path, site: &str, keep: usize, now: &str) {
     // (By the time in the name, as in a place: a file's own time may be a copy's.)
-    let mut l: Vec<(String, u32, String)> = files_in(folder)
+    let mut l: Vec<(bool, String, u32, String)> = files_in(folder)
         .into_iter()
         .filter_map(|(name, _, _)| {
             let (made, n) = own_made(&name, site)?;
-            Some((made.to_owned(), n, name))
+            Some((!far_ahead(made, now), made.to_owned(), n, name))
         })
         .collect();
     l.sort();
-    for (_, _, old) in l.iter().take(l.len().saturating_sub(keep)) {
+    for (_, _, _, old) in l.iter().take(l.len().saturating_sub(keep)) {
         let _ = std::fs::remove_file(folder.join(old));
     }
 }
 
 /// What is to be done for the place to hold the newest `keep` of the site `site`'s backups,
-/// of those `here` and those `there` (names): the ones to send, oldest first, and the ones
-/// there to remove.
+/// of those `here` and those `there` (names), ordered at `now` as [`prune`] does: the ones to
+/// send, oldest first, and the ones there to remove.
 fn to_place(
     here: &[String],
     there: &[String],
     site: &str,
     keep: usize,
+    now: &str,
 ) -> (Vec<String>, Vec<String>) {
-    let mut all: Vec<(&str, u32, &String)> = here
+    let mut all: Vec<(bool, &str, u32, &String)> = here
         .iter()
         .chain(there.iter().filter(|n| !here.contains(n)))
-        .filter_map(|n| own_made(n, site).map(|(at, c)| (at, c, n)))
+        .filter_map(|n| own_made(n, site).map(|(at, c)| (!far_ahead(at, now), at, c, n)))
         .collect();
     all.sort();
     let kept = all.split_off(all.len().saturating_sub(keep));
-    let names = |l: Vec<(&str, u32, &String)>, want: bool| -> Vec<String> {
+    let names = |l: Vec<(bool, &str, u32, &String)>, want: bool| -> Vec<String> {
         l.into_iter()
-            .filter(|(_, _, n)| there.contains(n) == want)
-            .map(|(_, _, n)| n.clone())
+            .filter(|(_, _, _, n)| there.contains(n) == want)
+            .map(|(_, _, _, n)| n.clone())
             .collect()
     };
     (names(kept, false), names(all, true))
@@ -682,7 +728,23 @@ pub(super) struct Backups {
     sending: Mutex<Option<Arc<AtomicBool>>>,
     /// The next try, as the location's health has it from here.
     told: Mutex<Option<Told>>,
+    /// The schedule as read last, for the status while its file can't be read.
+    last: Mutex<Last>,
 }
+
+/// What is known of the schedule's file from the last look at it ([`State::schedule`]).
+#[derive(Default)]
+struct Last {
+    schedule: Schedule,
+    /// Why it can't be read now.
+    unread: Option<String>,
+    /// It was damaged, and that is still to be said ([`State::backups_say_damaged`]).
+    damaged: bool,
+}
+
+/// Why there is no schedule any more, for people.
+const DAMAGED: &str = "the schedule's file was damaged and set aside: scheduled backups are \
+     off until they are set again (backup_schedule)";
 
 /// When a location is tried again, told to its health.
 struct Told {
@@ -763,16 +825,20 @@ pub(super) fn begin_every(
     step: Duration,
     look: Duration,
 ) -> io::Result<()> {
-    state.backups_use(&load(&state.dir, state.log_name.as_deref()));
+    if let Ok(s) = state.schedule() {
+        state.backups_use(&s);
+    }
+    state.backups_say_damaged();
     state.backups_look_for_passphrase();
     let mut looked = std::time::Instant::now();
     steps(state, &stop, step, "idn-site-backups", move |s| {
+        let Some(s) = s.upgrade() else { return };
+        // (Found by any look at the schedule, the status's too.)
+        s.backups_say_damaged();
         if looked.elapsed() < look {
             return;
         }
-        if let Some(s) = s.upgrade() {
-            s.backup_tick();
-        }
+        s.backup_tick();
         looked = std::time::Instant::now();
     })?;
     let mut looked = std::time::Instant::now();
@@ -855,7 +921,7 @@ impl Round {
         })?;
         let local = files_in(&self.folder);
         let here: Vec<String> = local.iter().map(|(name, _, _)| name.clone()).collect();
-        let (send, gone) = to_place(&here, &there, &self.site, s.keep as usize);
+        let (send, gone) = to_place(&here, &there, &self.site, s.keep as usize, &stamp_now());
         let mut sent = 0;
         for name in &send {
             // (A file under way waits where it is; no other is begun.)
@@ -905,6 +971,66 @@ fn paused(storage: &idn_storage::Storage) -> bool {
 }
 
 impl State {
+    /// The schedule as kept now. A damaged file is set aside and said: none is set from then
+    /// on. The error: it can't be read now (logged once): nothing is saved over it, and what
+    /// was to be done waits for a later look. (It was taken as "no backups", for good.)
+    fn schedule(&self) -> Result<Schedule, SiteError> {
+        let say = |why: &str| self.log_named(&format!("backups: {why}"));
+        let last = || self.backups.last.lock_ok();
+        let s = match load(&self.dir) {
+            Kept::Read(s) => s.unwrap_or_default(),
+            Kept::Damaged(why) => {
+                last().damaged = true;
+                say(&why);
+                with_passphrase(&self.dir, Schedule::default())
+            }
+            Kept::Unread(why) => {
+                let before = last().unread.replace(why.clone());
+                if before.is_none() {
+                    say(&why);
+                }
+                return Err(unread(&why));
+            }
+        };
+        let was_unread = {
+            let mut last = last();
+            last.schedule = s.clone();
+            last.unread.take().is_some()
+        };
+        if was_unread {
+            // (Not known at the start, perhaps.)
+            self.backups_use(&s);
+        }
+        Ok(s)
+    }
+
+    /// Says that the schedule's file was damaged, once: a scheduled backup that failed
+    /// ([`ended`]), over when one is made again. With nothing locked: whoever hears of it may
+    /// look at the schedule.
+    fn backups_say_damaged(&self) {
+        if !std::mem::take(&mut self.backups.last.lock_ok().damaged) || on_postgres(&self.dir) {
+            return;
+        }
+        let said = {
+            let _one = self.backups.schedule.lock_ok();
+            let Ok(mut s) = self.schedule() else {
+                // (Said at a later look.)
+                self.backups.last.lock_ok().damaged = true;
+                return;
+            };
+            s.tries = 0;
+            let said = ended(&mut s, Err(DAMAGED), idn_common::epoch::secs());
+            // (For the status, and for the end of it to be said.)
+            if let Err(e) = store(&self.dir, &s) {
+                self.log(&format!("backups: {SCHEDULE_FILE}: {e}"));
+            }
+            said
+        };
+        if let Some((level, text, fields)) = said {
+            self.watch.events.emit(FAILED, level, &text, fields);
+        }
+    }
+
     /// `backup_schedule {on?, every_hours?, keep?, location?, folder?, passphrase?}`
     /// (admins): the fields given; a passphrase is needed (at least 8 characters) to turn it
     /// on. `location`: a storage location's id ("" none: the backups stay here), `folder` a
@@ -912,7 +1038,7 @@ impl State {
     pub(super) fn backup_schedule(&self, v: &serde_json::Value) -> Result<(), SiteError> {
         let (s, moved) = {
             let _one = self.backups.schedule.lock_ok();
-            let mut s = load(&self.dir, self.log_name.as_deref());
+            let mut s = self.schedule()?;
             let before = (s.location.clone(), s.folder.clone());
             self.schedule_change(&mut s, v)?;
             let moved = before != (s.location.clone(), s.folder.clone());
@@ -996,7 +1122,7 @@ impl State {
                 )
                 .into());
             }
-            s.passphrase = Passphrase(p.to_owned());
+            s.passphrase = Passphrase(p.into());
         }
         if let Some(on) = field_bool(v.to_string().as_bytes(), "on") {
             if on {
@@ -1023,7 +1149,7 @@ impl State {
     /// ([`begin_every`]).
     pub(super) fn backup_now(&self) -> Result<String, SiteError> {
         let _one = self.backups.making.lock_ok();
-        let s = load(&self.dir, self.log_name.as_deref());
+        let s = self.schedule()?;
         // (Asked for by a person before any was given: said to them, no failed run.)
         if s.passphrase.is_empty() && !s.on {
             return Err(Code::Conflict.why(NO_PASSPHRASE));
@@ -1037,26 +1163,15 @@ impl State {
             }
             std::fs::create_dir_all(&folder)?;
             let b = make(&self.dir, &backup_skip(), &s.passphrase)?;
-            let t = idn_open_protocol::localtime::now();
             let site = self.authority.site_id();
             let host = idn_open_protocol::discovery::hostname().to_lowercase();
-            let stamp = format!(
-                "{}{:04}{:02}{:02}-{:02}{:02}{:02}",
-                own_prefix(&host, &site),
-                t.year,
-                t.month,
-                t.day,
-                t.hour,
-                t.minute,
-                t.second
-            );
-            // Two within one second wrote one name, the second over the first.
-            let name = free_name(&folder, &stamp);
+            let now = stamp_now();
+            let name = new_name(&folder, &site, &own_prefix(&host, &site), &now);
             let part = folder.join(format!("{name}.part"));
             idn_common::fsutil::write_private(&part, &b)?;
             std::fs::rename(&part, folder.join(&name))?;
             // The oldest beyond `keep` (this site's only, by name).
-            prune(&folder, &site, s.keep as usize);
+            prune(&folder, &site, s.keep as usize, &now);
             Ok(name)
         })()
         .map_err(SiteError::from);
@@ -1068,17 +1183,19 @@ impl State {
         // folder): only what this backup says is written back.
         let said = {
             let _one = self.backups.schedule.lock_ok();
-            let mut s = load(&self.dir, self.log_name.as_deref());
-            let said = ended(
-                &mut s,
-                made.as_deref().map_err(|e| e.text.as_str()),
-                idn_common::epoch::secs(),
-            );
-            s.unsent |= made.is_ok() && !s.location.is_empty();
-            if let Err(e) = store(&self.dir, &s) {
-                self.log(&format!("backups: {SCHEDULE_FILE}: {e}"));
-            }
-            said
+            // (Not readable now: nothing is noted, and a scheduled one is made again.)
+            self.schedule().ok().and_then(|mut s| {
+                let said = ended(
+                    &mut s,
+                    made.as_deref().map_err(|e| e.text.as_str()),
+                    idn_common::epoch::secs(),
+                );
+                s.unsent |= made.is_ok() && !s.location.is_empty();
+                if let Err(e) = store(&self.dir, &s) {
+                    self.log(&format!("backups: {SCHEDULE_FILE}: {e}"));
+                }
+                said
+            })
         };
         if let Some((level, text, fields)) = said {
             self.watch.events.emit(FAILED, level, &text, fields);
@@ -1095,7 +1212,7 @@ impl State {
     fn backups_due(&self, asked: bool) -> Option<Round> {
         // (A change of the place comes before this, or finds the round to end.)
         let _one = self.backups.schedule.lock_ok();
-        let s = load(&self.dir, self.log_name.as_deref());
+        let s = self.schedule().ok()?;
         let now = idn_common::epoch::secs();
         // (Tried ahead of its time in the future: the clock was ahead then.)
         let due = asked || s.send_tried_at > now || now >= send_again_at(&s);
@@ -1144,7 +1261,8 @@ impl State {
             Err(e) => storage.report_failed(&s.location, e),
         };
         let _one = self.backups.schedule.lock_ok();
-        let mut n = load(&self.dir, self.log_name.as_deref());
+        // (Not readable now: what was sent is found there at the next round.)
+        let Ok(mut n) = self.schedule() else { return };
         // (Another place meanwhile: this says nothing of it.)
         if (&n.location, &n.folder) != (&s.location, &s.folder) {
             return;
@@ -1179,8 +1297,8 @@ impl State {
 
     /// Whether scheduled backups are on with no passphrase here: none can be made.
     pub(super) fn backups_without_passphrase(&self) -> bool {
-        let s = load(&self.dir, self.log_name.as_deref());
-        s.on && s.passphrase.is_empty()
+        self.schedule()
+            .is_ok_and(|s| s.on && s.passphrase.is_empty())
     }
 
     /// Scheduled backups that can't be made for want of a passphrase said now, once, not
@@ -1191,7 +1309,7 @@ impl State {
         }
         let said = {
             let _one = self.backups.schedule.lock_ok();
-            let mut s = load(&self.dir, self.log_name.as_deref());
+            let Ok(mut s) = self.schedule() else { return };
             let Some(said) = without_passphrase(&mut s, idn_common::epoch::secs()) else {
                 return;
             };
@@ -1214,18 +1332,22 @@ impl State {
             return;
         }
         self.backups_look_for_passphrase();
-        if is_due(
-            &load(&self.dir, self.log_name.as_deref()),
-            idn_common::epoch::secs(),
-        ) {
+        if self
+            .schedule()
+            .is_ok_and(|s| is_due(&s, idn_common::epoch::secs()))
+        {
             let _ = self.backup_now();
         }
     }
 
     /// The schedule for the status (never its passphrase) with the files here. `location`: how
-    /// sending does is in its own health; `unsent`: some may not be there yet.
+    /// sending does is in its own health; `unsent`: some may not be there yet. While its file
+    /// can't be read: as it was read last, `last_error` saying so.
     pub(super) fn backups_state(&self) -> serde_json::Value {
-        let s = load(&self.dir, self.log_name.as_deref());
+        let s = self.schedule().unwrap_or_else(|e| Schedule {
+            last_error: e.text,
+            ..self.backups.last.lock_ok().schedule.clone()
+        });
         let folder = self.backups_folder();
         serde_json::json!({
             "on": s.on,
@@ -1252,6 +1374,14 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The schedule in `dir`, its file read or none there.
+    fn read(dir: &Path) -> Schedule {
+        match load(dir) {
+            Kept::Read(s) => s.unwrap(),
+            Kept::Damaged(why) | Kept::Unread(why) => panic!("{why}"),
+        }
+    }
 
     /// A schedule's body with none of its fields, or only nulls, asks; any field given sets.
     #[test]
@@ -1296,7 +1426,7 @@ mod tests {
     #[test]
     fn a_service_of_the_host_joined_since_doesnt_change_the_staged_list() {
         let dir = idn_common::testing::TempDir::new("idn-sm-others");
-        idn_common::fsutil::write(&dir.join(THIS_MACHINE), "aa\n").unwrap();
+        idn_common::fsutil::write(dir.join(THIS_MACHINE), "aa\n").unwrap();
         note_own_service(&dir, "bb").unwrap();
         let line = |serial: u32, fp: &str| format!("{serial}\t{fp}\tapp\t0\t0\tName\n");
         let staged = others(&dir, (line(1, "aa") + &line(2, "bb")).as_bytes());
@@ -1361,16 +1491,17 @@ mod tests {
         let other = "site-backup-a-fedcba9876543210-20261101-000000.idnsite".to_owned();
         let here = [n(2), n(3), second.clone(), other.clone()];
         let there = [n(1), n(2), other];
+        let now = "20261104-000000";
         assert_eq!(
-            to_place(&here, &there, site, 3),
+            to_place(&here, &there, site, 3, now),
             (vec![n(3), second.clone()], vec![n(1)])
         );
         // One here so old that it wouldn't stay isn't sent.
         assert_eq!(
-            to_place(&[n(1), n(3)], &[n(2)], site, 2),
+            to_place(&[n(1), n(3)], &[n(2)], site, 2, now),
             (vec![n(3)], vec![])
         );
-        assert_eq!(to_place(&[], &[n(1)], site, 2), (vec![], vec![]));
+        assert_eq!(to_place(&[], &[n(1)], site, 2, now), (vec![], vec![]));
         // Those made under another host name are of the same series: they age out.
         let old = |day: u32| {
             format!(
@@ -1379,11 +1510,11 @@ mod tests {
             )
         };
         assert_eq!(
-            to_place(&[n(3), n(4)], &[old(1), old(2), n(3)], site, 2),
+            to_place(&[n(3), n(4)], &[old(1), old(2), n(3)], site, 2, now),
             (vec![n(4)], vec![old(1), old(2)])
         );
         assert_eq!(
-            to_place(&[n(3)], &[old(1), old(2)], site, 2),
+            to_place(&[n(3)], &[old(1), old(2)], site, 2, now),
             (vec![n(3)], vec![old(1)])
         );
     }
@@ -1562,7 +1693,7 @@ mod tests {
         let kept = |v: serde_json::Value| {
             idn_common::fsutil::write_private(&d.join(SCHEDULE_FILE), v.to_string().as_bytes())
                 .unwrap();
-            load(&d, None).folder
+            read(&d).folder
         };
         assert_eq!(
             kept(serde_json::json!({"on": true, "folder": "/mnt/x"})),
@@ -1600,7 +1731,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
             std::fs::write(d.join(own(day)), b"1").unwrap();
         }
-        prune(&d, site, 2);
+        prune(&d, site, 2, "20261104-000000");
         for n in others {
             assert!(d.join(n).exists(), "{n} kept");
         }
@@ -1623,14 +1754,15 @@ mod tests {
         std::fs::create_dir_all(&*d).unwrap();
         let site = "0123456789abcdef";
         let own = own_prefix("a", site);
-        let stamp = format!("{own}20261212-101010");
-        let first = free_name(&d, &stamp);
+        let now = "20261212-101010";
+        let stamp = format!("{own}{now}");
+        let first = new_name(&d, site, &own, now);
         assert_eq!(first, format!("{stamp}{SUFFIX}"), "the usual name");
         std::fs::write(d.join(&first), b"1").unwrap();
-        let second = free_name(&d, &stamp);
+        let second = new_name(&d, site, &own, now);
         assert_eq!(second, format!("{stamp}-2{SUFFIX}"));
         std::fs::write(d.join(&second), b"2").unwrap();
-        assert_eq!(free_name(&d, &stamp), format!("{stamp}-3{SUFFIX}"));
+        assert_eq!(new_name(&d, site, &own, now), format!("{stamp}-3{SUFFIX}"));
         assert_eq!(own_made(&first, site), Some(("20261212-101010", 1)));
         assert_eq!(own_made(&second, site), Some(("20261212-101010", 2)));
         assert_eq!(
@@ -1647,8 +1779,73 @@ mod tests {
                 .unwrap();
             f.set_modified(at).unwrap();
         }
-        prune(&d, site, 1);
+        prune(&d, site, 1, now);
         assert!(!d.join(&first).exists() && d.join(&second).exists());
+    }
+
+    /// Local time went back: the new backup is still the last by name, so it is the one kept
+    /// here and sent; a counter that was pruned isn't used again.
+    #[test]
+    fn a_backup_made_after_local_time_went_back_is_the_newest() {
+        let d = idn_common::testing::TempDir::new("idn-sm-backups-time-back");
+        let site = "0123456789abcdef";
+        let own = own_prefix("a", site);
+        let ahead = format!("{}20261101-015000-3{SUFFIX}", own_prefix("b", site));
+        std::fs::write(d.join(&ahead), b"1").unwrap();
+        let new = new_name(&d, site, &own, "20261101-011000");
+        assert_eq!(new, format!("{own}20261101-015000-4{SUFFIX}"));
+        std::fs::write(d.join(&new), b"2").unwrap();
+        prune(&d, site, 1, "20261101-011000");
+        assert!(d.join(&new).exists() && !d.join(&ahead).exists());
+        assert_eq!(
+            to_place(
+                std::slice::from_ref(&new),
+                std::slice::from_ref(&ahead),
+                site,
+                1,
+                "20261101-011000"
+            ),
+            (vec![new.clone()], vec![ahead])
+        );
+        // Past that time: its own again.
+        assert_eq!(
+            new_name(&d, site, &own, "20261101-015001"),
+            format!("{own}20261101-015001{SUFFIX}")
+        );
+    }
+
+    /// A backup made while the clock was far ahead gives the later ones neither its time nor
+    /// its place: they are named by their own, sent, and it is the first to go.
+    #[test]
+    fn a_backup_from_a_clock_far_ahead_is_the_first_to_go() {
+        let d = idn_common::testing::TempDir::new("idn-sm-backups-far-ahead");
+        std::fs::create_dir_all(&*d).unwrap();
+        let site = "0123456789abcdef";
+        let own = own_prefix("a", site);
+        let ahead = format!("{own}20360101-000000{SUFFIX}");
+        std::fs::write(d.join(&ahead), b"1").unwrap();
+        let mut made = Vec::new();
+        for now in ["20261230-235900", "20261231-235900"] {
+            let new = new_name(&d, site, &own, now);
+            assert_eq!(new, format!("{own}{now}{SUFFIX}"));
+            std::fs::write(d.join(&new), b"2").unwrap();
+            prune(&d, site, 2, now);
+            assert!(d.join(&new).exists(), "the one just made stays");
+            made.push(new);
+        }
+        assert!(!d.join(&ahead).exists(), "gone first");
+        assert_eq!(
+            to_place(
+                &made,
+                std::slice::from_ref(&ahead),
+                site,
+                2,
+                "20261231-235900"
+            ),
+            (made.clone(), vec![ahead])
+        );
+        assert!(!far_ahead("20270101-015900", "20261231-235900"));
+        assert!(far_ahead("20270102-020000", "20261231-235900"));
     }
 
     /// The passphrase is in no file as it is, not in the schedule's, not in a debug line;
@@ -1664,7 +1861,7 @@ mod tests {
         };
         store_passphrase(&d, &s.passphrase).unwrap();
         store(&d, &s).unwrap();
-        assert_eq!(load(&d, None), s);
+        assert_eq!(read(&d), s);
         assert!(!format!("{s:?}").contains("a long"), "{s:?}");
         for e in std::fs::read_dir(d.path()).unwrap().flatten() {
             let b = std::fs::read(e.path()).unwrap();
@@ -1675,7 +1872,7 @@ mod tests {
         assert!(crate::backup_skip().contains(&idn_cloud::sealed::KEY_FILE));
         // On another machine: the schedule, on, without it.
         std::fs::remove_file(d.join(idn_cloud::sealed::KEY_FILE)).unwrap();
-        let there = load(&d, None);
+        let there = read(&d);
         assert!(there.on && there.passphrase.is_empty());
     }
 
@@ -1736,7 +1933,7 @@ mod tests {
     fn a_damaged_schedule_is_set_aside_not_saved_over() {
         let d = idn_common::testing::TempDir::new("idn-sm-schedule");
         std::fs::write(d.join(SCHEDULE_FILE), b"{\"on\": tru").unwrap();
-        assert_eq!(load(&d, None), Schedule::default());
+        assert!(matches!(load(&d), Kept::Damaged(_)));
         assert!(!d.join(SCHEDULE_FILE).exists());
         let aside = std::fs::read_dir(d.path())
             .unwrap()

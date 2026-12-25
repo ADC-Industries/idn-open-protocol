@@ -196,11 +196,16 @@ pub(super) fn done(r: Result<(), String>) -> Result<Value, String> {
 /// A command's handler: its extra answer fields, or why not.
 type Handler = fn(&Service, &Call<'_>) -> Result<Value, String>;
 
-/// One command (§S.8): its name, its handler, and what the service does around it (said
-/// here, by the command, not in lists of names elsewhere).
+/// One command (§S.8): its name, its handler, who may run it, and what the service does
+/// around it (said here, by the command, not in lists of names elsewhere).
 struct Entry {
     name: &'static str,
     run: Handler,
+    /// An administrator's: this machine's, the hosting program's or the switcher's own
+    /// password's, never a site token's.
+    admin: bool,
+    /// A cue's switcher action may run it (§S.27).
+    in_cues: bool,
     /// Undo covers it (§S.28): its way back is taken before it runs.
     undoable: bool,
     /// It changes the inputs kept with the setup (§S.28): they are saved after it.
@@ -208,12 +213,35 @@ struct Entry {
 }
 
 impl Entry {
-    const fn new(name: &'static str, run: Handler) -> Entry {
+    /// A command anyone who may change the switcher runs; in no cue unless
+    /// [`in_cues`](Self::in_cues) says so.
+    const fn operator(name: &'static str, run: Handler) -> Entry {
         Entry {
             name,
             run,
+            admin: false,
+            in_cues: false,
             undoable: false,
             saves_sources: false,
+        }
+    }
+
+    /// An administrator's command: one that changes where the switcher connects or the
+    /// credentials it keeps, or that answers a secret.
+    const fn admin(name: &'static str, run: Handler) -> Entry {
+        Entry {
+            admin: true,
+            ..Entry::operator(name, run)
+        }
+    }
+
+    /// Never an administrator's: a show is saved data, and loading one must not change
+    /// where the switcher connects, nor firing one bring out a stream key.
+    const fn in_cues(self) -> Entry {
+        assert!(!self.admin, "an administrator's command in cues");
+        Entry {
+            in_cues: true,
+            ..self
         }
     }
 
@@ -237,6 +265,38 @@ fn entry(cmd: &str) -> Option<&'static Entry> {
     COMMANDS.iter().find(|e| e.name == cmd)
 }
 
+/// How many of the table's commands are an administrator's.
+const ADMINS: usize = {
+    let (mut n, mut i) = (0, 0);
+    while i < COMMANDS.len() {
+        if COMMANDS[i].admin {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+};
+
+/// The administrator's commands of the table (`Entry::admin`).
+pub(crate) const ADMIN_NAMES: [&str; ADMINS] = {
+    let mut names = [""; ADMINS];
+    let (mut n, mut i) = (0, 0);
+    while i < COMMANDS.len() {
+        if COMMANDS[i].admin {
+            names[n] = COMMANDS[i].name;
+            n += 1;
+        }
+        i += 1;
+    }
+    names
+};
+
+/// Whether the table keeps `cmd` out of cues. (A name it doesn't have isn't: `starter`,
+/// `undo` and `redo`, run before the table is asked, and any other fails as it fires.)
+pub(crate) fn barred_from_cues(cmd: &str) -> bool {
+    entry(cmd).is_some_and(|e| !e.in_cues)
+}
+
 /// The names of every command the table runs (the typed API's test holds them against
 /// `Command::NAMES` and the schema).
 #[cfg(test)]
@@ -251,103 +311,104 @@ pub(super) fn undoable_names() -> impl Iterator<Item = &'static str> {
 }
 
 /// Every command `command_inner` runs (any other: "no command"). Who may run which, and
-/// which a cue may, is decided before this ([`ADMIN_COMMANDS`](crate::show::ADMIN_COMMANDS),
+/// which a cue may, is said here and checked before this
+/// ([`ADMIN_COMMANDS`](crate::show::ADMIN_COMMANDS),
 /// [`cue_may_run`](crate::show::cue_may_run)).
 #[rustfmt::skip]
 const COMMANDS: &[Entry] = &[
     // Inputs (inputs.rs): added (a stream, list, file, picture, title from a template or
     // any other source), removed, renamed; files and lists played; slideshows moved on;
     // filters, cameras and virtual shots.
-    Entry::new("add_input", Service::cmd_add_input).undoable().saves_sources(),
+    Entry::operator("add_input", Service::cmd_add_input).in_cues().undoable().saves_sources(),
     #[cfg(feature = "ffmpeg")]
-    Entry::new("list", Service::cmd_list),
+    Entry::operator("list", Service::cmd_list).in_cues(),
     #[cfg(feature = "ffmpeg")]
-    Entry::new("list_items", Service::cmd_list_items),
+    Entry::operator("list_items", Service::cmd_list_items).in_cues(),
     #[cfg(feature = "ffmpeg")]
-    Entry::new("media", Service::cmd_media),
-    Entry::new("filters", Service::cmd_filters).undoable(),
-    Entry::new("camera", Service::cmd_camera),
-    Entry::new("ptz", Service::cmd_ptz),
-    Entry::new("virtual_view", Service::cmd_virtual_view),
-    Entry::new("slideshow", Service::cmd_slideshow),
-    Entry::new("slide", Service::cmd_slide),
-    Entry::new("keep_active", Service::cmd_keep_active),
-    Entry::new("remove_input", Service::cmd_remove_input).undoable().saves_sources(),
-    Entry::new("rename_input", Service::cmd_rename_input).undoable().saves_sources(),
-    Entry::new("input_delay", Service::cmd_input_delay),
+    Entry::operator("media", Service::cmd_media).in_cues(),
+    Entry::operator("filters", Service::cmd_filters).in_cues().undoable(),
+    Entry::operator("camera", Service::cmd_camera).in_cues(),
+    Entry::operator("ptz", Service::cmd_ptz).in_cues(),
+    Entry::operator("virtual_view", Service::cmd_virtual_view).in_cues(),
+    Entry::operator("slideshow", Service::cmd_slideshow).in_cues(),
+    Entry::operator("slide", Service::cmd_slide).in_cues(),
+    Entry::operator("keep_active", Service::cmd_keep_active).in_cues(),
+    Entry::operator("remove_input", Service::cmd_remove_input).in_cues().undoable().saves_sources(),
+    Entry::operator("rename_input", Service::cmd_rename_input).in_cues().undoable().saves_sources(),
+    Entry::operator("input_delay", Service::cmd_input_delay).in_cues(),
     // Titles, their templates, and timers (titles.rs).
-    Entry::new("title", Service::cmd_title).undoable().saves_sources(),
-    Entry::new("title_fields", Service::cmd_title_fields),
-    Entry::new("title_row", Service::cmd_title_row),
-    Entry::new("title_field_add", Service::cmd_title_field_add),
-    Entry::new("title_template", Service::cmd_title_template),
-    Entry::new("timer", Service::cmd_timer),
+    Entry::operator("title", Service::cmd_title).in_cues().undoable().saves_sources(),
+    Entry::operator("title_fields", Service::cmd_title_fields).in_cues(),
+    Entry::operator("title_row", Service::cmd_title_row).in_cues(),
+    Entry::operator("title_field_add", Service::cmd_title_field_add).in_cues(),
+    Entry::operator("title_template", Service::cmd_title_template).in_cues(),
+    Entry::operator("timer", Service::cmd_timer).in_cues(),
     // Scenes, global layers and the multiview (scenes.rs).
-    Entry::new("scene_item_sound", Service::cmd_scene_item_sound),
-    Entry::new("scene_items", Service::cmd_scene_items).undoable(),
-    Entry::new("scene_layer_visible", Service::cmd_scene_layer_visible),
-    Entry::new("global_layer", Service::cmd_global_layer).undoable(),
-    Entry::new("global_layer_remove", Service::cmd_global_layer_remove),
-    Entry::new("scene_snapshot", Service::cmd_scene_snapshot),
-    Entry::new("multiview_layout", Service::cmd_multiview_layout),
-    Entry::new("multiview", Service::cmd_multiview),
-    Entry::new("publish_program", Service::cmd_publish_program),
-    Entry::new("compositor_chroma", Service::cmd_compositor_chroma),
-    Entry::new("clock", Service::cmd_clock),
+    Entry::operator("scene_item_sound", Service::cmd_scene_item_sound).in_cues(),
+    Entry::operator("scene_items", Service::cmd_scene_items).in_cues().undoable(),
+    Entry::operator("scene_layer_visible", Service::cmd_scene_layer_visible).in_cues(),
+    Entry::operator("global_layer", Service::cmd_global_layer).in_cues().undoable(),
+    Entry::operator("global_layer_remove", Service::cmd_global_layer_remove).in_cues(),
+    Entry::operator("scene_snapshot", Service::cmd_scene_snapshot).in_cues(),
+    Entry::operator("multiview_layout", Service::cmd_multiview_layout).in_cues(),
+    Entry::operator("multiview", Service::cmd_multiview).in_cues(),
+    Entry::operator("publish_program", Service::cmd_publish_program).in_cues(),
+    Entry::operator("compositor_chroma", Service::cmd_compositor_chroma).in_cues(),
+    Entry::operator("clock", Service::cmd_clock).in_cues(),
     // The program and the independent mixes: takes, transitions, captions (program.rs).
-    Entry::new("preview", Service::cmd_preview),
-    Entry::new("program", Service::cmd_program),
-    Entry::new("cut", Service::cmd_cut),
-    Entry::new("auto", Service::cmd_auto),
-    Entry::new("tbar", Service::cmd_tbar),
-    Entry::new("transition", Service::cmd_transition),
-    Entry::new("stinger", Service::cmd_stinger),
-    Entry::new("ftb", Service::cmd_ftb),
-    Entry::new("caption", Service::cmd_caption),
-    Entry::new("captions", Service::cmd_captions),
-    Entry::new("add_mix", Service::cmd_add_mix),
-    Entry::new("remove_mix", Service::cmd_remove_mix),
-    Entry::new("mix_program", Service::cmd_mix_program),
-    Entry::new("mix_preview", Service::cmd_mix_preview),
-    Entry::new("mix_cut", Service::cmd_mix_cut),
-    Entry::new("mix_auto", Service::cmd_mix_auto),
-    Entry::new("mix_transition", Service::cmd_mix_transition),
+    Entry::operator("preview", Service::cmd_preview).in_cues(),
+    Entry::operator("program", Service::cmd_program).in_cues(),
+    Entry::operator("cut", Service::cmd_cut).in_cues(),
+    Entry::operator("auto", Service::cmd_auto).in_cues(),
+    Entry::operator("tbar", Service::cmd_tbar).in_cues(),
+    Entry::operator("transition", Service::cmd_transition).in_cues(),
+    Entry::operator("stinger", Service::cmd_stinger).in_cues(),
+    Entry::operator("ftb", Service::cmd_ftb).in_cues(),
+    Entry::operator("caption", Service::cmd_caption).in_cues(),
+    Entry::operator("captions", Service::cmd_captions).in_cues(),
+    Entry::operator("add_mix", Service::cmd_add_mix).in_cues(),
+    Entry::operator("remove_mix", Service::cmd_remove_mix).in_cues(),
+    Entry::operator("mix_program", Service::cmd_mix_program).in_cues(),
+    Entry::operator("mix_preview", Service::cmd_mix_preview).in_cues(),
+    Entry::operator("mix_cut", Service::cmd_mix_cut).in_cues(),
+    Entry::operator("mix_auto", Service::cmd_mix_auto).in_cues(),
+    Entry::operator("mix_transition", Service::cmd_mix_transition).in_cues(),
     // The program's sound and the monitor (sound.rs).
-    Entry::new("audio", Service::cmd_audio),
-    Entry::new("monitor", Service::cmd_monitor),
-    Entry::new("monitor_solo", Service::cmd_monitor_solo),
+    Entry::operator("audio", Service::cmd_audio).in_cues(),
+    Entry::operator("monitor", Service::cmd_monitor).in_cues(),
+    Entry::operator("monitor_solo", Service::cmd_monitor_solo).in_cues(),
     // What leaves the switcher: screens, the format, streams, destinations, recordings
     // (output.rs).
-    Entry::new("screen", Service::cmd_screen),
-    Entry::new("stream_add", Service::cmd_stream_add),
-    Entry::new("format", Service::cmd_format),
-    Entry::new("destination_save", Service::cmd_destination_save),
-    Entry::new("destination_remove", Service::cmd_destination_remove),
-    Entry::new("go_live", Service::cmd_go_live),
-    Entry::new("iso_add", Service::cmd_iso_add),
-    Entry::new("stream_pause", Service::cmd_stream_pause),
-    Entry::new("stream_remove", Service::cmd_stream_remove),
+    Entry::operator("screen", Service::cmd_screen).in_cues(),
+    Entry::operator("stream_add", Service::cmd_stream_add).in_cues(),
+    Entry::operator("format", Service::cmd_format).in_cues(),
+    Entry::admin("destination_save", Service::cmd_destination_save),
+    Entry::admin("destination_remove", Service::cmd_destination_remove),
+    Entry::operator("go_live", Service::cmd_go_live).in_cues(),
+    Entry::operator("iso_add", Service::cmd_iso_add).in_cues(),
+    Entry::operator("stream_pause", Service::cmd_stream_pause).in_cues(),
+    Entry::operator("stream_remove", Service::cmd_stream_remove).in_cues(),
     // A masked address whole, for an administrator (address.rs).
-    Entry::new("address_whole", Service::cmd_address_whole),
+    Entry::admin("address_whole", Service::cmd_address_whole),
     // Setups, the show and its cues, Planning Center (cues.rs).
-    Entry::new("setup_save", Service::cmd_setup_save),
-    Entry::new("setup_load", Service::cmd_setup_load),
-    Entry::new("setup_delete", Service::cmd_setup_delete),
-    Entry::new("cue_go", Service::cmd_cue_go),
-    Entry::new("cue_back", Service::cmd_cue_back),
-    Entry::new("cue_standby", Service::cmd_cue_standby_or_fire),
-    Entry::new("cue_fire", Service::cmd_cue_standby_or_fire),
-    Entry::new("show_set", Service::cmd_show_set).undoable(),
-    Entry::new("cue_add", Service::cmd_cue_add).undoable(),
-    Entry::new("cue_update", Service::cmd_cue_edit).undoable(),
-    Entry::new("cue_delete", Service::cmd_cue_edit).undoable(),
-    Entry::new("cue_move", Service::cmd_cue_edit).undoable(),
-    Entry::new("show_new", Service::cmd_show_new_or_load),
-    Entry::new("show_load", Service::cmd_show_new_or_load),
-    Entry::new("show_save", Service::cmd_show_save_or_delete),
-    Entry::new("show_delete", Service::cmd_show_save_or_delete),
-    Entry::new("pco_login", Service::cmd_pco_login),
-    Entry::new("pco_logout", Service::cmd_pco_logout),
-    Entry::new("pco_plans", Service::cmd_pco_plans),
-    Entry::new("pco_import", Service::cmd_pco_import),
+    Entry::operator("setup_save", Service::cmd_setup_save).in_cues(),
+    Entry::operator("setup_load", Service::cmd_setup_load).in_cues(),
+    Entry::operator("setup_delete", Service::cmd_setup_delete).in_cues(),
+    Entry::operator("cue_go", Service::cmd_cue_go),
+    Entry::operator("cue_back", Service::cmd_cue_back),
+    Entry::operator("cue_standby", Service::cmd_cue_standby_or_fire),
+    Entry::operator("cue_fire", Service::cmd_cue_standby_or_fire),
+    Entry::operator("show_set", Service::cmd_show_set).undoable(),
+    Entry::operator("cue_add", Service::cmd_cue_add).undoable(),
+    Entry::operator("cue_update", Service::cmd_cue_edit).undoable(),
+    Entry::operator("cue_delete", Service::cmd_cue_edit).undoable(),
+    Entry::operator("cue_move", Service::cmd_cue_edit).undoable(),
+    Entry::operator("show_new", Service::cmd_show_new_or_load),
+    Entry::operator("show_load", Service::cmd_show_new_or_load),
+    Entry::operator("show_save", Service::cmd_show_save_or_delete),
+    Entry::operator("show_delete", Service::cmd_show_save_or_delete),
+    Entry::admin("pco_login", Service::cmd_pco_login),
+    Entry::admin("pco_logout", Service::cmd_pco_logout),
+    Entry::operator("pco_plans", Service::cmd_pco_plans),
+    Entry::operator("pco_import", Service::cmd_pco_import),
 ];

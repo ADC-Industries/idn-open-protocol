@@ -5,7 +5,7 @@
 //! One [`Transcriber`] serves every caller of a process (Voice's recorded talks, the
 //! library's files, the desk's recordings): its jobs run [`TranscribeConfig::jobs_at_once`]
 //! at a time (one by default), the rest wait in a bounded queue. A job reads its sound a
-//! piece at a time through a [`PcmSource`] (mono, at any rate), so a long recording never
+//! piece at a time through a [`Pcm`] (mono, at any rate), so a long recording never
 //! sits in memory whole: whisper hears it a window at a time (30 s at most), and a window
 //! whose last part was cut off by the window's end starts the next one, so no word is cut
 //! in two. Each segment's times are from the start of the sound.
@@ -23,13 +23,17 @@
 //! job fails rather than running whisper in this process, unless the configuration asks
 //! for that ([`crate::Priority::Normal`]).
 
-use crate::engine::Whisper;
-use crate::whisper::{AUTO, Local, PassParams, Segment, known_language};
+use crate::engine::{NoWorker, Whisper, open_whisper};
+use crate::sound::heard;
+use crate::whisper::{PassParams, Segment, known_language};
 use crate::{
     EngineConfig, MODEL_LIST, Priority, RATE, STOPPED, already_checked, left_out, model_file,
-    model_pin, model_speaks, noise, to_16k, worker,
+    model_pin, model_speaks, noise, say_once, to_16k,
 };
+use idn_common::speech;
 use idn_common::sync::LockOk as _;
+use idn_voice_audio::transcribe as shared;
+use idn_voice_audio::transcribe::{AUTO, tail};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -38,16 +42,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Sound a transcript is made from: mono samples at a rate of its own, read a piece at a
-/// time (a decoder, a file, samples in memory).
-pub trait PcmSource {
-    /// Its sample rate (8 kHz to 192 kHz are all fine; whisper hears 16 kHz).
-    fn rate(&self) -> u32;
-    /// The next samples into `out`: how many, fewer than asked only at its end (0 there).
-    fn fill(&mut self, out: &mut [f32]) -> io::Result<usize>;
-}
+pub use idn_voice_audio::transcribe::{
+    CANCELLED, JobState, OpenPcm, Pcm, TEXT_SHOWN, Transcript, TranscriptSegment,
+};
 
-/// Samples in memory as a [`PcmSource`].
+/// Samples in memory as a [`Pcm`].
 pub struct Samples {
     rate: u32,
     data: Vec<f32>,
@@ -60,7 +59,7 @@ impl Samples {
     }
 }
 
-impl PcmSource for Samples {
+impl Pcm for Samples {
     fn rate(&self) -> u32 {
         self.rate
     }
@@ -73,94 +72,12 @@ impl PcmSource for Samples {
     }
 }
 
-/// How a job's sound is opened: on the job's own thread once its turn comes (a file
-/// fetched from a bucket is fetched then, not while the caller waits).
-pub type OpenSource = Box<dyn FnOnce() -> io::Result<Box<dyn PcmSource>> + Send>;
-
 /// Told a job's status as it changes: when it starts, after each window, and at its end.
 pub type OnProgress = Box<dyn Fn(&JobStatus) + Send + Sync>;
 
 /// Told a job's result once it ends: the transcript, or why there is none ([`CANCELLED`]
 /// for one cancelled).
 pub type OnDone = Box<dyn FnOnce(Result<Transcript, String>) + Send>;
-
-/// The error of a job cancelled.
-pub const CANCELLED: &str = "cancelled";
-
-/// One part of a transcript: its words and where they are in the sound (ms from its start).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TranscriptSegment {
-    pub start_ms: u64,
-    pub end_ms: u64,
-    pub text: String,
-}
-
-/// A recording's speech written out.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Transcript {
-    /// The language it was heard in: the one asked for, else (`auto`) the one whisper
-    /// heard; `auto` still when there was no speech to tell it by.
-    pub language: String,
-    /// The model that made it.
-    pub model: String,
-    /// When it was made (ms since 1970).
-    pub made_ms: i64,
-    /// The sound's length, ms.
-    pub duration_ms: u64,
-    /// The whole text, its segments one space apart.
-    pub text: String,
-    pub segments: Vec<TranscriptSegment>,
-}
-
-impl Transcript {
-    /// As JSON: `{language, model, made_ms, duration_ms, text, segments: [{start_ms,
-    /// end_ms, text}]}`.
-    pub fn to_json(&self) -> Value {
-        json!({
-            "language": self.language,
-            "model": self.model,
-            "made_ms": self.made_ms,
-            "duration_ms": self.duration_ms,
-            "text": self.text,
-            "segments": self
-                .segments
-                .iter()
-                .map(|s| json!({"start_ms": s.start_ms, "end_ms": s.end_ms, "text": s.text}))
-                .collect::<Vec<_>>(),
-        })
-    }
-}
-
-/// Where a job is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JobState {
-    Queued,
-    Running,
-    Done,
-    Failed,
-    Cancelled,
-}
-
-impl JobState {
-    /// Its name: `queued`, `running`, `done`, `failed`, `cancelled`.
-    pub fn name(self) -> &'static str {
-        match self {
-            JobState::Queued => "queued",
-            JobState::Running => "running",
-            JobState::Done => "done",
-            JobState::Failed => "failed",
-            JobState::Cancelled => "cancelled",
-        }
-    }
-
-    /// Whether it has ended (done, failed or cancelled).
-    pub fn ended(self) -> bool {
-        matches!(
-            self,
-            JobState::Done | JobState::Failed | JobState::Cancelled
-        )
-    }
-}
 
 /// A job as it is now.
 #[derive(Debug, Clone, PartialEq)]
@@ -184,9 +101,6 @@ pub struct JobStatus {
     /// While it waits: how many are ahead of it (0: next).
     pub position: Option<usize>,
 }
-
-/// The most of a job's text its status carries (its end): the transcript itself has all.
-pub const TEXT_SHOWN: usize = 4000;
 
 impl JobStatus {
     /// As JSON: `{id, label, state, language, model, progress, text, error, queued_ms,
@@ -371,10 +285,7 @@ impl TranscribeConfig {
         if let Some(m) = &self.default_model
             && model_file(m).is_none()
         {
-            return Err(format!(
-                "default_model {m:?}: one of {}",
-                MODEL_LIST.map(|m| m.0).join(", ")
-            ));
+            return Err(format!("default_model {m:?}: one of {}", speech::names()));
         }
         Ok(())
     }
@@ -429,29 +340,11 @@ fn load_whisper(
         Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(CANCELLED.to_owned()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     }
-    if cfg.priority == Priority::Normal {
-        let l = Local::load(path, cfg.gpu, &cfg.gpu_device)?;
-        return Ok(Box::new(Whisper::Local(Box::new(l))));
+    let o = open_whisper(path, cfg, NoWorker::Fail)?;
+    if let Some(note) = &o.note {
+        say_once(note);
     }
-    let programs = worker::find_programs_here(cfg.worker.as_deref())
-        .map_err(|why| format!("no worker process to run whisper in at low priority: {why}"))?;
-    match worker::Remote::open(
-        &programs,
-        cfg.priority,
-        path,
-        cfg.gpu,
-        cfg.gpu_device.clone(),
-        cfg.worker_timeout,
-    ) {
-        Ok(mut r) => {
-            r.hung_after = cfg.worker_hung_after;
-            Ok(Box::new(Whisper::Worker(Box::new(r))))
-        }
-        Err(worker::OpenError::Model(e)) => Err(e),
-        Err(worker::OpenError::NoWorker(why)) => Err(format!(
-            "no worker process to run whisper in at low priority: {why}"
-        )),
-    }
+    Ok(Box::new(o.whisper))
 }
 
 /// A job waiting.
@@ -460,7 +353,7 @@ struct Job {
     model_path: PathBuf,
     duration_ms: Option<u64>,
     words: String,
-    source: OpenSource,
+    source: OpenPcm,
     on_progress: Option<OnProgress>,
     on_done: OnDone,
 }
@@ -544,15 +437,6 @@ fn now_ms() -> i64 {
     idn_common::epoch::millis() as i64
 }
 
-/// The last `max` characters of `s`.
-fn tail(s: &str, max: usize) -> String {
-    let n = s.chars().count();
-    if n <= max {
-        return s.to_owned();
-    }
-    s.chars().skip(n - max).collect()
-}
-
 impl Transcriber {
     /// Its job threads started (the models are loaded when a job needs them); the
     /// configuration's error, else.
@@ -615,7 +499,7 @@ impl Transcriber {
     pub fn submit(
         &self,
         req: Request,
-        source: OpenSource,
+        source: OpenPcm,
         on_progress: Option<OnProgress>,
         on_done: OnDone,
     ) -> Result<u64, String> {
@@ -726,6 +610,50 @@ impl Transcriber {
     }
 }
 
+/// As IDN Voice and the media library take one. Its clones are the same queue: one may
+/// serve both, and the host's other callers.
+impl shared::Transcriber for Transcriber {
+    fn models(&self) -> Vec<shared::TranscriberModel> {
+        Transcriber::models(self)
+            .into_iter()
+            .map(|m| shared::TranscriberModel {
+                name: m.name,
+                english_only: m.english_only,
+            })
+            .collect()
+    }
+
+    fn resolve(&self, language: &str, model: Option<&str>) -> Result<(String, String), String> {
+        Transcriber::resolve(self, language, model)
+    }
+
+    fn submit(&self, job: shared::TranscribeJob) -> Result<u64, String> {
+        let progress = job.progress;
+        Transcriber::submit(
+            self,
+            Request {
+                language: job.language,
+                model: Some(job.model),
+                label: job.label,
+                duration_ms: job.duration_ms,
+                words: String::new(),
+            },
+            job.source,
+            // (The asker is told only while the job runs: its own state says the rest.)
+            Some(Box::new(move |s: &JobStatus| {
+                if s.state == JobState::Running {
+                    progress(s.progress, &s.text);
+                }
+            })),
+            job.done,
+        )
+    }
+
+    fn cancel(&self, id: u64) -> bool {
+        Transcriber::cancel(self, id)
+    }
+}
+
 /// [`Transcriber::resolve`] over the models `installed` (in `dir`), `default` the
 /// configuration's.
 fn resolve_in(
@@ -761,7 +689,7 @@ fn resolve_in(
         return Err(format!(
             "no whisper model is installed (none in {}: ggml-NAME.bin, NAME one of {})",
             dir.display(),
-            MODEL_LIST.map(|m| m.0).join(", ")
+            speech::names()
         ));
     }
     // `auto` with an English-only model can only be English.
@@ -966,15 +894,8 @@ const PROMPT_CHARS: usize = 200;
 /// A segment ending this close to its window's end (ms) may have been cut by it.
 const EDGE_MS: i64 = 1000;
 
-fn rms(s: &[f32]) -> f32 {
-    if s.is_empty() {
-        return 0.0;
-    }
-    (s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32).sqrt()
-}
-
 /// `out` filled from `src` as far as it goes: fewer only at its end.
-fn fill_all(src: &mut dyn PcmSource, out: &mut [f32]) -> io::Result<usize> {
+fn fill_all(src: &mut dyn Pcm, out: &mut [f32]) -> io::Result<usize> {
     let mut n = 0;
     while n < out.len() {
         let k = src.fill(&mut out[n..])?;
@@ -993,7 +914,7 @@ fn run(
     sh: &Shared,
     loaded: &mut Option<Loaded>,
     job: &Run<'_>,
-    source: OpenSource,
+    source: OpenPcm,
     told: &mut dyn FnMut(f32, &str),
 ) -> Result<Transcript, String> {
     let mut src = source().map_err(|e| format!("its sound: {e}"))?;
@@ -1041,7 +962,7 @@ fn run(
         let last = done && take == buf.len();
         let at_ms = (at * 1000 / RATE as u64) as i64;
         let take_ms = (take as u64 * 1000 / RATE as u64) as i64;
-        let speech = buf[..take].chunks(r16 / 10).any(|c| rms(c) >= quiet);
+        let speech = heard(&buf[..take], quiet);
         let advance = if !speech {
             // Only quiet: not passed. Its last half second stays (a word may start there).
             if last {
@@ -1337,7 +1258,7 @@ mod tests {
                     duration_ms: Some(secs as u64 * 1000),
                     ..Default::default()
                 },
-                Box::new(move || Ok(Box::new(Samples::new(rate, data)) as Box<dyn PcmSource>)),
+                Box::new(move || Ok(Box::new(Samples::new(rate, data)) as Box<dyn Pcm>)),
                 None,
                 Box::new(move |r| {
                     let _ = tx.send(r);
@@ -1393,8 +1314,7 @@ mod tests {
                 ..Default::default()
             },
             Box::new(|| {
-                Ok(Box::new(Samples::new(RATE, vec![0.0; 40 * RATE as usize]))
-                    as Box<dyn PcmSource>)
+                Ok(Box::new(Samples::new(RATE, vec![0.0; 40 * RATE as usize])) as Box<dyn Pcm>)
             }),
             None,
             Box::new(move |r| {
@@ -1516,7 +1436,7 @@ mod tests {
                     language: "en".into(),
                     ..Default::default()
                 },
-                Box::new(|| Ok(Box::new(Samples::new(RATE, vec![])) as Box<dyn PcmSource>)),
+                Box::new(|| Ok(Box::new(Samples::new(RATE, vec![])) as Box<dyn Pcm>)),
                 None,
                 Box::new(|_| {}),
             )
@@ -1564,5 +1484,68 @@ mod tests {
         hold(&gate, false);
         assert_eq!(result(&rb).unwrap_err(), "the transcriber was stopped");
         assert!(result(&ra).is_err());
+    }
+    /// Handed to IDN Voice or the media library, it is the same queue: a job's sound goes
+    /// in and its progress (only while it runs) and its transcript come out whole.
+    #[test]
+    fn a_job_through_the_shared_transcriber() {
+        let r = rig(10, 16, None);
+        let t: Arc<dyn shared::Transcriber> = Arc::new(r.t.clone());
+        let models: Vec<(String, bool)> = t
+            .models()
+            .into_iter()
+            .map(|m| (m.name, m.english_only))
+            .collect();
+        assert_eq!(
+            models,
+            [("base.en".to_owned(), true), ("small".to_owned(), false)]
+        );
+        assert_eq!(t.resolve("en", None), r.t.resolve("en", None));
+        assert!(t.resolve("es", Some("base.en")).is_err());
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let job = |done: mpsc::Sender<Result<Transcript, String>>| {
+            let told = told.clone();
+            shared::TranscribeJob {
+                language: "es".into(),
+                model: "small".into(),
+                label: "voice:7".into(),
+                duration_ms: Some(15_000),
+                source: Box::new(|| Ok(Box::new(Samples::new(RATE, numbered(15))) as Box<dyn Pcm>)),
+                progress: Box::new(move |p, text| told.lock_ok().push((p, text.to_owned()))),
+                done: Box::new(move |r| {
+                    let _ = done.send(r);
+                }),
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let id = t.submit(job(tx)).unwrap();
+        let got = result(&rx).unwrap();
+        assert_eq!((got.language.as_str(), got.model.as_str()), ("es", "small"));
+        assert_eq!(
+            (got.duration_ms, got.text.as_str()),
+            (15_000, "s0 s4 s8 s12")
+        );
+        assert_eq!(got.segments.len(), 4);
+        assert_eq!(
+            (got.segments[3].start_ms, got.segments[3].end_ms),
+            (12_000, 15_000)
+        );
+        let status = r.t.status(id).unwrap();
+        assert_eq!(
+            (status.label.as_str(), status.state),
+            ("voice:7", JobState::Done)
+        );
+        let seen = std::mem::take(&mut *told.lock_ok());
+        assert_eq!(seen.first(), Some(&(0.0, String::new())), "as it starts");
+        assert!(seen.iter().all(|(p, _)| *p < 1.0), "its end is `done`'s");
+        assert!(seen.iter().any(|(_, text)| text == "s0 s4"), "{seen:?}");
+        // Stopped by its number.
+        hold(&r.gate, true);
+        let (tx, rx) = mpsc::channel();
+        let id = t.submit(job(tx)).unwrap();
+        assert!(t.cancel(id));
+        assert_eq!(result(&rx).unwrap_err(), CANCELLED);
+        assert!(!t.cancel(id));
+        hold(&r.gate, false);
     }
 }

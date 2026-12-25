@@ -198,6 +198,108 @@ fn in_place_a_file_that_cant_be_read_is_left_where_it_is() {
     assert_eq!(super::set_aside_copies(&p).len(), 1);
 }
 
+/// A damaged file copied aside whose original can't be removed is a damaged one all the
+/// same, not one that can't be read; the looks after it make no second copy, and a save
+/// replaces it.
+#[test]
+fn a_damaged_file_that_cant_be_removed_is_copied_aside_once() {
+    let dir = crate::testing::TempDir::new("set-aside-stays");
+    let p = dir.join("site.json");
+    let parse = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).ok();
+    fn stuck(_: &Path) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    }
+    std::fs::write(&p, b"{\"a\":").unwrap();
+    for _ in 0..3 {
+        let read = super::load_saved_as(&p, KEEP_SET_ASIDE, false, stuck, parse);
+        assert!(
+            matches!(&read, Saved::Damaged(why) if why.contains("copied aside")),
+            "{read:?}"
+        );
+        assert!(p.exists());
+        let copies = super::set_aside_copies(&p);
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(std::fs::read(&copies[0]).unwrap(), b"{\"a\":");
+    }
+    // It can be removed again: gone, its one copy kept.
+    assert!(matches!(read_saved(&p, parse), Saved::Damaged(_)));
+    assert!(!p.exists());
+    assert_eq!(super::set_aside_copies(&p).len(), 1);
+    assert_eq!(read_saved(&p, parse), Saved::Read(None));
+    // Damaged another way: a copy of its own.
+    std::fs::write(&p, b"{\"b\":").unwrap();
+    let read = super::load_saved_as(&p, KEEP_SET_ASIDE, false, stuck, parse);
+    assert!(matches!(read, Saved::Damaged(_)), "{read:?}");
+    assert_eq!(super::set_aside_copies(&p).len(), 2);
+    write_atomic(&p, b"[1]").unwrap();
+    assert_eq!(
+        read_saved(&p, parse),
+        Saved::Read(Some(serde_json::json!([1])))
+    );
+    // One that can't be read at all is neither.
+    std::fs::remove_file(&p).unwrap();
+    std::fs::create_dir(&p).unwrap();
+    assert!(matches!(read_saved(&p, parse), Saved::Unread(_)));
+}
+
+/// A file that can't be read (a folder where it is) is left; back in place it is read
+/// again, and the next write needs no copy of it.
+#[test]
+fn a_file_that_cant_be_read_stays_and_is_read_again() {
+    let dir = crate::testing::TempDir::new("load-unread");
+    let p = dir.join("desk.json");
+    std::fs::create_dir(&p).unwrap();
+    let e = load_json::<serde_json::Value>(&p).unwrap_err().to_string();
+    assert!(e.contains("left in place"), "{e}");
+    assert!(p.is_dir(), "not moved");
+    assert!(super::set_aside_copies(&p).is_empty());
+    std::fs::remove_dir(&p).unwrap();
+    std::fs::write(&p, b"[1]").unwrap();
+    assert_eq!(load_json(&p).unwrap(), Some(serde_json::json!([1])));
+    super::write_atomic(&p, b"[1,2]").unwrap();
+    assert!(super::set_aside_copies(&p).is_empty());
+}
+
+/// Whoever went on without a file that couldn't be read and saves: the old one is kept,
+/// once. A look by a caller that never goes on without it changes nothing in that.
+#[test]
+fn an_unread_file_is_set_aside_by_the_save_that_replaces_it() {
+    let dir = crate::testing::TempDir::new("save-unread");
+    for private in [false, true] {
+        let p = dir.join(if private { "keys.json" } else { "desk.json" });
+        std::fs::create_dir(&p).unwrap();
+        assert!(load_json::<serde_json::Value>(&p).is_err());
+        std::fs::remove_dir(&p).unwrap();
+        std::fs::write(&p, b"[1]").unwrap();
+        let parse = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).ok();
+        assert!(load_saved_in_place(&p, parse).unwrap().is_some());
+        for text in ["[2]", "[3]"] {
+            super::put(&p, text.as_bytes(), private, true).unwrap();
+            assert_eq!(std::fs::read(&p).unwrap(), text.as_bytes());
+            let copies = super::set_aside_copies(&p);
+            assert_eq!(copies.len(), 1, "{copies:?}");
+            assert_eq!(std::fs::read(&copies[0]).unwrap(), b"[1]");
+        }
+    }
+}
+
+/// A write that can't replace the file leaves it as it was, no copy made, and it is still
+/// kept by the write that can.
+#[test]
+fn a_failed_save_leaves_an_unread_file_in_place() {
+    let dir = crate::testing::TempDir::new("save-unread-fails");
+    let p = dir.join("desk.json");
+    std::fs::create_dir(&p).unwrap();
+    assert!(load_json::<serde_json::Value>(&p).is_err());
+    std::fs::remove_dir(&p).unwrap();
+    std::fs::write(&p, b"[1]").unwrap();
+    assert!(super::replace(&dir.join("no-such.tmp"), &p).is_err());
+    assert_eq!(std::fs::read(&p).unwrap(), b"[1]");
+    assert!(super::set_aside_copies(&p).is_empty());
+    super::write_atomic(&p, b"[2]").unwrap();
+    assert_eq!(super::set_aside_copies(&p).len(), 1);
+}
+
 #[test]
 fn set_asides_never_replace_each_other_and_the_oldest_go() {
     let dir = crate::testing::TempDir::new("set-aside-names");

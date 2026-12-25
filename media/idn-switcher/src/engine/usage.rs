@@ -273,7 +273,9 @@ fn walk(
 /// What is received at full size ([`Usage::held`]).
 fn held_of(s: &State, scenes: &Scenes, facts: &BTreeMap<u32, InputFacts>) -> BTreeSet<u32> {
     let mut roots: Vec<Option<u32>> = vec![s.program, s.preview];
-    roots.extend(s.mixes.values().flat_map(|m| [m.program, m.preview]));
+    // (A following mix's are the program's: the two it was made on stayed received at full
+    // size for as long as it was there.)
+    roots.extend(s.mixes.values().flat_map(|m| m.buses(s.program, s.preview)));
     // Stinger clips and luma wipes' patterns: kept ready at full size (§S.14).
     roots.extend(s.stingers.iter().flatten().map(|st| Some(st.input)));
     for k in std::iter::once(s.kind).chain(s.mixes.values().map(|m| m.kind)) {
@@ -343,7 +345,7 @@ fn whole_of(
     whole.extend(facts.values().filter(|f| f.delay).filter_map(|f| f.follows));
     // In a scene on a bus that is drawn (not passed through): drawn there from it.
     let mut buses = vec![s.program, s.preview];
-    buses.extend(s.mixes.values().flat_map(|m| [m.program, m.preview]));
+    buses.extend(s.mixes.values().flat_map(|m| m.buses(s.program, s.preview)));
     for b in buses {
         if let Some(r) = resolve(b)
             && scenes.contains_key(&r)
@@ -361,8 +363,11 @@ fn whole_of(
     }
     if !views.mixes_on_gpu {
         for m in s.mixes.values() {
-            whole.extend(resolve(m.program));
-            whole.extend(resolve(m.preview));
+            whole.extend(
+                m.buses(s.program, s.preview)
+                    .into_iter()
+                    .filter_map(resolve),
+            );
         }
     }
     if views.preview_out {
@@ -554,6 +559,46 @@ mod tests {
         );
         assert_eq!(u.on_air, set(&[12, 1]));
         assert!(u.held.contains(&3));
+    }
+
+    /// A mix that follows the program, made while scenes 10 and 11 were on the buses: its
+    /// inputs are the program's as they are now, and those it was made on are let go once
+    /// the program shows others. A mix with buses of its own keeps its own.
+    #[test]
+    fn a_following_mix_lets_go_of_the_inputs_it_was_made_on() {
+        let mix = |follow: bool| MixState {
+            name: "Vertical".into(),
+            slot: 0,
+            width: 1080,
+            height: 1920,
+            program: Some(10),
+            preview: Some(11),
+            kind: Kind::Mix,
+            duration: 1.0,
+            position: 0.0,
+            running: false,
+            follow,
+        };
+        let (scenes, facts) = setup();
+        for on_gpu in [false, true] {
+            let views = UsageViews {
+                mixes_on_gpu: on_gpu,
+                ..Default::default()
+            };
+            let used = |follow: bool, program: Option<u32>, preview: Option<u32>| {
+                let mut s = state(program, preview);
+                s.mixes.insert(1, mix(follow));
+                Usage::of(&s, &scenes, &facts, &views)
+            };
+            let u = used(true, Some(10), Some(11));
+            assert_eq!(u.held, set(&[10, 1, 11, 2]));
+            // The program goes on to the title alone, with nothing on preview.
+            let u = used(true, Some(3), None);
+            assert_eq!(u.held, set(&[3]), "on the GPU: {on_gpu}");
+            assert_eq!(u.whole, if on_gpu { set(&[]) } else { set(&[3]) });
+            let u = used(false, Some(3), None);
+            assert_eq!(u.held, set(&[3, 10, 1, 11, 2]));
+        }
     }
 
     /// Nothing on preview: a transition under way adds nothing, nothing is green, and the

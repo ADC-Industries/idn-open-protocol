@@ -145,275 +145,371 @@ pub struct Subscriber {
 impl Subscriber {
     /// Runs until `stop`; `wake` hurries the next pass (a subscription changed).
     pub fn run(self, wake: Receiver<()>) {
-        let mut flows: BTreeMap<u16, Flow> = BTreeMap::new();
-        // Each looked-up channel: when, what was found, and how many misses in a row (a miss
-        // is tried again after 1, 2, 4 s, then every 9 s: a lab check, a first miss held a new
-        // subscription 9 s).
-        let mut resolved: Resolved = BTreeMap::new();
-        let mut pass_every = Duration::from_secs(2);
-        let mut failed: BTreeMap<usize, u16> = BTreeMap::new();
-        // What each channel was subscribed to when its failure was kept: a new
-        // subscription starts clean.
-        let mut failed_for: BTreeMap<usize, (String, String)> = BTreeMap::new();
-        let mut seq = 0u16;
-        let own_name = |s: &Server| s.device.lock_ok().identity.name.clone();
+        let mut r = Receiving::new();
         while !self.stop.load(Ordering::Relaxed) {
-            let _ = wake.recv_timeout(pass_every);
-            let now = Instant::now();
-            let dev: Device = self.server.device.lock_ok().clone();
-            let me = own_name(&self.server);
-            // Packets seen: the flows' last packet from the engine.
-            {
-                let rx = self.engine.rx.lock_ok();
-                for f in flows.values_mut() {
-                    if let Some(run) = rx.get(&f.number) {
-                        f.last_packet = *run.last_packet.lock_ok();
-                    }
-                }
-            }
-            // Lost flows dropped; their channels resolved again (§6.7).
-            let lost: Vec<u16> = flows
-                .values()
-                .filter(|f| f.lost(now))
-                .map(|f| f.number)
-                .collect();
-            for n in lost {
-                if let Some(f) = flows.remove(&n) {
-                    self.engine.rx.lock_ok().remove(&n);
-                    resolved.retain(|(d, _), _| *d != f.device);
-                }
-            }
-            // The wants: each subscribed channel; those not yet found (or not tried for
-            // 9 s) looked up together.
-            let mut keys: Vec<(usize, String, String)> = Vec::new();
-            for (i, c) in dev.rx.iter().enumerate() {
-                let Some(sub) = &c.subscription else {
-                    failed.remove(&(i + 1));
-                    continue;
-                };
-                let device = if sub.device == "." {
-                    me.clone()
-                } else {
-                    sub.device.clone()
-                };
-                let now_for = (device.clone(), sub.channel.clone());
-                if failed_for.get(&(i + 1)).is_some_and(|f| *f != now_for) {
-                    failed.remove(&(i + 1));
-                }
-                failed_for.insert(i + 1, now_for);
-                keys.push((i + 1, device, sub.channel.clone()));
-            }
-            // Lookups of what nothing is subscribed to now forgotten (an old
-            // one was used again on a resubscription, the wrong channel after renames).
-            resolved.retain(|(d, c), _| keys.iter().any(|(_, kd, kc)| kd == d && kc == c));
-            let mut lookups: Vec<(String, String)> = Vec::new();
-            for (_, device, channel) in &keys {
-                let key = (device.clone(), channel.clone());
-                // Found and working: kept. Found but its set-up failed (misses set): looked
-                // up again after the wait, as one not found (a transmitter
-                // that moved stayed failed until a restart).
-                let fresh = resolved.get(&key).is_some_and(|(at, info, misses)| {
-                    (info.is_some() && *misses == 0)
-                        || now.duration_since(*at) < retry_after(*misses)
-                });
-                let instance = format!("{channel}@{device}");
-                if !fresh && !lookups.iter().any(|(i, _)| *i == instance) {
-                    lookups.push((instance, "_netaudio-chan".into()));
-                }
-            }
-            if !lookups.is_empty() {
-                let began = Instant::now();
-                let found = mdns::resolve_many(self.ip, &lookups, Duration::from_millis(600));
-                let n_found = found.iter().filter(|r| r.is_some()).count();
-                // Said when something was found or looked up for the first time (not each
-                // 9 s retry of a channel that isn't there).
-                let first = lookups.iter().any(|(i, _)| {
-                    i.rsplit_once('@')
-                        .is_some_and(|(c, d)| !resolved.contains_key(&(d.to_owned(), c.to_owned())))
-                });
-                if n_found > 0 || first {
-                    log(&format!(
-                        "looked up {} channel(s) in {} ms: {n_found} found",
-                        lookups.len(),
-                        began.elapsed().as_millis()
-                    ));
-                }
-                for ((instance, _), r) in lookups.iter().zip(found) {
-                    let Some((channel, device)) = instance.rsplit_once('@') else {
-                        continue;
-                    };
-                    let info = r.and_then(|r| ChanInfo::from_txt(r.addr, &r.txt));
-                    let key = (device.to_owned(), channel.to_owned());
-                    let misses = match (&info, resolved.get(&key)) {
-                        (Some(_), _) => 0,
-                        (None, Some((_, _, m))) => m + 1,
-                        (None, None) => 1,
-                    };
-                    resolved.insert(key, (now, info, misses));
-                }
-            }
-            // Each receive channel's (device, channel), for a failed set-up's or join's own
-            // retries.
-            let key_of: BTreeMap<usize, (String, String)> = keys
-                .iter()
-                .map(|(rx, d, c)| (*rx, (d.clone(), c.clone())))
-                .collect();
-            let wants: Vec<Want> = keys
-                .into_iter()
-                .map(|(rx, device, channel)| {
-                    // A set-up refused or not answered (misses set, info kept): asked again
-                    // only after its wait, not every pass (every 2 s, 3 s
-                    // waits holding the other channels).
-                    let mut info = resolved
-                        .get(&(device.clone(), channel.clone()))
-                        .filter(|(at, _, misses)| {
-                            *misses == 0 || now.duration_since(*at) >= retry_after(*misses)
-                        })
-                        .and_then(|(_, i, _)| i.clone());
-                    // A source at another rate: no flow asked for, its status "formats do not
-                    // match" (idn-aoip-device.md §1.5); set up again once the rates agree.
-                    let own = dev.format.rate;
-                    match info
-                        .as_ref()
-                        .and_then(|i| i.rate.map(|r| (r, i.bundle.is_some())))
-                    {
-                        Some((r, multicast)) if r != own => {
-                            failed.insert(
-                                rx,
-                                if multicast {
-                                    receiver::FORMAT_MULTICAST
-                                } else {
-                                    receiver::FORMAT_UNICAST
-                                },
-                            );
-                            // Looked up again every 9 s (its rate may change: in a bug
-                            // run, it stayed "formats don't match" for good).
-                            hold_lookup(&mut resolved, &(device.clone(), channel.clone()), now);
-                            info = None;
-                        }
-                        // Cleared only once a lookup says the rates agree: while one waits
-                        // (no info) it stays "formats don't match" (it
-                        // went to Unresolved 8 s of every 10, since a bug run).
-                        _ if info.is_some()
-                            && failed.get(&rx).is_some_and(|&c| {
-                                c == receiver::FORMAT_UNICAST || c == receiver::FORMAT_MULTICAST
-                            }) =>
-                        {
-                            failed.remove(&rx);
-                        }
-                        _ => {}
-                    }
-                    Want { rx, device, info }
-                })
-                .collect();
-            let current: Vec<Flow> = flows.values().cloned().collect();
-            let p = receiver::plan(&wants, &current, dev.rx.len(), dev.active_latency_ns);
-            let mut pass = Pass {
-                sub: &self,
-                dev: &dev,
-                me: &me,
-                now,
-                plan: &p,
-                key_of: &key_of,
-                flows: &mut flows,
-                resolved: &mut resolved,
-                failed: &mut failed,
-                seq: &mut seq,
-            };
-            for a in &p.actions {
-                pass.carry_out(a);
-            }
-            // Statuses (§7.2), a notification for those that moved; the receive flow page.
-            let mut moved = Vec::new();
-            let mut rx_flows = Vec::new();
-            for f in flows.values() {
-                let (slots, _) = flow_slots(&p.slots, f.number, f.slots.len().max(1));
-                // Channels that came to share a slot since the flow began (§7.3).
-                if let Some(run) = self.engine.rx.lock_ok().get_mut(&f.number) {
-                    run.slots = slots.clone();
-                }
-                let (port, group) = match &f.kind {
-                    Kind::Multicast { group, port, .. } => (*port, Some(*group)),
-                    Kind::Unicast { .. } => (
-                        self.engine
-                            .rx
-                            .lock_ok()
-                            .get(&f.number)
-                            .and_then(|r| r.socket.local_addr().ok())
-                            .map_or(0, |a| a.port()),
-                        None,
-                    ),
-                };
-                rx_flows.push(RxFlow {
-                    number: f.number,
-                    port,
-                    group,
-                    slots,
-                    status: if f.receiving(now) { 9 } else { 8 },
-                    latency_ns: f.latency_ns,
-                });
-            }
-            {
-                let mut d = self.server.device.lock_ok();
-                for i in 0..d.rx.len() {
-                    let subscribed = d.rx[i].subscription.is_some();
-                    let flow = p.slots.get(&(i + 1)).and_then(|(n, _)| flows.get(n));
-                    let s =
-                        receiver::status_of(subscribed, flow, failed.get(&(i + 1)).copied(), now);
-                    if d.rx[i].status != s {
-                        d.rx[i].status = s;
-                        moved.push(i + 1);
-                    }
-                }
-                d.rx_flows = rx_flows;
-            }
-            if !moved.is_empty() {
-                self.server.channels_changed(&moved);
-                let d = self.server.device.lock_ok();
-                use idn_aoip_device::device::status;
-                let count = |f: &dyn Fn(u32) -> bool| {
-                    d.rx.iter()
-                        .filter(|c| c.subscription.is_some() && f(c.status))
-                        .count()
-                };
-                // (Counted by status: a failure's code is above "in progress" too, and
-                // was counted as receiving.)
-                let receiving = count(&|s| s == status::UNICAST || s == status::MULTICAST);
-                let waiting = count(&|s| s == status::UNRESOLVED || s == status::IN_PROGRESS);
-                let format = count(&|s| s == status::CHANNEL_FORMAT || s == status::BUNDLE_FORMAT);
-                let failed = count(&|s| s == status::FAILED || s == status::NO_FLOWS);
-                // Not held while it logs (a stalled log pipe stalled the device).
-                drop(d);
-                log(&format!(
-                    "{} channel(s) changed status: {receiving} receiving, {waiting} waiting{}{}",
-                    moved.len(),
-                    if format > 0 {
-                        format!(", {format} at another sample rate (formats don't match)")
-                    } else {
-                        String::new()
-                    },
-                    if failed > 0 {
-                        format!(", {failed} failed")
-                    } else {
-                        String::new()
-                    },
-                ));
-            }
-            // Passes each second while a recent miss is to be tried again soon, and each
-            // 250 ms while a new flow waits for its first packet (its channels then show
-            // receiving at once, not at the next 2 s pass: a lab check).
-            pass_every = if flows.values().any(|f| {
-                f.last_packet.is_none()
-                    && Instant::now().duration_since(f.created) < Duration::from_secs(5)
-            }) {
-                Duration::from_millis(250)
-            } else if resolved.values().any(|(_, i, m)| i.is_none() && *m < 4) {
-                Duration::from_secs(1)
-            } else {
-                Duration::from_secs(2)
-            };
+            let _ = wake.recv_timeout(r.pass_every);
+            r.pass(&self);
         }
     }
+}
+
+/// What the receive side keeps from one pass to the next.
+struct Receiving {
+    flows: BTreeMap<u16, Flow>,
+    /// Each looked-up channel: when, what was found, and how many misses in a row (a miss
+    /// is tried again after 1, 2, 4 s, then every 9 s: a first miss held a new subscription
+    /// 9 s).
+    resolved: Resolved,
+    /// Each channel's failure: its code.
+    failed: BTreeMap<usize, u16>,
+    /// What each channel was subscribed to when its failure was kept: a new subscription
+    /// starts clean.
+    failed_for: BTreeMap<usize, (String, String)>,
+    /// The flow-control sequence number.
+    seq: u16,
+    /// The wait before the next pass.
+    pass_every: Duration,
+}
+
+impl Receiving {
+    fn new() -> Receiving {
+        Receiving {
+            flows: BTreeMap::new(),
+            resolved: BTreeMap::new(),
+            failed: BTreeMap::new(),
+            failed_for: BTreeMap::new(),
+            seq: 0,
+            pass_every: Duration::from_secs(2),
+        }
+    }
+
+    /// One pass, its steps in turn.
+    fn pass(&mut self, sub: &Subscriber) {
+        let now = Instant::now();
+        let dev: Device = sub.server.device.lock_ok().clone();
+        let me = sub.server.device.lock_ok().identity.name.clone();
+        self.read_last_packets(&sub.engine);
+        self.drop_lost(&sub.engine, now);
+        let keys = self.subscribed(&dev, &me);
+        let lookups = self.to_look_up(&keys, now);
+        if !lookups.is_empty() {
+            self.look_up(sub.ip, &lookups, now);
+        }
+        // Each receive channel's (device, channel), for a failed set-up's or join's own
+        // retries.
+        let key_of: BTreeMap<usize, (String, String)> = keys
+            .iter()
+            .map(|(rx, d, c)| (*rx, (d.clone(), c.clone())))
+            .collect();
+        let wants = self.wants(keys, dev.format.rate, now);
+        let current: Vec<Flow> = self.flows.values().cloned().collect();
+        let p = receiver::plan(&wants, &current, dev.rx.len(), dev.active_latency_ns);
+        let mut pass = Pass {
+            sub,
+            dev: &dev,
+            me: &me,
+            now,
+            plan: &p,
+            key_of: &key_of,
+            flows: &mut self.flows,
+            resolved: &mut self.resolved,
+            failed: &mut self.failed,
+            seq: &mut self.seq,
+        };
+        for a in &p.actions {
+            pass.carry_out(a);
+        }
+        let rx_flows = self.flow_page(&sub.engine, &p.slots, now);
+        let moved = self.set_statuses(&sub.server, &p.slots, rx_flows, now);
+        if !moved.is_empty() {
+            tell_moved(&sub.server, &moved);
+        }
+        self.pass_every = self.next_pass();
+    }
+
+    /// Packets seen: the flows' last packet from the engine.
+    fn read_last_packets(&mut self, engine: &Engine) {
+        let rx = engine.rx.lock_ok();
+        for f in self.flows.values_mut() {
+            if let Some(run) = rx.get(&f.number) {
+                f.last_packet = *run.last_packet.lock_ok();
+            }
+        }
+    }
+
+    /// Lost flows dropped; their channels resolved again (§6.7).
+    fn drop_lost(&mut self, engine: &Engine, now: Instant) {
+        let lost: Vec<u16> = self
+            .flows
+            .values()
+            .filter(|f| f.lost(now))
+            .map(|f| f.number)
+            .collect();
+        for n in lost {
+            if let Some(f) = self.flows.remove(&n) {
+                engine.rx.lock_ok().remove(&n);
+                self.resolved.retain(|(d, _), _| *d != f.device);
+            }
+        }
+    }
+
+    /// Each subscribed channel (1-based) with its device and channel (`.`: this device,
+    /// `me`). A failure of what a channel took before is forgotten, and so is each lookup of
+    /// what nothing is subscribed to now (an old one was used again on a resubscription, the
+    /// wrong channel after renames).
+    fn subscribed(&mut self, dev: &Device, me: &str) -> Vec<(usize, String, String)> {
+        let mut keys: Vec<(usize, String, String)> = Vec::new();
+        for (i, c) in dev.rx.iter().enumerate() {
+            let Some(sub) = &c.subscription else {
+                self.failed.remove(&(i + 1));
+                continue;
+            };
+            let device = if sub.device == "." {
+                me.to_owned()
+            } else {
+                sub.device.clone()
+            };
+            let now_for = (device.clone(), sub.channel.clone());
+            if self.failed_for.get(&(i + 1)).is_some_and(|f| *f != now_for) {
+                self.failed.remove(&(i + 1));
+            }
+            self.failed_for.insert(i + 1, now_for);
+            keys.push((i + 1, device, sub.channel.clone()));
+        }
+        self.resolved
+            .retain(|(d, c), _| keys.iter().any(|(_, kd, kc)| kd == d && kc == c));
+        keys
+    }
+
+    /// The mDNS lookups due of `keys`: those not found yet, or not tried for their wait.
+    fn to_look_up(&self, keys: &[(usize, String, String)], now: Instant) -> Vec<(String, String)> {
+        let mut lookups: Vec<(String, String)> = Vec::new();
+        for (_, device, channel) in keys {
+            let key = (device.clone(), channel.clone());
+            // Found and working: kept. Found but its set-up failed (misses set): looked up
+            // again after the wait, as one not found (a transmitter that moved stayed failed
+            // until a restart).
+            let fresh = self.resolved.get(&key).is_some_and(|(at, info, misses)| {
+                (info.is_some() && *misses == 0) || now.duration_since(*at) < retry_after(*misses)
+            });
+            let instance = format!("{channel}@{device}");
+            if !fresh && !lookups.iter().any(|(i, _)| *i == instance) {
+                lookups.push((instance, "_netaudio-chan".into()));
+            }
+        }
+        lookups
+    }
+
+    /// `lookups` asked together, and what each found kept.
+    fn look_up(&mut self, ip: Ipv4Addr, lookups: &[(String, String)], now: Instant) {
+        let began = Instant::now();
+        let found = mdns::resolve_many(ip, lookups, Duration::from_millis(600));
+        let n_found = found.iter().filter(|r| r.is_some()).count();
+        // Said when something was found or looked up for the first time (not each 9 s retry
+        // of a channel that isn't there).
+        let first = lookups.iter().any(|(i, _)| {
+            i.rsplit_once('@')
+                .is_some_and(|(c, d)| !self.resolved.contains_key(&(d.to_owned(), c.to_owned())))
+        });
+        if n_found > 0 || first {
+            log(&format!(
+                "looked up {} channel(s) in {} ms: {n_found} found",
+                lookups.len(),
+                began.elapsed().as_millis()
+            ));
+        }
+        for ((instance, _), r) in lookups.iter().zip(found) {
+            let Some((channel, device)) = instance.rsplit_once('@') else {
+                continue;
+            };
+            let info = r.and_then(|r| ChanInfo::from_txt(r.addr, &r.txt));
+            self.looked_up((device.to_owned(), channel.to_owned()), info, now);
+        }
+    }
+
+    /// What `key`'s lookup found kept, or one more miss.
+    fn looked_up(&mut self, key: (String, String), info: Option<ChanInfo>, now: Instant) {
+        let misses = match (&info, self.resolved.get(&key)) {
+            (Some(_), _) => 0,
+            (None, Some((_, _, m))) => m + 1,
+            (None, None) => 1,
+        };
+        self.resolved.insert(key, (now, info, misses));
+    }
+
+    /// The wants: each of `keys` with what is known of it, this device running at `own` Hz.
+    fn wants(&mut self, keys: Vec<(usize, String, String)>, own: u32, now: Instant) -> Vec<Want> {
+        keys.into_iter()
+            .map(|(rx, device, channel)| {
+                let info = self.info_for(rx, &(device.clone(), channel), own, now);
+                Want { rx, device, info }
+            })
+            .collect()
+    }
+
+    /// What receive channel `rx` may be set up with now: what its lookup `key` found, unless
+    /// that waits or runs at another rate than `own`.
+    fn info_for(
+        &mut self,
+        rx: usize,
+        key: &(String, String),
+        own: u32,
+        now: Instant,
+    ) -> Option<ChanInfo> {
+        // A set-up refused or not answered (misses set, info kept): asked again only after
+        // its wait, not every pass (every 2 s, 3 s waits holding the other channels).
+        let info = self
+            .resolved
+            .get(key)
+            .filter(|(at, _, misses)| {
+                *misses == 0 || now.duration_since(*at) >= retry_after(*misses)
+            })
+            .and_then(|(_, i, _)| i.clone());
+        // A source at another rate: no flow asked for, its status "formats do not match"
+        // (idn-aoip-device.md §1.5); set up again once the rates agree.
+        match info
+            .as_ref()
+            .and_then(|i| i.rate.map(|r| (r, i.bundle.is_some())))
+        {
+            Some((r, multicast)) if r != own => {
+                self.failed.insert(
+                    rx,
+                    if multicast {
+                        receiver::FORMAT_MULTICAST
+                    } else {
+                        receiver::FORMAT_UNICAST
+                    },
+                );
+                // Looked up again every 9 s (its rate may change: it stayed "formats don't
+                // match" for good).
+                hold_lookup(&mut self.resolved, key, now);
+                return None;
+            }
+            // Cleared only once a lookup says the rates agree: while one waits (no info) it
+            // stays "formats don't match" (it went to Unresolved 8 s of every 10).
+            _ if info.is_some()
+                && self.failed.get(&rx).is_some_and(|&c| {
+                    c == receiver::FORMAT_UNICAST || c == receiver::FORMAT_MULTICAST
+                }) =>
+            {
+                self.failed.remove(&rx);
+            }
+            _ => {}
+        }
+        info
+    }
+
+    /// The receive flow page, each flow's slots as the plan has them.
+    fn flow_page(&self, engine: &Engine, plan: &PlanSlots, now: Instant) -> Vec<RxFlow> {
+        let mut rx_flows = Vec::new();
+        for f in self.flows.values() {
+            let (slots, _) = flow_slots(plan, f.number, f.slots.len().max(1));
+            // Channels that came to share a slot since the flow began (§7.3).
+            if let Some(run) = engine.rx.lock_ok().get_mut(&f.number) {
+                run.slots = slots.clone();
+            }
+            let (port, group) = match &f.kind {
+                Kind::Multicast { group, port, .. } => (*port, Some(*group)),
+                Kind::Unicast { .. } => (
+                    engine
+                        .rx
+                        .lock_ok()
+                        .get(&f.number)
+                        .and_then(|r| r.socket.local_addr().ok())
+                        .map_or(0, |a| a.port()),
+                    None,
+                ),
+            };
+            rx_flows.push(RxFlow {
+                number: f.number,
+                port,
+                group,
+                slots,
+                status: if f.receiving(now) { 9 } else { 8 },
+                latency_ns: f.latency_ns,
+            });
+        }
+        rx_flows
+    }
+
+    /// Each channel's status (§7.2) and the flow page set in the device: the channels whose
+    /// status moved.
+    fn set_statuses(
+        &self,
+        server: &Server,
+        plan: &PlanSlots,
+        rx_flows: Vec<RxFlow>,
+        now: Instant,
+    ) -> Vec<usize> {
+        let mut moved = Vec::new();
+        let mut d = server.device.lock_ok();
+        for i in 0..d.rx.len() {
+            let subscribed = d.rx[i].subscription.is_some();
+            let flow = plan.get(&(i + 1)).and_then(|(n, _)| self.flows.get(n));
+            let failed = self.failed.get(&(i + 1)).copied();
+            let s = receiver::status_of(subscribed, flow, failed, now);
+            if d.rx[i].status != s {
+                d.rx[i].status = s;
+                moved.push(i + 1);
+            }
+        }
+        d.rx_flows = rx_flows;
+        moved
+    }
+
+    /// The wait before the next pass: a second while a recent miss is to be tried again
+    /// soon, 250 ms while a new flow waits for its first packet (its channels then show
+    /// receiving at once, not at the next 2 s pass).
+    fn next_pass(&self) -> Duration {
+        if self.flows.values().any(|f| {
+            f.last_packet.is_none()
+                && Instant::now().duration_since(f.created) < Duration::from_secs(5)
+        }) {
+            Duration::from_millis(250)
+        } else if self
+            .resolved
+            .values()
+            .any(|(_, i, m)| i.is_none() && *m < 4)
+        {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(2)
+        }
+    }
+}
+
+/// The channels `moved` to another status notified, and how all of them are logged.
+fn tell_moved(server: &Server, moved: &[usize]) {
+    use idn_aoip_device::device::status;
+    server.channels_changed(moved);
+    let d = server.device.lock_ok();
+    let count = |f: &dyn Fn(u32) -> bool| {
+        d.rx.iter()
+            .filter(|c| c.subscription.is_some() && f(c.status))
+            .count()
+    };
+    // (Counted by status: a failure's code is above "in progress" too, and was counted as
+    // receiving.)
+    let receiving = count(&|s| s == status::UNICAST || s == status::MULTICAST);
+    let waiting = count(&|s| s == status::UNRESOLVED || s == status::IN_PROGRESS);
+    let format = count(&|s| s == status::CHANNEL_FORMAT || s == status::BUNDLE_FORMAT);
+    let failed = count(&|s| s == status::FAILED || s == status::NO_FLOWS);
+    // Not held while it logs (a stalled log pipe stalled the device).
+    drop(d);
+    log(&format!(
+        "{} channel(s) changed status: {receiving} receiving, {waiting} waiting{}{}",
+        moved.len(),
+        if format > 0 {
+            format!(", {format} at another sample rate (formats don't match)")
+        } else {
+            String::new()
+        },
+        if failed > 0 {
+            format!(", {failed} failed")
+        } else {
+            String::new()
+        },
+    ));
 }
 
 /// One pass's plan being carried out: what it reads (the subscriber's address and engine,
@@ -671,6 +767,62 @@ mod tests {
         assert_eq!(retry_after(3), Duration::from_secs(4));
         assert_eq!(retry_after(4), RESOLVE_EVERY);
         assert_eq!(retry_after(40), RESOLVE_EVERY);
+    }
+
+    fn info(rate: u32) -> ChanInfo {
+        ChanInfo {
+            flowctl: SocketAddr::from((Ipv4Addr::LOCALHOST, 4455)),
+            id: 1,
+            nchan: 8,
+            bits: 24,
+            fpp_max: 64,
+            latency_ns: 1_000_000,
+            bundle: None,
+            rate: Some(rate),
+        }
+    }
+
+    #[test]
+    fn misses_wait_longer_each_time_and_hurry_the_next_pass_at_first() {
+        let mut r = Receiving::new();
+        assert_eq!(r.next_pass(), Duration::from_secs(2));
+        let then = Instant::now();
+        let keys = vec![(1, "tx".to_owned(), "01".to_owned())];
+        let lookup = vec![("01@tx".to_owned(), "_netaudio-chan".to_owned())];
+        let key = ("tx".to_owned(), "01".to_owned());
+        assert_eq!(r.to_look_up(&keys, then), lookup);
+        r.looked_up(key.clone(), None, then);
+        assert_eq!(r.next_pass(), Duration::from_secs(1));
+        assert!(r.to_look_up(&keys, then).is_empty());
+        let later = then + Duration::from_secs(1);
+        assert_eq!(r.to_look_up(&keys, later), lookup);
+        for _ in 0..3 {
+            r.looked_up(key.clone(), None, later);
+        }
+        assert_eq!(r.next_pass(), Duration::from_secs(2));
+        // Found: kept, however long ago.
+        r.looked_up(key, Some(info(48_000)), later);
+        assert!(
+            r.to_look_up(&keys, later + Duration::from_secs(60))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_source_at_another_rate_fails_until_a_lookup_says_they_agree() {
+        let mut r = Receiving::new();
+        let then = Instant::now();
+        let key = ("tx".to_owned(), "01".to_owned());
+        r.looked_up(key.clone(), Some(info(96_000)), then);
+        assert_eq!(r.info_for(1, &key, 48_000, then), None);
+        assert_eq!(r.failed.get(&1), Some(&receiver::FORMAT_UNICAST));
+        // Its lookup waits: still said.
+        let later = then + Duration::from_secs(1);
+        assert_eq!(r.info_for(1, &key, 48_000, later), None);
+        assert_eq!(r.failed.get(&1), Some(&receiver::FORMAT_UNICAST));
+        r.looked_up(key.clone(), Some(info(48_000)), later);
+        assert_eq!(r.info_for(1, &key, 48_000, later), Some(info(48_000)));
+        assert_eq!(r.failed.get(&1), None);
     }
 
     #[test]

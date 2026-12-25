@@ -19,26 +19,12 @@ pub(super) fn retry_wait(n: u32) -> Duration {
         .min(UPLOAD_RETRY_WAIT_MOST)
 }
 
-/// Whether an upload's push or state failed for a cut on the way (the connection lost
-/// or stalled, the way down a moment): tried again. A refusal, a bad request or no room
-/// is not.
-pub(super) fn is_cut(kind: io::ErrorKind) -> bool {
-    use io::ErrorKind as K;
-    matches!(
-        kind,
-        K::ConnectionReset
-            | K::ConnectionAborted
-            | K::ConnectionRefused
-            | K::NotConnected
-            | K::BrokenPipe
-            | K::TimedOut
-            | K::WouldBlock
-            | K::UnexpectedEof
-            | K::Interrupted
-            | K::NetworkDown
-            | K::NetworkUnreachable
-            | K::HostUnreachable
-    )
+/// The library's word on an upload.
+pub(super) enum Word {
+    /// Its state (`upload_state`), which alone says whether the upload was cut or failed.
+    State(Value),
+    /// None came: the way to the library is down (a moment, or longer).
+    Silence(io::Error),
 }
 
 /// An upload's state, done: the item's id and whether it was there already.
@@ -68,7 +54,8 @@ impl Library {
     ///
     /// A push cut part way (a connection lost, a stall) is sent again after a short wait,
     /// from the bytes the library already holds, up to
-    /// [`set_upload_retries`](Self::set_upload_retries) times. The same file put into the
+    /// [`set_upload_retries`](Self::set_upload_retries) times; so is one the library gave no
+    /// answer to. The same file put into the
     /// same folder again later (within 15 minutes of the cut or stall) also goes on from
     /// there; nothing is kept through a restart of the library. A refusal is not tried
     /// again.
@@ -123,11 +110,9 @@ impl Library {
             Ok(())
         };
         loop {
-            let pushed = match &self.way {
-                Way::Channel(c) => c.push(&self.host, &file_id, path, Duration::from_secs(10)),
-                Way::Streams(s) => s.push(&file_id, path),
-            };
-            match pushed {
+            // (This side's own failures end the upload: the file gone, not readable.)
+            let file = self.way.describe(&file_id, path)?;
+            match self.way.push(&self.host, &file, path) {
                 Ok(Reply::Ok(_)) => {}
                 Ok(Reply::Error(e)) => return Err(io::Error::other(e)),
                 Ok(_) => {
@@ -136,10 +121,11 @@ impl Library {
                         "the library refused the file",
                     ));
                 }
-                Err(e) if is_cut(e.kind()) => {
+                // No answer, whatever became of the way: pushed again, unless the library
+                // says it is in already, or failed for good.
+                Err(e) => {
                     again(e)?;
-                    // (What the library made of it first: in already, or failed for good.)
-                    if let Ok(s) = self.upload_state(&token) {
+                    if let Ok(Word::State(s)) = self.upload_state(&token) {
                         match s["state"].as_str().unwrap_or("") {
                             "done" => return Ok(s),
                             "failed" => return Err(upload_failed(&s)),
@@ -148,7 +134,6 @@ impl Library {
                     }
                     continue;
                 }
-                Err(e) => return Err(e),
             }
             if let Some(done) = self.upload_watch(&token, size, progress, &mut again)? {
                 return Ok(done);
@@ -162,11 +147,17 @@ impl Library {
         self.upload_retries.store(tries, Ordering::Relaxed);
     }
 
-    pub(super) fn upload_state(&self, token: &str) -> io::Result<Value> {
-        self.ask_json(
-            kinds::UPLOAD_STATE,
-            json!({"token": token}).to_string().as_bytes(),
-        )
+    /// The library's word on upload `token`; an error when it answers no (it knows no such
+    /// upload any more).
+    pub(super) fn upload_state(&self, token: &str) -> io::Result<Word> {
+        let ask = json!({"token": token}).to_string();
+        let ask = self.with_token(ask.as_bytes());
+        match self.heard(kinds::UPLOAD_STATE, &ask) {
+            Ok(reply) => serde_json::from_slice(&Self::answered(reply)?)
+                .map(Word::State)
+                .map_err(io::Error::other),
+            Err(e) => Ok(Word::Silence(e)),
+        }
     }
 
     /// An upload's state followed until it is in (its state then), failed (the error) or
@@ -181,14 +172,13 @@ impl Library {
         let mut quiet = Instant::now();
         let mut last = 0;
         loop {
-            let s = match self.upload_state(token) {
-                Ok(s) => s,
+            let s = match self.upload_state(token)? {
+                Word::State(s) => s,
                 // (The way to the library down a moment: asked again.)
-                Err(e) if is_cut(e.kind()) => {
+                Word::Silence(e) => {
                     again(e)?;
                     continue;
                 }
-                Err(e) => return Err(e),
             };
             let done = s["done"].as_u64().unwrap_or(0);
             progress(done, size);

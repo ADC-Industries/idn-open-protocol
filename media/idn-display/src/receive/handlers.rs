@@ -81,7 +81,6 @@ pub(super) fn on_video(
     else {
         return;
     };
-    let p = &v.picture.planes;
     let kind = if let Some(rgba) = toned {
         Kind::GpuRgba(rgba)
     } else if let Some(picture) = on_gpu {
@@ -103,15 +102,17 @@ pub(super) fn on_video(
         }
     } else {
         // PQ / HLG: tone-mapped to SDR on the CPU, as the library does.
-        let mut rgba = Vec::new();
+        // Into memory an earlier picture left (every byte of it is written).
+        let mut rgba = Plane::buffer(w * h * 4);
         idn_open_protocol::color::planes_to_rgba_into(
-            p,
+            &v.picture.planes,
             w,
             h,
             AlphaMode::Opaque,
             &v.rgb,
             &mut rgba,
         );
+        v.picture.recycle();
         Kind::Rgba(rgba)
     };
     {
@@ -288,6 +289,28 @@ pub(super) fn on_state(st: idn_open_protocol::input::ConnectionState, link: &Lin
     }
 }
 
+/// The channels chosen of a sound block, at their level: buffers kept from block to block.
+#[derive(Default)]
+pub(super) struct Picked {
+    channels: Vec<Vec<f32>>,
+    /// Each one's place here and the output it goes to.
+    map: Vec<(usize, u16)>,
+}
+
+impl Picked {
+    /// Holds the channels `found` (its index in `from`, its output) at `gain`, and nothing
+    /// of the block before.
+    fn take(&mut self, from: &[Vec<f32>], found: &[(usize, u16)], gain: f32) {
+        self.channels.resize_with(found.len(), Vec::new);
+        self.map.clear();
+        for (k, (own, &(i, o))) in self.channels.iter_mut().zip(found).enumerate() {
+            own.clear();
+            own.extend(from[i].iter().map(|x| x * gain));
+            self.map.push((k, o));
+        }
+    }
+}
+
 /// A sound block played on the card's lane (when there is one): the channels chosen at
 /// their level, by time or by level; the lane's figures in what was seen once a second.
 #[inline]
@@ -295,6 +318,7 @@ pub(super) fn on_audio(
     a: idn_open_protocol::input::AudioIn,
     lane: Option<&idn_audio::Lane>,
     link: &Link,
+    picked: &mut Picked,
     sound_last: &mut Option<std::time::Instant>,
     sound_said: &mut Option<std::time::Instant>,
 ) {
@@ -313,25 +337,20 @@ pub(super) fn on_audio(
         match sound {
             // Left and right on the card's first two outputs.
             None => {
-                let map: Vec<(usize, u16)> = (0..a.channels.len().min(2))
-                    .map(|c| (c, c as u16))
-                    .collect();
-                lane.push_timed(a.header.sample_rate, &a.channels, Some(&map[..]), at);
+                let map: &[(usize, u16)] = &[(0, 0), (1, 1)][..a.channels.len().min(2)];
+                lane.push_timed(a.header.sample_rate, &a.channels, Some(map), at);
             }
             // The channels chosen, in order, at their level (§D.8).
             Some((chosen, gain)) => {
                 let have = a.source_channels();
                 let found = picks(&chosen, have.as_deref(), a.channels.len());
-                let picked: Vec<Vec<f32>> = found
-                    .iter()
-                    .map(|&(i, _)| a.channels[i].iter().map(|x| x * gain).collect())
-                    .collect();
-                let map: Vec<(usize, u16)> = found
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &(_, o))| (k, o))
-                    .collect();
-                lane.push_timed(a.header.sample_rate, &picked, Some(&map[..]), at);
+                picked.take(&a.channels, &found, gain);
+                lane.push_timed(
+                    a.header.sample_rate,
+                    &picked.channels,
+                    Some(&picked.map[..]),
+                    at,
+                );
             }
         }
         *sound_last = Some(std::time::Instant::now());
@@ -339,5 +358,27 @@ pub(super) fn on_audio(
             *sound_said = Some(std::time::Instant::now());
             link.seen.lock_ok().sound = Some(lane.stats());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channels_picked_hold_nothing_of_the_block_before() {
+        let block = |n: usize, v: f32| vec![vec![v; n], vec![v + 1.0; n], vec![v + 2.0; n]];
+        let mut p = Picked::default();
+        p.take(&block(480, 10.0), &[(2, 0), (0, 1), (1, 2)], 1.0);
+        assert_eq!(p.channels[0], vec![12.0; 480]);
+        assert_eq!(p.map, [(0, 0), (1, 1), (2, 2)]);
+        // Fewer channels, a shorter block, another level.
+        p.take(&block(96, 1.0), &[(1, 3)], 0.5);
+        assert_eq!(p.channels, [vec![1.0; 96]]);
+        assert_eq!(p.map, [(0, 3)]);
+        // More again.
+        p.take(&block(120, 4.0), &[(0, 0), (0, 1)], 2.0);
+        assert_eq!(p.channels, [vec![8.0; 120], vec![8.0; 120]]);
+        assert_eq!(p.map, [(0, 0), (1, 1)]);
     }
 }

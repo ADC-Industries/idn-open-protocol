@@ -33,6 +33,482 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [v0.4.54-Beta89] — 2026-12-25 (pre-release)
+
+### Added
+
+- **`setup_load` answers what isn't here**: `{"missing": [{part, name, error, waiting}]}`, an
+  input, scene, layer, mix, timer or setting that isn't as the setup has it, and whether it comes
+  by itself later; empty when all of it is here. MEDIA-API.md §3.
+- **`idn_common::fsutil::read_saved`**: reads a saved file and tells a damaged one, set aside,
+  from one that can't be read now (`Saved`).
+- **`idn_common::worker::join_within`**: waits for a thread to end, for a limited time.
+- **`idn_common::worker::join_taken`**: waits for a thread kept in a `Mutex`, with the lock free.
+- **`idn_common::runtime::Builder`**: a tokio runtime of any kind IDN uses (worker threads, or
+  the calling thread; its threads' name; a limit on its blocking threads).
+- **`idn_open_protocol::fetch`**: the file fetch's messages, statuses, resume rule and check
+  without a transport, used by the site channel and the machine link. An error of
+  `Channel::fetch` tells the holder's last word ("no such file", "refused") from a failure
+  worth another try, with `fetch::is_final_answer`. `Channel::file_info` gives the description
+  a push offers.
+- **`idn_library::recording::NamedFiles`, `Places` and `Store`**: a recording's mix versions
+  and edit lists, with the recording or on one machine only: their files' names, listed,
+  found, saved, moved, renamed and removed. `desk_files_unsent` tells which changed since they
+  were last sent.
+- **`idn_library::recording::RecordingFolder`**: a recording's folder as the desk, the library
+  and the Node read it: its manifest, its tracks, the parts of a track, whether it is
+  finished; with `part_name`, `PARTS_MAX` and `DEPTH_MAX`.
+- **`idn_common::wav::WavChunks`** reads a WAV's chunks one after the other, `WavFmt` its
+  format.
+- **Passphrases and passwords from standard input or a file**: `--passphrase` (the tools and
+  `idn discovery-server`), `--password` (`idn-codec view` and `listen`) and `idn-node join
+  --token` take `-` (the first line of standard input) and `@FILE`, so they stay out of process
+  listings; `idn-node join` alone takes `IDN_JOIN_TOKEN`. (A passphrase or password that itself
+  is `-` or starts with `@` is now given from a file or the environment.)
+- **`idn_common::secret`**: `Secret`, a string hidden in debug lines and wiped when dropped, and
+  `idn_common::text::url_parts` and `url_masked` for showing an address.
+- **Voice: the recordings' disk almost full is a problem**: `disk_low` in the health's
+  `voice.problems` (`path`, `free_gb` and `free_bytes` with it) while the disk is, looked at from
+  Voice's start and about once a minute. (It was a line in the log, and only as a recording
+  started.) `VoiceProblem` has the three optional fields. HOSTING.md.
+- **Switcher: a stream's trouble and a full disk are problems**: in the state's `problems` while
+  they last, `stream_trouble` (`{destination, health, why}`) and a recording's `disk_low`
+  (`{destination, path, free_gb, free_bytes}`), as the alerts tell them. MEDIA-API.md §2.
+- **Site Manager: the store in the health.** `GET /api/health` and the Node.js binding's
+  `health()` have `store.failing_since_ms`: since when the store's database gives no answer, null
+  while it does. `Store::unreachable_since_ms` for a program with a store of its own. HOSTING.md.
+- **`SiteManager::reset_admin_password`** sets the site password as the program starts, also over
+  a stored one that can't be read; `set_admin_password` refuses then.
+- **`IDN_STORE_ANSWER_TIMEOUT`**: how long a call to the Postgres store waits before the server
+  is asked whether it is still there (default 5 s; 0: never asked).
+
+### Changed
+
+- **Switcher: several services may run in one process**, each with a `ServiceConfig::dir` of its
+  own. `Service::folder` is gone: use `Service::dir`.
+- **Switcher: `SwitcherConfig::local_cue_web`** replaces the process-wide `show::LOCAL_CUE_WEB`;
+  `show::run_external` takes whether this machine may be asked as its second argument.
+- Switcher: the state no longer reads its files each time it is asked for. A file changed by hand
+  in the folder of a running switcher (a setup copied in or removed) shows at the next start, or
+  once the switcher writes there.
+- **Switcher: a mix that follows the program is scaled on its own thread** when it is made on
+  the CPU, no longer on the frame clock: a large camera or a 2160p program with such mixes
+  takes less of each frame's time. Its pictures and their stamps are as before.
+- **`Supervisor::supervise` stops the programs no longer wanted together**, as `stop_all` does:
+  two seconds at most in all, not two seconds for each.
+- **IDN Voice: a recording's waveform is kept apart from its entry**, so lists, searches and
+  bulk calls no longer read every waveform. In the crate, `Store::transmission` and
+  `Store::transmissions` give none for a recording analysed from now on:
+  `transmission_with_peaks` and `transmissions_with_peaks` do. The HTTP API's answers are as
+  before, for recordings already kept too.
+- **`idn_voice_audio::ogg` is the one Ogg Opus module**, with `Writer`, `packets`, `page_at`,
+  `Joiner` and `tag_comments`. `packet_samples` and `MAX_PACKET_SAMPLES` are there (they were
+  in `opus`), without the feature `opus` too. `ogg::crc32` and `opus_head` are gone,
+  `opus_tags` takes the comments. In `idn_voice::ogg`, `writer` makes a stream of Voice's and
+  `packet_samples` gives a `usize`. The files written are the same.
+- **`idn_captions::Transcriber` is handed to Voice and to the media library as it is**, in an
+  `Arc`: `voice::for_voice`, `library::for_library` and the crate's features `voice` and
+  `library` are gone. `Pcm`, `OpenPcm`, `JobState`, `Transcript` and `Transcriber` are one set
+  of types (`idn_voice_audio::transcribe`), given again by `idn_voice::transcripts`,
+  `idn_library::transcripts` and `idn_captions::transcribe` (its `PcmSource` and `OpenSource`
+  are now `Pcm` and `OpenPcm`). `idn_captions::MODEL_PINS` is gone: `idn_captions::model_pin`, or
+  `idn_common::speech::MODELS`. `idn_voice::transcripts::TranscriptJob` and `Transcripts` are
+  no longer public. The requests and their answers are as before.
+- **IDN Voice: the clean-up and administrators' calls no longer hold up sound on a slow store.**
+  What is past its expiry or the site's retention is removed on a thread of its own, in small
+  writes, and a retention run that fails is logged and tried again an hour later; stopping
+  Voice waits up to 5 s for it. The HTTP calls ask the store and the host off the threads that
+  carry sound; one whose work fails unexpectedly answers 500. (`Hub::tick` no longer ends what has expired:
+  `Voice` does.)
+- **The library archives and brings back a file and a recording the same way.** The objects'
+  names and what the index keeps of them stay as they were.
+- **A marker of an edit list has its colour under `color`**, as a recording's marker has it
+  (it was `colour`, no longer read), in the ops `marker_add` and `marker_set`, in `edit_get`
+  and in the list's file; its name may have 200 characters (it was 80), a region marker's too.
+  A region's own `colour` and its name's 80 characters are as they were.
+- **`idn_mixer::record`: the mix versions' and edit lists' files are asked of
+  `idn_library::recording::NamedFiles`** (`file`, `names`, `listing`, `move_to`, `remove`) in
+  place of `moves::{version_file, versions, listing, move_version, version_name_ok}` and
+  `edit::{list_file, undo_file, lists, listing, move_list, delete_list, list_name_ok}`.
+- **`idn_mixer::record::track_files` is `idn_library::recording::RecordingFolder::track_files`**,
+  with the same answer; a desk reads a `session.json` of at most 1 MB, as the library does.
+- **Fewer copies of each picture** on its way in and out. For callers of the low-level parts:
+  `frame::Frame::from_parts` (the header, extension header and payload) takes the place of
+  `from_wire` and `from_buffer`, and `transport::udp::parse_owned` is gone (`parse_message`
+  reads a whole message); `idn_vcam::shm::pack_nv12` writes into a buffer it is given;
+  `idn_android::player::VideoOut::frame` takes its access unit by value.
+- **MQTT: a machine on the LAN keeps its topic when it is renamed**, as one on the link does;
+  its new name is in its report and in `idn/site/machines`. MEDIA-API.md §8.
+- **`idn_mqtt::topic` makes and reads every `idn/…` topic** (`status`, `report`, `value`,
+  `message`, `act`, …); the topics are as they were. `idn_site_manager::mqtt_site::SiteMqtt`
+  is made by the Site Manager only: its `new` and `with_broker` are no longer public.
+- **The licence texts are in the release files**: `LICENSE-MIT`, `LICENSE-APACHE` and `NOTICE`
+  are in the browser Voice tarball and at the top of both Android libraries (AARs).
+- **S3 stores: connections are kept between requests** (up to 4, each for 30 s unused at
+  most), so many small files go faster to a distant store. One that ended meanwhile costs
+  nothing: the request is sent once more over a new one, except those that must not be made
+  twice, which always have a new one.
+- **S3 stores: a copy inside the store goes in parts of 128 MiB above 512 MiB** (above 5 GiB
+  before). A store that needed longer than a minute for one of a few GiB failed the move of a
+  changed large file to `removed`, night after night.
+- **`idn_web::httpc`: `open`** sends a body a slice at a time and leaves the answer's to be read
+  as it comes, over connections kept in a `Kept` where its caller has one; `download_with` is
+  `download_stoppable` under a `Policy`. `idn-s3` uses it for every request; `request_full` is
+  gone (`open`, then `Opened::whole`). An answer is taken once it is whole by its own length,
+  no longer when the server ends the connection.
+- **Browser Voice library: pages come back to a server spread out**: each reconnect wait is up
+  to 30 % shorter at random, as the native client's (`backoffMs(failures, random?)`). (After a
+  restart of the server all came back in the same instants.)
+- **Browser Voice library: the recordings timeline gives up a sound it no longer wants or that
+  doesn't come.** `sound(entry, {signal})` gets a signal that aborts at another `load`, at
+  `close` and after the new option `fetchTimeoutMs` (60000; 0: no limit), when the clip is
+  `failed`. (A few requests that never ended stopped the timeline.) A window with thousands of
+  recordings costs less while it plays.
+- **`idn-voice-audio` has the Voice programs' messages and connection** (`message`, `feed`,
+  behind features of those names); nothing changes on the wire.
+- **`scale::Letterbox::fit` takes the step of its sides** (1, or 2 where chroma is packed at
+  half) and is the one rule for the switcher's program, its mixes and the virtual cameras;
+  `idn_switcher::frame::fit_rect` is gone (`Letterbox::fit(…, 1).rect()`). `scale::fit_within`
+  is the one "inside a limit". A picture in a virtual camera is up to two pixels larger where its
+  shape gives no whole size: rounded to the nearest, as in the program, not down.
+- **Desk: `plugin_failed` says which plugin**: the event, the problem and the state's
+  `plugins.errors` have the plugin's `index` on its strip (from 0), `name` and `key` where one
+  plugin is known, and `over` has them too. Two plugins failing on one strip are two entries (they
+  were one, its texts joined). MEDIA-API.md §2.
+- `idn_site_manager::users::Users::verify` returns `io::Result<Option<(String, Role)>>`: an
+  error when the users can't be read.
+- **`idn_cloud::restore::owed_rules` and `library_skips`, and
+  `idn_cloud::backup::BeforeRun`, return an `io::Result`.** `idn_rclone::Place` has
+  `remove_all_unless`, with a default.
+- **`idn-voice-client`: `Event::Error` has `code` and `channel`** (in its JSON too): the
+  server's word for a refusal, and the channel of a refused join. Code that matches or
+  builds it without `..` must name them.
+- **Voice client libraries: a channel refused as `busy` or `too_many` while it is joined
+  again after a reconnect is tried again**, 4 times, waiting longer each time. An
+  application's own `join` is not. (Of many clients behind one address that came back at
+  once, some stayed out of their channel for good.) VOICE-CLIENT.md §4.3.
+
+### Removed
+
+- **Switcher: `stream_alerts` is gone from the state** (and from `SwitcherState`). A stream
+  refused by its platform or stopped for good is in `problems` (`stream_auth_expired`,
+  `stream_failed`) and a typed event, as before; one reconnecting, slowed, behind, skipping
+  pictures or with nothing to send is `stream_trouble` there, and a recording's disk filling up
+  `disk_low`. Past alerts are no longer listed; they still go to the log and the Site Manager.
+
+### Fixed
+
+- **Sound: clocks a few ppm apart no longer make a dip in steady sound every few minutes.**
+  A lane whose samples pass through unresampled set a millisecond of built-up offset right
+  with a crossfaded cut (or by playing a few ms twice) when the sound had no quiet moment:
+  with a sender and a sound card 10 ppm apart, a dip and a phase step about every two
+  minutes in a tone. Such an offset, up to 20 ms, is now resampled in; in a quiet moment it
+  is cut or padded as before. `through_ended` says `offset` for it (`why_stopped`: `the
+  sound moved against the clock`), and the third the same way, each within 5 minutes of
+  the last, still ends passing through for `drift`.
+- **Sound: an automatic latency comes down no lower than the most it needed in the last 15
+  minutes** (`LaneConfig::fall_after_s`, 900 by default; 0 for the last arrivals alone, as
+  before). It stepped down 1 ms at a time to what the last 30 s needed, and a late block a
+  minute or two later was an underrun: a few in an hour on a busy machine. A stall of 20 ms
+  or more doesn't count as need. The cost: after a rough stretch the latency stays up to a
+  few ms higher for 15 minutes.
+- **Browser Voice library: a late refusal of a replaced talk no longer ends the newer one.**
+  `busy` or an error that answers an earlier talk start is taken as that start's.
+- **Browser Voice library: the multi-track player gives up a segment that doesn't come.** New
+  setting `fetchTimeoutMs` of `RecordingPlayer` (60000; 0: waited for without end), as the
+  timeline player's: such a segment is an `error`, plays as silence and frees its place.
+- **Browser Voice library: a refused join leaves the joined channels as they were.** A second
+  `join` of a channel the session was in, refused (a wrong password, a full channel), no longer
+  drops it from the channels joined again after a reconnect, and an earlier join keeps the
+  password it got in with.
+- **Pictures shown far smaller than they are no longer shimmer.** Below half size every sample
+  counts, by how much of it is covered; two of them each way were taken and the rest skipped, so
+  text and fine lines came and went. In the switcher's boxes, multiview tiles, mixes and virtual
+  shots, title pictures and zooms, on the GPU and the CPU alike, and in streams and recordings a
+  GPU encoder scales down. Down to half size pictures are as before. (`scale::bilinear_planes`.)
+- **Switcher: a save that fails is told.** A file of what the switcher keeps between runs that
+  can't be written (a full disk) is a problem `state_not_saved` (`{file, error}`) until it is
+  saved, and is in the log once. (Most were dropped without a word, and lost at the next start.)
+- Switcher: loading a setup saved without desk snapshots left their file in a form the next read
+  set aside as damaged.
+- Switcher: a setup saved just after a filter or another setting of an input was changed always
+  has it. (It waited 300 ms and hoped.)
+- **A sign-in the server is too busy to check says so.** One that got no turn within 10 s, or
+  whose check failed to run, was answered as too many tries (429). It is now 503 with the code
+  `busy`, "busy: try again in a moment" and `Retry-After: 1`; a Voice channel's password the
+  same in its `error`. It isn't counted against the address or the name. In the library:
+  `LoginRefused::Busy` (a `match` on it needs the new arm), `limits::LOGIN_BUSY`.
+- **Many right sign-ins at once from one address all get in.** More of them at the same moment
+  than the address's limit (5) were refused as too many tries. They now wait for each other,
+  within the same 10 s; up to 32 of an address wait (1024 at the MQTT broker), one more is
+  `busy`. Wrong passwords count and lock out as before. In the library
+  `Logins::check_in_turn` and `check_in_turn_async` take the `PasswordChecks` and do both
+  waits; `check_async` and `check_as_async` are gone, and `LoginLimits` has `waiting`.
+- **Switcher: a mix that follows the program lets go of the inputs it was made on.** The two on
+  program and preview when it was added were received at full size for as long as it was there;
+  now its inputs are the program's as they are.
+- **Browser viewing: a source's feed that can't be started is refused to its viewer.** On a
+  machine out of threads it was a panic that left the list of feeds locked.
+- **A decoder moved from the GPU to software lets go of the GPU's memory**: its surfaces and
+  their pool, and the GPU's decoder when the GPU can't decode the video. They were kept as
+  long as the stream or file played.
+- **An empty file arrives between machines.** A fetch, a push or an upload of a file of no
+  bytes failed at its end with "not found"; it now arrives as an empty file, checked like any
+  other.
+- **A file counts as taken only once the receiver has checked it and has it in its place**
+  (`Served::Done`, a Node's "sent"). The holder was told before the check, so a file that
+  arrived damaged, or that the receiver couldn't keep, showed as sent; it now shows as failed.
+  The holder waits up to 10 minutes for that word (a large file takes a while to check),
+  without keeping one of its transfers' turns meanwhile. With a receiver of an earlier version
+  it is as it was.
+- **Library uploads go on after any lost connection**: a push that broke with an error of no
+  kind of its own (a QUIC connection closed) ended the upload, though the library kept what
+  had arrived and waited for the rest. Whether an upload was cut or failed is now the
+  library's to say, in the upload's `state`. A file that is gone or can't be read still ends
+  the upload at once.
+- **Transcripts: the log says why the GPU wasn't used** when whisper runs in the program's own
+  process, as it does for captions.
+- **A restored file is held to the size the copy lists**: one that comes shorter is fetched
+  again, and if it stays short the restore says so and still owes it. (A place that ended a
+  file early without an error left the short file as the restored one.)
+- **Replacing a large library with its copy no longer takes longer with the square of its
+  files.** What is replaced goes to the library's trash many files at a time, with one write
+  of the library's index for each lot and one look at its folder in all. A program that ends
+  meanwhile leaves each file at its place or in the trash, listed there when the library is
+  opened again. New for programs: `LibraryServer::put_aside_all`, and
+  `Host::aside_all` and `Host::putting_aside` of a restore (both with a default).
+- **A big file being hashed held up the library's other background work.** New files are read
+  for their SHA-256 on a thread of their own, at the same rate: meanwhile the folder is looked
+  at again, shares are followed, the trash is emptied, and the facts and thumbnails of files
+  already hashed are read. The check of the library's files runs there too.
+- **An archived item whose restore had fetched its file and then stopped was fetched whole
+  again.** What is there is checked and used; a recording's file left wrong by an earlier try
+  is fetched again in the same try.
+- **Decoding memory is let go when pictures stop**: the buffers kept for the next picture (up
+  to 512 MB of each kind) stayed for the program's life after its last input closed; they go
+  within about 10 seconds now.
+- **MQTT: each machine's topic is kept in the site's store, for the LAN and the link alike.**
+  Two machines of one name on the LAN could swap topics when the Site Manager started again,
+  and a machine could get another topic, or one that another machine had, when it first used
+  the link. Machines keep the topics they have.
+- **Debug lines no longer hold secrets**: the library's configuration and message types (site
+  passphrase, tokens, PINs, join codes, passwords, keys) and the switcher's `Command` leave
+  them out of `{:?}`.
+- **Addresses shown without a secret in a few more cases**: a password typed with `?`, `#` or
+  `/` in it, an `@` inside a query value, and an RTMP key in an address written in capitals or
+  ending in `/`.
+- **Desk: a plugin that couldn't be loaded is tried again by itself**: whenever the plugin host is
+  started again, and after 5 s, then up to a minute apart (`ConsoleConfig::plugin_retry`), so one
+  whose file is put back plays again without an edit or a restart of the desk. A plugin whose
+  loading crashed the host is tried once more, with a later start of the host, never in one that
+  runs; after two in a row it waits for a change of the strip's plugins. One that asked to be
+  restarted and couldn't be is tried again the same way. HOSTING.md §2.
+- Desk: a strip whose plugins failed stays said so while the plugin host can't be started. (It
+  was told as over.)
+- **A file input that listens (`tcp://…?listen=1`) shows the first sender's clip.** The address was
+  opened twice before it played, so the first connection was taken and dropped and only the
+  second one's picture came. One saved before, or looped and waiting for its next sender, can also
+  be removed while it waits; a first `add_input` answers only when a sender has come. What a
+  sender brings isn't passed through as it is (that takes reading ahead): it is decoded.
+- **Preview JPEGs have the picture's colours**: the switcher's `scene.jpg`, `input.jpg` and
+  `multiview.jpg`, the Android display's snapshot of a keyframe, and the library's thumbnails of
+  videos marked BT.709 or BT.2020 stored that Y'CbCr in a JPEG, which viewers read as BT.601 (204, 34,
+  34 was shown as 188, 15, 36). `idn_common::jpeg::Planes` has a `matrix`.
+- **A database that is gone without a word no longer hangs the Site Manager for a minute.** With
+  its packets lost or its server frozen, every call waited about 60 s. It is noticed in about 8 to 11 s
+  now: the calls waiting fail together, the ones after them at once, and all work again about a
+  second after the database is back. A slow statement on a server that answers is waited for as
+  before. The connections' TCP keepalives and user timeout are shorter too (about 10 s; the
+  URL's own are kept).
+- **`GET /api/health` never waits for the database**: a container's or a proxy's check with a
+  limit of a few seconds took the program for dead while only its database was away. What can't be
+  read in half a second is given as it was last read.
+- Site Manager: machines stay in the lists, connected or not as they are now, while the database
+  can't be read. (The lists were empty.)
+- **Node.js binding: a missing options object is refused as `bad_request`.** `setFeatures()`,
+  `offerUpdate()`, `setUser()`, `markRestored()` and `new Endpoint()` without an argument, or
+  with null, a text or a list, give an `IdnError` with the code `bad_request`; so do `store`
+  and `openDoor()`'s options when they are given and are no object. (They failed with
+  JavaScript's own "Cannot convert undefined or null to object", `setUser()` by throwing
+  instead of rejecting, and a text counted as options with nothing set.)
+- **`online` and `offline` say when they aren't told**: a machine whose WebSocket link ends
+  and that is linked again within a second has neither event. MEDIA-API.md's events and
+  the binding's types say so; nothing changed in what is told.
+- Desk: loading a set list or a soundcheck no longer stops the sound while the files are
+  opened.
+- Desk: a settings file that can't be saved is a problem `state_not_saved` (`{file, error}`)
+  until it is, logged once.
+- Desk: `recorder_failed` says a recording stopped only when it did; an error it goes on
+  after is a warning. A header that can't be updated no longer leads to sound being written
+  over the recording's start.
+- Desk: `recording_rename` refuses names Windows can't hold.
+- Desk: the state no longer waits while the plugin host starts (`plugins.running` reads
+  false while it starts).
+- Desk: a start that fails part way ends the threads it had started.
+- Site Manager: a users file or site password file that can't be read for a moment is no
+  longer taken for a wrong or a changed password. A sign-in then answers busy (not counted
+  towards the lock-out), nobody is signed out (IDN Voice included), and the administrator's
+  tokens are not withdrawn. Changing the site password in the panel or the API while its file
+  can't be read is refused and changes nothing; `admin-password` and `IDN_SITE_PASSWORD`
+  (a host's `Config::password` too) replace the file, and one given at the start withdraws
+  the administrator's tokens.
+- **Cloud backup: files a restore still owes are no longer taken for deleted ones** when the
+  list of them can't be read: the job fails and is tried again, and a restore is refused,
+  with the file named. (The next copy moved those files to `removed/`.) A list that is
+  damaged is made anew by the job's next restore, the old one set aside; the job isn't copied
+  before that.
+- **S3: an answer that is no listing, or a listing cut short, is an error.** The location
+  test refuses a store that can't list with `ListObjectsV2`, and says so. (A web page on a
+  wrong port passed the test and looked like an empty bucket.)
+- **S3: a restore, or the program's stop, no longer waits for a large old `removed` day to
+  be deleted**; the next run goes on with it.
+- **Link: a site that can't be read for a moment no longer empties the outbox.** One failed
+  read of the site's certificate, or of its link addresses, was taken for "no active site",
+  and everything queued was deleted. The link and the outbox now stay as they are, and the
+  site is read again. After a switch to a site that can't be read, the link to the last site
+  ends and the outbox is held until the new one reads; what was queued since the switch goes
+  to the new site. `SiteStore` has two new methods for this, `active_checked` (default:
+  `Ok(self.active())`) and `switched_from` (default: `false`), and `read_slot` returns
+  `io::Result<Option<LinkSite>>`.
+- **Link: a damaged `link.json` is set aside** (`link.json.bad-…`) and the log says so. A
+  machine joined by token then has no link until it joins again by token; what waits in its
+  outbox for that site is kept.
+- **Link: an outbox that can't say which site its items are for is held**, not sent to the
+  site active now.
+- **Link: a file offered to the Site Manager survives a restart of the Node.** It was
+  deleted at the next start if the Site Manager hadn't fetched it yet. Such a file is kept
+  for up to 30 days and counts in `keep_gb`; it goes when the machine changes or leaves its
+  site.
+- **Joining: a token join still waiting to be admitted ends** when the machine leaves, joins
+  by code or is switched to another site by hand (`LinkClient::cancel_waiting`). The machine
+  could move to that site hours later.
+- **Programs: a request to the Node over 1 MiB is `InvalidInput` at once**, and an oversized
+  message is left out. Either ended the program's connection.
+- **Hosting: `Handle::stop()` waits at most 5 s for programs' requests** still being worked
+  on. It waited without a limit for a long import.
+- **Cloud backup: a program's folder with a 39- or 40-character name that another folder has
+  already** is no longer forgotten at the next start. It gets a shortened name with a
+  number.
+- **SQL: a cursor query whose last run still goes when the Node starts again** is tried
+  again within 5 s, not a whole period later.
+- **Settings: a file that doesn't read is reported by line and column only.** The log could
+  quote a password's line.
+- **Library: a disk mounted after the library opened keeps its library.** When the media
+  folder's own disk came up late, the index begun in the empty folder was written over the
+  real one, and ids, sets, titles and facts were lost. The library now writes nothing over
+  an index it didn't read, takes in the one on the disk at its next look (followers of the
+  changes are told some were missed: read the catalog again), and keeps its items while the
+  disk is away.
+- **Library: archiving removes a file only once the index is written.** When it can't be
+  written, the job fails and the file stays. After a restore, too, the archived copy is
+  deleted only once the index is written. An index that couldn't be written is tried again
+  every few seconds.
+- **Library cache: copies outlive a lost list.** With a `cache.json` that is missing or
+  can't be read, the copies in the folder are kept and counted again (they were all
+  removed). Pins are to be set again. Such a copy is read against its item's SHA-256, once
+  that is known, before it is used again, and fetched anew when it differs.
+- **Desk: an edit list's history that can't be read is not lost.** Moving the list between
+  the machine and the library is refused instead, and opening it keeps the unread file as
+  `.bak`.
+- A saved file that can't be read for a moment (a disk error, too many open files) is no
+  longer moved away: it stays, and is set aside only before a save would replace it.
+- A damaged file that can be copied aside but not removed (open in another program) is no longer
+  taken for one that can't be read, and is copied aside once, not at every look.
+- The file of trusted devices (`StickyStore::with_file`) is set aside when it isn't text, and a
+  new one begun; devices trusted from then on are kept over a restart.
+- Storage locations that couldn't be read at the start are followed as soon as they can be: the
+  cloud copy looks at its plan again at once (`Locations::on_change` is called).
+- Presets, the backup schedule, cloud backup settings, storage locations and remote access
+  answer `busy` to a change while their file can't be read.
+- DDNS and the tunnel start by themselves once their tokens can be read; `remote_access`
+  says why they can't in `tokens_error`.
+- A machine no longer loses a remembered site when its record can't be read for a moment, nor
+  the settings kept in an older record of the same site.
+- A damaged backup schedule is reported with `site_backup_failed`.
+- A second start on a running Site Manager's folder with a restore staged is refused
+  `in_use`; it could put the restore under the running site.
+- A restore whose staging fails part way leaves nothing staged, and one staged before the
+  clock was set back is used.
+- A site backup made after local time went back is no longer taken for an old one. One made
+  while the clock was more than 26 hours ahead no longer gives its time to the later ones, and
+  is the first to be removed.
+- `copy_settings` from a machine the site doesn't know answers `not_found`.
+- Switcher: a list whose item listens for a sender (`tcp://…?listen=1`) can be removed while
+  it waits. `remove_input` never answered, and letting go of the switcher in a host program
+  hung.
+- A looped video without sound no longer stands on its last picture for good after a seek to
+  exactly that picture (right after the start, or while its file was away).
+- Browser viewing on Windows: one datagram over 2000 bytes, from anyone, no longer ends
+  every viewer's session.
+- The password page for browser viewing keeps its login as long as `IDN_LOGIN_HOURS` says
+  (it was always 12 hours).
+- `idn-ffmpeg`: "no video or audio", "no picture" and "no picture decoded" show an address
+  without its login or key.
+- Display service: a media folder on a share that stopped answering no longer locks the API,
+  the state and every command. Screens that run go on; one that stops is started again, and
+  changes reach the screens, once the share answers.
+- A machine whose join answer was lost can use its token again until it has linked; it was
+  told the token was used.
+- Events told while the database was away arrive late instead of never; a machine that went
+  offline then no longer stays online.
+- A failed read of the event journal no longer skips events.
+- An event the site's store refuses each time is left out of the journal, with a line in the
+  log; it held back every event after it.
+- A machine whose new link is refused as it connects is told `offline` only when it was online.
+- An approved join that can't be saved is told as `join_cancelled`, and the machine isn't
+  listed.
+- `joined` is told also when the device left before it got its certificate.
+- Joins and links no longer hold up the Site Manager while the database gives no answer.
+- An item a machine took is no longer sent again without pause when it can't be removed from
+  its queue.
+- When the link can't start, the site's MQTT broker works and the audit stays in the store.
+- Log lines no longer wait while the status is read.
+- **IDN Voice: an in-ear channel's recording follows its `record` setting while its feed
+  runs**, within about 5 s. A recording that can't start is tried again after 5 s, then 10 s
+  and so on, up to every 10 minutes. (Switched on, nothing was recorded until the feed started again;
+  switched off, up to 10 minutes more were.) A recording that couldn't start is tried again.
+- **IDN Voice: messages, recordings' entries and SOS alerts left from the last stop are no
+  longer lost when their file can't be read.** `waiting.jsonl` is kept as `waiting.unread-…`
+  under a name of its own, and the log says so. (The log said it was kept, and it was
+  removed.)
+- **IDN Voice: a member of a full channel may join it again** (it was refused as full).
+- **IDN Voice: `disk_low` is about the disk the recordings are on**, also where `rec` is a
+  disk of its own.
+- **Browser Voice library: a talk replaced by one that never starts is ended at the server**
+  (it kept the channel's floor for some seconds).
+- **Browser Voice library: a command pushed out by the joins after a reconnect rejects with
+  `not-sent`** (its promise never settled).
+- Node.js binding: `putFile` and `addRelease` without a file now reject `bad_request`
+  (`putFile` replaced the kept file with an empty one), and a socket or response already
+  closed when handed to `handleUpgrade`/`handleRequest` is no longer held until `close()`.
+- The Site Manager's log now gets the same event for each strip, sound card part, recording
+  and phone user, not only the first in a minute.
+- The network port of an Android display is free as soon as it is stopped (it stayed open up
+  to 3 s).
+- A video download no longer fails, or loses its reason, on a line from yt-dlp that isn't
+  UTF-8 (accented titles or folders on Windows).
+- A sticky file that can't be read is no longer overwritten with only the newly seen
+  devices.
+- MQTT broker: while the user store does not answer, a login is answered "server busy", not
+  "bad user name or password".
+- An address with a login that has no password (a token) is shown as `***@`; it was printed
+  in full.
+- **A file just put in the site's library can be used at once** in the switcher; it was
+  refused for up to 30 s.
+- **The switcher plays its copy of a library file while the library can't be reached**, and
+  says so once in the log (the copy may be older). Several inputs waiting for the library
+  take one wait, not one each.
+- **`library:` names work on the machine whose Node serves the library**, by place and by
+  id; the file is played from where it is.
+- **A slideshow's picture that couldn't be read is read again every 5 s** while it is the
+  one to show.
+- **Loading a setup takes away a camera control the setup doesn't have.**
+- **`setup_save` answers an error when one of the switcher's files can't be read**, and
+  keeps the setup saved before; it saved the setup without that part.
+- **`file_failed` is there for a list's skipped item too**, with the item's path.
+- **`Service::close` saves the mixes and the inputs' settings**: a change made just before
+  was lost.
+
 ## [v0.4.53-Beta88] — 2026-12-25 (pre-release)
 
 ### Added

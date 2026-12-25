@@ -3,56 +3,57 @@
 //! account only: a stream key is a password). The state lists them without their keys.
 
 use super::*;
+use idn_common::text::url_parts;
 
 /// The saved destinations' file.
 pub(super) const DESTINATIONS_FILE: &str = "destinations.json";
 /// At most this many.
 const MAX_DESTINATIONS: usize = 32;
 
-/// Held across a change's read and write: two saves at once took one id, the last write
-/// kept.
-static CHANGING: Mutex<()> = Mutex::new(());
-
-/// Held while destinations are started: two asks at once would both find one not running.
-static STARTING: Mutex<()> = Mutex::new(());
-
 /// The saved list; one that can't be read is set aside (not written over by the next
 /// save: every destination and stream key lost) and said why.
-fn load_checked() -> Result<Vec<Value>, String> {
-    idn_common::fsutil::load_saved(&state_dir().join(DESTINATIONS_FILE), |b| {
+fn load_checked(store: &store::Store) -> Result<Vec<Value>, String> {
+    idn_common::fsutil::load_saved(&store.path(DESTINATIONS_FILE), |b| {
         serde_json::from_slice::<Vec<Value>>(b).ok()
     })
     .map(Option::unwrap_or_default)
 }
 
-/// As [`load_checked`], for reading only: none when it can't be read (logged).
-fn load() -> Vec<Value> {
-    load_checked().unwrap_or_else(|e| {
-        idn_open_protocol::log::log(&format!("switcher: the stream destinations: {e}"));
-        Vec::new()
-    })
-}
-
-fn store(list: &[Value]) -> Result<(), String> {
+/// The list saved in place of the one there, by the save under way: held across a change's
+/// read and write (two saves at once took one id, the last write kept).
+fn save(saving: &store::Saving<'_>, list: &[Value]) -> Result<(), String> {
     let data = serde_json::to_vec_pretty(list).map_err(|e| e.to_string())?;
-    idn_common::fsutil::write_private(&state_dir().join(DESTINATIONS_FILE), &data)
+    saving
+        .write_bytes(DESTINATIONS_FILE, &data)
         .map_err(|e| format!("saving the destinations: {e}"))
 }
 
 /// A target shown without its secret: a stream's scheme and host (`rtmp://a.rtmp.youtube.com`),
 /// a file as it is.
 fn shown(target: &str) -> String {
-    match target.split_once("://") {
-        Some((scheme, rest)) => {
-            let host = rest.split(['/', '?']).next().unwrap_or("");
-            let host = host.rsplit_once('@').map_or(host, |x| x.1);
-            format!("{scheme}://{host}")
-        }
+    match url_parts(target) {
+        Some(p) => format!("{}://{}", p.scheme, p.host),
         None => target.to_owned(),
     }
 }
 
 impl Service {
+    /// The saved list, for reading only: none when it can't be read (logged).
+    fn destinations(&self) -> Arc<Value> {
+        self.store.shown(DESTINATIONS_FILE, |store| {
+            Value::Array(load_checked(store).unwrap_or_else(|e| {
+                idn_open_protocol::log::log(&format!("switcher: the stream destinations: {e}"));
+                Vec::new()
+            }))
+        })
+    }
+
+    /// The saved list, for a change of it.
+    fn destinations_to_change(&self) -> Result<Vec<Value>, String> {
+        // (One set aside as damaged is no longer what the state shows.)
+        load_checked(&self.store).inspect_err(|_| self.store.forget(DESTINATIONS_FILE))
+    }
+
     /// `destination_save {id?, name, body}` (body: as `stream_add` takes it): a new one or
     /// a change; answers its id.
     pub(super) fn destination_save(&self, v: &Value) -> Result<Value, String> {
@@ -70,8 +71,8 @@ impl Service {
         known_fields("stream_add", &body, STREAM_ADD_FIELDS, STREAM_ADD_HINTS)
             .and_then(|()| stream_size(&body))
             .map_err(|e| format!("body: {e}"))?;
-        let _changing = CHANGING.lock_ok();
-        let mut list = load_checked()?;
+        let saving = self.store.saving();
+        let mut list = self.destinations_to_change()?;
         let id = match v["id"].as_str().filter(|i| !i.is_empty()) {
             Some(id) => {
                 let d = list
@@ -98,7 +99,7 @@ impl Service {
                 id
             }
         };
-        store(&list)?;
+        save(&saving, &list)?;
         self.show_version
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(json!({ "id": id }))
@@ -107,14 +108,14 @@ impl Service {
     /// `destination_remove {id}`.
     pub(super) fn destination_remove(&self, v: &Value) -> Result<(), String> {
         let id = v["id"].as_str().unwrap_or("");
-        let _changing = CHANGING.lock_ok();
-        let mut list = load_checked()?;
+        let saving = self.store.saving();
+        let mut list = self.destinations_to_change()?;
         let before = list.len();
         list.retain(|d| d["id"] != id);
         if list.len() == before {
             return Err(format!("no destination {id:?}"));
         }
-        store(&list)?;
+        save(&saving, &list)?;
         self.show_version
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
@@ -133,11 +134,12 @@ impl Service {
         // Each once: a repeat started the same key or file again.
         let mut seen = std::collections::BTreeSet::new();
         ids.retain(|id| seen.insert(*id));
-        let _starting = STARTING.lock_ok();
-        let list = load();
+        let _starting = self.starting.lock_ok();
+        let list = self.destinations();
+        let find = |id: &str| list.as_array()?.iter().find(|d| d["id"] == id);
         let (mut started, mut errors) = (serde_json::Map::new(), serde_json::Map::new());
         for id in ids {
-            match list.iter().find(|d| d["id"] == id) {
+            match find(id) {
                 None => {
                     errors.insert(id.to_owned(), json!("no such destination"));
                 }
@@ -168,18 +170,21 @@ impl Service {
 
     /// The saved destination `id`'s `stream_add` body, its addresses whole. Never for the
     /// state.
-    pub(super) fn destination_to_keep(id: &str) -> Option<Value> {
-        load()
-            .into_iter()
+    pub(super) fn destination_to_keep(&self, id: &str) -> Option<Value> {
+        self.destinations()
+            .as_array()?
+            .iter()
             .find(|d| d["id"] == id)
-            .map(|mut d| d["body"].take())
+            .map(|d| d["body"].clone())
     }
 
     /// The saved destinations for the state: id, name, kind, the target without its key.
     pub(super) fn destinations_state(&self) -> Value {
         json!(
-            load()
-                .iter()
+            self.destinations()
+                .as_array()
+                .into_iter()
+                .flatten()
                 .map(|d| {
                     let b = &d["body"];
                     let target = b["url"]

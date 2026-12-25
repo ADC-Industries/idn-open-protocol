@@ -104,6 +104,9 @@ struct ListCtl {
     cmds: Mutex<VecDeque<ListCmd>>,
     status: Mutex<ListStatus>,
     stop: AtomicBool,
+    /// The stop flag of the item being opened: it ends the wait for an address (one this
+    /// side listens at is waited for as long as it takes).
+    opening: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 /// A playlist playing as an output. Dropping it stops the output.
@@ -158,6 +161,7 @@ impl ListPlayer {
                 skipped: None,
             }),
             stop: AtomicBool::new(false),
+            opening: Mutex::default(),
         });
         let (o, c, first) = (out.clone(), ctl.clone(), items.clone());
         let thread = std::thread::Builder::new()
@@ -228,11 +232,21 @@ impl ListPlayer {
     pub fn status(&self) -> ListStatus {
         self.ctl.status.lock_ok().clone()
     }
+
+    /// Whether an item is being opened.
+    #[cfg(test)]
+    pub(super) fn opening(&self) -> bool {
+        self.ctl.opening.lock_ok().is_some()
+    }
 }
 
 impl Drop for ListPlayer {
     fn drop(&mut self) {
         self.ctl.stop.store(true, Ordering::Relaxed);
+        // (An item waiting for its sender held this, and whoever let the list go, for good.)
+        if let Some(stop) = &*self.ctl.opening.lock_ok() {
+            stop.store(true, Ordering::Relaxed);
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -319,7 +333,7 @@ impl Playing {
 }
 
 /// Starts `item` on `out`; `own_colour`: described as its file's colours and bits are;
-/// `ten_bit`: in 10 bits when it has them.
+/// `ten_bit`: in 10 bits when it has them; `stop` ends the wait for an address.
 pub(super) fn start(
     item: &ListItem,
     out: &Arc<Output>,
@@ -327,8 +341,9 @@ pub(super) fn start(
     paused: bool,
     own_colour: bool,
     ten_bit: bool,
+    stop: Arc<AtomicBool>,
 ) -> io::Result<Playing> {
-    let demux = Demuxer::open(&item.path)?;
+    let demux = Demuxer::open_until(&item.path, stop)?;
     let video = demux.streams.iter().position(|s| s.video);
     let audio = demux.streams.iter().position(|s| !s.video);
     if video.is_none() && audio.is_none() {
@@ -451,11 +466,21 @@ fn run(
             at = place;
             ended = false;
             if let Some(item) = ord.get(at).and_then(|&i| items.get(i)) {
-                match start(item, out, ff, paused, own_colour, cfg.ten_bit) {
+                let stop = Arc::new(AtomicBool::new(false));
+                *ctl.opening.lock_ok() = Some(stop.clone());
+                // (Let go just before: nobody set the new flag.)
+                if ctl.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let started = start(item, out, ff, paused, own_colour, cfg.ten_bit, stop);
+                *ctl.opening.lock_ok() = None;
+                match started {
                     Ok(p) => {
                         now = Some(p);
                         ctl.status.lock_ok().error = None;
                     }
+                    // Stopped while it opened: no failure of the item's.
+                    Err(_) if ctl.stop.load(Ordering::Relaxed) => break,
                     Err(e) => {
                         // Skipped, after a moment (a list of missing files doesn't spin).
                         ctl.status.lock_ok().error = Some(format!("{}: {e}", item.path));

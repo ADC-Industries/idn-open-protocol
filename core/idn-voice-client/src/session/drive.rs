@@ -297,6 +297,8 @@ pub(super) async fn drive(
         let quic_retry =
             conn.transport == Transport::WebSocket && candidate.is_none() && sh.has_quic_target();
         let retry_at = retry.due().map(Instant::from_std);
+        // A channel's joining again, refused for now, is tried again at this time.
+        let rejoin_at = sh.rejoin_at();
         let (waiting, unconfirmed, p, oldest_ping) = {
             let ob = sh.outbox.lock_ok();
             (
@@ -376,6 +378,9 @@ pub(super) async fn drive(
             },
             _ = sh.out_ready.notified() => drain(sh, &conn, false),
             _ = pace.tick(), if waiting => drain(sh, &conn, true),
+            _ = async { tokio::time::sleep_until(rejoin_at.unwrap_or(start)).await }, if rejoin_at.is_some() => {
+                sh.rejoin_due(Instant::now());
+            }
             _ = sh.net_drive.notified() => {
                 // QUIC moves to the new network by itself; a TCP connection made on the
                 // old one is dead: resume on a new one now, not at the idle timeout. (A

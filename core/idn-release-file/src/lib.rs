@@ -805,7 +805,8 @@ pub struct Store {
 
 impl Store {
     /// The largest piece sent unless [`Store::max_piece`] says otherwise (the LAN API's
-    /// uploads take up to 5 MB a request).
+    /// uploads take up to 5 MB a request), and what a machine asks for at a time over the
+    /// site's trust connection.
     pub const PIECE: usize = 4 << 20;
     /// The upload [`Store::upload_piece`] writes, in the store's folder.
     pub const UPLOAD: &'static str = "upload.part";

@@ -562,7 +562,11 @@ fn beside_a_postgres_store_the_marks_reach_the_site_manager() {
             .is_some_and(|h| idn_web::verify_password(&h, "a-new-password"))
     );
     assert!(dir.join(crate::ADMIN_TOKENS_CHOICE).exists());
-    assert!(!crate::admin_tokens_kept(&dir, None), "the choice: remove");
+    let hash = crate::site_password_hash(&dir);
+    assert!(
+        !crate::admin_tokens_kept(&dir, hash.as_deref(), None),
+        "the choice: remove"
+    );
     assert_eq!(
         crate::site_password_hash(&dir),
         crate::site_password_hash(&cli),

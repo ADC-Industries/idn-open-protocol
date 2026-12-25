@@ -147,7 +147,8 @@ fn a_picture_filled_in_place_reads_as_one_put() {
 }
 
 /// Straight from the ring to the GPU (for an input that draws there), its rows where
-/// the slot layout has them; one in the source's GPU ring too isn't uploaded.
+/// the slot layout has them; so does one in the source's GPU ring too, but not one there
+/// only.
 #[cfg(feature = "gpu")]
 #[test]
 fn a_picture_goes_from_the_ring_to_the_gpu() {
@@ -220,12 +221,50 @@ fn a_picture_goes_from_the_ring_to_the_gpu() {
     drop(host);
     // Gone from its slot: none.
     assert!(get_picture_gpu(&ring, 5 + PIC_SLOTS as u64, &mut up, None, false).is_none());
-    // In the source's GPU ring too: its samples here, nothing uploaded.
+    // In the source's GPU ring too: its samples uploaded from here all the same.
     p.gpu = Some((0, 1));
     assert!(put_picture(&ring, 6, &p.parts()));
     let (got, g) = get_picture_gpu(&ring, 6, &mut up, None, false).unwrap();
-    assert!(g.is_none());
-    assert_eq!(got.planes[0].data, p.planes[0].data);
+    assert_eq!(got.gpu, p.gpu);
+    assert!(got.planes.iter().all(|p| p.data.is_empty()));
+    let back = g.expect("uploaded").read_planes(&hand).unwrap();
+    for (b, want) in back.iter().zip(&p.planes) {
+        assert_eq!(b, &want.data);
+    }
+    // There only: no samples to upload.
+    p.gpu_only = true;
+    assert!(put_picture(&ring, 7, &p.parts()));
+    let (got, g) = get_picture_gpu(&ring, 7, &mut up, None, false).unwrap();
+    assert!(g.is_none() && got.gpu_only);
+}
+
+/// What an input needs to take a picture from the source's GPU ring: all but its samples,
+/// the same as with them; nothing for a picture that isn't there or is gone.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_picture_in_the_gpu_ring_is_told_without_its_samples() {
+    let ring = Ring::create(
+        "idn-test-r",
+        picture_bytes(&picture(1).planes, Some("<x/>")),
+        PIC_SLOTS,
+    )
+    .unwrap();
+    let mut p = picture(1);
+    assert!(put_picture(&ring, 1, &p.parts()));
+    assert_eq!(get_picture_in_gpu_ring(&ring, 1, false), None);
+    p.gpu = Some((2, 41));
+    for (seq, gpu_only) in [(2, false), (3, true)] {
+        p.gpu_only = gpu_only;
+        assert!(put_picture(&ring, seq, &p.parts()));
+        let mut want = get_picture(&ring, seq, false).unwrap();
+        want.planes.iter_mut().for_each(|p| p.data.clear());
+        assert_eq!(want.metadata.as_deref(), Some("<x/>"));
+        assert_eq!(get_picture_in_gpu_ring(&ring, seq, false), Some(want));
+    }
+    assert_eq!(
+        get_picture_in_gpu_ring(&ring, 2 + PIC_SLOTS as u64, false),
+        None
+    );
 }
 
 #[test]

@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::link::config::unreadable;
 use crate::link::sites::SiteStore;
 use crate::server::{
     DOCUMENT, NODE_FIXED_KEYS, NODE_SECRET_KEYS, OWN_SETTINGS_FILE, SETTINGS_FILE, is_node_key,
@@ -124,19 +125,6 @@ pub fn list(state: &Path) -> Vec<FileView> {
         ));
     }
     out
-}
-
-/// Where a settings file stops reading as TOML, without its text: the parser's own error
-/// quotes the line, which in the settings document may be the passphrase key's.
-pub(crate) fn unreadable(file: &str, text: &str, e: &toml::de::Error) -> String {
-    match e.span().and_then(|s| text.get(..s.start)) {
-        Some(before) => {
-            let line = before.matches('\n').count() + 1;
-            let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
-            format!("{file} doesn't read as TOML (line {line}, column {column})")
-        }
-        None => format!("{file} doesn't read as TOML"),
-    }
 }
 
 /// What a write over a settings file that doesn't read is told.

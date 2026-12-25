@@ -1,6 +1,11 @@
 //! SpeedHQ encoder (spec chapter 3): new format (§3.3–§3.10) and legacy format (§3.11),
 //! following the sender rules of §3.12.3.
 
+use super::layout::{
+    TRAILER, chunk_fits, chunk_len, is_chroma, legacy_header, mb_counts, new_header, nonzero_mask,
+    push_chunk,
+};
+use super::vlc::{DC_CHROMA_VLC, DC_LUMA_VLC, EOB, ESC, Vlc, ac_words, vlc};
 use super::{Fourcc, Plane, Plane16};
 
 /// The same DCT and quantisation as [`sse`] on whole 8-lane rows, for processors with AVX2
@@ -65,7 +70,7 @@ impl Default for EncodeOptions {
 
 /// The preconditions of [`encode`].
 fn check_input(inp: &EncodeInput) {
-    let n = if inp.fourcc.has_alpha() { 4 } else { 3 };
+    let n = inp.fourcc.plane_count();
     assert_eq!(inp.planes.len(), n, "planes for {:?}", inp.fourcc);
     assert!(
         (1..=u16::MAX as usize).contains(&inp.width)
@@ -123,28 +128,16 @@ fn parallel_map(n: usize, width: usize, f: &(dyn Fn(usize) -> Vec<u8> + Sync)) -
 /// width × height.
 pub fn encode(inp: &EncodeInput, opt: &EncodeOptions) -> Vec<u8> {
     check_input(inp);
-    let (cols, rows) = (inp.width.div_ceil(16), inp.height.div_ceil(16));
+    let (cols, rows) = mb_counts(inp.width, inp.height);
     if opt.new_format {
         let q = opt.quality.clamp(1, 99);
         let qt = QTable::new(100 - q as i32);
-        let digit = match inp.fourcc {
-            Fourcc::Shq0 => 0,
-            Fourcc::Shq2 => 2,
-            Fourcc::Shq4 => 4,
-            Fourcc::Shq7 => 7,
-            Fourcc::Shq9 => 9,
-        };
-        let mut out = vec![100 + q];
-        out.extend_from_slice(&(inp.width as u16).to_le_bytes());
-        out.extend_from_slice(&(inp.height as u16).to_le_bytes());
-        out.push(digit << 4);
         // Short DC rounds DC to whole samples: worth it at moderate quality, a measurable
         // loss at very high quality, so used only at Q ≤ 86, as NDI 6.3 senders do (§3.6.3).
         // Short DC loses the DC fraction of precise sources (§3.9.5).
         let short = opt.short_dc && opt.compact && q <= 86 && inp.precise.is_none();
         let hp = opt.high_precision || inp.precise.is_some();
-        out.push(if hp { 4 } else { 0 } | if short { 3 } else { 0 });
-        out.push(0);
+        let mut out = new_header(inp.fourcc, inp.width, inp.height, q, hp, short).to_vec();
         // Rows are independent (§3.3.2): encode them in parallel, then join in order.
         let row = |r: usize| -> Vec<u8> {
             let mut w = BitWriter::new();
@@ -193,15 +186,12 @@ pub fn encode(inp: &EncodeInput, opt: &EncodeOptions) -> Vec<u8> {
             w.finish()
         };
         let coded = parallel_map(rows, inp.width, &row);
-        out.reserve_exact(coded.iter().map(|r| 3 + r.len()).sum::<usize>() + 4);
+        out.reserve_exact(coded.iter().map(|r| chunk_len(r.len())).sum::<usize>() + TRAILER.len());
         for bytes in coded {
             // A row of 16 lines is far below 16 MB at any size and quality (§3.3.2).
-            let size = 3 + bytes.len();
-            debug_assert!(size <= MAX_CHUNK);
-            out.extend_from_slice(&(size as u32).to_le_bytes()[..3]);
-            out.extend_from_slice(&bytes);
+            push_chunk(&mut out, &bytes);
         }
-        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&TRAILER);
         out
     } else {
         // A slice is a quarter of the picture: 4K 4:4:4:4 noise at high quality can pass
@@ -216,9 +206,6 @@ pub fn encode(inp: &EncodeInput, opt: &EncodeOptions) -> Vec<u8> {
         }
     }
 }
-
-/// The largest row chunk or slice: its size field is 24 bits (§3.3.2, §3.11.2).
-const MAX_CHUNK: usize = 0xff_ffff;
 
 /// The legacy format at quality `q`; `None` if a slice doesn't fit its size field.
 fn encode_legacy(inp: &EncodeInput, q: u8, rows: usize) -> Option<Vec<u8>> {
@@ -244,16 +231,17 @@ fn encode_legacy(inp: &EncodeInput, q: u8, rows: usize) -> Option<Vec<u8>> {
             w.finish()
         };
         let slices = parallel_map(4, inp.width * rows.div_ceil(4), &slice);
-        if slices.iter().any(|s| 3 + s.len() > MAX_CHUNK) {
+        if slices.iter().any(|s| !chunk_fits(s.len())) {
             return None;
         }
-        let mut out = Vec::with_capacity(4 + slices.iter().map(|s| 3 + s.len()).sum::<usize>() + 4);
-        out.extend_from_slice(&[q, 4, 0, 0]); // offset 4 (§3.11.2)
+        let header = legacy_header(q);
+        let size = slices.iter().map(|s| chunk_len(s.len())).sum::<usize>();
+        let mut out = Vec::with_capacity(header.len() + size + TRAILER.len());
+        out.extend_from_slice(&header);
         for s in slices {
-            out.extend_from_slice(&((3 + s.len()) as u32).to_le_bytes()[..3]);
-            out.extend_from_slice(&s);
+            push_chunk(&mut out, &s);
         }
-        out.extend_from_slice(&[0; 4]); // trailer
+        out.extend_from_slice(&TRAILER);
         Some(out)
     }
 }

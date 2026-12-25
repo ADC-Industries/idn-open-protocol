@@ -100,7 +100,15 @@ test('the talk start number is nonzero, new each time, and wraps past 0 to 1', (
 });
 
 test('reconnect back-off: at once, then 1, 2, 4, 8, 10, 10 s', () => {
-  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 50].map(backoffMs), [0, 1000, 2000, 4000, 8000, 10000, 10000, 10000]);
+  const waits = (random) => [0, 1, 2, 3, 4, 5, 6, 50].map((n) => backoffMs(n, random));
+  assert.deepEqual(waits(() => 0), [0, 1000, 2000, 4000, 8000, 10000, 10000, 10000]);
+  // Up to 30 % shorter, by the random number.
+  assert.deepEqual(waits(() => 0.5), [0, 850, 1700, 3400, 6800, 8500, 8500, 8500]);
+  assert.deepEqual(waits(() => 1), [0, 700, 1400, 2800, 5600, 7000, 7000, 7000]);
+  for (let i = 0; i < 50; i++) {
+    const ms = backoffMs(1);
+    assert.ok(ms >= 700 && ms <= 1000, `${ms}`);
+  }
 });
 
 test('a talk target is exactly one the server can read', () => {

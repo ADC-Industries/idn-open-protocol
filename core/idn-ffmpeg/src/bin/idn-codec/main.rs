@@ -85,10 +85,10 @@ const USAGE: &str = "usage: idn-codec probe\n\
      \x20      idn-codec capture devices\n\
      \x20      idn-codec capture encoders [--tsv]   (the encoders that work here: gpu|cpu, codec, by)\n\
      \x20      idn-codec capture screens [--tsv]   (the displays: their id (mon:…, x11:DP-1), name, mode, position)\n\
-     \x20      idn-codec view [--port P (29218)] [--password TEXT | env IDN_VIEW_PASSWORD] [--mbps M (for 1080p, 4)]\n\
+     \x20      idn-codec view [--port P (29218)] [--password TEXT|-|@FILE | env IDN_VIEW_PASSWORD] [--mbps M (for 1080p, 4)]\n\
      \x20                     [--discovery-server HOST] [--seconds S] [--no-node]\n\
      \x20      idn-codec listen \"Name=SOURCE[|ch=N]\"… [--port P (29216)] [--title TEXT] [--kbps K (64)]\n\
-     \x20                     [--password TEXT | env IDN_LISTEN_PASSWORD] [--discovery-server HOST] [--seconds S] [--no-node]\n\
+     \x20                     [--password TEXT|-|@FILE | env IDN_LISTEN_PASSWORD] [--discovery-server HOST] [--seconds S] [--no-node]\n\
      \x20                     (WHEP at http://THIS-MACHINE:P/whep/NAME; the phones' page is the host program's)\n\
      \x20      idn-codec ingest [--name NAME] [--port P] [--no-pass-through] [--timeout S] [--seconds S] [--no-mdns] [--no-node]\n\
      \x20                     [--status (a `status {json}` line on stderr each second)] [--parent-pipe (stop when standard input closes)]\n\

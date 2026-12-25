@@ -3,6 +3,45 @@
 use super::ac_table::{AC_CODES, EOB_CODE, ESC_CODE};
 use std::sync::OnceLock;
 
+/// A code as (bits in transmission order packed LSB-first, length): what the encoders
+/// write and the decoder's tables are built from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Vlc(pub u32, pub u32);
+
+impl Vlc {
+    /// The code in one word, its length in the top 8 bits (codes are at most 24 bits).
+    pub const fn word(self) -> u32 {
+        self.0 | self.1 << 24
+    }
+}
+
+/// The one parser of codes written in transmission order as '0'/'1'.
+pub const fn vlc(code: &str) -> Vlc {
+    let c = code.as_bytes();
+    let mut v = 0u32;
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] == b'1' {
+            v |= 1 << i;
+        }
+        i += 1;
+    }
+    Vlc(v, c.len() as u32)
+}
+
+const fn vlcs(codes: &[&str; 12]) -> [Vlc; 12] {
+    let mut t = [Vlc(0, 0); 12];
+    let mut i = 0;
+    while i < 12 {
+        t[i] = vlc(codes[i]);
+        i += 1;
+    }
+    t
+}
+
+pub const EOB: Vlc = vlc(EOB_CODE);
+pub const ESC: Vlc = vlc(ESC_CODE);
+
 /// An AC symbol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcSym {
@@ -28,14 +67,10 @@ impl<T: Copy, const BITS: u32> Lut<T, BITS> {
     fn build(codes: &[(&str, T)], fill: T) -> Self {
         let mut entries = vec![Entry { len: 0, sym: fill }; 1 << BITS];
         for &(code, sym) in codes {
-            let n = code.len() as u32;
+            let Vlc(prefix, n) = vlc(code);
             assert!(n <= BITS);
-            let prefix = code
-                .bytes()
-                .enumerate()
-                .fold(0usize, |acc, (i, b)| acc | (((b - b'0') as usize) << i));
             for ext in 0..(1usize << (BITS - n)) {
-                let e = &mut entries[prefix | (ext << n)];
+                let e = &mut entries[prefix as usize | (ext << n)];
                 assert_eq!(e.len, 0, "codes are not prefix-free: {code}");
                 *e = Entry { len: n as u8, sym };
             }
@@ -154,6 +189,25 @@ const DC_CHROMA: [&str; 12] = [
     "1111111111",
 ];
 
+/// The DC size codes as the encoders write them, by size.
+pub const DC_LUMA_VLC: [Vlc; 12] = vlcs(&DC_LUMA);
+pub const DC_CHROMA_VLC: [Vlc; 12] = vlcs(&DC_CHROMA);
+
+/// (run, |level|) → code word ([`Vlc::word`], the sign bit not included); 0 = needs an
+/// escape. Every run 0–62 has a row (runs from 32 on are all escapes), so lookups need no
+/// check.
+#[inline]
+pub fn ac_words() -> &'static [[u32; 41]; 64] {
+    static T: OnceLock<[[u32; 41]; 64]> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [[0u32; 41]; 64];
+        for &(r, l, c) in AC_CODES.iter() {
+            t[r as usize][l as usize] = vlc(c).word();
+        }
+        t
+    })
+}
+
 fn dc_lut(codes: &[&'static str; 12]) -> DcLut {
     let v: Vec<(&str, u8)> = codes
         .iter()
@@ -196,6 +250,54 @@ pub const INTRA_QUANT: [u8; 64] = [
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    /// The encoders' form of the DC codes, written out, and what the decoder reads each as.
+    #[test]
+    fn dc_codes_are_these_and_read_back() {
+        let luma = [
+            (1, 3),
+            (0, 2),
+            (2, 2),
+            (5, 3),
+            (3, 3),
+            (7, 4),
+            (15, 5),
+            (31, 6),
+            (63, 7),
+            (127, 8),
+            (255, 9),
+            (511, 9),
+        ];
+        let chroma = [
+            (0, 2),
+            (2, 2),
+            (1, 2),
+            (3, 3),
+            (7, 4),
+            (15, 5),
+            (31, 6),
+            (63, 7),
+            (127, 8),
+            (255, 9),
+            (511, 10),
+            (1023, 10),
+        ];
+        assert_eq!(DC_LUMA_VLC, luma.map(|(v, n)| Vlc(v, n)));
+        assert_eq!(DC_CHROMA_VLC, chroma.map(|(v, n)| Vlc(v, n)));
+        for (codes, lut) in [
+            (DC_LUMA_VLC, dc_luma_lut()),
+            (DC_CHROMA_VLC, dc_chroma_lut()),
+        ] {
+            for (size, Vlc(v, n)) in codes.into_iter().enumerate() {
+                for rest in 0..1u32 << (10 - n) {
+                    let e = lut.get(v | rest << n);
+                    assert_eq!((e.sym as usize, u32::from(e.len)), (size, n));
+                }
+            }
+        }
+        assert_eq!((EOB, ESC), (Vlc(6, 4), Vlc(32, 6)));
+        assert_eq!(Vlc(6, 4).word(), 0x0400_0006);
+    }
 
     #[test]
     fn ac_table_hash_matches_spec() {

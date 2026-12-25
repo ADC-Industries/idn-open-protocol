@@ -8,6 +8,7 @@
 //! the mirror as it grows (a recording still being made too). A recording being made on
 //! this machine is followed in place.
 
+mod follow;
 mod kept;
 mod mirror;
 
@@ -19,11 +20,10 @@ use idn_library::{self as lib, recording};
 use idn_open_protocol::channel::Reply;
 use idn_open_protocol::xml::Element;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// The request's type on the site's file channel: its payload the JSON
@@ -831,7 +831,7 @@ impl NodeCore {
     }
 
     /// Mirrors recording `asked` (its library item's id, or its name) from the site's
-    /// library and starts the desk on the mirror ([`keep_mirror`]). Its progress and its
+    /// library and starts the desk on the mirror ([`follow::Follow`]). Its progress and its
     /// end are in [`offline_desk_now`](Self::offline_desk_now)'s answer. `before`: a
     /// whole copy fetched before, played as it is when the library can't be reached.
     fn offline_desk_fetch(
@@ -862,8 +862,15 @@ impl NodeCore {
         std::thread::Builder::new()
             .name("offline-desk-mirror".into())
             .spawn(move || {
-                let r = keep_mirror(&me, &e, &asked, &w, before, &progress, &stop);
-                if let Err(error) = r
+                let follow = follow::Follow {
+                    node: &me,
+                    e: &e,
+                    asked: &asked,
+                    wanted: &w,
+                    progress: &progress,
+                    stop: &stop,
+                };
+                if let Err(error) = follow.run(before)
                     && let Some(me) = me.upgrade()
                 {
                     me.offline_desk_failed(&stop, error);
@@ -978,412 +985,6 @@ fn said_there(why: impl Into<Refusal>) -> Reply {
 /// What another machine's Node refused with ([`said_there`]).
 fn refused_there(said: &str) -> Refusal {
     Refusal::read(said.as_bytes(), Code::MachineRefused)
-}
-
-/// How long a name stays held for the desk that asked about it before it has the list
-/// open: time to make it. The library is then told what is open here, without it.
-const CLAIM_FOR: Duration = Duration::from_secs(2);
-
-/// The mirror's whole life (§N.49), on its own thread: the recording found in the site's
-/// library, taken until every track has its first seconds here, the desk started on it,
-/// then kept up with the recording (one still being made: until it is finished) while the
-/// desk's versions stored in the library go back, until the desk stops (`stop`) or the Node
-/// ends. `before`: a whole copy fetched before, played as it is when the library can't be
-/// reached (what the desk makes is sent once it can: [`send_when_back`]). Recordings fetched
-/// before make room, their unsent work sent first or kept ([`kept::make_room`]).
-fn keep_mirror(
-    node: &Weak<NodeCore>,
-    e: &Arc<idn_open_protocol::trust::Enrollment>,
-    asked: &str,
-    w: &Wanted,
-    before: Option<(String, PathBuf)>,
-    progress: &Arc<mirror::Progress>,
-    stop: &Arc<AtomicBool>,
-) -> Result<(), String> {
-    let ended = || stop.load(Ordering::Relaxed) || node.strong_count() == 0;
-    let log = |line: &str| {
-        if let Some(n) = node.upgrade() {
-            n.log(line);
-        }
-    };
-    let unsent = |left: &kept::Left| {
-        if let Some(n) = node.upgrade() {
-            n.offline_desk_unsent(left);
-        }
-    };
-    // (The mirror before this one ends first: its last send is of the same folders.)
-    let (folders, moving, in_use) = {
-        let n = node.upgrade().ok_or("ending")?;
-        let o = &n.offline;
-        (o.folders.clone(), o.moving.clone(), o.in_use.clone())
-    };
-    let _alone = loop {
-        match folders.try_lock() {
-            Ok(g) => break g,
-            Err(std::sync::TryLockError::Poisoned(g)) => break g.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) if ended() => return Ok(()),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-    };
-    // The desk started (the Node's state the desk's, unless stopped meanwhile).
-    let run = |name: &str, dir: &Path, hold: Option<Hold>| -> Result<(), String> {
-        let n = node.upgrade().ok_or("ending")?;
-        {
-            let mut now = n.offline.now.lock_ok();
-            // (Given up meanwhile.)
-            if !now.is_of(stop) {
-                return Ok(());
-            }
-            *now = State::Starting(Start {
-                recording: name.to_owned(),
-                asked: asked.to_owned(),
-                stop: stop.clone(),
-            });
-        }
-        n.offline_desk_run(name, dir, w, hold, stop)
-    };
-    let (library, id, name) = match (find_in_library(e, asked), before) {
-        (Ok(found), _) => found,
-        (Err(x), Some((name, dir))) => {
-            // (The library away: the copy here played as it is.)
-            log(&format!(
-                "offline desk on {asked:?}: {x}; the copy fetched before is played"
-            ));
-            let hold = Hold {
-                away: true,
-                progress: progress.clone(),
-                stop: stop.clone(),
-            };
-            // (Until the last send: the desk has ended by then.)
-            let _in_use = in_use.hold(&dir);
-            run(&name, &dir, Some(hold))?;
-            send_when_back(e, &name, &dir, &log, &ended);
-            if let Some(left) = kept::Left::of(&dir) {
-                unsent(&left);
-            }
-            return Ok(());
-        }
-        (Err(x), None) => return Err(x),
-    };
-    let root = fetched_root(node.upgrade().ok_or("ending")?.state_dir());
-    let library = Arc::new(library);
-    // (One kept: other recordings fetched before removed, what the library doesn't have of
-    // them sent first.)
-    let item = kept::Item {
-        id: id.clone(),
-        name: name.clone(),
-    };
-    let mut send = |old: &Path, of: &str| -> Result<(), String> {
-        if ended() {
-            return Err("stopped".into());
-        }
-        let mut puts = mirror::Puts::begun(old).ok_or("what was sent before can't be read")?;
-        let src = mirror::LibrarySource::new(library.clone(), of);
-        let name = kept::Item::of(old).map_or_else(|| of.to_owned(), |i| i.name);
-        let mut theirs = BTreeMap::new();
-        hold_lists(&src, old, &[], &mut theirs)?;
-        send_back(&src, &mut puts, old, &name, &[], &theirs, true, &log)
-    };
-    // (No unsent work is discarded while it is sent; nor this recording's until its mirror
-    // has done its last send.)
-    let (dir, left, _in_use) = {
-        let _moving = moving.lock_ok();
-        let (dir, left) = kept::make_room(&root, &item, &mut send, &log)?;
-        let held = in_use.hold(&dir);
-        (dir, left, held)
-    };
-    left.iter().for_each(&unsent);
-    let mut m = mirror::Mirror::new(
-        mirror::LibrarySource::new(library.clone(), &id),
-        &dir,
-        progress.clone(),
-    );
-    // (A list deleted here just before an earlier mirror ended is not taken back: the
-    // library is told at the first send.)
-    m.had_here(mirror::Puts::taken_away(&dir));
-    m.begin()?;
-    // (Fresh while the mirror goes on, whatever its reads take: the desk follows it.)
-    let _marked = mirror::KeepMarked::start(&dir, progress.clone());
-    let (listed, taken) = m.desk_files_listed();
-    let mut puts = mirror::Puts::resume(&dir, &listed, &taken);
-    // (Without it nobody could tell later what the desk made here.)
-    if !dir.join(mirror::SENT).is_file() {
-        return Err(format!("{}: can't be written", dir.display()));
-    }
-    let pause = |open: Option<&[String]>| {
-        let until = Instant::now() + mirror::POLL;
-        while Instant::now() < until && !ended() {
-            std::thread::sleep(Duration::from_millis(50));
-            // (No waiting once the desk asks about a list, or opens or lets go of one:
-            // the library is told, and asked, at once.)
-            if open
-                .is_some_and(|o| !recording::asked(&dir).is_empty() || recording::locked(&dir) != o)
-            {
-                break;
-            }
-        }
-    };
-    while !m.ready() {
-        if ended() {
-            return Err("stopped".into());
-        }
-        if !m.step()? {
-            pause(None);
-        }
-    }
-    run(
-        &name,
-        &dir,
-        Some(Hold {
-            away: false,
-            progress: progress.clone(),
-            stop: stop.clone(),
-        }),
-    )?;
-    // The edit lists open on other machines (name → machine), as the library last said,
-    // each marked here for the desk; and what was last said to the library.
-    let mut theirs: BTreeMap<String, String> = BTreeMap::new();
-    let mut said: Option<(Vec<String>, Instant)> = None;
-    // When a name was last held for a desk that asked about it: said again without it
-    // soon after, so one the desk didn't make after all (refused, or made on this
-    // machine only) is another machine's to make.
-    let mut claimed: Option<Instant> = None;
-    let mut logged = String::new();
-    let mut once = |line: String| {
-        if line != logged {
-            log(&line);
-            logged = line;
-        }
-    };
-    let mut failing = false;
-    loop {
-        let last = ended();
-        // The lists the desk asks about before it makes or opens one: the library's
-        // files listed now, and each name held for this machine if nobody has it.
-        let asked = recording::asked(&dir);
-        if !asked.is_empty() {
-            m.look_now();
-        }
-        let more = match m.step() {
-            Ok(more) => {
-                failing = false;
-                more
-            }
-            // (Said once, tried again each time: the desk plays what is here meanwhile.)
-            Err(x) => {
-                if !failing {
-                    log(&format!("offline desk on {name:?}: the mirror: {x}"));
-                }
-                failing = true;
-                false
-            }
-        };
-        // (A version or edit list taken away at the library is no longer the recording's
-        // here; one taken from it is in step with it.)
-        puts.dropped(&dir, &m.take_dropped());
-        for (f, copy) in m.take_fetched() {
-            puts.fetched(&dir, &f, copy);
-        }
-        // The library told which edit lists the desk here has open, as soon as that
-        // changes and again while it lasts; those open elsewhere marked for the desk.
-        let open = recording::locked(&dir);
-        let changed = said.as_ref().is_none_or(|(o, _)| *o != open);
-        let again = changed
-            || !asked.is_empty()
-            || claimed.is_some_and(|at| at.elapsed() >= CLAIM_FOR)
-            || said
-                .as_ref()
-                .is_none_or(|(_, at)| at.elapsed() >= mirror::PUT_EVERY);
-        if changed {
-            puts.hurry();
-        }
-        if again || last {
-            let mut wanted = open.clone();
-            wanted.extend(asked.iter().filter(|n| !open.contains(n)).cloned());
-            let now_open = if last { &[][..] } else { &wanted[..] };
-            // (The library away: the marks here run out by themselves.)
-            if let Err(x) = hold_lists(m.source(), &dir, now_open, &mut theirs) {
-                once(format!("offline desk on {name:?}: {x}"));
-            }
-            said = Some((open.clone(), Instant::now()));
-            claimed = (!asked.is_empty()).then(Instant::now);
-        }
-        // (Answered: the desk finds the mark of a list open elsewhere, and the list
-        // when the library has it; with the library away, what is here.)
-        for n in &asked {
-            recording::ask_done(&dir, n);
-        }
-        m.keep_only(puts.busy(&dir, &open));
-        if puts.due() || last {
-            let sent = send_back(
-                m.source(),
-                &mut puts,
-                &dir,
-                &name,
-                &open,
-                &theirs,
-                last,
-                &log,
-            );
-            if let Err(x) = sent {
-                once(format!(
-                    "offline desk on {name:?}: a mix version or edit list not sent back: {x}"
-                ));
-            }
-        }
-        // (The desk stopped: its versions and edit lists stored in the library as it
-        // left them, its lists let go.)
-        if last {
-            break;
-        }
-        if !more {
-            pause(Some(&open));
-        }
-    }
-    for n in theirs.keys() {
-        recording::hold_clear(&dir, n);
-    }
-    if let Some(left) = kept::Left::of(&dir) {
-        unsent(&left);
-    }
-    Ok(())
-}
-
-/// The library told which edit lists of the recording in `dir` are `open` on this machine;
-/// those open on other machines (`theirs`: name → machine) marked there for the desk.
-fn hold_lists(
-    src: &mirror::LibrarySource,
-    dir: &Path,
-    open: &[String],
-    theirs: &mut BTreeMap<String, String>,
-) -> Result<(), String> {
-    let now: BTreeMap<String, String> = src
-        .hold(open)?
-        .into_iter()
-        .filter(|(_, _, mine)| !mine)
-        .map(|(n, by, _)| (n, by))
-        .collect();
-    for n in theirs.keys().filter(|n| !now.contains_key(*n)) {
-        recording::hold_clear(dir, n);
-    }
-    for (n, by) in &now {
-        recording::hold_mark(dir, n, by);
-    }
-    *theirs = now;
-    Ok(())
-}
-
-/// The desk's files in `dir` changed since they were last sent, sent to the library
-/// ([`mirror::Puts::send`]). `last`: nothing is sent after this, so a list kept under a new
-/// name (changed here and in the library) goes at once too.
-#[allow(clippy::too_many_arguments)]
-fn send_back(
-    src: &mirror::LibrarySource,
-    puts: &mut mirror::Puts,
-    dir: &Path,
-    name: &str,
-    open: &[String],
-    theirs: &BTreeMap<String, String>,
-    last: bool,
-    log: &dyn Fn(&str),
-) -> Result<(), String> {
-    let held: BTreeSet<String> = theirs.keys().cloned().collect();
-    let mut put = |f: &str, b: Option<&[u8]>, from: mirror::From| src.put(f, b, from);
-    let mut look = |f: &str| src.copy(f);
-    for _ in 0..if last { 3 } else { 1 } {
-        let sent = puts.send(dir, open, &held, &mut put, &mut look)?;
-        for (was, kept) in &sent.aside {
-            log(&format!(
-                "offline desk on {name:?}: the edit list {was} was changed here \
-                 and in the library: this machine's is kept as {kept}"
-            ));
-        }
-        if sent.aside.is_empty() {
-            break;
-        }
-    }
-    Ok(())
-}
-
-/// While a desk plays the copy in `dir` with the library away, and once more when it stops:
-/// what the desk makes there sent as soon as the library answers, and the edit lists open
-/// here and elsewhere told as on a mirror. Nothing is taken from the library.
-fn send_when_back(
-    e: &Arc<idn_open_protocol::trust::Enrollment>,
-    name: &str,
-    dir: &Path,
-    log: &dyn Fn(&str),
-    ended: &dyn Fn() -> bool,
-) {
-    let (Some(item), Some(mut puts)) = (kept::Item::of(dir), mirror::Puts::begun(dir)) else {
-        return;
-    };
-    let mut src: Option<mirror::LibrarySource> = None;
-    let mut theirs: BTreeMap<String, String> = BTreeMap::new();
-    let mut said = String::new();
-    let mut tried = Instant::now();
-    loop {
-        let last = ended();
-        if last || tried.elapsed() >= mirror::PUT_EVERY {
-            if src.is_none() {
-                src = lib::Library::find(e.clone(), Duration::from_secs(5))
-                    .ok()
-                    .map(|l| mirror::LibrarySource::new(Arc::new(l), &item.id));
-            }
-            if let Some(s) = &src {
-                let open = recording::locked(dir);
-                let sent = hold_lists(s, dir, &open, &mut theirs)
-                    .and_then(|()| send_back(s, &mut puts, dir, name, &open, &theirs, last, log));
-                if let Err(x) = sent {
-                    if x != said {
-                        log(&format!(
-                            "offline desk on {name:?}: a mix version or edit list not sent back: {x}"
-                        ));
-                        said = x;
-                    }
-                    // (Looked for again: it may be on another machine by then.)
-                    src = None;
-                }
-            }
-            tried = Instant::now();
-        }
-        if last {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    for n in theirs.keys() {
-        recording::hold_clear(dir, n);
-    }
-}
-
-/// Recording `asked` (an item's id, or a recording's name) in the site's library: the
-/// library, the recording's item id and its name as a folder's.
-fn find_in_library(
-    e: &Arc<idn_open_protocol::trust::Enrollment>,
-    asked: &str,
-) -> Result<(lib::Library, String, String), String> {
-    let missing = || format!("no recording {asked:?} on this machine or in the site's library");
-    let library = lib::Library::find(e.clone(), Duration::from_secs(5)).map_err(|x| {
-        format!("no recording {asked:?} on this machine, and no library found in the site ({x})")
-    })?;
-    let item = match library.item(asked) {
-        Ok(i) => i,
-        Err(_) => library
-            .catalog_of(&[recording::KIND])
-            .map_err(|x| format!("the library's catalog: {x}"))?
-            .items
-            .into_iter()
-            .find(|i| i.name() == asked)
-            .ok_or_else(missing)?,
-    };
-    if item.kind != recording::KIND {
-        return Err(format!("{asked:?} isn't a recording"));
-    }
-    let name = lib::safe_file_name(item.name()).ok_or_else(missing)?;
-    Ok((library, item.id, name))
 }
 
 #[cfg(test)]

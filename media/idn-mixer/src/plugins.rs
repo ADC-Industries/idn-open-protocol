@@ -7,15 +7,19 @@ use crate::desk::{
     BLOCK, BUS_STRIPS, Insert, Inserts, MAIN_CHAIN, PluginState, Settings, bus_strip,
     bus_strip_name, chain_strip, channel_chain, named_bus,
 };
+use faults::{Failures, Fault, Kind, Place, RETRY_FIRST, RETRY_MOST};
 use idn_common::paths::Helper;
 use idn_common::sync::LockOk as _;
-use idn_plugin_host::Host;
 use idn_plugin_host::protocol::{ChainAudio, Running};
+use idn_plugin_host::{Host, Refused};
 use serde_json::{Value, json};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+
+pub mod faults;
 
 /// How long building a chain may take (a big plugin loads its samples).
 const BUILD: Duration = Duration::from_secs(30);
@@ -154,21 +158,28 @@ fn ran(r: &Running, built: &BTreeMap<u32, Built>) -> String {
     }
 }
 
-/// Errors by chain as the state lists them (chain 0: the host itself).
-fn listed(errors: &BTreeMap<u32, String>) -> Vec<Value> {
-    errors
-        .iter()
-        .map(|(&id, e)| json!({"strip": if id == 0 { "host".into() } else { strip_name(id) }, "error": e}))
-        .collect()
+/// A chain's fault as the state lists it (chain 0: the host itself).
+fn listed(id: u32, f: &Fault) -> Value {
+    if id == 0 {
+        f.listed("host")
+    } else {
+        f.listed(&strip_name(id))
+    }
 }
 
-/// What the plugins set aside in a chain show with its errors.
-fn blamed_note(list: &[Blamed]) -> String {
-    let names: Vec<&str> = list.iter().map(|b| b.name.as_str()).collect();
+/// What a plugin set aside after a crash shows with its strip's errors.
+fn blamed_note(name: &str) -> String {
     format!(
-        "{} crashed the plugin host while processing sound: bypassed (loaded, not run) until removed, replaced, or bypassed and back; the strip's other plugins run",
-        names.join(", ")
+        "{name} crashed the plugin host while processing sound: bypassed (loaded, not run) until removed, replaced, or bypassed and back; the strip's other plugins run"
     )
+}
+
+/// The file (or bundle) a plugin's key names.
+fn file_of(key: &str) -> Option<&str> {
+    key.strip_prefix("clap:")
+        .or_else(|| key.strip_prefix("vst3:"))
+        .and_then(|k| k.rsplit_once('#'))
+        .map(|(path, _)| path)
 }
 
 /// What crashes of the host are put down to: the plugins blamed, and the
@@ -239,25 +250,32 @@ impl Blame {
     /// Sets the blamed plugins bypassed in `want` (the chains the settings ask for), and
     /// lets go of those no longer blamed: gone from their chain (removed, replaced, the
     /// chain gone) or bypassed by the strip itself (so bypassing one and back tries it
-    /// again). What to show, by chain.
-    fn apply_to(&mut self, want: &mut BTreeMap<u32, (u16, Vec<Insert>)>) -> BTreeMap<u32, String> {
+    /// again). What to show, by chain and place.
+    fn apply_to(
+        &mut self,
+        want: &mut BTreeMap<u32, (u16, Vec<Insert>)>,
+    ) -> BTreeMap<(u32, usize), Fault> {
         let mut notes = BTreeMap::new();
         self.blamed.retain(|chain, list| {
             let Some((_, inserts)) = want.get_mut(chain) else {
                 return false;
             };
-            list.retain(
-                |b| match inserts.iter_mut().filter(|p| p.key == b.key).nth(b.nth) {
-                    Some(p) if !p.bypass => {
-                        p.bypass = true;
-                        true
-                    }
-                    _ => false,
-                },
-            );
-            if !list.is_empty() {
-                notes.insert(*chain, blamed_note(list.as_slice()));
-            }
+            list.retain(|b| {
+                let mut same = (0..inserts.len()).filter(|&i| inserts[i].key == b.key);
+                let Some(index) = same.nth(b.nth) else {
+                    return false;
+                };
+                if inserts[index].bypass {
+                    return false;
+                }
+                inserts[index].bypass = true;
+                let fault = Fault {
+                    why: blamed_note(&b.name),
+                    place: Some(Place::of(inserts, index)),
+                };
+                notes.insert((*chain, index), fault);
+                true
+            });
             !list.is_empty()
         });
         notes
@@ -269,7 +287,7 @@ impl Blame {
 struct Heard {
     dirty: Arc<Mutex<BTreeSet<(u32, usize)>>>,
     windows: Arc<Mutex<BTreeSet<(u32, usize)>>>,
-    errors: Arc<Mutex<BTreeMap<u32, String>>>,
+    errors: Arc<Mutex<BTreeMap<u32, Fault>>>,
     stuck_since: Arc<Mutex<BTreeMap<u32, Instant>>>,
     not_started: Arc<Mutex<BTreeMap<(u32, usize), String>>>,
 }
@@ -288,7 +306,7 @@ impl Heard {
                 .lock_ok()
                 .entry(at.0)
                 .or_insert_with(Instant::now);
-            self.errors.lock_ok().insert(at.0, why);
+            self.errors.lock_ok().insert(at.0, why.into());
         };
         match e["event"].as_str() {
             Some("param") => {
@@ -330,6 +348,9 @@ impl Heard {
 pub struct Plugins {
     program: Helper,
     host: Mutex<Option<Arc<Host>>>,
+    /// The host in `host`, for the looks that mustn't wait: `host` is held while one
+    /// starts (up to 10 s). Changed only with `host` held.
+    current: Mutex<Weak<Host>>,
     /// What is built in the host now. Locked only for a moment, never across a request
     /// to the host (see [`Plugins::apply`]).
     built: Mutex<BTreeMap<u32, Built>>,
@@ -339,7 +360,7 @@ pub struct Plugins {
     /// host set aside or started again. An apply's results from before are thrown away.
     epoch: AtomicU64,
     /// Chains that couldn't be built or are stuck, and why.
-    errors: Arc<Mutex<BTreeMap<u32, String>>>,
+    errors: Arc<Mutex<BTreeMap<u32, Fault>>>,
     /// The last scan.
     list: Mutex<Option<Value>>,
     /// Plugins whose parameters changed since their state was last read.
@@ -355,10 +376,10 @@ pub struct Plugins {
     block: usize,
     rate: u32,
     pub(crate) restarts: Mutex<u64>,
-    /// Chains that failed to build, with what they were (their signature) and why: not
-    /// tried again until they change. Every desk edit loaded a refused or crashing plugin
-    /// again.
-    failed: Mutex<BTreeMap<u32, (u64, String)>>,
+    /// Chains that failed to build, with what they were (their signature) and why: tried
+    /// again when they change or when it is their turn ([`Failures`]), not with every
+    /// edit of the desk.
+    failed: Mutex<Failures>,
     /// The host's crashes in the last minute; three, and the plugins stay off until the
     /// desk's plugins change (`given_up`: what they were). A crashing plugin restarted the
     /// host for ever, every strip flipping between dry and processed.
@@ -376,7 +397,7 @@ pub struct Plugins {
     blame: Mutex<Blame>,
     /// What strips show with their errors for plugins set aside after crashing the host
     /// (kept apart from `errors`: a plugin just added to such a strip isn't taken out).
-    notes: Mutex<BTreeMap<u32, String>>,
+    notes: Mutex<BTreeMap<(u32, usize), Fault>>,
     /// What the host was in when it last crashed, in words (the state's
     /// `plugins.last_crash`).
     last_crash: Mutex<Option<String>>,
@@ -446,6 +467,7 @@ impl Plugins {
         Plugins {
             program,
             host: Mutex::new(None),
+            current: Mutex::default(),
             built: Mutex::new(BTreeMap::new()),
             applying: Mutex::new(()),
             epoch: AtomicU64::new(0),
@@ -457,7 +479,7 @@ impl Plugins {
             restarts: Mutex::new(0),
             block: BLOCK,
             rate: idn_open_protocol::node::rate::DEFAULT,
-            failed: Mutex::new(BTreeMap::new()),
+            failed: Mutex::new(Failures::new(RETRY_FIRST, RETRY_MOST, CRASH_WINDOW)),
             crashes: Mutex::new(std::collections::VecDeque::new()),
             given_up: Mutex::new(None),
             applied: Mutex::new(None),
@@ -479,6 +501,21 @@ impl Plugins {
     pub fn with_rate(mut self, hz: u32) -> Plugins {
         self.rate = hz;
         self
+    }
+
+    /// A plugin that couldn't be loaded is tried again after `first`, then twice as long
+    /// each time up to `most` ([`RETRY_FIRST`] and [`RETRY_MOST`] unless said).
+    pub fn with_retry(mut self, first: Duration, most: Duration) -> Plugins {
+        self.failed = Mutex::new(Failures::new(first, most, CRASH_WINDOW));
+        self
+    }
+
+    /// Whether a chain that couldn't be built is to be tried again now: the next
+    /// [`Plugins::apply`] does. While the failed plugin's file isn't there, it isn't.
+    pub fn retry_due(&self) -> bool {
+        self.failed
+            .lock_ok()
+            .due(Instant::now(), |key| self.on_disk(key))
     }
 
     /// Drops everything built at once (the host it was built in is gone), and moves
@@ -506,6 +543,7 @@ impl Plugins {
         let Some(dead) = h.take() else {
             return Ok(());
         };
+        *self.current.lock_ok() = Weak::new();
         let why = self.why_stopped(&dead);
         if why == Stop::Idle {
             return Ok(());
@@ -613,6 +651,7 @@ impl Plugins {
             })
             .map_err(|e| e.to_string())?;
         *h = Some(host.clone());
+        *self.current.lock_ok() = Arc::downgrade(&host);
         Ok(host)
     }
 
@@ -644,12 +683,12 @@ impl Plugins {
         {
             let mut built = self.built.lock_ok();
             if let Some(b) = built.get(&chain) {
-                self.failed.lock_ok().insert(
+                self.failed.lock_ok().failed(
                     chain,
-                    (
-                        chain_signature(b.channels, &b.inserts),
-                        "a plugin stopped answering for 10 s: this strip plays without its plugins until they change".into(),
-                    ),
+                    chain_signature(b.channels, &b.inserts),
+                    Kind::SetAside,
+                    "a plugin stopped answering for 10 s: this strip plays without its plugins until they change".into(),
+                    Instant::now(),
                 );
             }
             built.clear();
@@ -659,14 +698,17 @@ impl Plugins {
         self.stuck_since.lock_ok().clear();
         // (Dropped here, by the desk and by an apply under way once it ends: the process
         // is ended.)
-        self.host.lock_ok().take();
+        let mut h = self.host.lock_ok();
+        *self.current.lock_ok() = Weak::new();
+        h.take();
     }
 
     /// Whether the host was running and has stopped (crashed). (Also with nothing built
     /// in it: a crash while the first chains were being built leaves the others to be
-    /// built in a new host.)
+    /// built in a new host.) Never waits for a host being started, which isn't one that
+    /// stopped.
     pub fn stopped(&self) -> bool {
-        self.host.lock_ok().as_ref().is_some_and(|h| !h.alive())
+        self.current.lock_ok().upgrade().is_some_and(|h| !h.alive())
     }
 
     /// The host's process id, while it runs.
@@ -678,8 +720,9 @@ impl Plugins {
             .map(|h| h.pid())
     }
 
+    /// Whether the host runs. Never waits: one being started doesn't run yet.
     pub fn running(&self) -> bool {
-        self.host.lock_ok().as_ref().is_some_and(|h| h.alive())
+        self.current.lock_ok().upgrade().is_some_and(|h| h.alive())
     }
 
     /// Builds, changes and removes chains in the host to match `s`; what the desk is to
@@ -711,7 +754,7 @@ impl Plugins {
         *self.applied.lock_ok() = None;
         let (asked, began) = (want.clone(), self.epoch.load(Ordering::SeqCst));
         *self.notes.lock_ok() = self.blame.lock_ok().apply_to(&mut want);
-        let mut errors = BTreeMap::new();
+        let mut errors: BTreeMap<u32, Fault> = BTreeMap::new();
         // Given up after repeated crashes: off until the plugins change.
         let want_sig = signature(
             &want
@@ -755,12 +798,12 @@ impl Plugins {
                 Err(e) if e == GIVEN_UP => {
                     *self.given_up.lock_ok() = Some(want_sig);
                     for id in want.keys() {
-                        errors.insert(*id, e.clone());
+                        errors.insert(*id, e.as_str().into());
                     }
                     None
                 }
                 Err(e) => {
-                    errors.insert(0, e);
+                    errors.insert(0, e.into());
                     None
                 }
             }
@@ -769,6 +812,8 @@ impl Plugins {
             // (Read after `host()`: a host started just now has already dropped what was
             // built in the old one.)
             let epoch = self.epoch.load(Ordering::SeqCst);
+            // (A host started for this apply: what was built before went with the old one.)
+            let new_host = epoch != began;
             let gone = {
                 let mut built = self.built.lock_ok();
                 let gone: Vec<u32> = built
@@ -783,7 +828,7 @@ impl Plugins {
                 self.chain_gone(id);
                 let _ = h.request(json!({"cmd": "remove", "chain": id}), QUICK);
             }
-            self.failed.lock_ok().retain(|id, _| want.contains_key(id));
+            self.failed.lock_ok().keep(|id| want.contains_key(&id));
             for (&id, (channels, inserts)) in &want {
                 // Everything built was dropped meanwhile (a chain set aside): this host's
                 // answers no longer count; the apply that follows builds in the new one.
@@ -792,52 +837,76 @@ impl Plugins {
                 }
                 let sig = chain_signature(*channels, inserts);
                 let have = self.built.lock_ok().get(&id).cloned();
-                // Failed as it is now: not tried again (said again).
-                let refused = self
-                    .failed
-                    .lock_ok()
-                    .get(&id)
-                    .filter(|(f, _)| *f == sig && have.is_none())
-                    .map(|(_, why)| why.clone());
-                if let Some(why) = refused {
-                    errors.insert(id, why);
+                // Failed as it is now: not tried again before its turn (said again below).
+                let now = Instant::now();
+                if have.is_none() && !self.failed.lock_ok().may_try(id, sig, new_host, now) {
                     continue;
                 }
                 let r = self.build(h, epoch, id, have, *channels, inserts, recall);
                 let current = self.epoch.load(Ordering::SeqCst) == epoch;
-                match r {
-                    Ok(()) => {
-                        if current {
-                            self.failed.lock_ok().remove(&id);
-                        }
+                let Err(e) = r else {
+                    if current {
+                        self.failed.lock_ok().built(id);
                     }
-                    // The host stopped: put down to this chain only if its own thread was
-                    // in its plugins then (loading one; without shared memory, nothing
-                    // noted: as before, this chain). A crash elsewhere (another chain's
-                    // sound) is the next apply's to put down (`reap`), and this chain and
-                    // those after it are built in the new host, not set aside with it
-                    // (every chain after a crash while loading stayed off).
-                    Err(e) if !h.alive() => {
-                        let loading = !h.shared_memory()
-                            || h.running_plugins().iter().any(|r| r.main && r.chain == id);
-                        if loading {
-                            let e = format!(
-                                "{e} (the plugin host stopped while it was being loaded: one of its plugins crashed it)"
-                            );
-                            if current {
-                                self.failed.lock_ok().insert(id, (sig, e.clone()));
-                            }
-                            errors.insert(id, e);
-                        }
-                        break;
-                    }
-                    Err(e) => {
-                        // (A chain set aside meanwhile keeps the reason it was set aside.)
-                        if current {
-                            self.failed.lock_ok().insert(id, (sig, e.clone()));
-                        }
-                        errors.insert(id, e);
-                    }
+                    continue;
+                };
+                let died = !h.alive();
+                // The plugin its main thread was in then, if the answer doesn't say.
+                let loading = (died || e.late)
+                    .then(|| h.running_plugins())
+                    .into_iter()
+                    .flatten()
+                    .find(|r| r.main && r.chain == id);
+                // The host stopped: put down to this chain only if its own thread was
+                // in its plugins then (loading one; without shared memory, nothing
+                // noted: as before, this chain). A crash elsewhere (another chain's
+                // sound) is the next apply's to put down (`reap`), and this chain and
+                // those after it are built in the new host, not set aside with it
+                // (every chain after a crash while loading stayed off).
+                if died && h.shared_memory() && loading.is_none() {
+                    break;
+                }
+                let place = e
+                    .index
+                    .or(loading.and_then(|r| r.plugin))
+                    .map(|i| Place::of(inserts, i));
+                let why = if died {
+                    let which = place.as_ref().map_or("one of its plugins", Place::called);
+                    format!(
+                        "{} (the plugin host stopped while it was being loaded: {which} crashed it)",
+                        e.error
+                    )
+                } else {
+                    e.error
+                };
+                let mut fault = Fault { why, place };
+                // (A chain set aside meanwhile keeps the reason it was set aside.)
+                if current {
+                    let kind = if died {
+                        Kind::TookDown
+                    } else if self.built.lock_ok().contains_key(&id) {
+                        Kind::Playing
+                    } else if e.late {
+                        Kind::TookDown
+                    } else {
+                        Kind::Refused
+                    };
+                    let now = Instant::now();
+                    fault = self.failed.lock_ok().failed(id, sig, kind, fault, now);
+                }
+                errors.insert(id, fault);
+                if died {
+                    break;
+                }
+            }
+        }
+        // Those that failed before and weren't tried now, or not come to (the host didn't
+        // start, or stopped): still failed.
+        {
+            let failed = self.failed.lock_ok();
+            for (&id, (channels, inserts)) in &want {
+                if let Some(f) = failed.why(id, || chain_signature(*channels, inserts)) {
+                    errors.entry(id).or_insert_with(|| f.clone());
                 }
             }
         }
@@ -893,7 +962,7 @@ impl Plugins {
         channels: u16,
         inserts: &[Insert],
         recall: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refused> {
         let had = have.is_some();
         if let Some(before) = have.filter(|b| {
             b.channels == channels
@@ -914,25 +983,31 @@ impl Plugins {
                     next.fresh.remove(&i);
                 }
                 if !keep && want.state != have.state && !want.state.is_empty() {
-                    match h.request(
+                    match h.request_told(
                         json!({"cmd": "load", "chain": id, "index": i, "state": want.state}),
                         QUICK,
                     ) {
                         Ok(r) => latency = r["latency"].as_u64().map(|l| l as u32).or(latency),
                         Err(e) => {
-                            result = Err(e);
+                            result = Err(Refused {
+                                index: Some(i),
+                                ..e
+                            });
                             break;
                         }
                     }
                 }
                 if want.bypass != have.bypass {
-                    match h.request(
+                    match h.request_told(
                         json!({"cmd": "bypass", "chain": id, "index": i, "on": want.bypass}),
                         QUICK,
                     ) {
                         Ok(r) => latency = r["latency"].as_u64().map(|l| l as u32).or(latency),
                         Err(e) => {
-                            result = Err(e);
+                            result = Err(Refused {
+                                index: Some(i),
+                                ..e
+                            });
                             break;
                         }
                     }
@@ -954,24 +1029,29 @@ impl Plugins {
         }
         self.built.lock_ok().remove(&id);
         self.chain_gone(id);
-        if let Some(p) = inserts.iter().find(|p| !self.allowed(&p.key)) {
+        if let Some(i) = inserts.iter().position(|p| !self.allowed(&p.key)) {
             // The chain it had is no longer the desk's: removed in the host too (
             // it stayed loaded, its audio thread and window with it, until the
             // host ended), as after a failed request below.
             if had {
                 h.tell(json!({"cmd": "remove", "chain": id}));
             }
-            return Err(format!(
+            let error = format!(
                 "{}: not a plugin of this machine's plugin folders (look again for plugins)",
-                if p.name.is_empty() { &p.key } else { &p.name }
-            ));
+                Place::of(inserts, i).called()
+            );
+            return Err(Refused {
+                error,
+                index: Some(i),
+                late: false,
+            });
         }
         let plugins: Vec<Value> = inserts
             .iter()
             .map(|p| json!({"key": p.key, "state": p.state, "bypass": p.bypass}))
             .collect();
         let r = h
-            .request(
+            .request_told(
                 json!({"cmd": "chain", "chain": id, "channels": channels, "rate": self.rate as f32, "block": self.block, "plugins": plugins}),
                 BUILD,
             )
@@ -998,31 +1078,43 @@ impl Plugins {
     }
 
     /// Why chains couldn't be built (chain 0: the host itself), the plugins set aside
-    /// after crashing the host, and those that couldn't be started again, by strip.
+    /// after crashing the host, and those that couldn't be started again: one entry a
+    /// strip and plugin (`index`, `name`, `key`, where one plugin is known).
     pub fn errors(&self) -> Vec<Value> {
-        let mut all = self.errors.lock_ok().clone();
-        let mut add = |id: u32, why: &str| {
-            all.entry(id)
-                .and_modify(|e| {
-                    e.push_str("; ");
-                    e.push_str(why);
-                })
-                .or_insert_with(|| why.to_owned());
+        let mut all: BTreeMap<(u32, Option<usize>), Fault> = BTreeMap::new();
+        let mut add = |id: u32, f: Fault| match all.entry((id, f.place.as_ref().map(|p| p.index))) {
+            Entry::Occupied(mut e) => {
+                let why = &mut e.get_mut().why;
+                why.push_str("; ");
+                why.push_str(&f.why);
+            }
+            Entry::Vacant(e) => {
+                e.insert(f);
+            }
         };
-        for (id, note) in self.notes.lock_ok().iter() {
-            add(*id, note);
+        for (id, f) in self.errors.lock_ok().clone() {
+            add(id, f);
         }
-        for ((id, _), why) in self.not_started.lock_ok().iter() {
-            add(*id, why);
+        for ((id, _), f) in self.notes.lock_ok().clone() {
+            add(id, f);
         }
-        listed(&all)
+        let not_started = self.not_started.lock_ok().clone();
+        let built = self.built.lock_ok();
+        for ((id, index), why) in not_started {
+            let inserts = built.get(&id).map_or(&[][..], |b| b.inserts.as_slice());
+            let place = Some(Place::of(inserts, index));
+            add(id, Fault { why, place });
+        }
+        drop(built);
+        all.iter().map(|((id, _), f)| listed(*id, f)).collect()
     }
 
     /// Why chains couldn't be built, only (not plugins set aside after a crash, nor those
     /// that couldn't be started again): a plugin
     /// just added to a strip with one of these is taken out again.
     pub fn load_errors(&self) -> Vec<Value> {
-        listed(&self.errors.lock_ok())
+        let errors = self.errors.lock_ok();
+        errors.iter().map(|(&id, f)| listed(id, f)).collect()
     }
 
     /// The plugins on this machine (the last scan, or a new one). Scanned by a host
@@ -1040,18 +1132,24 @@ impl Plugins {
     /// folders (an insert's key comes from the panel, and a path
     /// loaded as given could be a library on the network).
     fn allowed(&self, key: &str) -> bool {
-        let listed = self
-            .list
+        self.in_list(key) || file_of(key).is_some_and(idn_plugin_host::in_plugin_folders)
+    }
+
+    /// One of the last scan's plugins.
+    fn in_list(&self, key: &str) -> bool {
+        self.list
             .lock_ok()
             .as_ref()
             .and_then(Value::as_array)
-            .is_some_and(|l| l.iter().any(|p| p["key"] == key));
-        listed
-            || key
-                .strip_prefix("clap:")
-                .or_else(|| key.strip_prefix("vst3:"))
-                .and_then(|k| k.rsplit_once('#'))
-                .is_some_and(|(path, _)| idn_plugin_host::in_plugin_folders(path))
+            .is_some_and(|l| l.iter().any(|p| p["key"] == key))
+    }
+
+    /// A plugin the desk may load, its file there now.
+    fn on_disk(&self, key: &str) -> bool {
+        file_of(key).is_some_and(|path| {
+            idn_plugin_host::in_plugin_folders(path)
+                || self.in_list(key) && std::path::Path::new(path).exists()
+        })
     }
 
     fn running_host(&self) -> Result<Arc<Host>, String> {

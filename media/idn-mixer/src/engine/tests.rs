@@ -1456,3 +1456,143 @@ fn talkbacks_mixes_are_given_whole() {
     c.talkback(&json!({"iem_mixes": "all"})).unwrap();
     assert!(mixes().is_empty(), "every mix");
 }
+
+/// A file that stays in its opening until the other end is opened and closed.
+#[cfg(unix)]
+fn fifo(path: &std::path::Path) {
+    let made = std::process::Command::new("mkfifo").arg(path).status();
+    assert!(made.unwrap().success());
+}
+
+/// Runs `load`, which opens `fifo` among its files and then fails on it, and looks
+/// meanwhile that the desk (which the clock takes every block) is free.
+#[cfg(unix)]
+fn the_desk_is_free_while_opening(
+    c: &Console,
+    fifo: &std::path::Path,
+    load: impl FnOnce() -> Result<(), String> + Send,
+) {
+    std::thread::scope(|s| {
+        let load = s.spawn(load);
+        // (Opened once the load has opened its end: it is then among its files.)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.to_owned();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::fs::OpenOptions::new().write(true).open(path));
+        });
+        let writer = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the load opens the file")
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut free = false;
+        while !free && Instant::now() < end {
+            free = c.shared.desk.try_lock_ok().is_some();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // (The load reads the end of the file, and ends.)
+        drop(writer);
+        assert!(load.join().unwrap().is_err());
+        assert!(free, "the desk was held while the files were opened");
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_set_list_is_opened_with_the_desk_free() {
+    let tracks = idn_common::testing::TempDir::new("mixer-free-tracks");
+    std::fs::create_dir_all(tracks.join("Song")).unwrap();
+    let stem = tracks.join("Song").join("drums.wav");
+    fifo(&stem);
+    let c = Console::start(ConsoleConfig {
+        name: "Free desk player test".into(),
+        channels: 4,
+        mdns: Some(false),
+        tracks: Some(tracks.path().to_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    the_desk_is_free_while_opening(&c, &stem, || c.player_load(&["Song".to_owned()]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_soundcheck_is_opened_with_the_desk_free() {
+    let recordings = idn_common::testing::TempDir::new("mixer-free-rec");
+    let take = recordings.join("Take");
+    std::fs::create_dir_all(&take).unwrap();
+    std::fs::write(
+        take.join(crate::record::SESSION),
+        serde_json::to_vec(&json!({"rate": 48_000, "format": "f32", "tracks": [
+            {"channel": 1, "name": "Vox", "input": 1, "file": "01 Vox.wav"}
+        ]}))
+        .unwrap(),
+    )
+    .unwrap();
+    let track = take.join("01 Vox.wav");
+    fifo(&track);
+    let c = Console::start(ConsoleConfig {
+        name: "Free desk soundcheck test".into(),
+        channels: 4,
+        mdns: Some(false),
+        rate: Some(48_000),
+        recordings: Some(recordings.path().to_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    the_desk_is_free_while_opening(&c, &track, || c.soundcheck(Some("Take")));
+}
+
+/// A file of the desk's that can't be saved is one problem, however often it is tried,
+/// and none once it is saved: the two small ones are tried again by themselves.
+#[test]
+fn a_save_that_fails_is_a_problem_until_it_works() {
+    let dir = idn_common::testing::TempDir::new("mixer-unsaved");
+    let c = Console::start(ConsoleConfig {
+        name: "Unsaved test".into(),
+        channels: 4,
+        mdns: Some(false),
+        state_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    // (A folder in the file's place, not empty: nothing can take its name.)
+    let block = |file: &str| {
+        let _ = std::fs::remove_file(dir.join(file));
+        std::fs::create_dir_all(dir.join(file).join("in-the-way")).unwrap();
+    };
+    let unsaved = || -> Vec<String> {
+        c.problems()
+            .iter()
+            .filter(|p| p["problem"] == "state_not_saved")
+            .map(|p| {
+                assert!(!p["error"].as_str().unwrap().is_empty(), "{p}");
+                p["file"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    };
+    block(DESK_FILE);
+    save_desk(&c.shared, &mut SavedDesk::default());
+    save_desk(&c.shared, &mut SavedDesk::default());
+    assert_eq!(unsaved(), [DESK_FILE]);
+    let shown = c.state()["problems"].clone();
+    let shown = shown.as_array().unwrap();
+    assert!(shown.iter().any(|p| p["problem"] == "state_not_saved"));
+    std::fs::remove_dir_all(dir.join(DESK_FILE)).unwrap();
+    save_desk(&c.shared, &mut SavedDesk::default());
+    assert!(unsaved().is_empty());
+    block(SWITCHERS_FILE);
+    block(SNAPSHOT_FILE);
+    save_switchers(&c.shared);
+    c.snapshot_save("Sunday").unwrap();
+    assert_eq!(unsaved(), [SNAPSHOT_FILE, SWITCHERS_FILE]);
+    std::fs::remove_dir_all(dir.join(SWITCHERS_FILE)).unwrap();
+    std::fs::remove_dir_all(dir.join(SNAPSHOT_FILE)).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while !unsaved().is_empty() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(unsaved().is_empty(), "{:?}", unsaved());
+    let name = std::fs::read_to_string(dir.join(SNAPSHOT_FILE)).unwrap();
+    assert_eq!(name, "Sunday");
+}

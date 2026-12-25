@@ -7,26 +7,24 @@
 //! sound): without, those calls answer 501 and say why. Reading, searching and removing
 //! those kept need neither.
 
-use super::recordings::{LIST_MAX, ListQuery, entry, pick_of, yes};
+use super::recordings::{Filter, LIST_MAX, ListQuery, entry, pick_of, yes};
 use super::{admin, asked_here, bad, body_of, err, not_here};
 use crate::Voice;
 use crate::model::{model_name_form, transcript_language_form};
 use crate::store::Transmission;
 use crate::transcripts::{
-    NO_TRANSCRIBER, TextMatch, Transcriber, Transcript, TranscriptJob, bulk_room,
+    NO_TRANSCRIBER, TextMatch, Transcriber, Transcript, TranscriptJob, bulk_room, job_json,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use idn_voice_audio::transcribe::{SEARCH_DEFAULT, SEARCH_TEXT_MAX};
+use serde::de::{Error as _, IgnoredAny};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-
-/// The longest text searched for, in characters.
-pub const SEARCH_TEXT_MAX: usize = 200;
-/// Recordings a search gives when no `limit` is asked.
-pub const SEARCH_DEFAULT: usize = 50;
 
 /// The host's transcriber, or the answer of a server that makes no transcripts.
 #[allow(clippy::result_large_err)]
@@ -100,7 +98,7 @@ fn answer(id: u64, m: Made) -> Response {
         Made::Kept(t) => axum::Json(json!({"id": id, "transcript": t})).into_response(),
         Made::Queued(j) | Made::Job(j) => (
             StatusCode::ACCEPTED,
-            axum::Json(json!({"id": id, "job": j})),
+            axum::Json(json!({"id": id, "job": job_json(&j)})),
         )
             .into_response(),
         Made::NoRecording => err(StatusCode::NOT_FOUND, "no such recording"),
@@ -139,7 +137,7 @@ pub(super) async fn make(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
+    let who = match admin(&v, &headers).await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -201,9 +199,9 @@ fn one(
         return Ok(Made::Kept(t));
     }
     let under_way = if single {
-        jobs.move_up(id, language)
+        jobs.move_up(|c| *c == id, language)
     } else {
-        jobs.active(id, Some(language))
+        jobs.active(|c| *c == id, Some(language))
     };
     if let Some(j) = under_way {
         return Ok(Made::Job(j));
@@ -234,7 +232,7 @@ pub(super) async fn get_one(
     Path(id): Path<u64>,
     Query(q): Query<LanguageQuery>,
 ) -> Response {
-    if let Err(e) = admin(&v, &headers) {
+    if let Err(e) = admin(&v, &headers).await {
         return e;
     }
     let language = q
@@ -266,11 +264,11 @@ pub(super) async fn get_one(
             return Ok(Ok(Made::Kept(t)));
         }
         let jobs = &v2.hub.transcripts;
-        if let Some(j) = jobs.active(id, language.as_deref()) {
+        if let Some(j) = jobs.active(|c| *c == id, language.as_deref()) {
             return Ok(Ok(Made::Job(j)));
         }
         let why = jobs
-            .last_failed(id, language.as_deref())
+            .last_failed(|c| *c == id, language.as_deref())
             .and_then(|j| j.error)
             .map_or_else(
                 || "no transcript of it: ask for one (POST)".to_owned(),
@@ -299,7 +297,7 @@ pub(super) async fn remove(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
+    let who = match admin(&v, &headers).await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -315,7 +313,7 @@ pub(super) async fn remove(
     let v2 = v.clone();
     let lang = language.clone();
     let r = tokio::task::spawn_blocking(move || {
-        let cancelled = v2.hub.transcripts.cancel_clip(id, lang.as_deref());
+        let cancelled = v2.hub.transcripts.cancel(|c| *c == id, lang.as_deref());
         // (`auto` names no language kept: it removes the jobs only.)
         let removed = match lang.as_deref() {
             Some("auto") => v2.hub.store.transmission(id)?.map(|_| Vec::new()),
@@ -341,24 +339,39 @@ pub(super) async fn remove(
 }
 
 /// `POST BASE/api/recordings/transcripts`'s body: the recordings by `ids`, or by a time
-/// range (`since_ms`, `until_ms`) with the list's filters; the rest as for one.
+/// range (`since_ms`, `until_ms`) with the list's filters; the rest as for one. Any other
+/// field is refused.
 #[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 pub(super) struct BulkBody {
     ids: Option<Vec<u64>>,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
-    channel: Option<String>,
-    from_id: Option<String>,
-    handset: Option<String>,
-    /// One conversation of a dispatch line: its driver's key.
-    conversation: Option<String>,
+    #[serde(flatten)]
+    filter: Filter,
     language: Option<String>,
     model: Option<String>,
     #[serde(default)]
     again: bool,
     /// Recordings queued at most (the site's `transcript_bulk_max`, at most that).
     limit: Option<usize>,
+    /// (Last: what the fields and the filters left.)
+    #[serde(flatten)]
+    _other: NoOther,
+}
+
+/// The fields of a body no other one took: refused, the first of them named.
+/// (`deny_unknown_fields` doesn't go with flattened ones.)
+#[derive(Default)]
+struct NoOther;
+
+impl<'de> Deserialize<'de> for NoOther {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<NoOther, D::Error> {
+        let left = BTreeMap::<String, IgnoredAny>::deserialize(d)?;
+        match left.keys().next() {
+            None => Ok(NoOther),
+            Some(name) => Err(D::Error::custom(format!("unknown field `{name}`"))),
+        }
+    }
 }
 
 /// `POST BASE/api/recordings/transcripts`: transcripts asked for many recordings in one
@@ -372,7 +385,7 @@ pub(super) async fn bulk(State(v): State<Voice>, headers: HeaderMap, body: Bytes
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
+    let who = match admin(&v, &headers).await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -418,10 +431,7 @@ pub(super) async fn bulk(State(v): State<Voice>, headers: HeaderMap, body: Bytes
                 let q = ListQuery {
                     since_ms: b.since_ms,
                     until_ms: b.until_ms,
-                    channel: b.channel.clone(),
-                    from_id: b.from_id.clone(),
-                    handset: b.handset.clone(),
-                    conversation: b.conversation.clone(),
+                    filter: b.filter.clone(),
                     order: Some("asc".into()),
                     ..ListQuery::default()
                 };
@@ -439,7 +449,7 @@ pub(super) async fn bulk(State(v): State<Voice>, headers: HeaderMap, body: Bytes
                             } else {
                                 !r.transcripts.contains(&language)
                             })
-                        && jobs.active(r.id, Some(&language)).is_none()
+                        && jobs.active(|c| *c == r.id, Some(&language)).is_none()
                 };
                 let mut found: Vec<u64> = v2
                     .hub
@@ -460,7 +470,7 @@ pub(super) async fn bulk(State(v): State<Voice>, headers: HeaderMap, body: Bytes
         for id in ids {
             match one(&v2, id, &language, &model, b.again, &name, false)? {
                 Made::Kept(_) => kept_ids.push(id),
-                Made::Queued(j) => queued.push(j),
+                Made::Queued(j) => queued.push(job_json(&j)),
                 Made::Job(_) => already.push(id),
                 Made::NoRecording => missing.push(id),
                 Made::Full(_) => {
@@ -500,7 +510,7 @@ pub(super) async fn bulk(State(v): State<Voice>, headers: HeaderMap, body: Bytes
 /// they run, then the last ended, newest first), how many wait or run, the site's limits and
 /// defaults, and the models the host has installed. 501 without a transcriber.
 pub(super) async fn jobs(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    if let Err(e) = admin(&v, &headers) {
+    if let Err(e) = admin(&v, &headers).await {
         return e;
     }
     let t = match transcriber(&v) {
@@ -512,7 +522,7 @@ pub(super) async fn jobs(State(v): State<Voice>, headers: HeaderMap) -> Response
         .await
         .unwrap_or_default();
     let s = v.hub.settings();
-    let jobs = v.hub.transcripts.list();
+    let jobs: Vec<Value> = v.hub.transcripts.list().iter().map(job_json).collect();
     axum::Json(json!({
         "jobs": jobs,
         "waiting": v.hub.transcripts.waiting(),
@@ -537,7 +547,7 @@ pub(super) async fn cancel_job(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
+    let who = match admin(&v, &headers).await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -546,10 +556,7 @@ pub(super) async fn cancel_job(
         return match jobs.job(job) {
             Some(j) => err(
                 StatusCode::CONFLICT,
-                format!(
-                    "the job has ended ({})",
-                    json!(j.state).as_str().unwrap_or("")
-                ),
+                format!("the job has ended ({})", j.state.name()),
             ),
             None => err(StatusCode::NOT_FOUND, "no such job"),
         };
@@ -558,9 +565,9 @@ pub(super) async fn cancel_job(
     v.hub.host.audit(
         &who.name,
         "voice.recording.transcript.cancel",
-        json!({"job": job, "id": j.as_ref().map(|j| j.clip)}),
+        json!({"job": job, "id": j.as_ref().map(|j| j.subject)}),
     );
-    axum::Json(json!({"job": j})).into_response()
+    axum::Json(json!({"job": j.as_ref().map(job_json)})).into_response()
 }
 
 /// `GET BASE/api/recordings/search`'s query: `text`, and the list's filters.
@@ -573,33 +580,12 @@ pub(super) struct SearchQuery {
     language: Option<String>,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
-    channel: Option<String>,
-    from_id: Option<String>,
-    handset: Option<String>,
-    /// One conversation of a dispatch line: its driver's key.
-    conversation: Option<String>,
+    #[serde(flatten)]
+    filter: Filter,
     /// Recordings at most ([`SEARCH_DEFAULT`], at most the list's most).
     limit: Option<usize>,
     before_id: Option<u64>,
     order: Option<String>,
-}
-
-/// The segments of `t` that have the text: each that has it, and where it runs over from
-/// one segment into the next, both.
-fn hits(t: &Transcript, m: &TextMatch) -> Vec<usize> {
-    let mut out = Vec::new();
-    for (i, s) in t.segments.iter().enumerate() {
-        if m.hits(&s.text) {
-            out.push(i);
-        } else if let Some(n) = t.segments.get(i + 1)
-            && !m.hits(&n.text)
-            && m.hits(&format!("{} {}", s.text.trim(), n.text.trim()))
-        {
-            out.extend([i, i + 1]);
-        }
-    }
-    out.dedup();
-    out
 }
 
 /// `GET BASE/api/recordings/search?text=…`: the recordings whose transcripts have `text`
@@ -612,7 +598,7 @@ pub(super) async fn search(
     headers: HeaderMap,
     Query(q): Query<SearchQuery>,
 ) -> Response {
-    if let Err(e) = admin(&v, &headers) {
+    if let Err(e) = admin(&v, &headers).await {
         return e;
     }
     let n = q.text.trim().chars().count();
@@ -635,10 +621,7 @@ pub(super) async fn search(
         let lq = ListQuery {
             since_ms: q.since_ms,
             until_ms: q.until_ms,
-            channel: q.channel,
-            from_id: q.from_id,
-            handset: q.handset,
-            conversation: q.conversation,
+            filter: q.filter,
             limit: Some(q.limit.unwrap_or(SEARCH_DEFAULT).clamp(1, LIST_MAX)),
             before_id: q.before_id,
             order: q.order,
@@ -655,7 +638,8 @@ pub(super) async fn search(
         let mut out = Vec::new();
         for (rec, ts) in found {
             for t in ts {
-                let segments: Vec<Value> = hits(&t, &m)
+                let segments: Vec<Value> = m
+                    .segments(&t)
                     .into_iter()
                     .filter_map(|i| t.segments.get(i))
                     .map(|s| {

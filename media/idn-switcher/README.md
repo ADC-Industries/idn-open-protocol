@@ -266,6 +266,9 @@ presentation program on the same PC). Back, stand by, fire, save and
 load shows by name; a Planning Center service plan becomes the show with your own
 personal access token (kept on this machine).
 
+**What is kept** is saved as it changes, each file whole or not at all. One that can't be
+written (a full disk) is a problem `state_not_saved` in the state until it is.
+
 **Streams that ride out a bad connection** (§S.30): a stream reconnects within seconds;
 its bit rate can go down while the upload can't keep up and back up after a good minute
 (`"adaptive": true`, never under `floor_mbps`, 1.5 Mbit/s unless set); `"record"` keeps
@@ -273,9 +276,11 @@ the stream's own pictures and sound in a file, no second encode, including what 
 upload had to skip; a `"backup"` ingest (YouTube's or Facebook's backup URL) can go
 beside it, each out its own internet connection (`"via"` / `"backup_via"`: the address
 this machine has on it). The state gives each stream and recording a health (`ok`,
-`warning`, `error`), what it sent over the last two minutes, and why; problems are alerts, in
-the state (`stream_alerts`) and sent on to the Site Manager — and so is a recording's
-disk filling up.
+`warning`, `error`), what it sent over the last two minutes, and why. A trouble that lasts,
+its end, and a recording's disk filling up are alerts, in the log and sent on to the Site
+Manager, and among the state's `problems` while they last (`stream_trouble`, `disk_low`); a
+stream refused by its platform or stopped for good is there as `stream_auth_expired` or
+`stream_failed`, with a typed event.
 
 **Starters**: `starter` `{"name": "Sunday service"}` adds a service's titles (a lower
 third, a Starting soon countdown, Be right back), its countdown timer and a cue list —
@@ -338,7 +343,7 @@ waits (up to 20 s) until it changes. `GET /api/v1/multiview.jpg` is the multivie
 | `mix_transition` | `{"mix": id, "kind": …, "duration": s, …}` as `transition` (no stingers) |
 | `audio` | `{"source": "program" \| "routed" \| "none" \| {"input": id} \| {"card": DEVICE or null, "first": 1…}, "gain_db": dB, "delay_ms": 0…2000, "denoise": false}`; `delay_ms`: sound that comes without pictures (a desk's mix, a card) is held back that long to meet the pictures, the same whichever input shows; an input's own sound is not held by it (`input_delay`) (a card: its inputs `first` and the next as left and right, a mono card's one on both; `GET /api/v1/cards` lists them; `denoise`: noise suppression on the stream's sound, built in — adds 10 ms, kept in sync) |
 | `caption`, `captions` | `{"text": "Please stand"}`; `{"on": true, "clear_after": 6}` (§S.29) |
-| `setup_save`, `setup_load`, `setup_delete` | `{"name": "Sunday"}` (§S.28): a setup keeps the inputs, scenes, titles, slideshows, filters, cameras' control, the inputs' sound offsets, mixes (with their transitions), timers and the show, the global layers, the multiview, the inputs kept active, and the program's transition and the 8 stingers; a setup saved before these had them leaves them as they are |
+| `setup_save`, `setup_load`, `setup_delete` | `{"name": "Sunday"}` (§S.28): a setup keeps the inputs, scenes, titles, slideshows, filters, cameras' control, the inputs' sound offsets, mixes (with their transitions), timers and the show, the global layers, the multiview, the inputs kept active, and the program's transition and the 8 stingers; a setup saved before these had them leaves them as they are. `setup_load` answers `{"missing": [{"part", "name", "error", "waiting"}]}`: what isn't here as the setup has it (`waiting`: it comes by itself once it can) |
 | `undo`, `redo` | `{}` → `{"done": "renaming Cam 2"}` |
 | `cue_go`, `cue_back`, `cue_standby`, `cue_fire` | `{}`; `{"n": 3}` (§S.27) |
 | `show_set`, `show_new`, `show_save`, `show_load`, `show_delete` | `{"show": {"name", "cues": [{"name", "notes", "kind", "length", "follow", "actions": [{"do": "switcher", "command": "program", "body": {"input": "Pulpit"}}, {"do": "mixer", "url": "http://127.0.0.1:29214", "snapshot": "Speech"}, {"do": "http", "method": "POST", "url": "…", "body": "…"}, {"do": "osc", "to": "host:port", "path": "/go", "args": [1]}]}]}}`; `{"name": "Sunday"}` |

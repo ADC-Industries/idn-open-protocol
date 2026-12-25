@@ -44,11 +44,28 @@ pub fn wait_or_stop(stop: &AtomicBool, d: Duration) -> bool {
 }
 
 /// The merged settings and what was wrong with them (for the log and the local API).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Loaded {
     pub settings: Settings,
     pub warnings: Vec<String>,
     pub secrets: Arc<BTreeMap<String, String>>,
+}
+
+impl std::fmt::Debug for Loaded {
+    /// The secrets by their names.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            settings,
+            warnings,
+            secrets: _,
+        } = self;
+        f.debug_struct("Loaded")
+            .field("settings", settings)
+            .field("warnings", warnings)
+            .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 fn toml_files(dir: &Path) -> Vec<PathBuf> {
@@ -94,18 +111,14 @@ pub fn load(state: &Path) -> Loaded {
         };
         let mut s: Settings = match toml::from_str(&text) {
             Ok(s) => s,
-            // The settings document: where only (the error quotes the line, perhaps the
-            // passphrase key's, and warnings are shown on the local API).
-            Err(e) if path == state.join(crate::server::SETTINGS_FILE) => {
-                warnings.push(crate::link::settings::unreadable(
+            // Where only: the parser's error quotes the line, perhaps a password's, and
+            // warnings go to the log, which whoever may read logs is given.
+            Err(e) => {
+                warnings.push(crate::link::config::unreadable(
                     &path.display().to_string(),
                     &text,
                     &e,
                 ));
-                continue;
-            }
-            Err(e) => {
-                warnings.push(format!("{}: {e}", path.display()));
                 continue;
             }
         };
@@ -795,7 +808,8 @@ impl Supervisor {
             let sites = self.node.sites();
             let slot = c.slot().to_owned();
             let r = tokio::task::spawn_blocking(move || {
-                if sites.active().is_none_or(|a| a.slot != slot) {
+                // (One that can't be read now is said as that, not as a change.)
+                if sites.active_checked()?.is_none_or(|a| a.slot != slot) {
                     return Err(
                         Code::Conflict.why("this machine's active site changed: not answered")
                     );
@@ -1080,6 +1094,26 @@ fn dispatch_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slip on a password's line in a settings file: the warning (it goes to the log) says
+    /// where, never what.
+    #[test]
+    fn a_warning_has_no_text_of_the_file() {
+        let d = idn_common::testing::TempDir::new("modules-slip");
+        std::fs::create_dir_all(d.join("modules")).unwrap();
+        for slip in ["12345678", "hunter2"] {
+            std::fs::write(
+                d.join("modules/broker.toml"),
+                format!("[mqtt]\npassword = {slip}\n"),
+            )
+            .unwrap();
+            let l = load(&d);
+            assert_eq!(l.warnings.len(), 1, "{:?}", l.warnings);
+            let w = &l.warnings[0];
+            assert!(w.contains("broker.toml can't be read as settings"), "{w}");
+            assert!(!w.contains(slip), "{w}");
+        }
+    }
 
     #[test]
     fn pushed_files_cant_add_actions_or_writable_points() {

@@ -297,6 +297,9 @@ impl Downloads {
             .args([
                 "--ignore-config",
                 "-J",
+                // What it writes to a pipe, as UTF-8 whatever the system's code page.
+                "--encoding",
+                "utf-8",
                 "--no-playlist",
                 "--no-warnings",
                 "--no-colors",
@@ -628,6 +631,28 @@ fn stop(child: &mut Child) {
     let _ = child.kill();
 }
 
+/// How long a failed download's last error lines are waited for once yt-dlp has ended
+/// (something it started may hold the pipe).
+const ERRORS_WAIT: Duration = Duration::from_secs(1);
+
+/// The lines of a program's output, to its end. One that isn't UTF-8 is read with marks
+/// for what isn't (it ended the reading, and the lines after it were lost).
+fn lossy_lines(from: impl std::io::Read) -> impl Iterator<Item = String> {
+    let mut from = BufReader::new(from);
+    let mut line = Vec::new();
+    std::iter::from_fn(move || {
+        line.clear();
+        match from.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(
+                String::from_utf8_lossy(&line)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_owned(),
+            ),
+        }
+    })
+}
+
 /// How often a yt-dlp whose output has ended is looked at until it has ended too.
 const WAIT_LOOK: Duration = Duration::from_millis(20);
 
@@ -686,6 +711,10 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
     let mut cmd = Command::new(prog);
     cmd.args([
         "--ignore-config",
+        // The file's name comes back through a pipe: as UTF-8 whatever the system's code
+        // page.
+        "--encoding",
+        "utf-8",
         "--no-playlist",
         "--newline",
         "--no-colors",
@@ -741,14 +770,17 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
         }
     }
     let errors = Arc::new(Mutex::new(String::new()));
+    // Closed once stderr has been read to its end.
+    let (read_all, errors_read) = std::sync::mpsc::channel::<()>();
     if let Some(err) = err {
         let errors = errors.clone();
         std::thread::spawn(move || {
-            for l in BufReader::new(err).lines().map_while(Result::ok) {
+            for l in lossy_lines(err) {
                 let mut e = errors.lock_ok();
                 e.push_str(&l);
                 e.push('\n');
             }
+            drop(read_all);
         });
     }
     let (mut part, mut last_done, mut file) = (0u32, u64::MAX, None::<PathBuf>);
@@ -756,7 +788,7 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
     if let Some(out) = out {
-        for l in BufReader::new(out).lines().map_while(Result::ok) {
+        for l in lossy_lines(out) {
             if let Some((done, total, speed, eta)) = progress(&l) {
                 // A new part starts again from nothing.
                 if done < last_done || part == 0 {
@@ -812,10 +844,15 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
             }
         }
         (Ok(s), _) if s.success() => JobState::Failed("yt-dlp named no file".into()),
-        _ => JobState::Failed(explained(
-            last_error(&errors.lock_ok()),
-            ffmpeg.err().as_ref(),
-        )),
+        _ => {
+            // The reason is read after yt-dlp has ended: its last lines may still be on
+            // the way.
+            let _ = errors_read.recv_timeout(ERRORS_WAIT);
+            JobState::Failed(explained(
+                last_error(&errors.lock_ok()),
+                ffmpeg.err().as_ref(),
+            ))
+        }
     };
     set(inner, id, st);
 }
@@ -1006,6 +1043,51 @@ mod tests {
         dl.cancel(id).unwrap();
         assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
         assert_eq!(dl.job_state(id), Some(JobState::Cancelled));
+    }
+
+    /// One job run by a stand-in yt-dlp (a shell script running `body`), to its end.
+    #[cfg(unix)]
+    fn run_fake(name: &str, body: &str) -> JobState {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = idn_common::testing::TempDir::new(name);
+        let fake = dir.join(".fake-yt-dlp");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *--version*) echo 2026.1.1; exit 0;; esac\n{body}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dl = Downloads::new(
+            Arc::new(YtDlp::new(dir.join(".tools"), Some(fake))),
+            dir.to_path_buf(),
+        );
+        let id = dl.start("http://192.0.2.7/v", "1080p", "").unwrap();
+        idn_common::testing::wait_for("the download's end", Duration::from_secs(20), || {
+            dl.job_state(id).is_some_and(|s| s.finished())
+        });
+        dl.job_state(id).unwrap()
+    }
+
+    /// A line that isn't UTF-8 doesn't end the reading: the file's name and the reason of
+    /// a failure that follow it are still read.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_that_isnt_utf8_loses_nothing_after_it() {
+        let done = run_fake(
+            "downloads-bytes-out",
+            "printf 'Caf\\351\\n'\necho 'IDNFILE /nowhere/a.mp4'",
+        );
+        assert!(
+            matches!(&done, JobState::Done { file, .. } if file.ends_with("a.mp4")),
+            "{done:?}"
+        );
+        let failed = run_fake(
+            "downloads-bytes-err",
+            "printf 'Caf\\351\\n' >&2\necho 'ERROR: Video unavailable' >&2\nexit 1",
+        );
+        assert_eq!(failed, JobState::Failed("Video unavailable".into()));
     }
 
     /// A `%` in the folder is written `%%` in yt-dlp's template; the file name's own

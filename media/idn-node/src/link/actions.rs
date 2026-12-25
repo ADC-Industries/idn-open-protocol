@@ -56,8 +56,15 @@ pub fn load_root_file(path: &Path) -> Result<Vec<Action>, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    let f: ActionsFile = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(f.action)
+    parse_actions(&path.display().to_string(), &text)
+}
+
+/// The actions in `text`, the file `file`; one that doesn't read is told by its place only
+/// (an action's arguments may hold a password, and this goes to the log).
+fn parse_actions(file: &str, text: &str) -> Result<Vec<Action>, String> {
+    toml::from_str::<ActionsFile>(text)
+        .map(|f| f.action)
+        .map_err(|e| crate::link::config::unreadable(file, text, &e))
 }
 
 /// The file's text, checked on the file opened (not a link; owner root, not writable by
@@ -343,6 +350,22 @@ fn reboot_argv() -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A file with a slip is told by its place: an action's arguments may hold a password.
+    #[test]
+    fn a_slip_in_the_actions_file_is_told_without_its_text() {
+        for text in [
+            "[[action]]\nname = \"x\"\nrun = [\"sync\", 12345678]\n",
+            "[[action]]\nname = \"x\"\nrun = [\"sync\", hunter2]\n",
+        ] {
+            let why = parse_actions("actions.toml", text).unwrap_err();
+            assert!(why.starts_with("actions.toml can't be read"), "{why}");
+            assert!(
+                !why.contains("12345678") && !why.contains("hunter2"),
+                "{why}"
+            );
+        }
+    }
 
     /// The polkit rule's answers: reboot only with a reboot action, restart only
     /// the services named (with or without `.service`); a file the service's user could

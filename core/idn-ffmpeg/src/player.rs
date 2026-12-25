@@ -239,9 +239,13 @@ impl MediaFile {
         let video = demux.streams.iter().position(|s| s.video);
         let audio = demux.streams.iter().position(|s| !s.video);
         if video.is_none() && audio.is_none() {
-            return Err(io::Error::other(format!("{path}: no video or audio")));
+            // (An address may hold a login or a key: hidden, as in the opening's errors.)
+            let shown = crate::mux::redact(&path);
+            return Err(io::Error::other(format!("{shown}: no video or audio")));
         }
         let pass = match video {
+            // (Looked at by reading on, and a caller's stream comes once.)
+            Some(_) if demux.read_once() => Err("a caller's stream".to_owned()),
             Some(v) if cfg.pass_through && cfg.compressed => pass_through(&mut demux, v),
             Some(_) => Err("off".to_owned()),
             None => Err("no video".to_owned()),
@@ -549,6 +553,8 @@ struct Play {
     /// This pass's pictures, and the last one; a file whose pass is one picture and no
     /// sound (a still) keeps it and sends it again each period, not decoded again.
     pass_pictures: usize,
+    /// This pass began at the file's start, not at a seek's place.
+    from_start: bool,
     last_picture: Option<Sent>,
     still: Option<Sent>,
     /// The output is still to be described as the first decoded picture says
@@ -760,6 +766,7 @@ impl Play {
             stopped: false,
             catch_up: Catch::No,
             pass_pictures: 0,
+            from_start: true,
             last_picture: None,
             still: None,
             describe: false,

@@ -10,41 +10,27 @@
 //! YUYV, as Intel's decoders give HEVC 4:2:2); 10-bit ones, or a driver that can't import
 //! the planes, are downloaded as before.
 
-use crate::dmabuf::{PlaneAt, Shape, import};
+use crate::dmabuf::{Shape, import};
 use crate::ffi;
 use crate::gpu_convert::{Converter, err};
+use crate::surfaces::Surfaces;
 use ffmpeg_sys_next as ff;
 use idn_open_protocol::gpu::{GpuHandIn, GpuPicture};
-use std::collections::HashMap;
 use std::io;
 
 pub struct VaToGpu {
-    hand: GpuHandIn,
+    // (First: let go before the rest.)
     /// Each surface's planes as textures (up to three; the first again where there are
     /// fewer) and their shape, by surface and size.
-    cache: HashMap<(usize, u32, u32), ([wgpu::Texture; 3], Shape)>,
-    /// The decoder's pool of surfaces the cache is for, held: surface ids belong to it,
-    /// and a new pool (a decoder switched, a new SPS) reuses them, so the cache showed the
-    /// old decoder's last pictures, frozen.
-    frames: *mut ff::AVBufferRef,
+    surfaces: Surfaces<(usize, u32, u32), ([wgpu::Texture; 3], Shape)>,
+    hand: GpuHandIn,
     conv: Converter,
 }
 
-// SAFETY: wgpu's types are Send and Sync (checked in idn_open_protocol::gpu); the cache's
-// keys are plain numbers; the frames reference is FFmpeg's refcounted buffer, used only
-// by the importer's owner.
+// SAFETY: wgpu's types are Send and Sync (checked in idn_open_protocol::gpu); the surfaces'
+// keys are plain numbers; their pool's reference is FFmpeg's refcounted buffer (`BufferRef`,
+// Send), used only by the importer's owner.
 unsafe impl Send for VaToGpu {}
-
-impl Drop for VaToGpu {
-    fn drop(&mut self) {
-        // The textures first (they import the pool's surfaces), then the pool.
-        self.cache.clear();
-        if !self.frames.is_null() {
-            // SAFETY: our own reference, taken with av_buffer_ref.
-            unsafe { ff::av_buffer_unref(&mut self.frames) };
-        }
-    }
-}
 
 impl VaToGpu {
     /// On `hand`'s device, which must import DMA-BUF.
@@ -54,26 +40,12 @@ impl VaToGpu {
         }
         let conv = Converter::new(hand);
         Ok(VaToGpu {
+            surfaces: Surfaces::new(),
             hand: hand.clone(),
-            cache: HashMap::new(),
-            frames: std::ptr::null_mut(),
             conv,
         })
     }
 
-    /// Plane `p` of a surface as a `format` texture of `w` × `h`.
-    fn import(
-        &self,
-        p: &PlaneAt,
-        format: wgpu::TextureFormat,
-        size: (u32, u32),
-    ) -> io::Result<wgpu::Texture> {
-        import(&self.hand, p, format, size, false)
-    }
-}
-
-impl VaToGpu {
-    /// A buffer for a picture: one no picture holds any more, or a new one.
     /// The decoded picture `fr` (a VA-API surface) as planar 4:2:0 on the GPU, the GPU
     /// done with it.
     pub fn picture(&mut self, fr: &ffi::Frame) -> io::Result<GpuPicture> {
@@ -90,13 +62,7 @@ impl VaToGpu {
             if frames.is_null() {
                 return Err(err("a GPU picture without its frames"));
             }
-            if self.frames.is_null() || (*self.frames).data != (*frames).data {
-                self.cache.clear();
-                if !self.frames.is_null() {
-                    ff::av_buffer_unref(&mut self.frames);
-                }
-                self.frames = ff::av_buffer_ref(frames);
-            }
+            self.surfaces.of_pool(frames);
             let sw = (*((*frames).data as *const ff::AVHWFramesContext)).sw_format;
             use ff::AVPixelFormat::*;
             let full = match sw {
@@ -113,32 +79,31 @@ impl VaToGpu {
                 return Err(err("mapping a surface as DMA-BUF"));
             }
             let key = (surface, w, h);
-            if !self.cache.contains_key(&key) {
+            let hand = &self.hand;
+            let (t, shape) = self.surfaces.get(key, || {
                 let d = &*((*m.0).data[0] as *const ff::AVDRMFrameDescriptor);
                 let (planes, shape) = crate::dmabuf::planes(d)?;
+                // Plane `k` as a `format` texture of `size`.
+                let plane = |k: usize, format, size| import(hand, &planes[k], format, size, false);
                 use wgpu::TextureFormat::{R8Unorm, Rg8Unorm, Rgba8Unorm};
                 let t = match shape {
                     Shape::SemiPlanar => {
-                        let y = self.import(&planes[0], R8Unorm, (w, h))?;
-                        let c = self.import(&planes[1], Rg8Unorm, (cw, ch))?;
+                        let y = plane(0, R8Unorm, (w, h))?;
+                        let c = plane(1, Rg8Unorm, (cw, ch))?;
                         [y.clone(), c, y]
                     }
                     Shape::Planar => [
-                        self.import(&planes[0], R8Unorm, (w, h))?,
-                        self.import(&planes[1], R8Unorm, (cw, ch))?,
-                        self.import(&planes[2], R8Unorm, (cw, ch))?,
+                        plane(0, R8Unorm, (w, h))?,
+                        plane(1, R8Unorm, (cw, ch))?,
+                        plane(2, R8Unorm, (cw, ch))?,
                     ],
                     Shape::Packed => {
-                        let t = self.import(&planes[0], Rgba8Unorm, (cw, h))?;
+                        let t = plane(0, Rgba8Unorm, (cw, h))?;
                         [t.clone(), t.clone(), t]
                     }
                 };
-                if self.cache.len() >= 64 {
-                    self.cache.clear();
-                }
-                self.cache.insert(key, (t, shape));
-            }
-            let (t, shape) = &self.cache[&key];
+                Ok((t, shape))
+            })?;
             let mode = match shape {
                 Shape::SemiPlanar => 0,
                 Shape::Planar => 1,

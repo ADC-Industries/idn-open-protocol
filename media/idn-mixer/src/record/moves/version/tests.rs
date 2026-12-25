@@ -32,11 +32,11 @@ fn fader_at(l: &Log, t: u64, ch: usize) -> f64 {
 #[test]
 fn names_and_files() {
     assert_eq!(
-        version_file("Podcast_2").as_deref(),
+        NamedFiles::Mix.file("Podcast_2").as_deref(),
         Some("mix.Podcast_2.jsonl")
     );
     for bad in ["", "a b", "a/b", "..", "a.b", &"x".repeat(41)] {
-        assert!(version_file(bad).is_none(), "{bad}");
+        assert!(NamedFiles::Mix.file(bad).is_none(), "{bad}");
     }
 }
 
@@ -332,7 +332,7 @@ fn versions_are_listed_and_kept_with_a_backup() {
     v.save(dir.path()).unwrap();
     Version::new("a", 48_000).save(dir.path()).unwrap();
     std::fs::write(dir.path().join("mix.not a name.jsonl"), "").unwrap();
-    assert_eq!(versions(dir.path()), ["a", "b"]);
+    assert_eq!(NamedFiles::Mix.names(dir.path()), ["a", "b"]);
     assert!(dir.path().join("mix.b.jsonl.bak").is_file());
     assert_eq!(Version::load(dir.path(), "b", 44_100).unwrap(), Some(v));
     assert_eq!(Version::load(dir.path(), "c", 44_100).unwrap(), None);
@@ -352,34 +352,38 @@ fn versions_are_listed_and_moved_between_the_two_places() {
     a.save(&local).unwrap();
     Version::new("b", 48_000).save(&rec).unwrap();
     assert_eq!(
-        listing(&rec, Some(local.as_path())),
+        NamedFiles::Mix.listing(&rec, Some(local.as_path())),
         [
             json!({"name": "a", "store": "local"}),
             json!({"name": "b", "store": "library"})
         ]
     );
     assert_eq!(
-        listing(&rec, None),
+        NamedFiles::Mix.listing(&rec, None),
         [json!({"name": "b", "store": "library"})]
     );
     // To the recording, and back.
-    move_version("a", &local, &rec, false).unwrap();
-    assert_eq!(versions(&local), Vec::<String>::new());
+    NamedFiles::Mix.move_to("a", &local, &rec, false).unwrap();
+    assert_eq!(NamedFiles::Mix.names(&local), Vec::<String>::new());
     assert_eq!(Version::load(&rec, "a", 0).unwrap(), Some(a.clone()));
-    move_version("a", &rec, &local, false).unwrap();
-    assert_eq!(versions(&rec), ["b"]);
+    NamedFiles::Mix.move_to("a", &rec, &local, false).unwrap();
+    assert_eq!(NamedFiles::Mix.names(&rec), ["b"]);
     assert_eq!(Version::load(&local, "a", 0).unwrap(), Some(a.clone()));
     // Not over another of its name, unless asked.
     Version::new("a", 48_000).save(&rec).unwrap();
-    let e = move_version("a", &local, &rec, false).unwrap_err();
+    let e = NamedFiles::Mix
+        .move_to("a", &local, &rec, false)
+        .unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
     assert!(local.join("mix.a.jsonl").is_file());
-    move_version("a", &local, &rec, true).unwrap();
+    NamedFiles::Mix.move_to("a", &local, &rec, true).unwrap();
     assert_eq!(Version::load(&rec, "a", 0).unwrap(), Some(a));
     let kept = std::fs::read_to_string(rec.join("mix.a.jsonl.bak")).unwrap();
     assert_eq!(kept, Version::new("a", 48_000).text());
     assert!(!local.join("mix.a.jsonl").exists());
     // None there: nothing moved.
-    let e = move_version("c", &local, &rec, false).unwrap_err();
+    let e = NamedFiles::Mix
+        .move_to("c", &local, &rec, false)
+        .unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::NotFound);
 }

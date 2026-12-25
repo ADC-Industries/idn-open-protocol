@@ -10,6 +10,7 @@
 //! on the CPU.
 
 pub mod clock;
+pub mod decode_queue;
 pub mod events;
 pub mod health;
 pub mod keepup;
@@ -595,7 +596,7 @@ mod host {
 
     pub struct NoVideo;
     impl VideoOut for NoVideo {
-        fn frame(&mut self, _: &CompressedVideo) -> std::io::Result<()> {
+        fn frame(&mut self, _: CompressedVideo) -> std::io::Result<()> {
             Ok(())
         }
         fn poll(&mut self) -> Option<((u32, u32), u16)> {

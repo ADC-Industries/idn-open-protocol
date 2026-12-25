@@ -825,7 +825,8 @@ fn a_list_tells_each_items_bits() {
         (&ten, false, 8),
     ] {
         seen.lock_ok().clear();
-        let playing = list::start(item, &out, &ffmpeg, false, true, ten_bit).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let playing = list::start(item, &out, &ffmpeg, false, true, ten_bit, stop).unwrap();
         assert_eq!(out.color_info().bits, bits, "told as it starts");
         let end = Instant::now() + Duration::from_secs(10);
         while seen.lock_ok().is_empty() && Instant::now() < end {
@@ -870,4 +871,218 @@ fn pictures_read_ahead_are_held_to_their_memory() {
     // Never fewer than two.
     assert!(of(0, ten, 1) && of(1, ten, 1) && of(1, ten, 0));
     assert!(!of(2, ten, 1));
+}
+
+/// A file at an address this side listens at: the first caller's clip is what plays, all of
+/// it. (Opened twice before it played, it was the second caller's: the first one's was
+/// taken and dropped.)
+#[test]
+fn the_first_callers_clip_plays() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let url = format!("tcp://127.0.0.1:{port}?listen=1");
+        let clip = MediaFile::open(url, &PlayerConfig::default()).and_then(|mut f| {
+            let mut bytes = 0;
+            while let Some(p) = f.demux.read()? {
+                bytes += p.data.len();
+            }
+            Ok(bytes)
+        });
+        let _ = tx.send(clip.map_err(|e| e.to_string()));
+    });
+    let size = call_with_silence(port);
+    let got = rx.recv_timeout(Duration::from_secs(10));
+    assert_eq!(got, Ok(Ok(size)));
+}
+
+/// Calls the listener at `port` (within 5 s) and sends it a second of silence as a WAV file
+/// (48 kHz, mono, 16 bits); the bytes of its sound.
+fn call_with_silence(port: u16) -> usize {
+    use std::io::Write as _;
+    let size = 96_000u32;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&(36 + size).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    for v in [1u16, 1] {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [48_000u32, 96_000] {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [2u16, 16] {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&size.to_le_bytes());
+    wav.resize(wav.len() + size as usize, 0);
+    let start = Instant::now();
+    let mut caller = loop {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(s) => break s,
+            Err(_) if start.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            Err(e) => panic!("connecting: {e}"),
+        }
+    };
+    caller.write_all(&wav).unwrap();
+    size as usize
+}
+
+/// A port of 127.0.0.1 nothing listens at.
+fn unused_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// An address with no picture in what it sends: the error says so without the address's
+/// secret.
+#[test]
+fn an_address_without_a_picture_keeps_its_secret() {
+    let port = unused_port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let got = still(format!("tcp://127.0.0.1:{port}?listen=1&key=hidden"));
+        let _ = tx.send(got.map(|_| ()).map_err(|e| e.to_string()));
+    });
+    call_with_silence(port);
+    let got = rx.recv_timeout(Duration::from_secs(10)).expect("answered");
+    let e = got.expect_err("it has no picture");
+    assert!(e.contains("no picture") && e.contains("127.0.0.1"), "{e}");
+    assert!(!e.contains("hidden"), "{e}");
+}
+
+/// A list whose item listens for a sender ends at once when it is dropped (the drop waited
+/// for a sender, for good).
+#[test]
+fn a_list_waiting_for_a_sender_can_be_dropped() {
+    use idn_open_protocol::api::PublisherConfig;
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        link: Some(idn_open_protocol::link::LinkConfig::ephemeral()),
+        ..Default::default()
+    })
+    .unwrap();
+    let item = ListItem {
+        path: format!("tcp://127.0.0.1:{}?listen=1", unused_port()),
+        seconds: 1.0,
+        id: None,
+    };
+    let list = ListPlayer::open(
+        &publisher,
+        OutputConfig::new("Waits"),
+        vec![item],
+        Arc::new(Ffmpeg::probe()),
+        ListConfig::default(),
+    )
+    .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !list.opening() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(list.opening(), "waiting for its sender");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(list);
+        let _ = tx.send(());
+    });
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(()), "dropped");
+}
+
+/// A looped video without sound sought to its last picture gives one picture in that pass:
+/// it isn't a still for that, and its next pass has them all. (It stood on that picture for
+/// good.) A file of one picture is one, again after a seek too.
+#[test]
+fn a_video_sought_to_its_last_picture_is_no_still() {
+    use idn_open_protocol::api::PublisherConfig;
+    let dir = idn_common::testing::TempDir::new("no-still");
+    let (w, h) = (32usize, 16usize);
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        link: Some(idn_open_protocol::link::LinkConfig::ephemeral()),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Arc::new(Output::new(&publisher, OutputConfig::new("No still")).unwrap());
+    let ffmpeg = Arc::new(Ffmpeg::probe());
+    // A player of a clip of `n` pictures (YUV4MPEG2, 25 a second), run by hand.
+    let player = |n: u8| {
+        let mut b = format!("YUV4MPEG2 W{w} H{h} F25:1 Ip A1:1 C420mpeg2\n").into_bytes();
+        for i in 0..n {
+            b.extend(b"FRAME\n");
+            b.extend([40 + 20 * i].repeat(w * h));
+            b.extend([128u8].repeat(w * h / 2));
+        }
+        let path = dir.join(format!("{n}.y4m"));
+        std::fs::write(&path, b).unwrap();
+        let demux = Demuxer::open(&path.to_string_lossy()).unwrap();
+        let ctl = Arc::new(Control {
+            cmds: Mutex::default(),
+            status: Mutex::new(PlayerStatus {
+                state: PlayerState::Paused,
+                position: Duration::ZERO,
+                duration: None,
+                video: None,
+                pass_through: Err("off".into()),
+                decoder: None,
+                decode_ms: 0.0,
+                shifted: Duration::ZERO,
+                late_pictures: 0,
+                caught_up: 0,
+                video_errors: 0,
+                paced_by: "own",
+            }),
+            stop: demux.stop_flag(),
+            #[cfg(feature = "gpu")]
+            gpu: Mutex::new(None),
+        });
+        // (Paused: nothing is late, however long the test takes.)
+        let cfg = PlayerConfig {
+            looped: true,
+            pass_through: false,
+            compressed: false,
+            paused: true,
+            decoder: Some(crate::DecoderChoice::Software),
+            ..Default::default()
+        };
+        Play::new(
+            demux,
+            Some(0),
+            None,
+            None,
+            out.clone(),
+            ctl,
+            cfg,
+            ffmpeg.clone(),
+        )
+    };
+    let to_end = |p: &mut Play| {
+        while !p.at_end {
+            p.read_one().unwrap();
+        }
+        p.pass_pictures
+    };
+    let mut video = player(5);
+    video.restart(160_000).unwrap();
+    assert_eq!(to_end(&mut video), 1, "its last picture alone");
+    assert!(video.loop_around().unwrap());
+    assert!(video.still.is_none(), "a video, not a still");
+    assert_eq!(to_end(&mut video), 5, "the next pass whole");
+    let mut still = player(1);
+    assert_eq!(to_end(&mut still), 1);
+    assert!(still.loop_around().unwrap());
+    assert!(still.still.is_some(), "a still");
+    still.restart(0).unwrap();
+    assert_eq!(to_end(&mut still), 1, "read again");
+    assert!(still.loop_around().unwrap());
+    assert!(still.still.is_some(), "and a still again");
 }

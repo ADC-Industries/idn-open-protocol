@@ -130,7 +130,7 @@ const USAGE: &str = "usage: idn send [--name NAME] [--size WxH] [--fps N/D] [--f
          \x20               [--seconds N (30)] [--port P] [--server HOST[:PORT]] [--no-mdns | --mdns] [--groups a,b] [--ptz]\n\
          \x20               [--multicast] [--interlaced] [--hx FILE.h264|.hevc [--hevc] [--aac FILE.aac]]\n\
          \x20               [--ds-advertise (with --server)] [--bitrate MBPS] [--static]\n\
-         \x20               [--passphrase TEXT | env IDN_PASSPHRASE] [--require-encryption] [--sticky-file PATH] [--no-node]\n\
+         \x20               [--passphrase TEXT|-|@FILE | env IDN_PASSPHRASE] [--require-encryption] [--sticky-file PATH] [--no-node]\n\
          \x20               [--p216 [--hdr pq|hlg]] [--pause START:LEN] [--no-link] [--frame-streams] [--adapt [--floor Q]]\n\
          \x20               [--loss-pct P (messages lost in a second before --adapt and file transfers react, %: 0.5)]\n\
          \x20               [--regions] [--mc-encrypted | --mc-per-receiver] [--mc-unsigned] [--mc-key-interval SECS]\n\

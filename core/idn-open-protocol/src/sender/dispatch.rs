@@ -397,10 +397,6 @@ impl Drop for Sender {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         // (It looks at `stop` every 20 ms at most; never from itself.)
-        if let Some(t) = self.accepting.lock_ok().take()
-            && t.thread().id() != std::thread::current().id()
-        {
-            let _ = t.join();
-        }
+        idn_common::worker::join_taken(&self.accepting);
     }
 }

@@ -331,7 +331,7 @@ fn role_ok(role: &str) -> bool {
 
 /// Item `id` attached to item `to` as `role`: not to itself, not to an item that is
 /// attached itself, and not while items are attached to it (one level only).
-fn attach(ix: &mut Index, id: &str, to: &str, role: &str) -> Result<(), String> {
+pub(crate) fn attach(ix: &mut Index, id: &str, to: &str, role: &str) -> Result<(), String> {
     if !role_ok(role) {
         return Err("role: 1–32 of a-z, 0-9 and - (\"subtitle\")".into());
     }

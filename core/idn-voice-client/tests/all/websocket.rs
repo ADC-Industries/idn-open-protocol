@@ -4,11 +4,39 @@
 //! without trying again.
 
 use crate::common::{Ear, Relay, Server, block_rms, client, crossings_per_s, speak};
+use idn_voice_audio::message::ServerMessage;
 use idn_voice_client::{Event, Target, Transport};
 use serde_json::json;
 use std::time::Duration;
 
 const S5: Duration = Duration::from_secs(5);
+
+/// The Voice programs' own reading of a `hello` (idn-voice-audio's `message`), against the
+/// real server's: a change of its fields shows here.
+#[test]
+fn the_voice_programs_read_the_server_s_hello() {
+    let srv = Server::start();
+    let crew = srv.channel("Crew");
+    let (a, ae) = client(&srv.provision("Truck 1"), json!({"urls": [srv.url()]}));
+    let (_, _, hello) = ae.hello(0);
+    let ServerMessage::Hello {
+        frame_ms,
+        jitter,
+        channels,
+        joined,
+    } = ServerMessage::from_json(&hello)
+    else {
+        panic!("no hello: {hello}");
+    };
+    assert_eq!(
+        (frame_ms, jitter, joined),
+        (Some(20), Some((200, 2_000)), None)
+    );
+    let list = channels.expect("a channel list");
+    let c = list.iter().find(|c| c.id == u64::from(crew)).unwrap();
+    assert_eq!((c.frame_ms, c.jitter), (Some(20), Some((200, 2_000))));
+    a.close();
+}
 
 #[test]
 fn a_handset_talks_and_another_hears_it_through_the_speaker() {
@@ -579,7 +607,11 @@ fn a_close_from_the_callback_still_signs_off() {
     let members = |m: &serde_json::Value| -> Vec<String> {
         m["members"]
             .as_array()
-            .map(|l| l.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect())
+            .map(|l| {
+                l.iter()
+                    .filter_map(|n| n.as_str().map(str::to_owned))
+                    .collect()
+            })
             .unwrap_or_default()
     };
     ae.wait("both members", 0, S5, |e| {

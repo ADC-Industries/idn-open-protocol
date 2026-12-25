@@ -248,6 +248,7 @@ impl NodeCore {
             // Until the site chosen has been connected and lost again (§N.43.2): not the
             // next turn it isn't connected yet.
             self.pause_auto_switch();
+            self.cancel_waiting_join();
         }
         let text = format!(
             "switched to the site {}{}",

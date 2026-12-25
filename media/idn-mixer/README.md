@@ -211,7 +211,9 @@ desk's start; a count that grows is the warning.
 
 Plugins run in `idn-plugin-host`, a helper program next to `idn-mixer`, so one that
 crashes takes only itself down: the strips pass on dry, and the host starts again with
-the plugins as they were (states are kept about once a second, and in snapshots). Plugins
+the plugins as they were (states are kept about once a second, and in snapshots). One
+that can't be loaded (its file away) is tried again by itself, after 5 s and then up to a
+minute apart (`ConsoleConfig::plugin_retry`), and whenever the host starts. Plugins
 add one block (2.67 ms by default) on channels and another on buses, only while there are any, plus the
 longest chain's own latency; every strip is delayed alike, so everything stays in line.
 
@@ -551,7 +553,7 @@ spread over its length. The recorded mix moves follow the sound: a channel's own
 | `{"op": "insert", "lane", "in", "out", "at", "ripple"?}` | A new region from the lane's recording. |
 | `{"op": "set", "region", "gain_db"?, "mute"?, "name"?, "colour"?, "fade_in"?, "fade_out"?}` | A region's own values (fades `{"len", "curve": "linear" \| "power" \| "s"}`). |
 | `{"op": "crossfade", "left", "right", "len", "curve"?}` | Two touching regions over each other by `len` round their join, with their fades. |
-| `{"op": "marker_add", "at", "name", "colour"?}`, `marker_set {"marker", …}`, `marker_delete {"marker"}` | Timeline markers. |
+| `{"op": "marker_add", "at", "name", "color"?}`, `marker_set {"marker", …}`, `marker_delete {"marker"}` | Timeline markers (`color`: `#RGB` or `#RRGGBB`; a name to 200 characters, as a recording's marker). |
 | `{"op": "region_marker_add", "region", "at", "name"}`, `region_marker_set`, `region_marker_delete` | Markers inside a region (`at` in its own recording). |
 
 A region placed or moved over another of its lane trims what is underneath (the only

@@ -39,13 +39,15 @@ pub(crate) async fn read_rest<R: AsyncRead + Unpin>(
     let mut hb = [0u8; HEADER_LEN];
     r.read_exact(&mut hb).await.ok()?;
     let h = Header::parse(&hb);
-    let body_len = match h.check(limits) {
-        Ok(n) if HEADER_LEN + n == said as usize => n,
+    match h.check(limits) {
+        Ok(n) if HEADER_LEN + n == said as usize => {}
         Ok(n) => return wrong(HEADER_LEN + n),
         Err(e) => return Some(Err(e)),
-    };
-    let body = read_len(r, body_len).await?;
-    Some(Ok(Frame::from_wire(h, body)))
+    }
+    // (Each into a buffer of its own: the payload stays where it was read.)
+    let ext = read_len(r, h.hdr_len as usize).await?;
+    let payload = read_len(r, h.data_len as usize).await?;
+    Some(Ok(Frame::from_parts(h, ext, payload)))
 }
 
 /// One message, its length included.

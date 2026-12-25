@@ -70,6 +70,51 @@ impl LibraryServer {
         r
     }
 
+    /// `files` put aside at once for a restore, by `by`, the index written once for them
+    /// all: each a library path, and whether a copy's file takes its place
+    /// ([`put_aside`](Self::put_aside)) or not (its item deleted, with what is attached to
+    /// it, although held in use). What came of each, in their order; `None`: no item is
+    /// at that path (any more: one attached to an item before it went with that one), and
+    /// nothing was done. The folder is not looked at: [`rescan`](Self::rescan) first.
+    ///
+    /// Stopped at any point (a power cut), each file is at its place, or in the trash and
+    /// listed there once the library is open again.
+    pub fn put_aside_all(
+        &self,
+        files: &[(&str, bool)],
+        by: &str,
+    ) -> Vec<Option<Result<(), String>>> {
+        let mut ix = self.index.lock_ok();
+        let (ids, noted) = ix.note_aside(files, by);
+        if let Err(e) = &noted {
+            // (Each written as it is moved, then.)
+            idn_open_protocol::log::log(&format!(
+                "library: what is put aside can't be noted, so one at a time: {e}"
+            ));
+        }
+        let mut out = Vec::with_capacity(files.len());
+        for ((path, coming), new) in files.iter().zip(ids) {
+            let Some(id) = ix.by_path(path).map(|e| e.id.clone()) else {
+                out.push(None);
+                continue;
+            };
+            let r = if *coming {
+                ix.put_aside_as(path, by, new).map(|_| ())
+            } else {
+                // (Held in use or not: the restore was asked for.)
+                ix.delete_in_use(&id, by, &id).map(|_| ())
+            };
+            if noted.is_err() && r.is_ok() {
+                self.saved(&ix);
+            }
+            out.push(Some(r));
+        }
+        if noted.is_ok() && self.saved_whether(&ix) {
+            ix.forget_aside_note();
+        }
+        out
+    }
+
     /// The items of a copy of the library expected back with their files
     /// ([`Index::expect_back`]): `readable` is the copy's index in its readable form
     /// ([`index::readable_index`], `.library/index-readable.json` in a backup), `files`

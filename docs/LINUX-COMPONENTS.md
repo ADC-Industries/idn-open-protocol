@@ -153,6 +153,10 @@ idn-node module set sql /path/sql.toml
 idn-node module on sql
 ```
 
+`join --token -` reads the token from standard input and `--token @FILE` from a file, so it
+stays out of process listings; `join` alone takes it from `IDN_JOIN_TOKEN` (`sudo` passes no
+environment unless told to).
+
 Each answers with an exit code and one line. The SQL module's ODBC needs unixODBC
 (`libodbc2`, in section 9's list; build `idn-node` with the `odbc`
 feature) and the database's ODBC driver registered in `/etc/odbcinst.ini`.

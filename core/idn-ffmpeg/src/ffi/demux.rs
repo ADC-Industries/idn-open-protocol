@@ -87,11 +87,31 @@ pub struct Demuxer {
     pub bit_rate: i64,
     /// A file's path, to read it again from the start ([`Demuxer::rewind`]).
     path: Option<String>,
+    /// Nothing read or sought since it was opened: it is at its start.
+    fresh: bool,
     /// Its stop flag and read deadline: they interrupt whatever FFmpeg waits on (kept
     /// alive with the context, which points at it).
     interrupt: Option<std::sync::Arc<Interrupt>>,
     /// How long one read may wait for data ([`Demuxer::set_read_timeout`]).
     read_timeout: Option<std::time::Duration>,
+}
+
+/// Whether this side listens at the address `path` (`?listen=1`): it waits for its caller.
+fn listens(path: &str) -> bool {
+    path.split_once('?')
+        .is_some_and(|(_, q)| q.split('&').any(|o| o.starts_with("listen")))
+}
+
+/// Whether what comes from the address `path` comes once only: from a caller, over the one
+/// connection it makes (opening the address again waits for another).
+fn read_once(path: &str) -> bool {
+    let srt_listener = || {
+        path.to_ascii_lowercase().starts_with("srt://")
+            && path
+                .split_once('?')
+                .is_some_and(|(_, q)| q.split('&').any(|o| o == "mode=listener"))
+    };
+    path.contains("://") && (listens(path) || srt_listener())
 }
 
 /// How long opening a file at a network address may take, and then reading what it holds
@@ -175,7 +195,17 @@ impl Demuxer {
     /// long as it takes ([`Demuxer::set_read_timeout`]), until its
     /// [stop flag](Demuxer::stop_flag) is set.
     pub fn open(path: &str) -> io::Result<Self> {
-        Demuxer::open_within(path, address_wait(), Default::default())
+        Demuxer::open_until(path, Default::default())
+    }
+
+    /// As [`Demuxer::open`], a network address waited for no longer once `stop` is set (its
+    /// [stop flag](Demuxer::stop_flag) from here on): for a thread that is stopped while it
+    /// still opens.
+    pub fn open_until(
+        path: &str,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> io::Result<Self> {
+        Demuxer::open_within(path, address_wait(), stop)
     }
 
     /// As [`Demuxer::open`], an address waited for no longer than `wait`, and until `stop`.
@@ -185,11 +215,10 @@ impl Demuxer {
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> io::Result<Self> {
         // (An address this side listens at waits for its caller as long as it takes.)
-        let listens = path
-            .split_once('?')
-            .is_some_and(|(_, q)| q.split('&').any(|o| o.starts_with("listen")));
-        let limit = (path.contains("://") && !listens).then_some(wait);
-        let stop = limit.map(|_| stop);
+        // (Its `stop` ends that wait too: a player waiting for one couldn't be stopped.)
+        let address = path.contains("://");
+        let limit = (address && !listens(path)).then_some(wait);
+        let stop = address.then_some(stop);
         let mut d =
             Demuxer::open_with(path, ptr::null(), &[], stop, limit, limit).map_err(|e| {
                 if e.get_ref().is_some_and(|e| e.is::<NoCaller>()) {
@@ -217,11 +246,22 @@ impl Demuxer {
             .map_or_else(Default::default, |i| i.stop.clone())
     }
 
-    /// Back to the start, as when opened: a file is opened again. A seek to 0 misses
+    /// Whether it is a caller's stream, which comes once only: read further, there is no way
+    /// back but another caller's ([`Demuxer::rewind`] waits for one).
+    pub fn read_once(&self) -> bool {
+        self.path.as_deref().is_some_and(read_once)
+    }
+
+    /// Back to the start, as when opened: a file is opened again, unless nothing was read
+    /// of it yet (an address this side listens at was opened twice before it played: the
+    /// first caller's stream was dropped, and the second's was shown). A seek to 0 misses
     /// what comes before it: an AAC file's priming packet and the samples to skip with
     /// it, so the decoder started cold and the first 10 ms of sound came out wrong (a
     /// looped file's sound 10 ms late at every seam).
     pub fn rewind(&mut self) -> io::Result<()> {
+        if self.fresh {
+            return Ok(());
+        }
         match self.path.clone() {
             Some(p) => {
                 let read_timeout = self.read_timeout;
@@ -368,6 +408,7 @@ impl Demuxer {
             start_us: 0,
             bit_rate: 0,
             path: None,
+            fresh: true,
             interrupt,
             read_timeout: None,
         };
@@ -465,6 +506,7 @@ impl Demuxer {
 
     /// The next packet; `None` at the end.
     pub fn read(&mut self) -> io::Result<Option<ReadPacket>> {
+        self.fresh = false;
         // The read's deadline, for the interrupt callback; cleared after.
         let armed = match (&self.interrupt, self.read_timeout) {
             (Some(i), Some(t)) => {
@@ -534,6 +576,7 @@ impl Demuxer {
 
     /// Seeks to the keyframe at or before `us` (microseconds from the start).
     pub fn seek(&mut self, us: i64) -> io::Result<()> {
+        self.fresh = false;
         check(
             // SAFETY: our open context.
             unsafe { ff::av_seek_frame(self.ic, -1, us, ff::AVSEEK_FLAG_BACKWARD as c_int) },
@@ -657,6 +700,50 @@ mod tests {
         });
         assert!(Demuxer::open_within(&url, Duration::from_secs(60), stop).is_err());
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    }
+
+    /// A caller's stream comes once only; a file, and an address asked for it, again.
+    #[test]
+    fn a_callers_stream_is_read_once() {
+        for once in [
+            "tcp://0.0.0.0:9000?listen=1",
+            "tcp://0.0.0.0:9000?timeout=5&listen",
+            "srt://:9000?mode=listener&latency=20000",
+        ] {
+            assert!(read_once(once), "{once}");
+        }
+        for again in [
+            "/media/a.mp4",
+            "/media/what?listen=1.mp4",
+            "http://10.0.0.5/a.mp4",
+            "tcp://10.0.0.5:9000",
+            "srt://10.0.0.5:9000?mode=caller",
+        ] {
+            assert!(!read_once(again), "{again}");
+        }
+    }
+
+    /// A listening address waits for its caller as long as it takes, until it is stopped.
+    #[test]
+    fn a_wait_for_a_caller_can_be_stopped() {
+        use std::time::Duration;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("tcp://127.0.0.1:{port}?listen=1");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let flag = stop.clone();
+        std::thread::spawn(move || {
+            let r = Demuxer::open_within(&url, Duration::from_millis(100), flag);
+            let _ = tx.send(r.is_err());
+        });
+        // (Longer than the wait of an address that is called.)
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).expect("stopped"));
     }
 
     /// A listener nobody calls gives its round up (`None`: listen again; it waited for

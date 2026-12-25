@@ -78,9 +78,9 @@ impl Worker {
             return;
         }
         let decoded = if ah.fourcc == crate::media::FOURCC_IDF3 {
-            crate::media::idf3_decode_in(&ah, &f.payload, Some(&self.sound_pool))
+            crate::media::idf3_decode_in(&ah, &f.payload, Some(&self.sound.pool))
         } else {
-            crate::media::fowt_decode_in(&ah, &f.payload, Some(&self.sound_pool))
+            crate::media::fowt_decode_in(&ah, &f.payload, Some(&self.sound.pool))
         };
         match decoded {
             Ok(channels) => {
@@ -91,7 +91,7 @@ impl Worker {
                     channels,
                     via,
                     received,
-                    &self.sound_pool,
+                    &self.sound.pool,
                 ));
                 self.present(ev, false, ts, None, 0, received);
             }

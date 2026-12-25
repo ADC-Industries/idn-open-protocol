@@ -28,10 +28,12 @@ fn camera_planes(p: Picture, rgb: &ColorConfig) -> Vec<Plane> {
 
 /// Packs Y'CbCr planes (any chroma subsampling: 4:2:2, 4:2:0, 4:4:4) as YUYV of
 /// `w × h` (`w` even): the picture fitted with its aspect kept, centred, black around.
-/// Nearest samples: a webcam's picture, not a scaler's.
+/// Nearest samples: a webcam's picture, not a scaler's. Into `out`, a buffer kept from
+/// picture to picture: nothing of what it held stays.
 #[cfg(any(test, target_os = "linux"))]
-pub fn pack_yuyv(planes: &[Plane], w: usize, h: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(w * h * 2);
+pub fn pack_yuyv(planes: &[Plane], w: usize, h: usize, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(w * h * 2);
     for _ in 0..w * h / 2 {
         out.extend_from_slice(&[BLACK.0, BLACK.1, BLACK.0, BLACK.1]);
     }
@@ -39,10 +41,10 @@ pub fn pack_yuyv(planes: &[Plane], w: usize, h: usize) -> Vec<u8> {
         [y, cb, cr, ..] if y.width > 0 && y.height > 0 && cb.width > 0 && cb.height > 0 => {
             [y, cb, cr]
         }
-        _ => return out,
+        _ => return,
     };
     // Where it goes: as large as fits.
-    let lb = idn_open_protocol::scale::Letterbox::fit(y.width, y.height, w, h);
+    let lb = idn_open_protocol::scale::Letterbox::fit(y.width, y.height, w, h, 2);
     for row in 0..lb.h {
         let sy = lb.src_y(row);
         let cy = sy * cb.height / y.height;
@@ -60,7 +62,6 @@ pub fn pack_yuyv(planes: &[Plane], w: usize, h: usize) -> Vec<u8> {
             }
         }
     }
-    out
 }
 
 /// What the webcam is: its device (Linux, `/dev/videoN`; `None`: the first v4l2loopback
@@ -112,7 +113,8 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
         let never = std::sync::atomic::AtomicBool::new(false);
         let input = receive::open_kept(&cfg.source, make, &never, |_| {})
             .ok_or_else(|| format!("{}: not opened", cfg.source))?;
-        let black = pack_yuyv(&[], w, h);
+        let mut black = Vec::new();
+        pack_yuyv(&[], w, h, &mut black);
         let mut frame = black.clone();
         let mut newest = None;
         let mut last_picture = Instant::now()
@@ -140,7 +142,9 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
                 next = Instant::now() + period;
             }
             if let Some((p, rgb)) = newest.take() {
-                frame = pack_yuyv(&camera_planes(p, &rgb), w, h);
+                let planes = camera_planes(p, &rgb);
+                pack_yuyv(&planes, w, h, &mut frame);
+                planes.into_iter().for_each(Plane::recycle);
             }
             // Gone for a second: black, not the last picture frozen.
             let shown = if last_picture.elapsed() > Duration::from_secs(1) {
@@ -160,7 +164,6 @@ mod mf {
     use super::{Camera, camera_planes, receive};
     use idn_open_protocol::input::{Input, InputConfig, InputEvent};
     use idn_vcam::shm;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Media::MediaFoundation::*;
@@ -247,24 +250,10 @@ mod mf {
 
         /// One NV12 picture of the camera's size.
         fn write(&self, nv12: &[u8]) {
-            // SAFETY: the view holds the header and one picture of the size it says.
-            unsafe {
-                let seq = &*(self.view.add(shm::OFF_SEQ) as *const AtomicU64);
-                let written = &*(self.view.add(shm::OFF_WRITTEN) as *const AtomicU64);
-                // Odd while writing, set rather than counted: a writer killed mid-picture
-                // leaves it odd, and the next one (the same mapping, kept open by the
-                // camera) would otherwise flip what odd means.
-                let odd = seq.load(Ordering::Relaxed) | 1;
-                seq.store(odd, Ordering::Relaxed);
-                std::sync::atomic::fence(Ordering::Release);
-                let n = nv12
-                    .len()
-                    .min(shm::nv12_len(self.width, self.height))
-                    .min(self.len - shm::HEADER);
-                std::ptr::copy_nonoverlapping(nv12.as_ptr(), self.view.add(shm::HEADER), n);
-                seq.store(odd + 1, Ordering::Release);
-                written.store(GetTickCount64(), Ordering::Release);
-            }
+            let n = nv12.len().min(shm::nv12_len(self.width, self.height));
+            // SAFETY: the view is `len` bytes, the header at least (checked in `open`), and
+            // starts on a page; this program is the one writer. A plain Win32 call.
+            unsafe { shm::write(self.view, self.len, &nv12[..n], || GetTickCount64()) }
         }
     }
 
@@ -324,6 +313,8 @@ mod mf {
         let mut input: Option<Input> = None;
         let mut shared: Option<Shared> = None;
         let mut looked: Option<Instant> = None;
+        // The picture as the camera takes it, its buffer kept.
+        let mut nv12 = Vec::new();
         // The last failure to open the source (said once, not at every look).
         let mut open_failed: Option<String> = None;
         loop {
@@ -376,7 +367,9 @@ mod mf {
                 && let Some(InputEvent::Video(v)) = i.recv(Duration::from_millis(100))
             {
                 let planes = camera_planes(v.picture, &v.rgb);
-                s.write(&shm::pack_nv12(&planes, s.width, s.height));
+                shm::pack_nv12(&planes, s.width, s.height, &mut nv12);
+                planes.into_iter().for_each(super::Plane::recycle);
+                s.write(&nv12);
             }
             // Kept for the program's life: the camera goes with it.
             let _ = &camera;
@@ -601,9 +594,35 @@ mod tests {
         }
     }
 
+    fn packed(planes: &[Plane], w: usize, h: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        pack_yuyv(planes, w, h, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_buffer_used_again_holds_nothing_of_the_last_picture() {
+        let picture = |w: usize, h: usize| {
+            let c = plane(w / 2, h, |x, y| (x * 3 + y) as u8);
+            [plane(w, h, |x, y| (x + y * 5) as u8), c.clone(), c]
+        };
+        let mut out = Vec::new();
+        // Filling the camera, then letterboxed, smaller, none.
+        pack_yuyv(&picture(16, 16), 16, 16, &mut out);
+        for (p, w, h) in [
+            (&picture(16, 4)[..], 16, 16),
+            (&picture(4, 16)[..], 16, 16),
+            (&picture(8, 4)[..], 8, 8),
+            (&[][..], 16, 16),
+        ] {
+            pack_yuyv(p, w, h, &mut out);
+            assert_eq!(out, packed(p, w, h));
+        }
+    }
+
     #[test]
     fn nothing_is_black() {
-        let b = pack_yuyv(&[], 8, 2);
+        let b = packed(&[], 8, 2);
         assert_eq!(b.len(), 32);
         assert!(b.chunks(4).all(|q| q == [16, 128, 16, 128]));
     }
@@ -635,7 +654,7 @@ mod tests {
                 precise: None,
                 coefficients: None,
             };
-            let out = pack_yuyv(&camera_planes(p, rgb), 16, 8);
+            let out = packed(&camera_planes(p, rgb), 16, 8);
             [out[0], out[1], out[3]]
         };
         let near = |got: [u8; 3], want: [u8; 3]| {
@@ -677,7 +696,7 @@ mod tests {
         let y = plane(4, 2, |x, y| (10 * y + x) as u8 + 50);
         let cb = plane(2, 2, |x, y| 100 + (x + 2 * y) as u8);
         let cr = plane(2, 2, |x, y| 200 + (x + 2 * y) as u8);
-        let out = pack_yuyv(&[y, cb, cr], 4, 2);
+        let out = packed(&[y, cb, cr], 4, 2);
         assert_eq!(
             out,
             vec![
@@ -692,9 +711,9 @@ mod tests {
         let y = plane(4, 2, |x, _| 60 + x as u8);
         let cb = plane(2, 1, |_, _| 90);
         let cr = plane(2, 1, |_, _| 150);
-        let wide = pack_yuyv(&[y.clone(), cb.clone(), cr.clone()], 8, 4);
+        let wide = packed(&[y.clone(), cb.clone(), cr.clone()], 8, 4);
         assert_eq!(&wide[..8], &[60, 90, 60, 150, 61, 90, 61, 150]);
-        let tall = pack_yuyv(&[y, cb, cr], 8, 8);
+        let tall = packed(&[y, cb, cr], 8, 8);
         // 4:2 into 8:8 → 8×4 in the middle: rows 0–1 black, rows 2–5 picture, 6–7 black.
         assert!(tall[..8 * 2 * 2].chunks(4).all(|q| q == [16, 128, 16, 128]));
         assert_eq!(tall[2 * 16], 60);

@@ -8,8 +8,10 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use idn_authority::{DEVICES_PART, ListStore, PARTS};
+use idn_common::code::Code;
 use idn_store::{Store, Table};
 
 /// The authority's lists: a part's name (`devices.tsv`, …) to its bytes.
@@ -17,6 +19,13 @@ pub(crate) const AUTHORITY_LISTS: Table<str, [u8]> = Table::new("authority_lists
 
 /// The store's file in a Site Manager's folder.
 pub(crate) const STORE_FILE: &str = "site.redb";
+/// The site's broker's file there, whatever the store (a running Site Manager on Postgres
+/// may have this one open).
+const BROKER_FILE: &str = "mqtt.redb";
+
+/// How long a start waits for the databases of a folder with a staged restore to be closed,
+/// before it is refused (a Site Manager that just stopped may hold one a moment longer).
+const HELD_MOST: Duration = Duration::from_secs(1);
 
 /// The site authority's lists on the site's store.
 pub struct SiteLists {
@@ -121,36 +130,99 @@ impl ListStore for SiteLists {
 /// restore's check (`backup::stage_with`, `apply_staged_with`: not put in place when
 /// machines joined since it was staged). From the folder's running store, else from its
 /// store's file (redb; opened for this read alone, before the Site Manager opens it),
-/// else the file a Site Manager from before kept. Nothing when none can be read.
-pub(crate) fn devices_now(dir: &Path) -> Vec<u8> {
-    let of = |store: &Store| -> Option<Vec<u8>> {
-        store
-            .read(|r| {
-                if !r.tables()?.iter().any(|t| t == AUTHORITY_LISTS.name()) {
-                    return Ok(None);
-                }
-                r.get(AUTHORITY_LISTS, DEVICES_PART)
-            })
-            .ok()
-            .flatten()
+/// else the file a Site Manager from before kept; empty when there is none of them. An
+/// error when the one there is can't be read. (It was an empty list, as a site no machine
+/// has joined: a second start on a running site's folder put the restore over it.)
+pub(crate) fn devices_now(dir: &Path) -> io::Result<Vec<u8>> {
+    let of = |store: &Store| -> io::Result<Option<Vec<u8>>> {
+        store.read(|r| {
+            if !r.tables()?.iter().any(|t| t == AUTHORITY_LISTS.name()) {
+                return Ok(None);
+            }
+            r.get(AUTHORITY_LISTS, DEVICES_PART)
+        })
     };
+    let file = dir.join(STORE_FILE);
     let kept = match crate::files::store_of(dir) {
-        Some(s) => of(&s),
-        None => {
-            let file = dir.join(STORE_FILE);
-            file.is_file()
-                .then(|| Store::open_redb(&file).ok())
-                .flatten()
-                .and_then(|s| of(&s))
-        }
+        Some(s) => of(&s)?,
+        None if file.is_file() => of(&Store::open_redb(&file)?)?,
+        None => None,
     };
-    kept.unwrap_or_else(|| std::fs::read(dir.join(DEVICES_PART)).unwrap_or_default())
+    if let Some(list) = kept {
+        return Ok(list);
+    }
+    let path = dir.join(DEVICES_PART);
+    match std::fs::read(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        r => r.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    }
+}
+
+/// [`devices_now`] for a staged restore about to be put in place: empty also for a store
+/// that is damaged (its file can be read, but isn't a database any more), which a restore is
+/// there to replace.
+fn devices_or_damaged(dir: &Path) -> io::Result<Vec<u8>> {
+    let first = match devices_now(dir) {
+        Ok(list) => return Ok(list),
+        Err(e) => e,
+    };
+    let whole = std::fs::File::open(dir.join(STORE_FILE))
+        .and_then(|mut f| io::copy(&mut f, &mut io::sink()));
+    if whole.is_err() {
+        return Err(first);
+    }
+    // (Asked again: what stood in the way the first time may be over.)
+    devices_now(dir).or_else(|e| {
+        idn_open_protocol::log::log(&format!(
+            "restore: the site's store can't be used, and is replaced: {e}"
+        ));
+        Ok(Vec::new())
+    })
+}
+
+/// Refuses (`in_use`) while a Site Manager runs on `dir`, in this process or another: one
+/// that runs has its store or its broker's open. A database that can't be opened for another
+/// reason doesn't count.
+fn refuse_running(dir: &Path) -> io::Result<()> {
+    let refused = |why: std::fmt::Arguments<'_>| {
+        Err(Code::InUse.io_as(
+            io::ErrorKind::Other,
+            format_args!(
+                "a restore is staged in {}, and a Site Manager runs on that folder: stop it \
+                 first ({why})",
+                dir.display()
+            ),
+        ))
+    };
+    if crate::files::runs_in(dir) {
+        return refused(format_args!("it runs in this process"));
+    }
+    let until = Instant::now() + HELD_MOST;
+    for file in [STORE_FILE, BROKER_FILE] {
+        while let Err(e) = idn_store::snapshot::ensure_closed(&dir.join(file)) {
+            if !e.to_string().contains("already open") {
+                break;
+            }
+            if Instant::now() >= until {
+                return refused(format_args!("{file}: {e}"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    Ok(())
 }
 
 /// A staged restore put in place at start ([`idn_open_protocol::backup::apply_staged`]),
 /// the site's machine list read where the Site Manager keeps it, and the storage locations
-/// entered here kept ([`crate::backups::keep_locations`]).
+/// entered here kept ([`crate::backups::keep_locations`]). Refused, nothing changed, while a
+/// Site Manager runs on the folder, and while the machine list can't be read.
 pub(crate) fn apply_staged(dir: &Path) -> io::Result<bool> {
+    // (Looked at only with one staged: any other start says itself what is in its way.)
+    if !dir.join(idn_open_protocol::backup::STAGED).is_dir() {
+        return Ok(false);
+    }
+    refuse_running(dir)?;
+    let devices = devices_or_damaged(dir)?;
     // (Without them the site starts all the same: they are entered again.)
     if let Err(e) = crate::backups::keep_locations(dir) {
         idn_open_protocol::log::log(&format!(
@@ -159,15 +231,56 @@ pub(crate) fn apply_staged(dir: &Path) -> io::Result<bool> {
     }
     // (Without this machine's own members, as it was staged: a service of the host that
     // joined since doesn't stop it.)
-    idn_open_protocol::backup::apply_staged_with(dir, &|| {
-        crate::backups::others(dir, &devices_now(dir))
-    })
+    idn_open_protocol::backup::apply_staged_with(dir, &|| crate::backups::others(dir, &devices))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use idn_authority::{Authority, AuthorityConfig, DENIED_PART};
+
+    /// A restore staged while no machine had joined, then one joined: a second start on the
+    /// folder is refused while the site runs and changes nothing; once it stopped, the
+    /// restore isn't used.
+    #[test]
+    fn a_staged_restore_is_not_put_under_a_running_site() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-staged-running");
+        let files = [("ca.key".to_owned(), b"from a backup".to_vec())];
+        std::fs::write(dir.join("ca.key"), b"the site's own").unwrap();
+        idn_open_protocol::backup::stage_with(&files, &dir, b"").unwrap();
+        let store = Store::open_redb(&dir.join(STORE_FILE)).unwrap();
+        SiteLists::open(&store, &dir, None)
+            .unwrap()
+            .write(&[(DEVICES_PART, b"1\taa\tapp\t0\t0\tStage\n".as_slice())])
+            .unwrap();
+        let staged = dir.join(idn_open_protocol::backup::STAGED);
+        assert!(devices_now(&dir).is_err(), "not an empty list");
+        let e = apply_staged(&dir).unwrap_err();
+        assert_eq!(idn_common::code::code_of(&e), Code::InUse);
+        assert!(staged.is_dir(), "left for the next start");
+        assert_eq!(
+            std::fs::read(dir.join("ca.key")).unwrap(),
+            b"the site's own"
+        );
+        drop(store);
+        assert!(!apply_staged(&dir).unwrap());
+        assert!(!staged.exists());
+        assert_eq!(
+            std::fs::read(dir.join("ca.key")).unwrap(),
+            b"the site's own"
+        );
+    }
+
+    /// A damaged store doesn't stop the restore that replaces it.
+    #[test]
+    fn a_staged_restore_replaces_a_damaged_store() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-staged-damaged");
+        std::fs::write(dir.join(STORE_FILE), [b'x'; 5000]).unwrap();
+        let files = [("ca.key".to_owned(), b"from a backup".to_vec())];
+        idn_open_protocol::backup::stage_with(&files, &dir, b"").unwrap();
+        assert!(apply_staged(&dir).unwrap());
+        assert_eq!(std::fs::read(dir.join("ca.key")).unwrap(), b"from a backup");
+    }
 
     /// The authority's lists live in the site's store: the files a Site Manager from
     /// before kept are moved in once and removed, a later start reads the store, and the
@@ -189,7 +302,7 @@ mod tests {
         };
         let before = std::fs::read(dir.join(DEVICES_PART)).unwrap();
         assert!(!before.is_empty());
-        assert_eq!(devices_now(&dir), before);
+        assert_eq!(devices_now(&dir).unwrap(), before);
 
         let open = || {
             let store = Store::open_redb(&dir.join(STORE_FILE)).unwrap();
@@ -226,7 +339,7 @@ mod tests {
             );
         }
         // The staged restore's check reads the store's file while nothing has it open.
-        let now = devices_now(&dir);
+        let now = devices_now(&dir).unwrap();
         assert_ne!(now, before);
         // The next start reads the store: the machine still revoked.
         let (a, lists) = open();

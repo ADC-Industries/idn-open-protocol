@@ -110,7 +110,7 @@ pub(super) fn decode_legacy_field(
     h: usize,
 ) -> Result<(), DecodeError> {
     let slices = legacy_slices(data)?;
-    let rows = h.div_ceil(16);
+    let (_, rows) = mb_counts(w, h);
     let regular_cols = w / 16;
     let decode_slice = |s: usize, canvas: &mut Canvas| -> Result<(), DecodeError> {
         let mut ctx = BlockCtx::new(quality, false);
@@ -160,7 +160,7 @@ pub(super) fn decode_legacy_mb(
     let mut buf = [0u8; 64];
     for &(pl, dx, dy) in colour.iter().chain(alpha) {
         let ac = ctx.block(r, pl, BlockKind::Full, &mut buf)?;
-        let (x0, y0) = canvas.mb_origin(pl, m, row);
+        let (x0, y0) = canvas.fourcc.mb_origin(pl, m, row);
         canvas.put(pl, x0 + dx, y0 + dy, &buf, ac);
     }
     Ok(())

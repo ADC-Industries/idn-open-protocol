@@ -18,6 +18,9 @@ const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// Why an item listed as coming can't be played or fetched yet (the refusal begins so).
 pub const COMING: &str = "coming: the item's files are still being restored";
 
+/// The refusal of a request about an id or a place with no item (one in the trash is none).
+pub const NO_SUCH_ITEM: &str = "no such item";
+
 /// How far a restore's items are ([`LibraryServer::coming_counts`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ComingCounts {
@@ -308,7 +311,7 @@ impl LibraryServer {
         if self.coming.lock_ok().items.contains_key(id) {
             COMING.to_owned()
         } else {
-            "no such item".to_owned()
+            NO_SUCH_ITEM.to_owned()
         }
     }
 

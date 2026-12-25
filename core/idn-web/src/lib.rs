@@ -267,6 +267,13 @@ impl Response {
         Response::json_refused(status, e.code, &e.text)
     }
 
+    /// A login refused because the server is busy ([`LoginRefused::Busy`]): 503, the code
+    /// `busy`, and `Retry-After`.
+    pub fn login_busy() -> Self {
+        Response::json_refused("503 Service Unavailable", Code::Busy, limits::LOGIN_BUSY)
+            .with("Retry-After", "1")
+    }
+
     /// Plain text: for an answer that is text, not for an error (those are
     /// [`json_err`](Self::json_err), in every program, since 2026-12-02).
     pub fn text(status: &'static str, t: &str) -> Self {

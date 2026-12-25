@@ -138,6 +138,7 @@ impl Worker {
             && let Some(n) = e.attr("name")
         {
             let expected = self
+                .finding
                 .expect_name
                 .take()
                 .filter(|(x, until)| !x.is_empty() && Instant::now() < *until);
@@ -147,14 +148,14 @@ impl Worker {
                 self.log(format!(
                     "the last address is now \"{n}\", not \"{x}\": looking the source up again"
                 ));
-                self.last_addr = None;
-                self.fast_until = None;
-                self.peer_name = None;
+                self.finding.last_addr = None;
+                self.finding.fast_until = None;
+                self.finding.peer_name = None;
                 self.end_session();
                 self.pending_lost = Some(format!("another source (\"{n}\") at the last address"));
                 return false;
             }
-            self.peer_name = Some(n.to_owned());
+            self.finding.peer_name = Some(n.to_owned());
         }
         true
     }
@@ -291,7 +292,8 @@ impl Worker {
             self.session.link_peer_key.take().unwrap_or_default(),
         );
         let changed = self
-            .link_cfg
+            .linking
+            .cfg
             .as_ref()
             .is_some_and(|lc| lc.keys.check(&name, &fp));
         if changed {
@@ -335,9 +337,9 @@ impl Worker {
         self.stat(|s| s.extensions = names);
         // A reconnect: tell the sender who we were talking to (§E.4).
         if self.session.ext.has("resume")
-            && let Some(prev) = self.resume_from.take()
+            && let Some(prev) = self.finding.resume_from.take()
         {
-            let m = crate::ext::resume(&prev, self.hx_last_counter);
+            let m = crate::ext::resume(&prev, self.video.hx_last_counter);
             self.log(format!("-> kind 1: {m}"));
             self.send_active(kind::CONTROL, &m);
         }
@@ -443,7 +445,7 @@ impl Worker {
     /// `x_idn_pong`: the round trip, and the sender's clock for sync (§E.14.3).
     fn on_pong(&mut self, e: &control::Element) {
         if let Some(t) = e.attr("t").and_then(|t| t.parse::<u64>().ok()) {
-            let rtt_us = (self.started.elapsed().as_micros() as u64).saturating_sub(t);
+            let rtt_us = (self.report.started.elapsed().as_micros() as u64).saturating_sub(t);
             self.stat(|s| s.rtt_ms = Some(rtt_us as f64 / 1000.0));
             // The sender's clock, for sync (§E.14.3).
             let num = |k: &str| e.attr(k).and_then(|v| v.parse::<i64>().ok());
@@ -466,10 +468,11 @@ impl Worker {
     fn on_identify_request(&mut self, e: &control::Element) {
         let i = crate::ext::Identify::parse(e);
         if self
+            .report
             .identify_logged
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
         {
-            self.identify_logged = Some(Instant::now());
+            self.report.identify_logged = Some(Instant::now());
             self.log(format!(
                 "the source asks this input to identify itself ({} s{})",
                 i.seconds,
@@ -498,8 +501,8 @@ impl Worker {
                 let name = e.attr("name").unwrap_or("?").to_owned();
                 match self.open_session(t) {
                     Ok(()) => {
-                        self.router_gone = None;
-                        self.routed_at = Some(Instant::now());
+                        self.router.gone = None;
+                        self.router.routed_at = Some(Instant::now());
                         self.emit(InputEvent::State(ConnectionState::Routed { name, addr: t }));
                         // Connected, as to any source: programs that count only that
                         // showed a routed input as down.

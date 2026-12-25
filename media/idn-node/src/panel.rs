@@ -434,16 +434,18 @@ impl State {
                 // once, so logins sent together can't take the memory.) Per name too, as
                 // "" (the LAN password is one account), so guesses from many addresses are
                 // limited; this machine and addresses that logged in lately stay exempt.
-                let right = self.logins.check_as(r.peer, "", || {
-                    let hash = self.core.settings().lan_password;
-                    self.checks
-                        .run_blocking(|| hash.is_some_and(|h| web::verify_password(&h, &pw)))
-                });
+                let right = self
+                    .logins
+                    .check_in_turn(r.peer, Some(""), &self.checks, || {
+                        let hash = self.core.settings().lan_password;
+                        hash.is_some_and(|h| web::verify_password(&h, &pw))
+                    });
                 match right {
                     Err(web::LoginRefused::TooMany) => refused::http(
                         "429 Too Many Requests",
                         Code::TooMany.why("too many tries; wait a minute"),
                     ),
+                    Err(web::LoginRefused::Busy) => Response::login_busy(),
                     Ok(()) => {
                         let sid = self.lan.create();
                         self.core.log(&format!("LAN panel: login from {}", r.peer));

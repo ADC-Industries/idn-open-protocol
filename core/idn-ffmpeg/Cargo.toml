@@ -26,11 +26,10 @@ idn-audio = { path = "../../media/idn-audio", default-features = false, optional
 libloading = "0.9"
 serde_json = "1"
 # Browser viewing over WebRTC (WHEP, R.12): sans-IO, pure Rust crypto (no OpenSSL).
-# IDN Voice feeds (voice_feed.rs): a WebSocket client.
-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
 # IDN Voice's sound (voice_out.rs, voice_feed.rs, opus_feed.rs): libopus itself, for loss
 # concealment and FEC (FFmpeg's decoder has neither) and an encoder whose frame length may
-# change between packets; the jitter buffer and talker shared with idn-voice-client.
+# change between packets; the jitter buffer and talker shared with idn-voice-client. Its
+# `feed`: Voice's messages and the WebSocket client.
 idn-voice-audio = { path = "../idn-voice-audio", optional = true }
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"], optional = true }
 # The shared WebRTC socket checks a STUN request's MESSAGE-INTEGRITY (HMAC-SHA1) before it
@@ -63,13 +62,13 @@ windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security"
 default = ["capture", "whep", "voice"]
 # Screens and webcams as sources, remote sessions' keyboard and mouse, Wayland's screens
 # (`capture`, `remote`, `wayland`): idn-input, wayland-client/-protocols, ashpd, tokio.
-capture = ["dep:idn-input", "dep:wayland-client", "dep:wayland-protocols", "dep:ashpd", "dep:tokio"]
+capture = ["dep:idn-input", "dep:wayland-client", "dep:wayland-protocols", "dep:ashpd", "dep:tokio", "idn-common/tokio"]
 # Browser viewing and phone listening over WebRTC (`whep`): str0m, ring; an IDN source's
 # sound as Opus (`opus_feed`, idn-voice-audio).
 whep = ["dep:str0m", "dep:ring", "dep:idn-voice-audio"]
-# IDN Voice feeds (`voice_feed`, `voice_out`, `opus_feed`): tungstenite, idn-voice-audio
-# (libopus).
-voice = ["dep:tungstenite", "dep:idn-voice-audio"]
+# IDN Voice feeds (`voice_feed`, `voice_out`, `opus_feed`): idn-voice-audio (libopus) with
+# its WebSocket client (tungstenite).
+voice = ["dep:idn-voice-audio", "idn-voice-audio/feed"]
 # Decoded pictures kept on the GPU for an application that hands its device in (§E.27).
 gpu = ["dep:wgpu", "idn-open-protocol/gpu"]
 # `idn capture --sound`: the computer's own sound on its screen's source (idn-audio).

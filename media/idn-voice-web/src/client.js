@@ -44,6 +44,17 @@ const OPEN = 1;
 const WAKE_PONG_MS = 3000;
 /** The socket still has more than a piece to send: the next piece looks again after this, ms. */
 const DATA_BACKED_UP_MS = 5;
+/**
+ * How often a channel's joining again on a new session is tried once more where the server
+ * refused it only for now (rejoinDelayMs); then it is forgotten.
+ */
+export const REJOIN_TRIES = 4;
+/**
+ * The least wait before the first of these tries, ms, by the refusal's code: the server too
+ * busy to check the password, and too many tries from this address or a full channel (the
+ * tries are counted over a minute). Each next wait is twice as long.
+ */
+const REJOIN_FIRST_MS = new Map([['busy', 1000], ['too_many', 30_000]]);
 
 /** An error of the client, with a short `code`. */
 export class VoiceError extends Error {
@@ -53,6 +64,17 @@ export class VoiceError extends Error {
     this.code = code;
     if (extra) Object.assign(this, extra);
   }
+}
+
+/**
+ * How long to wait before joining a channel again whose joining again was refused with
+ * `code`, for the `refused`th time (from 1), ms: up to twice the least, so pages that all
+ * came back at once don't try at once again. Null: not tried again.
+ */
+export function rejoinDelayMs(refused, code, random = Math.random) {
+  const first = REJOIN_FIRST_MS.get(code);
+  if (first === undefined || refused > REJOIN_TRIES) return null;
+  return Math.round(first * 2 ** (refused - 1) * (1 + random()));
 }
 
 function sameTo(a, b) {
@@ -124,8 +146,11 @@ export class VoiceClient extends Emitter {
     });
     /** Channels joined, to join again on a new session: id → password. */
     this._remembered = new Map();
-    /** Passwords of joins waiting for their answer. */
-    this._joinPasswords = new Map();
+    /**
+     * Those being joined again on this session, until in or given up: id → {refused, timer}
+     * (how often refused for now; the timer while it waits for its next try).
+     */
+    this._rejoining = new Map();
     this._ref = 0; // the last command's `ref`
     /** App data requests waiting for their answer: id → {resolve, reject, timer}. */
     this._dataWaiting = new Map();
@@ -234,6 +259,8 @@ export class VoiceClient extends Emitter {
     // App data's pieces are counted and joined per connection.
     conn.dataN = 0;
     conn.parts = new PieceJoiner();
+    // The numbers of the talk starts sent and not yet answered, oldest first.
+    conn.talkStarts = [];
     this._conn = conn;
     let ws;
     try {
@@ -325,6 +352,7 @@ export class VoiceClient extends Emitter {
     this.talkers.clear();
     this.members.clear();
     this._lastDriver.clear();
+    for (const id of [...this._rejoining.keys()]) this._rejoinOver(id);
     if (this._talk) this._talkLinkLost();
     if (this._closed) return;
     if (this._first) {
@@ -513,6 +541,10 @@ export class VoiceClient extends Emitter {
       // A second hello on the same session replaces what the client knew of itself.
       const keep = new Map();
       for (const id of this.joined.keys()) keep.set(id, this._remembered.get(id));
+      for (const id of [...this._rejoining.keys()]) {
+        if (this.joined.has(id) || !this.channels.some((c) => c.id === id)) this._rejoinOver(id);
+        else keep.set(id, this._remembered.get(id));
+      }
       this._remembered = keep;
       tell();
       if (switched) this._tellCapabilities();
@@ -530,6 +562,7 @@ export class VoiceClient extends Emitter {
     const ids = new Set(this.channels.map((c) => c.id));
     const again = [];
     const joins = [];
+    const pushedOut = [];
     for (const [id, password] of this._remembered) {
       if (!ids.has(id)) {
         this._remembered.delete(id);
@@ -537,19 +570,71 @@ export class VoiceClient extends Emitter {
       }
       if (this.joined.has(id)) continue;
       again.push(id);
-      const msg = { t: 'join', channel: id, ref: ++this._ref };
-      if (password) msg.password = password;
-      this._joinPasswords.set(id, password);
-      const { entry } = this._outbox.add(msg, this._now(), (x) => x.t === 'joined' && x.channel === id);
+      this._rejoining.set(id, { refused: 0, timer: null });
+      const { entry, dropped } = this._addRejoin(id, password);
       joins.push(entry);
+      pushedOut.push(...dropped);
     }
     // Those the server put this session in are remembered too.
     for (const id of this.joined.keys()) if (!this._remembered.has(id)) this._remembered.set(id, undefined);
     // Ahead of commands still waiting: they may need the channel.
     this._outbox.entries = [...joins, ...this._outbox.entries.filter((e) => !joins.includes(e))];
+    // (Told once the joins are in front: the application may send from there.)
+    for (const e of pushedOut) this._droppedCmd(e);
     if (again.length) this.emit('rejoin', { channels: again });
     this._flush();
     if (this._talk) this._talkResume();
+  }
+
+  /** The library's own join of a channel remembered, put in the outbox. */
+  _addRejoin(id, password) {
+    const msg = { t: 'join', channel: id, ref: ++this._ref };
+    if (password) msg.password = password;
+    const r = this._outbox.add(msg, this._now(), (x) => x.t === 'joined' && x.channel === id);
+    r.entry.rejoin = true;
+    return r;
+  }
+
+  /** Channel `id` is in, left or given up: it isn't tried again. */
+  _rejoinOver(id) {
+    const r = this._rejoining.get(id);
+    if (!r) return;
+    this._clear(r.timer);
+    this._rejoining.delete(id);
+  }
+
+  /** How long before the next try (rejoinDelayMs). */
+  _rejoinPause(refused, code) {
+    return rejoinDelayMs(refused, code);
+  }
+
+  /**
+   * The join `e` was refused. It changes nothing of a channel the session is in. A channel
+   * being joined again and refused only for now is tried again after a wait; one refused
+   * for good is forgotten. (Every page of a site coming back at once, some were refused as
+   * busy and stayed out of their channel for good.)
+   */
+  _joinRefused(conn, e, code) {
+    const id = e.msg.channel;
+    if (this.joined.has(id)) return;
+    const r = this._rejoining.get(id);
+    if (r && !e.rejoin) return; // the application's own join: the other goes on
+    if (r) {
+      if (r.timer) return; // waits already
+      const ms = this._rejoinPause(++r.refused, code);
+      if (ms !== null) {
+        r.timer = this._timeout(() => {
+          r.timer = null;
+          if (conn !== this._conn || !conn.hello) return;
+          const { dropped } = this._addRejoin(id, this._remembered.get(id));
+          for (const d of dropped) this._droppedCmd(d);
+          this._flush();
+        }, ms);
+        return;
+      }
+      this._rejoinOver(id);
+    }
+    this._remembered.delete(id);
   }
 
   /** What is on for this person. Returns whether it changed. */
@@ -639,21 +724,24 @@ export class VoiceClient extends Emitter {
         {
           const ids = new Set(this.channels.map((c) => c.id));
           for (const id of [...this._remembered.keys()]) if (!ids.has(id)) this._remembered.delete(id);
+          for (const id of [...this._rejoining.keys()]) if (!ids.has(id)) this._rejoinOver(id);
         }
         this._pushLimits();
         break;
-      case 'joined':
+      case 'joined': {
         this.joined.set(m.channel, { may_talk: !!m.may_talk });
-        // Remembered, to join again on a new session (with its password, if it had one).
-        this._remembered.set(
-          m.channel,
-          this._joinPasswords.has(m.channel) ? this._joinPasswords.get(m.channel) : this._remembered.get(m.channel),
-        );
-        this._joinPasswords.delete(m.channel);
+        // Remembered, to join again on a new session, with the password of the join this
+        // answers: the oldest sent of the channel (the server answers in order). A channel
+        // the server joined the session to of its own keeps what was known.
+        const asked = this._outbox.entries.find((e) => e.conn !== null && e.msg.t === 'join' && e.msg.channel === m.channel);
+        this._remembered.set(m.channel, asked ? asked.msg.password : this._remembered.get(m.channel));
+        this._rejoinOver(m.channel);
         break;
+      }
       case 'left':
         this.joined.delete(m.channel);
         this._remembered.delete(m.channel);
+        this._rejoinOver(m.channel);
         this.talkers.delete(m.channel);
         this.members.delete(m.channel);
         this._lastDriver.delete(m.channel);
@@ -724,10 +812,8 @@ export class VoiceClient extends Emitter {
           this._talkRefused('refused', m.error, m, m.code);
         } else {
           const e = this._outbox.refuse(m);
-          if (e && e.msg.t === 'join') {
-            this._joinPasswords.delete(e.msg.channel);
-            this._remembered.delete(e.msg.channel);
-          }
+          // (A second join of a channel, refused, lost it at the next reconnect.)
+          if (e && e.msg.t === 'join') this._joinRefused(conn, e, m.code);
         }
         break;
       case 'bye':
@@ -816,13 +902,13 @@ export class VoiceClient extends Emitter {
     if (!Number.isInteger(channel)) return Promise.reject(new TypeError('a channel is its id'));
     const msg = { t: 'join', channel };
     if (opts.password) msg.password = opts.password;
-    this._joinPasswords.set(channel, opts.password);
     return this._command(msg, (m) => m.t === 'joined' && m.channel === channel);
   }
 
   /** Leaves a channel; resolves with the server's `left`. */
   leave(channel) {
     this._remembered.delete(channel);
+    this._rejoinOver(channel);
     return this._command({ t: 'leave', channel }, (m) => m.t === 'left' && m.channel === channel);
   }
 
@@ -1117,7 +1203,15 @@ export class VoiceClient extends Emitter {
     }
     const audio = this.audio;
     if (!audio || !audio.startMic) return Promise.reject(new VoiceError('this client has no audio: it cannot talk', 'no-audio'));
-    if (this._talk) this._endTalk('replaced', new VoiceError('replaced by another talk', 'replaced'), true);
+    // The connection on which the talk replaced here stays on at the server until this one
+    // starts there, or null.
+    const before = this._talk;
+    let replaces = null;
+    if (before) {
+      if (before.state === 'mic') replaces = before.replaces;
+      else if (!before.offSent) replaces = before.conn;
+      this._endTalk('replaced', new VoiceError('replaced by another talk', 'replaced'), true);
+    }
     const frameMs = this._frameMsFor(t);
     const talk = {
       target: t,
@@ -1127,6 +1221,7 @@ export class VoiceClient extends Emitter {
       frameMs,
       queue: [],
       conn: null,
+      replaces,
       ending: false,
       resolve: null,
       reject: null,
@@ -1169,7 +1264,9 @@ export class VoiceClient extends Emitter {
     const conn = this._conn;
     if (!conn || !conn.hello) return; // sent on the next session
     talk.n = this._n = nextTalkNumber(this._n);
-    if (this._sendText(conn, { t: 'talk', on: true, ...talk.target, n: talk.n })) talk.conn = conn.id;
+    if (!this._sendText(conn, { t: 'talk', on: true, ...talk.target, n: talk.n })) return;
+    talk.conn = conn.id;
+    conn.talkStarts.push(talk.n);
   }
 
   /** Stops talking (the button up). What was recorded and not yet sent still goes. */
@@ -1213,6 +1310,11 @@ export class VoiceClient extends Emitter {
   }
 
   _talking(m) {
+    if (m.on && this._conn) {
+      // This start is answered. (An `n` not waiting: the server started the talk again itself.)
+      const i = this._conn.talkStarts.indexOf(m.n);
+      if (i >= 0) this._conn.talkStarts.splice(0, i + 1);
+    }
     const talk = this._talk;
     if (!talk || m.n !== talk.n) return; // another (older) talk's
     if (m.on) {
@@ -1243,8 +1345,11 @@ export class VoiceClient extends Emitter {
   }
 
   _talkRefused(why, text, m, code = why) {
+    // The server answers each start once, in order: a refusal is of the oldest unanswered.
+    // (A replaced talk's, coming late, ended the newer one.)
+    const n = this._conn?.talkStarts.shift();
     const talk = this._talk;
-    if (!talk || talk.state !== 'starting' || talk.conn === null) return;
+    if (!talk || talk.state !== 'starting' || talk.conn === null || n !== talk.n) return;
     if (why === 'busy' && m.channel !== undefined && talk.target.channel !== undefined && m.channel !== talk.target.channel && !talk.target.all) return;
     this.stats.micDropped += talk.queue.length;
     this._endTalk(why, new VoiceError(text, code, { what: 'talk', error: text, by: m.by, channel: m.channel }));
@@ -1258,6 +1363,12 @@ export class VoiceClient extends Emitter {
     this._stopDrain();
     talk.queue = [];
     if (!replaced && this.audio && this.audio.stopMic) this.audio.stopMic();
+    // It never started, so the talk it replaced is still on at the server: ended now.
+    // (That one kept the channel's floor, without sound, until the server ended it.)
+    const conn = this._conn;
+    if (!replaced && talk.state === 'mic' && conn && conn.hello && talk.replaces === conn.id) {
+      this._sendText(conn, { t: 'talk', on: false });
+    }
     if (!talk.settled) {
       talk.settled = true;
       talk.reject(err || new VoiceError(`the talk ended: ${why}`, why));

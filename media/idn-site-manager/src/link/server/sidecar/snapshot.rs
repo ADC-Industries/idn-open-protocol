@@ -253,6 +253,8 @@ const SNAPSHOT_TABLES: &[&dyn snap::AnyTable] = &[
     &MACHINES,
     // The tags of machines on the LAN only (§SM.4.5).
     &LAN_TAGS,
+    // Every machine's level in the MQTT topics.
+    &crate::topics::TOPICS,
     &SEEN,
     &INBOX,
     &OUTBOUND,

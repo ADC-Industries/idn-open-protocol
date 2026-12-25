@@ -32,6 +32,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 #[derive(Default)]
 struct Site {
     audit: Mutex<Vec<(String, String, Value)>>,
+    /// The `transcript` events published.
+    #[cfg_attr(not(feature = "opus"), allow(dead_code))]
+    events: Mutex<Vec<Value>>,
 }
 
 struct SiteHost(Arc<Site>);
@@ -63,6 +66,11 @@ impl Host for SiteHost {
             .lock_ok()
             .push((who.into(), action.into(), detail));
     }
+    fn publish(&self, topic: &str, body: &Value, _: bool) {
+        if topic == "events" && body["event"] == "transcript" {
+            self.0.events.lock_ok().push(body.clone());
+        }
+    }
 }
 
 async fn server() -> (SocketAddr, Voice, Arc<Site>) {
@@ -92,6 +100,18 @@ async fn call(
     cookie: &str,
     body: Value,
 ) -> (u16, Value) {
+    let (status, out) = call_bytes(addr, method, path, cookie, body).await;
+    (status, serde_json::from_slice(&out).unwrap_or(Value::Null))
+}
+
+/// [`call`], its answer's body as it came.
+async fn call_bytes(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    cookie: &str,
+    body: Value,
+) -> (u16, Vec<u8>) {
     let b = body.to_string();
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
     let req = format!(
@@ -104,11 +124,8 @@ async fn call(
     let at = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
     let head = String::from_utf8_lossy(&out[..at]).into_owned();
     let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-    // (Small answers: never chunked here.)
-    (
-        status,
-        serde_json::from_slice(&out[at + 4..]).unwrap_or(Value::Null),
-    )
+    // (Small answers, and an export with its length: never chunked here.)
+    (status, out[at + 4..].to_vec())
 }
 
 /// The recordings listed.
@@ -155,6 +172,17 @@ fn now_ms() -> i64 {
 
 /// A recording as the hub makes one: its file (a packet each 20 ms), then its entry; its id.
 fn record(v: &Voice, channel: Option<u64>, from: &str, start_ms: i64, packets: &[Vec<u8>]) -> u64 {
+    let t = Transmission {
+        channel: channel.map(|c| c as u32),
+        from: from.into(),
+        start_ms,
+        ..Default::default()
+    };
+    record_as(v, t, packets)
+}
+
+/// [`record`], its entry as `t` says (its number, frames and end set here).
+fn record_as(v: &Voice, t: Transmission, packets: &[Vec<u8>]) -> u64 {
     let id = v.hub.store.next_transmission().unwrap();
     let mut file = Vec::new();
     for (i, p) in packets.iter().enumerate() {
@@ -167,12 +195,9 @@ fn record(v: &Voice, channel: Option<u64>, from: &str, start_ms: i64, packets: &
     std::fs::write(&path, file).unwrap();
     let t = Transmission {
         id,
-        channel: channel.map(|c| c as u32),
-        from: from.into(),
-        start_ms,
-        end_ms: start_ms + packets.len() as i64 * 20,
+        end_ms: t.start_ms + packets.len() as i64 * 20,
         frames: packets.len() as u32,
-        ..Default::default()
+        ..t
     };
     v.hub.store.put_transmission_when_recorded(move || Some(t));
     v.hub.store.flush().unwrap();
@@ -775,6 +800,155 @@ async fn a_failed_job_says_why_and_the_next_one_runs() {
     .await;
 }
 
+/// A transcriber that keeps the jobs it is handed for the test to run by hand.
+#[cfg(feature = "opus")]
+#[derive(Default)]
+struct ByHand(Mutex<Vec<TranscribeJob>>);
+
+#[cfg(feature = "opus")]
+impl Transcriber for ByHand {
+    fn models(&self) -> Vec<TranscriberModel> {
+        vec![TranscriberModel {
+            name: "base.en".into(),
+            english_only: true,
+        }]
+    }
+
+    fn resolve(&self, language: &str, _: Option<&str>) -> Result<(String, String), String> {
+        Ok((language.to_owned(), "base.en".to_owned()))
+    }
+
+    fn submit(&self, job: TranscribeJob) -> Result<u64, String> {
+        let mut g = self.0.lock_ok();
+        g.push(job);
+        Ok(g.len() as u64)
+    }
+
+    fn cancel(&self, _: u64) -> bool {
+        true
+    }
+}
+
+/// `v` as text, each of its times (`…_ms`, a number) as `"T"`.
+#[cfg(feature = "opus")]
+fn timeless(v: &Value) -> String {
+    let mut v = v.clone();
+    if let Some(o) = v.as_object_mut() {
+        for (k, x) in o.iter_mut() {
+            if k.ends_with("_ms") && x.is_i64() {
+                *x = json!("T");
+            }
+        }
+    }
+    v.to_string()
+}
+
+/// A job as the API and the `transcript` events give it, in each of its states, to the
+/// letter: programs read them.
+#[cfg(feature = "opus")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jobs_json_in_each_state() {
+    let (addr, v, site) = server().await;
+    let hand = Arc::new(ByHand::default());
+    v.set_transcriber(Some(hand.clone()));
+    let mut s = v.hub.settings();
+    s.transcript_jobs = 2;
+    v.hub.put_settings(s).unwrap();
+    let ann = login(addr, "ann").await;
+    let at = now_ms() - 60_000;
+    let mut clips = Vec::new();
+    for i in 0..3 {
+        let id = record(&v, Some(1), "ann", at + i * 1000, &fake(5));
+        let url = format!("/voice/api/recordings/{id}/transcript");
+        let (st, j) = call(addr, "POST", &url, &ann, json!({})).await;
+        assert_eq!(st, 202, "{j}");
+        assert_eq!(
+            timeless(&j["job"]),
+            format!(
+                r#"{{"by":"ann","clip":{id},"ended_ms":null,"error":null,"job":{},"language":"en","model":"base.en","progress":0.0,"queued_ms":"T","started_ms":null,"state":"queued","text":""}}"#,
+                i + 1
+            )
+        );
+        clips.push(id);
+    }
+    let [a, b, c] = clips[..] else {
+        panic!("three recordings")
+    };
+    let list = "/voice/api/recordings/transcripts/jobs";
+    let (st, j) = call(addr, "DELETE", &format!("{list}/3"), &ann, json!({})).await;
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(
+        timeless(&j["job"]),
+        format!(
+            r#"{{"by":"ann","clip":{c},"ended_ms":"T","error":"cancelled","job":3,"language":"en","model":"base.en","progress":0.0,"queued_ms":"T","started_ms":null,"state":"cancelled","text":""}}"#
+        )
+    );
+    let mut jobs = std::mem::take(&mut *hand.0.lock_ok());
+    assert_eq!(jobs.len(), 2, "two at a time");
+    let (second, first) = (jobs.pop().unwrap(), jobs.pop().unwrap());
+    tokio::task::block_in_place(|| (first.progress)(0.25, "so"));
+    let (_, l) = call(addr, "GET", list, &ann, json!({})).await;
+    assert_eq!(
+        timeless(&l["jobs"][0]),
+        format!(
+            r#"{{"by":"ann","clip":{a},"ended_ms":null,"error":null,"job":1,"language":"en","model":"base.en","progress":0.25,"queued_ms":"T","started_ms":"T","state":"running","text":"so"}}"#
+        )
+    );
+    assert_eq!(
+        l["models"].to_string(),
+        r#"[{"english_only":true,"name":"base.en"}]"#
+    );
+    tokio::task::block_in_place(|| {
+        (first.done)(Ok(Transcript {
+            language: "en".into(),
+            model: "base.en".into(),
+            made_ms: 1,
+            duration_ms: 100,
+            text: "so it is".into(),
+            segments: Vec::new(),
+        }));
+        (second.done)(Err("the worker ended".into()));
+    });
+    // (Those ended: the newest first.)
+    let (_, l) = call(addr, "GET", list, &ann, json!({})).await;
+    assert_eq!(l["jobs"][0]["job"], 3);
+    assert_eq!(
+        timeless(&l["jobs"][1]),
+        format!(
+            r#"{{"by":"ann","clip":{b},"ended_ms":"T","error":"the worker ended","job":2,"language":"en","model":"base.en","progress":0.0,"queued_ms":"T","started_ms":null,"state":"failed","text":""}}"#
+        )
+    );
+    assert_eq!(
+        timeless(&l["jobs"][2]),
+        format!(
+            r#"{{"by":"ann","clip":{a},"ended_ms":"T","error":null,"job":1,"language":"en","model":"base.en","progress":1.0,"queued_ms":"T","started_ms":"T","state":"done","text":"so it is"}}"#
+        )
+    );
+    // The events, in their order.
+    until("the events published", async || {
+        site.events.lock_ok().len() >= 7
+    })
+    .await;
+    let told: Vec<String> = site.events.lock_ok().iter().map(timeless).collect();
+    let event = |job: u64, id: u64, state: &str, progress: &str, error: &str| {
+        format!(
+            r#"{{"by":"ann","error":{error},"event":"transcript","id":{id},"job":{job},"language":"en","model":"base.en","progress":{progress},"state":"{state}","time_ms":"T"}}"#
+        )
+    };
+    assert_eq!(
+        told,
+        [
+            event(1, a, "queued", "0.0", "null"),
+            event(2, b, "queued", "0.0", "null"),
+            event(3, c, "queued", "0.0", "null"),
+            event(3, c, "cancelled", "0.0", r#""cancelled""#),
+            event(1, a, "running", "0.25", "null"),
+            event(1, a, "done", "1.0", "null"),
+            event(2, b, "failed", "0.0", r#""the worker ended""#),
+        ]
+    );
+}
+
 #[cfg(feature = "opus")]
 #[tokio::test(flavor = "multi_thread")]
 async fn transcripts_go_with_their_recording_and_stay_while_protected() {
@@ -1034,6 +1208,300 @@ async fn the_text_is_searched_with_the_lists_filters() {
     }
     let (st, _) = search("").await;
     assert_eq!(st, 400);
+}
+
+/// The chapter names of an Ogg Opus export, from its `OpusTags` (the second page's packet).
+#[cfg(feature = "opus")]
+fn chapters(file: &[u8]) -> Vec<String> {
+    let page = |b: &[u8]| -> (usize, usize) {
+        let table = &b[27..27 + usize::from(b[26])];
+        let body: usize = table.iter().map(|v| usize::from(*v)).sum();
+        (27 + table.len(), body)
+    };
+    let (head, body) = page(file);
+    let rest = &file[head + body..];
+    let (head, body) = page(rest);
+    idn_voice::ogg::tag_comments(&rest[head..head + body])
+        .unwrap()
+        .iter()
+        .filter_map(|c| c.split_once("NAME=").map(|(_, name)| name.to_owned()))
+        .collect()
+}
+
+/// The list, the search, the call for many and the export take the same recordings for the
+/// same filters.
+#[cfg(feature = "opus")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_filters_take_the_same_recordings_everywhere() {
+    let (addr, v, _, fake) = with_fake().await;
+    let ann = login(addr, "ann").await;
+    let mut channels = Vec::new();
+    for name in ["Crew", "Yard"] {
+        let c = json!({"name": name, "kind": "walkie", "access": "open"});
+        channels.push(make_channel(addr, &ann, c).await);
+    }
+    let (crew, yard) = (channels[0], channels[1]);
+    let truck = json!({"id": "H12", "name": "Truck 12", "created_ms": 1});
+    v.hub
+        .store
+        .put_handset(&serde_json::from_value(truck).unwrap())
+        .unwrap();
+    let at = now_ms() - 60_000;
+    let some = |s: &str| Some(s.to_owned());
+    let base = |channel: u64, from: &str| Transmission {
+        channel: Some(channel as u32),
+        from: from.into(),
+        ..Default::default()
+    };
+    // Each with a name of its own, which its chapter begins with.
+    let talks = [
+        ("ann", base(crew, "ann")),
+        (
+            "Dan",
+            Transmission {
+                from_id: some("driver:D1"),
+                handset: some("Truck 12"),
+                handset_id: some("H12"),
+                ..base(crew, "Dan")
+            },
+        ),
+        // (The handset with no driver on it: its key.)
+        (
+            "Truck",
+            Transmission {
+                from_id: some("handset:H12"),
+                ..base(yard, "Truck")
+            },
+        ),
+        // (Its name alone, as another case wrote it.)
+        (
+            "Lee",
+            Transmission {
+                handset: some("truck 12"),
+                ..base(yard, "Lee")
+            },
+        ),
+        (
+            "Danny",
+            Transmission {
+                from_id: some("driver:D1"),
+                conversation: some("driver:D1"),
+                conversation_name: some("Danny"),
+                ..base(crew, "Danny")
+            },
+        ),
+        (
+            "bob",
+            Transmission {
+                conversation: some("driver:D1"),
+                conversation_name: some("Danny"),
+                ..base(crew, "bob")
+            },
+        ),
+    ];
+    let mut names = HashMap::new();
+    for (i, (name, t)) in talks.into_iter().enumerate() {
+        let start_ms = at + i as i64 * 1000;
+        let id = record_as(&v, Transmission { start_ms, ..t }, &fake_sound());
+        fake.text(id, "copy that");
+        let t = Transcript {
+            language: "en".into(),
+            model: "base.en".into(),
+            made_ms: 1,
+            duration_ms: 100,
+            text: "copy that".into(),
+            segments: vec![TranscriptSegment {
+                start_ms: 0,
+                end_ms: 100,
+                text: "copy that".into(),
+            }],
+        };
+        assert!(v.hub.store.put_transcript(id, &t).unwrap());
+        names.insert(id, name);
+    }
+    let named = |v: &Value| -> Vec<&str> {
+        let ids = v.as_array().unwrap().iter();
+        ids.map(|x| names[&x["id"].as_u64().or(x["clip"].as_u64()).unwrap()])
+            .collect()
+    };
+    let crew_id = crew.to_string();
+    let all = ["ann", "Dan", "Truck", "Lee", "Danny", "bob"];
+    let table: [(Value, &[&str]); 13] = [
+        (json!({}), &all),
+        (json!({"channel": " ", "from_id": "", "handset": " "}), &all),
+        (json!({"channel": crew_id}), &["ann", "Dan", "Danny", "bob"]),
+        (json!({"channel": "yard"}), &["Truck", "Lee"]),
+        (json!({"from_id": "ann"}), &["ann"]),
+        (json!({"from_id": "driver:D1"}), &["Dan", "Danny"]),
+        (json!({"handset": "H12"}), &["Dan", "Truck", "Lee"]),
+        (json!({"handset": "TRUCK 12"}), &["Dan", "Truck", "Lee"]),
+        (json!({"conversation": "driver:D1"}), &["Danny", "bob"]),
+        (
+            json!({"conversation": "driver:D1", "from_id": "bob"}),
+            &["bob"],
+        ),
+        (
+            json!({"channel": "Yard", "handset": "H12"}),
+            &["Truck", "Lee"],
+        ),
+        (json!({"channel": "Crew", "handset": "H12"}), &["Dan"]),
+        (json!({"handset": "H99"}), &[]),
+    ];
+    // (The first and the last left out by the time in half of the rounds.)
+    let whole = (at - 1, at + 10_000);
+    let inner = (at + 1000, at + 5000);
+    for (filters, want) in &table {
+        for (since, till) in [whole, inner] {
+            let want: Vec<&str> = want
+                .iter()
+                .copied()
+                .filter(|n| (since, till) == whole || !["ann", "bob"].contains(n))
+                .collect();
+            let mut asked = filters.clone();
+            asked["since_ms"] = json!(since);
+            asked["until_ms"] = json!(till);
+            let query: Vec<String> = asked
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| match v.as_str() {
+                    Some(s) => format!("{k}={}", s.replace(' ', "%20")),
+                    None => format!("{k}={v}"),
+                })
+                .collect();
+            let query = query.join("&");
+
+            let list = format!("/voice/api/recordings?{query}");
+            let (st, l) = call(addr, "GET", &list, &ann, json!({})).await;
+            assert_eq!(st, 200, "{asked}: {l}");
+            assert_eq!(named(&l), want, "listed: {asked}");
+
+            let search = format!("/voice/api/recordings/search?text=copy&{query}");
+            let (st, l) = call(addr, "GET", &search, &ann, json!({})).await;
+            assert_eq!(st, 200, "{asked}: {l}");
+            assert_eq!(named(&l), want, "searched: {asked}");
+
+            let mut body = asked.clone();
+            body["again"] = json!(true);
+            let bulk = "/voice/api/recordings/transcripts";
+            let (st, r) = call(addr, "POST", bulk, &ann, body).await;
+            assert_eq!(st, 200, "{asked}: {r}");
+            assert_eq!(named(&r["queued"]), want, "transcribed: {asked}");
+            // (Those under way are passed by: none left for the next round.)
+            until("the jobs ended", async || {
+                let (_, j) = call(addr, "GET", &format!("{bulk}/jobs"), &ann, json!({})).await;
+                j["waiting"] == 0
+            })
+            .await;
+
+            let mut body = asked.clone();
+            body["format"] = json!("opus");
+            body["mode"] = json!("packed");
+            let mut answer = (0, Vec::new());
+            // (The one before may still be putting its file away.)
+            until("the export's turn", async || {
+                let export = "/voice/api/recordings/export";
+                answer = call_bytes(addr, "POST", export, &ann, body.clone()).await;
+                answer.0 != 429
+            })
+            .await;
+            let (st, file) = answer;
+            if want.is_empty() {
+                assert_eq!(st, 404, "exported: {asked}");
+                continue;
+            }
+            assert_eq!(st, 200, "{asked}: {}", String::from_utf8_lossy(&file));
+            let chapters = chapters(&file);
+            let from: Vec<&str> = chapters
+                .iter()
+                .map(|c| c.split(" · ").next().unwrap())
+                .collect();
+            assert_eq!(from, want, "exported: {asked}");
+        }
+    }
+}
+
+/// What each of the four takes for a filter's value, and what it refuses.
+#[cfg(feature = "opus")]
+#[tokio::test(flavor = "multi_thread")]
+async fn filters_are_read_as_strictly_as_each_call_does() {
+    let (addr, v, _, _fake) = with_fake().await;
+    let ann = login(addr, "ann").await;
+    let at = now_ms() - 60_000;
+    record(&v, Some(1), "ann", at, &fake_sound());
+    let recordings = "/voice/api/recordings";
+    for (q, status) in [
+        (
+            "?since_ms=0&until_ms=9999999999999&limit=5&before_id=9",
+            200,
+        ),
+        ("?since_ms=x", 400),
+        ("?until_ms=", 400),
+        ("?limit=-1", 400),
+        ("?channel=1&channel=2", 400),
+        ("?channel=Nowhere", 400),
+        // (What it doesn't know it passes by.)
+        ("?other=1", 200),
+    ] {
+        for path in ["", "/search"] {
+            let text = if path.is_empty() { "" } else { "&text=copy" };
+            let url = format!("{recordings}{path}{q}{text}");
+            let (st, e) = call(addr, "GET", &url, &ann, json!({})).await;
+            assert_eq!(st, status, "{url}: {e}");
+        }
+    }
+    let (since, till) = (at - 1, at + 1000);
+    // The call for many: a channel in words, no field it doesn't know.
+    let bulk = format!("{recordings}/transcripts");
+    for (more, why) in [
+        (json!({"channel": 1}), "the body"),
+        (json!({"from_id": 7}), "the body"),
+        (json!({"since_ms": "1"}), "the body"),
+        (json!({"protected": "1"}), "unknown field `protected`"),
+        (json!({"other": null}), "unknown field `other`"),
+    ] {
+        let mut body = json!({"since_ms": since, "until_ms": till});
+        for (k, x) in more.as_object().unwrap() {
+            body[k.as_str()] = x.clone();
+        }
+        let (st, e) = call(addr, "POST", &bulk, &ann, body.clone()).await;
+        assert_eq!(st, 400, "{body}: {e}");
+        assert!(e["error"].as_str().unwrap().contains(why), "{body}: {e}");
+    }
+    let body = json!({"since_ms": since, "until_ms": till, "channel": null, "limit": null});
+    let (st, r) = call(addr, "POST", &bulk, &ann, body).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["queued"].as_array().unwrap().len(), 1);
+    // The export: a channel's number as a number too, fields it doesn't know passed by.
+    let export = format!("{recordings}/export");
+    for (more, status) in [
+        (json!({"channel": 1, "other": 1}), 200),
+        (json!({"channel": "1"}), 200),
+        (json!({"channel": null}), 200),
+        (json!({"channel": 2}), 404),
+        (json!({"channel": true}), 400),
+        (json!({"channel": "Nowhere"}), 400),
+        (json!({"from_id": 7}), 422),
+        (json!({"since_ms": "1"}), 422),
+    ] {
+        let mut body = json!({"since_ms": since, "until_ms": till, "format": "opus"});
+        for (k, x) in more.as_object().unwrap() {
+            body[k.as_str()] = x.clone();
+        }
+        let mut answer = (0, Vec::new());
+        until("the export's turn", async || {
+            answer = call_bytes(addr, "POST", &export, &ann, body.clone()).await;
+            answer.0 != 429
+        })
+        .await;
+        assert_eq!(answer.0, status, "{body}");
+    }
+}
+
+/// Sound for a talk whose words don't matter: 100 ms.
+#[cfg(feature = "opus")]
+fn fake_sound() -> Vec<Vec<u8>> {
+    tone(0.1)
 }
 
 /// With the most one call may queue (1000) and more recordings than that in the range,

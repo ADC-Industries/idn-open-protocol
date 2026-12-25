@@ -62,6 +62,7 @@ pub unsafe fn import_host(
 ) -> io::Result<Option<wgpu::Buffer>> {
     #[cfg(any(target_os = "linux", windows))]
     {
+        use super::vk_share::{on_memory, with_vk};
         use ash::ext::external_memory_host as host;
         use ash::vk;
         use wgpu::hal::api::Vulkan;
@@ -80,9 +81,9 @@ pub unsafe fn import_host(
         // validation error at the first picture.
         let lim = device.limits();
         let most = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size);
-        let made = super::vk_share::with_vk(device, |instance, phys, dev| -> io::Result<_> {
+        let made = with_vk(device, |instance, phys, dev| -> io::Result<_> {
             // SAFETY: Vulkan calls on this device's handles; what is made is destroyed on
-            // failure or handed to wgpu, which owns it from then on.
+            // failure (`on_memory`) or handed to wgpu, which owns it from then on.
             unsafe {
                 let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
                 let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
@@ -102,42 +103,27 @@ pub unsafe fn import_host(
                 )
                 .result()
                 .map_err(err("host memory"))?;
-                let mut external =
-                    vk::ExternalMemoryBufferCreateInfo::default().handle_types(HANDLE);
-                let info = vk::BufferCreateInfo::default()
-                    .size(size)
-                    .usage(
+                let made = on_memory(
+                    dev,
+                    (
+                        size,
                         vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::STORAGE_BUFFER,
-                    )
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                    .push_next(&mut external);
-                let buf = dev.create_buffer(&info, None).map_err(err("a buffer"))?;
-                let req = dev.get_buffer_memory_requirements(buf);
-                let bits = req.memory_type_bits & props.memory_type_bits;
-                if bits == 0 || req.size > size {
-                    dev.destroy_buffer(buf, None);
-                    return Ok(None);
-                }
-                let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
-                    .handle_type(HANDLE)
-                    .host_pointer(ptr as *mut _);
-                let alloc = vk::MemoryAllocateInfo::default()
-                    .allocation_size(size)
-                    .memory_type_index(bits.trailing_zeros())
-                    .push_next(&mut import);
-                let mem = match dev.allocate_memory(&alloc, None) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        dev.destroy_buffer(buf, None);
-                        return Err(err("importing memory")(e));
-                    }
-                };
-                if let Err(e) = dev.bind_buffer_memory(buf, mem, 0) {
-                    dev.free_memory(mem, None);
-                    dev.destroy_buffer(buf, None);
-                    return Err(err("binding memory")(e));
-                }
-                Ok(Some((buf, mem, size)))
+                        HANDLE,
+                    ),
+                    |what, e| err(what)(e),
+                    |req| {
+                        let bits = req.memory_type_bits & props.memory_type_bits;
+                        Ok((bits != 0 && req.size <= size).then(|| (bits.trailing_zeros(), size)))
+                    },
+                    |_, alloc| {
+                        let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
+                            .handle_type(HANDLE)
+                            .host_pointer(ptr as *mut _);
+                        dev.allocate_memory(&alloc.push_next(&mut import), None)
+                            .map_err(err("importing memory"))
+                    },
+                )?;
+                Ok(made.map(|m| m.keep()))
             }
         });
         let Some((buf, mem, size)) = made.transpose()?.flatten() else {

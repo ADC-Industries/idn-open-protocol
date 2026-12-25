@@ -40,7 +40,7 @@ use alerts::{keep_report, safe_name};
 use idn_common::code::Code;
 
 /// Settings for [`Authority::open`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthorityConfig {
     /// Where the site CA key, the device list and the revocation list are kept. Back it
     /// up: losing the CA key means every device must join again.
@@ -48,6 +48,21 @@ pub struct AuthorityConfig {
     /// The site passphrase, if devices may join automatically by knowing it ("hybrid").
     /// `None`: every device needs approval with the pairing window and code.
     pub passphrase: Option<String>,
+}
+
+impl std::fmt::Debug for AuthorityConfig {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            state_dir,
+            passphrase: _,
+        } = self;
+        f.debug_struct("AuthorityConfig")
+            .field("state_dir", state_dir)
+            .field("passphrase", &idn_common::secret::hidden(&self.passphrase))
+            .finish()
+    }
 }
 
 /// A device waiting for approval, as shown in the UI's approve/deny dialog.

@@ -1,7 +1,7 @@
 # The release's programs and how they are built, in one place (sourced by bash):
 # scripts/package.sh, installer/linux/build/in-container.sh and scripts/dev/prune-target.sh
 # read these lists, so a new program or crate is added here once.
-# Sets variables only.
+# Sets variables and `windows_builds`; runs nothing by itself.
 
 # The programs in each zip and the Linux build (Windows: NAME.exe).
 PROGRAMS=(idn idn-node idn-session idn-codec idn-switcher idn-plugin-host idn-display
@@ -49,3 +49,32 @@ for _crate in "${WINDOWS_CRATES[@]}"; do
   WINDOWS_ARGS+=(-p "$_crate")
 done
 unset _crate
+
+# FFmpeg 8.1 for Windows (BtbN's LGPL build), in the Windows kit.
+WINDOWS_FFMPEG8=ffmpeg8-dl/ffmpeg-n8.1.3-9-g29e619e767-win64-lgpl-shared-8.1
+
+# windows_builds RUN KIT: the Windows release's cargo runs, in order, each given to RUN (a
+# function) as: NAME [VAR=VALUE…] cargo ARG…. RUN's failure stops a script under `set -e`,
+# but for the last run (the lab's tools: those that don't build are left out).
+windows_builds() { # RUN KIT
+  local run=$1 kit=$2
+  local f8=$kit/$WINDOWS_FFMPEG8 args=(--release --target x86_64-pc-windows-gnu)
+  # The main build's idn-ffmpeg library binds to the kit's FFmpeg 7.1 (none of these
+  # programs loads FFmpeg; those that do are built below against 8.1).
+  "$run" pkg-win FFMPEG_DIR="$kit/ffmpeg" cargo build "${args[@]}" \
+    "${WINDOWS_ARGS[@]}" --bins --lib \
+    --features idn-site-manager/postgres
+  "$run" pkg-win-gpu cargo build "${args[@]}" -p idn-display --bins
+  # What loads FFmpeg 8.1 (BtbN's LGPL build, in the zip's ffmpeg folder): idn-codec, the
+  # switcher, and the per-user helper with the `capture` feature (remote support's screen:
+  # the service in session 0 can't capture, so only the helper links FFmpeg; the Node and
+  # the Site Manager run without it).
+  "$run" pkg-win8 CARGO_TARGET_DIR=target/win-ffmpeg8 FFMPEG_DIR="$f8" \
+    cargo build "${args[@]}" -p idn-ffmpeg --features gpu,sound --bins --examples
+  "$run" pkg-win8-gpu CARGO_TARGET_DIR=target/win-ffmpeg8 FFMPEG_DIR="$f8" \
+    cargo build "${args[@]}" -p idn-switcher --bins --examples
+  "$run" pkg-win8-session CARGO_TARGET_DIR=target/win-ffmpeg8 FFMPEG_DIR="$f8" \
+    cargo build "${args[@]}" -p idn-node --features capture --bin idn-session
+  # The Windows sound tools for the lab.
+  "$run" pkg-audio cargo build "${args[@]}" -p idn-audio --examples || true
+}

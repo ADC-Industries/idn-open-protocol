@@ -32,14 +32,14 @@ path = "tests/link/main.rs"
 [dependencies]
 idn-authority = { path = "../../core/idn-authority" }
 idn-node-support = { path = "../../core/idn-node-support" }
-idn-common = { path = "../../core/idn-common" }
+idn-common = { path = "../../core/idn-common", features = ["tokio"] }
 idn-aoip-device = { path = "../../core/idn-aoip-device" }
 # Ctrl+Alt+Del for remote control (R.25): SendSAS, from the service.
 idn-input = { path = "../../core/idn-input" }
 # http-client: updates fetched from the Site Manager (idn-site-manager.md §SM.9).
 idn-open-protocol = { path = "../../core/idn-open-protocol" }
 idn-library = { path = "../../core/idn-library" }
-idn-captions = { path = "../idn-captions", default-features = false, features = ["library"], optional = true }
+idn-captions = { path = "../idn-captions", default-features = false, optional = true }
 idn-cloud = { path = "../../core/idn-cloud" }
 idn-storage = { path = "../../core/idn-storage" }
 idn-web = { path = "../../core/idn-web", features = ["http-client", "axum"] }

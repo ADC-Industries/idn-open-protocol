@@ -21,7 +21,7 @@
 # Out (NAPI_OUT, default target/napi):
 #   <VARIANT>/idn-site-manager.linux-<VARIANT>.node
 #   <VARIANT>/idn-fake-machine
-#   <VARIANT>/BUILD.txt   the tag it was built for
+#   <VARIANT>/BUILD.txt   the tag it was built for (written once it loaded and passed)
 #   adc-industries-idn-site-manager-<VERSION>.tgz   npm's tarball layout (package/…): every
 #       variant built for this tag (now or by an earlier run), the loader, the types, the
 #       tests, the fake machines and package/BUILD.txt (the tag); `npm install ./that.tgz`
@@ -64,6 +64,8 @@ BUILD="${IDN_BUILD:-napi}"
 # shellcheck source=lock.sh
 source "$IMPL/scripts/lock.sh"
 heavy_lock build-napi
+# shellcheck source=sums.sh
+source "$IMPL/scripts/sums.sh"
 
 mkdir -p "$OUT"
 
@@ -90,9 +92,10 @@ cd /src
 cargo +"$TOOLCHAIN" build --locked --release --jobs "$JOBS" -p idn-site-manager-napi
 cargo +"$TOOLCHAIN" build --locked --release --jobs "$JOBS" -p "$FAKE_PKG" --bin "$FAKE_BIN"
 mkdir -p "/out/$VARIANT"
+# Given to the host user however the rest ends (files left to root stopped the next build).
+trap "chown -R \"$HOST_UID:$HOST_GID\" \"/out/$VARIANT\"" EXIT
 cp /target/release/libidn_site_manager_napi.so "/out/$VARIANT/idn-site-manager.linux-$VARIANT.node"
 cp "/target/release/$FAKE_BIN" "/out/$VARIANT/idn-fake-machine"
-echo "$IDN_BUILD" > "/out/$VARIANT/BUILD.txt"
 # It loads, and the platform tag the loader computes is this variant.
 mkdir -p /tmp/pkg/bin/linux-$VARIANT
 cp /src/media/idn-site-manager-napi/index.js /src/media/idn-site-manager-napi/index.d.ts \
@@ -104,7 +107,8 @@ node -e "const i = require(\"/tmp/pkg/index.js\"); if (i.platformTag() !== \"lin
 if [ -n "$TEST" ]; then
   cd /tmp/pkg && node --test --test-concurrency=1 tests/*.test.mjs
 fi
-chown -R "$HOST_UID:$HOST_GID" "/out/$VARIANT"
+# Last: the tag says built and passed, which is what is packed.
+echo "$IDN_BUILD" > "/out/$VARIANT/BUILD.txt"
 '
 
 for v in "${VARIANTS[@]}"; do
@@ -141,7 +145,7 @@ cp -r "$CRATE/tests" "$P/"
 # (`store.migrate` off).
 mkdir -p "$P/migrations/postgres"
 cp "$IMPL"/core/idn-store/migrations/postgres/*.sql "$P/migrations/postgres/"
-found=0 sums=()
+found=0 packed=()
 for v in x64-musl x64-gnu arm64-musl arm64-gnu; do
   [ -f "$OUT/$v/idn-site-manager.linux-$v.node" ] || continue
   if [ "$(cat "$OUT/$v/BUILD.txt" 2>/dev/null)" != "$BUILD" ]; then
@@ -151,12 +155,12 @@ for v in x64-musl x64-gnu arm64-musl arm64-gnu; do
   cp "$OUT/$v/idn-site-manager.linux-$v.node" "$P/"
   mkdir -p "$P/bin/linux-$v"
   cp "$OUT/$v/idn-fake-machine" "$P/bin/linux-$v/"
-  sums+=("$v/idn-site-manager.linux-$v.node" "$v/idn-fake-machine")
+  packed+=("$v/idn-site-manager.linux-$v.node" "$v/idn-fake-machine")
   found=$((found + 1))
 done
 [ "$found" -gt 0 ] || { echo "build-napi: nothing built for $BUILD in $OUT" >&2; exit 1; }
 echo "$BUILD" > "$P/BUILD.txt"
 TGZ="adc-industries-idn-site-manager-$VER.tgz"
 tar -czf "$OUT/$TGZ" -C "$STAGE" package
-(cd "$OUT" && sha256sum "$TGZ" "${sums[@]}" > SHA256SUMS)
+sums "$OUT" "$TGZ" "${packed[@]}"
 echo "build-napi: $OUT/$TGZ ($found variants, build $BUILD)"

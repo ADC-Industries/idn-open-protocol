@@ -64,9 +64,9 @@ function timeline({ entries = [], markers, options = {}, onListened, sound = sou
       calls.list.push(q);
       return list(q);
     },
-    sound: async (e) => {
+    sound: async (e, o) => {
       calls.sound.push(e.id);
-      return sound(e);
+      return sound(e, o);
     },
     markers,
     onListened,
@@ -509,6 +509,71 @@ test('a clip whose sound fails: an error names it, it is marked failed, playback
   assert.deepEqual(h.tl.clips.map((c) => c.state), ['failed', 'failed', 'ready']);
   assert.ok(Math.abs(at(a, 1200) - 0.2) < 1e-6, 'the good clip plays');
   assert.equal(h.tl.next(), null, 'failed clips skipped');
+});
+
+test('a sound that never comes is given up after the time limit, its place free for the next', async () => {
+  const signals = new Map();
+  const h = timeline({
+    entries: [entry(1, 0, 500), entry(2, 600, 900), entry(3, 1000, 1500, { level: 0.2 })],
+    // (A page that doesn't heed the signal.)
+    sound: (e, { signal }) => {
+      signals.set(e.id, signal);
+      return e.id === 3 ? soundOf(e) : new Promise(() => {});
+    },
+    options: { fetchConcurrency: 1, fetchTimeoutMs: 20 },
+  });
+  const errors = [];
+  h.tl.on('error', (e) => errors.push([e.code, e.entry.id]));
+  await h.tl.load({ sinceMs: 0, untilMs: 2000 });
+  await until(() => h.tl.clips[2].state === 'ready', 1000, 'the clip after them');
+  assert.deepEqual(h.tl.clips.map((c) => c.state), ['failed', 'failed', 'ready']);
+  assert.match(h.tl.clips[0].error, /no answer in 0\.02 s/);
+  assert.deepEqual(errors, [['fetch-failed', 1], ['fetch-failed', 2]]);
+  assert.deepEqual([1, 2, 3].map((id) => signals.get(id).aborted), [true, true, false]);
+});
+
+test('a load of another window and a close give up the sounds on their way', async () => {
+  const asked = [];
+  const h = timeline({
+    entries: [entry(1, 0, 1000), entry(2, 100_000, 101_000)],
+    sound: (e, { signal }) => new Promise((resolve) => asked.push({ id: e.id, signal, go: () => resolve(soundOf(e)) })),
+    options: { fetchConcurrency: 1 },
+  });
+  const errors = [];
+  h.tl.on('error', (e) => errors.push(e));
+  await h.tl.load({ sinceMs: 0, untilMs: 10_000 });
+  await until(() => asked.length === 1, 1000, 'the first');
+  await h.tl.load({ sinceMs: 100_000, untilMs: 110_000 });
+  assert.equal(asked[0].signal.aborted, true);
+  await until(() => asked.length === 2, 1000, 'the second, not held back by the first');
+  assert.equal(asked[1].id, 2);
+  // The old answer comes anyway: nothing taken.
+  asked[0].go();
+  await tick(5);
+  assert.deepEqual(sent(h, 'pcm'), []);
+  assert.deepEqual(h.tl.clips.map((c) => [c.id, c.state]), [[2, 'loading']]);
+  h.tl.close();
+  assert.equal(asked[1].signal.aborted, true);
+  asked[1].go();
+  await tick(5);
+  assert.deepEqual(sent(h, 'pcm'), []);
+  assert.deepEqual(errors, []);
+});
+
+test('the live edge follows what is heard: a failed or muted newest clip does not count', async () => {
+  const entries = [entry(1, 0, 1000), entry(2, 2000, 3000, { channel: 2 }), entry(3, 4000, 5000, { fail: true })];
+  const h = timeline({ entries, now: () => 6000, options: { followPollMs: 10_000 } });
+  await h.tl.load({ sinceMs: 0, untilMs: 6000 });
+  await until(() => h.tl.clips[2].state === 'failed', 1000, 'the newest failed');
+  h.tl.goLive();
+  assert.equal(h.tl.positionMs, 3000);
+  h.tl.setMuted({ channels: [2] });
+  h.tl.goLive();
+  assert.equal(h.tl.positionMs, 1000);
+  h.tl.setMuted({});
+  h.tl.goLive();
+  assert.equal(h.tl.positionMs, 3000);
+  h.tl.follow(false);
 });
 
 test('buffering: a clip whose sound is late holds the playhead at its start', async () => {

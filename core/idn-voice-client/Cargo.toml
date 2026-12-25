@@ -17,7 +17,7 @@ publish = false
 # desktop-only.
 [dependencies]
 # Locks, the back-off, host:port reading: shared with the rest of IDN.
-idn-common = { path = "../idn-common" }
+idn-common = { path = "../idn-common", features = ["tokio"] }
 # Opus, the jitter buffer, a talker's playing, the sound frame's header, the microphone's
 # resampler: shared with idn-iem and the Voice programs (libopus 1.6, bundled, pinned).
 idn-voice-audio = { path = "../idn-voice-audio", features = ["link"] }
@@ -43,6 +43,8 @@ serde_json = "1"
 # The real server in the tests, in-process.
 idn-voice = { path = "../idn-voice" }
 idn-common = { path = "../idn-common" }
+# (`message`: the Voice programs' reading of the real server's messages.)
+idn-voice-audio = { path = "../idn-voice-audio", features = ["message"] }
 # The link listener's key in the QUIC server tests (built for idn-voice anyway).
 idn-open-protocol = { path = "../idn-open-protocol" }
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }

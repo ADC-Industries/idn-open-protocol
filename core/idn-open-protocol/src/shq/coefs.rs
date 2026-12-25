@@ -1,7 +1,7 @@
 //! Coefficients for reconstruction elsewhere (the switcher's GPU, perf queue 2b).
 
-use idn_common::sync::LockOk as _;
 use super::*;
+use idn_common::sync::LockOk as _;
 
 /// A picture's blocks as the inverse DCT's input, from [`decode_coefficients`]: the
 /// bitstream read and dequantised on the CPU (the part that doesn't run well on a GPU),
@@ -48,7 +48,7 @@ impl CoefBand<'_> {
         pl: usize,
         (m, row, dx, dy): (usize, usize, usize, usize),
     ) -> &mut [u32] {
-        let (x0, y0) = mb_origin(self.fourcc, pl, m, row);
+        let (x0, y0) = self.fourcc.mb_origin(pl, m, row);
         let (b, bw) = &mut self.blocks[pl];
         let i = 3 * ((y0 + dy) / 8 * *bw + (x0 + dx) / 8);
         &mut b[i..i + 3]
@@ -101,36 +101,6 @@ impl RowSink for CoefBand<'_> {
     }
 }
 
-/// Bit `k` set where `f[k]` isn't zero. On x86-64 four at a time with SSE2's compare and
-/// movemask (the plain loop became variable 64-bit shifts, the hottest code of a
-/// coefficient decode).
-#[inline]
-pub(super) fn nonzero_mask(f: &[i32; 64]) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::*;
-        let mut m = 0u64;
-        // SAFETY: SSE2 is part of x86-64; 16 unaligned loads of four i32 within `f`.
-        unsafe {
-            let zero = _mm_setzero_si128();
-            for (i, q) in f.as_chunks::<4>().0.iter().enumerate() {
-                let v = _mm_loadu_si128(q.as_ptr().cast());
-                let z = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v, zero))) as u64;
-                m |= (!z & 0xf) << (4 * i);
-            }
-        }
-        m
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let mut m = 0u64;
-        for (i, &v) in f.iter().enumerate() {
-            m |= u64::from(v != 0) << i;
-        }
-        m
-    }
-}
-
 /// Reads one SHQ payload as far as its dequantised coefficients (see [`CoefPicture`]).
 /// New-format payloads only (legacy ones give [`DecodeError::Unsupported`]: decode them
 /// with [`decode`]).
@@ -139,43 +109,26 @@ pub fn decode_coefficients(
     payload: &[u8],
     limits: &Limits,
 ) -> Result<CoefPicture, DecodeError> {
-    let fourcc = Fourcc::from_bytes(p.fourcc).ok_or(DecodeError::BadFourcc)?;
-    if p.field_id > 3 {
-        return Err(DecodeError::BadFieldId);
+    let Checked {
+        fourcc,
+        w,
+        h,
+        format,
+        quality,
+    } = check(p, payload, limits)?;
+    if format == Format::Legacy {
+        return Err(DecodeError::Unsupported);
     }
-    if p.width == 0 || p.height == 0 {
-        return Err(DecodeError::BadDimensions);
-    }
-    if p.width > limits.max_width
-        || p.height > limits.max_height
-        || p.width as u64 * p.height as u64 > limits.max_pixels
-    {
-        return Err(DecodeError::TooLarge);
-    }
-    let (w, h) = (p.width as usize, p.height as usize);
-    let b0 = *payload.first().ok_or(DecodeError::Truncated)?;
-    if !(101..=199).contains(&b0) {
-        return Err(if (50..=99).contains(&b0) {
-            DecodeError::Unsupported
-        } else {
-            DecodeError::BadFirstByte
-        });
-    }
-    if p.field_id == 3 {
-        return Err(DecodeError::BadFieldId);
-    }
-    let quality = b0 - 100;
-    let (cols, rows) = (w.div_ceil(16), h.div_ceil(16));
+    let (cols, rows) = mb_counts(w, h);
     let chunks = row_chunks(payload, rows)?;
-    let short_dc = payload[6] & 3 != 0;
+    let (short_dc, _) = header_flags(payload);
     // Each plane's blocks, covering whole MBs; block rows per MB row.
-    let (cmw, cmh) = fourcc.chroma_mb();
-    let mb_rows = |pl: usize| if pl == 1 || pl == 2 { cmh / 8 } else { 2 };
+    let mb_rows = |pl: usize| fourcc.mb_size(pl).1 / 8;
     let mut planes: Vec<CoefPlane> = Canvas::crop_dims(fourcc, w, h)
         .iter()
         .enumerate()
         .map(|(pl, &(pw, ph))| {
-            let mw = if pl == 1 || pl == 2 { cmw } else { 16 };
+            let mw = fourcc.mb_size(pl).0;
             let (bw, bh) = (mw * cols / 8, mb_rows(pl) * rows);
             CoefPlane {
                 width: pw,
@@ -275,7 +228,8 @@ pub fn reconstruct_half(c: &CoefPicture) -> Picture {
         .iter()
         .map(|p| {
             let (hw, hh) = (p.width.div_ceil(2), p.height.div_ceil(2));
-            let mut data = vec![0u8; hw * hh];
+            // Its blocks cover the plane ([`decode_coefficients`]): every sample is written.
+            let mut data = Plane::buffer(hw * hh);
             for by in 0..p.bh {
                 for bx in 0..p.bw {
                     let b = &p.blocks[3 * (by * p.bw + bx)..][..3];

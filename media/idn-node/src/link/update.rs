@@ -27,9 +27,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// A package's pieces over the link.
-pub const PIECE: usize = 1 << 20;
-
 /// Where each Node's update is, as last said (so a change is said once), by the Node's
 /// state folder: one Node's progress never keeps another's from being said.
 static SAID: Mutex<BTreeMap<PathBuf, up::Progress>> = Mutex::new(BTreeMap::new());
@@ -144,11 +141,11 @@ pub fn offer(node: &LinkClient, state: &Path, body: &Json, service: bool) -> Res
     Ok(json!({ "accepted": version, "platform": release::platform() }))
 }
 
-/// How a package comes over the link: [`PIECE`]s, 4 tries each with 3 s between, the
+/// How a package comes over the link: in pieces, 4 tries each with 3 s between, the
 /// progress said every 5 %.
 fn fetch_options() -> up::FetchOptions {
     up::FetchOptions {
-        piece: PIECE,
+        piece: idn_link::update::PIECE_BYTES,
         tries: 4,
         pause: Duration::from_secs(3),
         max_pause: Duration::from_secs(3),

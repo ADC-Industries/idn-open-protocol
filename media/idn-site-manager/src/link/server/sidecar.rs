@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod app_data;
 mod events;
+mod latest;
 mod pump;
 #[cfg(test)]
 pub(crate) use pump::Hello;
@@ -35,6 +36,10 @@ pub(super) const STREAM_RETRIES: idn_store::Table<u64, u32> =
 /// sidecar's never removed (§SC.5); the usual Site Manager's cleared when the site CA
 /// lets the machine join again (§SM.4.5).
 pub(super) const REVOKED: idn_store::Table<str, [u8]> = idn_store::Table::new("revoked");
+
+/// The most a health waits for what it reads in the database: past it the last one read is
+/// given.
+const HEALTH_WAITS: Duration = Duration::from_millis(500);
 
 /// What a machine is answered while the list of revoked fingerprints can't be read.
 const REVOKED_UNREAD: &str = "the Site Manager can't read its revoked list; try again";
@@ -115,6 +120,8 @@ pub(crate) struct State {
     voice_dropped: std::sync::atomic::AtomicU64,
     /// App data's requests waiting for the application's answer.
     data: app_data::Requests,
+    /// The health as last read ([`SiteManager::health`]).
+    health: Arc<latest::Latest<serde_json::Value>>,
     /// The databases this Site Manager opened itself (its store, its broker's, Voice's):
     /// what [`Closed`] waits for besides the Site Manager.
     databases: Arc<Mutex<Vec<idn_store::Probe>>>,
@@ -130,6 +137,7 @@ impl State {
             voice: tokio::sync::broadcast::channel(voice_notices.max(1)).0,
             voice_dropped: Default::default(),
             data: Default::default(),
+            health: Default::default(),
             databases: Default::default(),
         }
     }
@@ -309,12 +317,11 @@ impl SiteManager {
         }
     }
 
-    /// Whether machine `fp`, admitted a moment ago, may still be listed as linked: called
-    /// with the `online` lock held, as the link is put in. A revoke lists the fingerprint
-    /// (and marks the record) before it takes that lock to close the link, so a revoke
-    /// that came between the admission and here is seen now, rather than leaving a
-    /// revoked machine linked whose link the revoke never found. Stopping too: the stop
-    /// closes the links it finds under the same lock.
+    /// Whether machine `fp`, admitted a moment ago, may still be listed as linked: asked
+    /// once its link is in the `online` list, without that list's lock (it reads the store).
+    /// A revoke lists the fingerprint (and marks the record) before it looks in the list for
+    /// the link to close: one that found no link yet is seen here, and one not seen here
+    /// finds the link. Stopping too: the stop closes the links it finds in the list.
     pub(crate) fn still_admitted(&self, fp: &str) -> Result<(), &'static str> {
         if self.stopping() {
             return Err("the Site Manager is stopping; try again");
@@ -547,8 +554,97 @@ impl SiteManager {
         .await;
     }
 
-    /// What `GET /api/health` answers.
+    /// What `GET /api/health` answers. Never held up by a database: what isn't read within
+    /// [`HEALTH_WAITS`] is given as it was last read, with `store` saying since when the
+    /// database gives no answer. (A check with a limit of a few seconds took the program for
+    /// dead while only its database was away.)
     pub fn health(&self) -> serde_json::Value {
+        if !self.0.store.is_postgres() {
+            return serde_json::to_value(self.health_now()).unwrap_or_default();
+        }
+        let (me, rt) = (self.clone(), tokio::runtime::Handle::try_current().ok());
+        let read = move || {
+            let _in = rt.as_ref().map(|h| h.enter());
+            let v = serde_json::to_value(me.health_now()).unwrap_or_default();
+            // (Perhaps the last one of it: let go of inside the runtime.)
+            drop(me);
+            v
+        };
+        match self.0.sidecar.health.get(HEALTH_WAITS, read) {
+            latest::Answer::Now(v) => v,
+            latest::Answer::Before(last) => self.health_before(last),
+        }
+    }
+
+    /// [`health`](Self::health) for a task: on a thread of its own, never behind the calls
+    /// that wait for the database on the runtime's threads for blocking work.
+    pub(crate) async fn health_soon(&self) -> io::Result<serde_json::Value> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (me, rt) = (self.clone(), tokio::runtime::Handle::current());
+        std::thread::Builder::new()
+            .name("idn-sm-health".into())
+            .spawn(move || {
+                let _in = rt.enter();
+                let v = me.health();
+                drop(me);
+                let _ = tx.send(v);
+            })?;
+        rx.await.map_err(io::Error::other)
+    }
+
+    /// The health `last` read, with what is known now without the database; none was read
+    /// yet: that alone, no machine counted.
+    fn health_before(&self, last: Option<serde_json::Value>) -> serde_json::Value {
+        let mut v = last.unwrap_or_else(|| {
+            let none = Health {
+                ok: true,
+                version: env!("CARGO_PKG_VERSION"),
+                sidecar: self.sidecar().is_some(),
+                stopping: false,
+                store: self.store_health(),
+                revocations_first: self.revocations_first(),
+                revocations_applied: false,
+                machines: 0,
+                online: 0,
+                inbox_waiting: None,
+                inbox_oldest_age_ms: None,
+                inbox_by_machine: Vec::new(),
+                stream_connected: self.stream_connected(),
+                voice_notices_dropped: 0,
+                voice_recordings: None,
+                voice: None,
+                door: None,
+            };
+            serde_json::to_value(none).unwrap_or_default()
+        });
+        v["ok"] = (!self.stopping()).into();
+        v["stopping"] = self.stopping().into();
+        v["store"] = serde_json::to_value(self.store_health()).unwrap_or_default();
+        v["revocations_applied"] = self.revocations_applied().into();
+        v["stream_connected"] = self.stream_connected().into();
+        v["voice_notices_dropped"] = self.0.sidecar.voice_dropped.load(Ordering::Relaxed).into();
+        v
+    }
+
+    /// How the store does, as it knows without asking.
+    fn store_health(&self) -> StoreHealth {
+        StoreHealth {
+            failing_since_ms: self.0.store.unreachable_since_ms(),
+        }
+    }
+
+    /// Whether the event stream is connected now.
+    fn stream_connected(&self) -> bool {
+        self.0
+            .sidecar
+            .stream
+            .lock_ok()
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed())
+    }
+
+    /// The health, read now.
+    fn health_now(&self) -> Health {
         // The machines as `GET /api/machines` lists them (every way connected), revoked
         // ones left out.
         let a = self.authority();
@@ -567,11 +663,12 @@ impl SiteManager {
             self.log(&format!("site manager: health: the inbox: {e}"));
         }
         let depth = depth.ok();
-        let health = Health {
+        Health {
             ok: !self.stopping(),
             version: env!("CARGO_PKG_VERSION"),
             sidecar: self.sidecar().is_some(),
             stopping: self.stopping(),
+            store: self.store_health(),
             revocations_first: self.revocations_first(),
             revocations_applied: self.revocations_applied(),
             machines: machines.len(),
@@ -579,13 +676,7 @@ impl SiteManager {
             inbox_waiting: depth.as_ref().map(|d| d.waiting),
             inbox_oldest_age_ms: depth.as_ref().and_then(|d| d.oldest_age_ms),
             inbox_by_machine: depth.map(|d| d.machines).unwrap_or_default(),
-            stream_connected: self
-                .0
-                .sidecar
-                .stream
-                .lock_ok()
-                .as_ref()
-                .is_some_and(|tx| !tx.is_closed()),
+            stream_connected: self.stream_connected(),
             voice_notices_dropped: self.0.sidecar.voice_dropped.load(Ordering::Relaxed),
             voice_recordings: self.voice_found().and_then(|f| f.recordings()).map(|s| {
                 let location = self.voice_recordings().store.location();
@@ -606,8 +697,7 @@ impl SiteManager {
             }),
             voice: self.voice_found().and_then(|f| f.health()),
             door: self.door_health(),
-        };
-        serde_json::to_value(health).unwrap_or_default()
+        }
     }
 
     /// The inbox's depth at `now_ms`, in one read: items not yet acknowledged, the age of
@@ -995,6 +1085,21 @@ mod tests {
         assert_eq!(h["inbox_waiting"], 3);
         assert!(h["inbox_oldest_age_ms"].as_i64().is_some());
         assert_eq!(h["inbox_by_machine"].as_array().map(Vec::len), Some(2));
+        assert!(h["store"]["failing_since_ms"].is_null());
+        assert_eq!(sm.health_soon().await.unwrap()["inbox_waiting"], 3);
+        // Not read in time: the last one read, with what is known without the database.
+        let mut last = h.clone();
+        last["ok"] = false.into();
+        last["store"] = serde_json::Value::Null;
+        assert_eq!(sm.health_before(Some(last)), h);
+        // None read yet: every field is there all the same.
+        let none = sm.health_before(None);
+        let fields = |v: &serde_json::Value| -> Vec<String> {
+            v.as_object().unwrap().keys().cloned().collect()
+        };
+        assert_eq!(fields(&none), fields(&h));
+        assert_eq!(none["ok"], true);
+        assert!(none["inbox_waiting"].is_null());
         sm.shutdown().await;
     }
 
@@ -1067,15 +1172,15 @@ mod tests {
     #[test]
     fn voices_health_names_what_is_wrong_without_the_stores_error() {
         use idn_voice::{hub::SetAside, store::WriteStatus};
-        let of = |w: &WriteStatus, unread, aside, cut| {
+        let of = |w: &WriteStatus, unread, aside, cut, disk| {
             let on = crate::VoiceFeatures {
                 voice: true,
                 messaging: false,
                 data: true,
             };
-            serde_json::to_value(VoiceHealth::of(on, w, unread, aside, cut)).unwrap()
+            serde_json::to_value(VoiceHealth::of(on, w, unread, aside, cut, disk)).unwrap()
         };
-        let well = of(&WriteStatus::default(), false, SetAside::default(), 3);
+        let well = of(&WriteStatus::default(), false, SetAside::default(), 3, None);
         assert_eq!(
             well["features"],
             serde_json::json!({"voice": true, "messaging": false, "data": true})
@@ -1094,7 +1199,12 @@ mod tests {
             bytes: 900,
             moved: 1,
         };
-        let v = of(&writes, true, aside, 0);
+        let disk = idn_voice::record::DiskLow {
+            level: "warning",
+            path: "/data/voice/rec".into(),
+            free: 4_040_000_000,
+        };
+        let v = of(&writes, true, aside, 0, Some(disk));
         let problems: Vec<(&str, &str)> = v["problems"]
             .as_array()
             .unwrap()
@@ -1108,6 +1218,7 @@ mod tests {
                 ("voice_entries_lost", "error"),
                 ("voice_settings_unread", "warning"),
                 ("voice_files_set_aside", "warning"),
+                ("disk_low", "warning"),
             ]
         );
         assert_eq!(
@@ -1119,6 +1230,13 @@ mod tests {
             serde_json::json!({"files": 4, "bytes": 900, "moved": 1})
         );
         assert_eq!(v["settings_unread"], true);
+        assert_eq!(
+            v["problems"][4],
+            serde_json::json!({"problem": "disk_low", "level": "warning",
+                "text": "the recordings' disk is almost full (4.0 GB left)",
+                "path": "/data/voice/rec", "free_gb": 4.0, "free_bytes": 4_040_000_000u64})
+        );
+        assert!(v["problems"][0].get("path").is_none());
         let text = v.to_string();
         assert!(
             !text.contains("hunter2") && !text.contains("db.example.com"),
@@ -1396,6 +1514,8 @@ pub(crate) struct Health {
     pub version: &'static str,
     pub sidecar: bool,
     pub stopping: bool,
+    /// How the Site Manager's store does.
+    pub store: StoreHealth,
     pub revocations_first: bool,
     pub revocations_applied: bool,
     pub machines: usize,
@@ -1417,6 +1537,15 @@ pub(crate) struct Health {
     pub voice: Option<VoiceHealth>,
     /// The QUIC door; `None` while QUIC is off.
     pub door: Option<DoorHealth>,
+}
+
+/// The Site Manager's store in the health ([`Health::store`]; the napi binding's
+/// `StoreHealth`, held to its index.d.ts by `crate::dts`).
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct StoreHealth {
+    /// Since when its database gives no answer (ms); `None` while it does, and always on
+    /// redb.
+    pub failing_since_ms: Option<i64>,
 }
 
 /// Voice's recordings in the health ([`Health::voice_recordings`]; the napi binding's
@@ -1463,7 +1592,7 @@ pub(crate) struct VoiceHealth {
     /// the file whole, or the program was killed during the talk and the recording was listed
     /// at this start (`cut_short` in Voice's list).
     pub recordings_cut_short: u64,
-    /// What is wrong now, of the above; empty: nothing.
+    /// What is wrong now, of the above and the recordings' disk; empty: nothing.
     pub problems: Vec<VoiceProblem>,
 }
 
@@ -1494,12 +1623,20 @@ pub(crate) struct VoiceSetAside {
 /// `VoiceProblem`), as `idn_web::problems` writes one.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct VoiceProblem {
-    /// `voice_store_failing`, `voice_entries_lost`, `voice_settings_unread` or
-    /// `voice_files_set_aside`.
+    /// `voice_store_failing`, `voice_entries_lost`, `voice_settings_unread`,
+    /// `voice_files_set_aside` or `disk_low`.
     pub problem: &'static str,
     /// `error` or `warning`.
     pub level: &'static str,
     pub text: String,
+    /// `disk_low`'s: the recordings' folder on this machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// `disk_low`'s: what is left on its disk, GB (to a tenth) and bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_gb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_bytes: Option<u64>,
 }
 
 impl VoiceHealth {
@@ -1510,6 +1647,7 @@ impl VoiceHealth {
         settings_unread: bool,
         aside: idn_voice::hub::SetAside,
         recordings_cut_short: u64,
+        disk: Option<idn_voice::record::DiskLow>,
     ) -> VoiceHealth {
         let mut problems = Vec::new();
         let mut wrong = |problem, level, text| {
@@ -1517,6 +1655,9 @@ impl VoiceHealth {
                 problem,
                 level,
                 text,
+                path: None,
+                free_gb: None,
+                free_bytes: None,
             });
         };
         if writes.failing_since_ms.is_some() {
@@ -1559,6 +1700,18 @@ impl VoiceHealth {
                     aside.files
                 ),
             );
+        }
+        if let Some(d) = disk {
+            // (The switcher's and the desk's fields for theirs.)
+            let gb = (d.free as f64 / 1e8).round() / 10.0;
+            problems.push(VoiceProblem {
+                problem: "disk_low",
+                level: d.level,
+                text: format!("the recordings' disk is almost full ({gb:.1} GB left)"),
+                path: Some(d.path.to_string_lossy().into_owned()),
+                free_gb: Some(gb),
+                free_bytes: Some(d.free),
+            });
         }
         VoiceHealth {
             features,

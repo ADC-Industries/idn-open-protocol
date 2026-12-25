@@ -235,10 +235,13 @@ fn on_event(sh: &Mutex<Shared>, e: Event) {
         Event::Talk { on: false, why } => format!("talk off: {}", why.as_deref().unwrap_or("-")),
         Event::Message(m) => format!("message in {} from {}: {}", m["conv"], m["from"], m["text"]),
         Event::Sos(m) => format!("{}: {}", m["t"].as_str().unwrap_or("sos"), short(&m)),
-        Event::Error { what, error } => {
+        Event::Error {
+            what, error, code, ..
+        } => {
             format!(
-                "error ({}): {error}",
-                what.as_deref().unwrap_or("connection")
+                "error ({}, {}): {error}",
+                what.as_deref().unwrap_or("connection"),
+                code.as_deref().unwrap_or("-")
             )
         }
         Event::Closed { why } => {

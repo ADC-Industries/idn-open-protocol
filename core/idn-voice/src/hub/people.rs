@@ -207,6 +207,7 @@ impl Hub {
         let switches = a.take_switches();
         let expires_ms = now + ttl as i64 * 1000;
         let (p, credential, before) = {
+            let _records = self.records.lock_ok();
             let mut people = self.people.lock_ok();
             let before = people.get(&a.id).cloned();
             if before.is_none() && people.len() >= MAX_PEOPLE {
@@ -294,6 +295,7 @@ impl Hub {
     /// Person `id` forgotten: its credential stops working, its sessions end. Audited.
     pub fn person_remove(&self, id: &str, by: &str) -> Result<(), String> {
         {
+            let _records = self.records.lock_ok();
             let mut people = self.people.lock_ok();
             if !people.contains_key(id) {
                 return Err(format!("no person {id}"));
@@ -326,40 +328,38 @@ impl Hub {
     }
 
     /// People whose credential's time has passed: forgotten, their sessions ended,
-    /// audited `voice.person.expired`. From the tick.
+    /// audited `voice.person.expired`. From the clean-up. The store is written with `people`
+    /// let go: signing in never waits for it.
     pub(super) fn people_expire(&self) {
         let now = now_ms();
-        let due: Vec<Person> = {
-            let mut people = self.people.lock_ok();
-            let due: Vec<Person> = people
-                .values()
-                .filter(|p| p.expires_ms <= now)
-                .cloned()
-                .collect();
-            for p in &due {
-                match self.store.remove_person(&p.assigned.id) {
-                    Ok(()) => {
-                        people.remove(&p.assigned.id);
-                    }
-                    Err(e) => crate::log_as(
-                        self.log_name.as_deref(),
-                        &format!(
-                            "voice: person {} past its time not removed: {e}",
-                            p.assigned.id
-                        ),
-                    ),
-                }
-            }
-            due.into_iter()
-                .filter(|p| !people.contains_key(&p.assigned.id))
-                .collect()
+        let due: Vec<String> = {
+            let people = self.people.lock_ok();
+            let past = people.iter().filter(|(_, p)| p.expires_ms <= now);
+            past.map(|(id, _)| id.clone()).collect()
         };
-        for p in due {
-            self.person_end(&p.assigned.id, None, EXPIRED);
+        for id in due {
+            let p = {
+                let _records = self.records.lock_ok();
+                // (Looked at again: they may have been signed in anew meanwhile.)
+                let still = self.people.lock_ok().get(&id).cloned();
+                let Some(p) = still.filter(|p| p.expires_ms <= now) else {
+                    continue;
+                };
+                if let Err(e) = self.store.remove_person(&id) {
+                    crate::log_as(
+                        self.log_name.as_deref(),
+                        &format!("voice: person {id} past its time not removed: {e}"),
+                    );
+                    continue;
+                }
+                self.people.lock_ok().remove(&id);
+                p
+            };
+            self.person_end(&id, None, EXPIRED);
             self.host.audit(
                 "voice",
                 "voice.person.expired",
-                json!({"person": p.assigned.id, "name": p.assigned.name, "expires_ms": p.expires_ms}),
+                json!({"person": id, "name": p.assigned.name, "expires_ms": p.expires_ms}),
             );
         }
     }
@@ -474,7 +474,7 @@ mod tests {
     }
 
     /// People are kept over a restart (only the credential's hash); one past its time is
-    /// refused, forgotten at the next tick, and its live session ends saying so.
+    /// refused, forgotten at the next clean-up, and its live session ends saying so.
     #[test]
     fn a_person_is_kept_until_its_time_then_its_session_ends() {
         let d = idn_common::testing::TempDir::new("voice-people");
@@ -498,7 +498,7 @@ mod tests {
         let (sid, _) = h.connect(h.person_who(&p), tx).unwrap();
         h.people.lock_ok().get_mut("K1").unwrap().expires_ms = super::now_ms() - 1;
         assert!(h.person_by_credential(&cred).is_none());
-        h.tick();
+        h.expire();
         let mut why = None;
         while let Ok(o) = rx.try_recv() {
             if let Out::Close(w) = o {

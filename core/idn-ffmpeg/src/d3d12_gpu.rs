@@ -10,9 +10,9 @@
 
 use crate::ffi;
 use crate::gpu_convert::{Converter, err};
+use crate::surfaces::Surfaces;
 use ffmpeg_sys_next as ff;
 use idn_open_protocol::gpu::{GpuHandIn, GpuPicture};
-use std::collections::HashMap;
 use std::io;
 use wgpu::hal::api::Dx12;
 use windows::Win32::Foundation::HANDLE;
@@ -50,28 +50,18 @@ pub(crate) fn frame_layout() -> Layout {
 }
 
 pub struct D3d12ToGpu {
+    // (First: let go before the rest.)
+    /// Each surface wrapped as an NV12 texture, by its resource and size.
+    surfaces: Surfaces<(usize, u32, u32), wgpu::Texture>,
     conv: Converter,
     hand: GpuHandIn,
-    /// Each surface wrapped as an NV12 texture, by its resource and size.
-    cache: HashMap<(usize, u32, u32), wgpu::Texture>,
-    /// The decoder's pool the cache is for, held (as `va_gpu`'s).
-    frames: *mut ff::AVBufferRef,
     layout: Layout,
 }
 
-// SAFETY: wgpu's types are Send and Sync; the cache's keys are plain numbers; the frames
-// reference is FFmpeg's refcounted buffer, used only by the importer's owner.
+// SAFETY: wgpu's types are Send and Sync; the surfaces' keys are plain numbers; their pool's
+// reference is FFmpeg's refcounted buffer (`BufferRef`, Send), used only by the importer's
+// owner.
 unsafe impl Send for D3d12ToGpu {}
-
-impl Drop for D3d12ToGpu {
-    fn drop(&mut self) {
-        self.cache.clear();
-        if !self.frames.is_null() {
-            // SAFETY: our own reference, taken with av_buffer_ref.
-            unsafe { ff::av_buffer_unref(&mut self.frames) };
-        }
-    }
-}
 
 impl D3d12ToGpu {
     /// On `hand`'s device, which must be on Direct3D 12 and take NV12 textures
@@ -88,10 +78,9 @@ impl D3d12ToGpu {
             return Err(err("this device has no NV12 textures"));
         }
         Ok(D3d12ToGpu {
+            surfaces: Surfaces::new(),
             conv: Converter::new(hand),
             hand: hand.clone(),
-            cache: HashMap::new(),
-            frames: std::ptr::null_mut(),
             layout: frame_layout(),
         })
     }
@@ -111,13 +100,7 @@ impl D3d12ToGpu {
             if frames.is_null() {
                 return Err(err("a GPU picture without its frames"));
             }
-            if self.frames.is_null() || (*self.frames).data != (*frames).data {
-                self.cache.clear();
-                if !self.frames.is_null() {
-                    ff::av_buffer_unref(&mut self.frames);
-                }
-                self.frames = ff::av_buffer_ref(frames);
-            }
+            self.surfaces.of_pool(frames);
             let sw = (*((*frames).data as *const ff::AVHWFramesContext)).sw_format;
             if sw != ff::AVPixelFormat::AV_PIX_FMT_NV12 {
                 return Err(err(format!("decoded as {sw:?} (8-bit 4:2:0 only)")));
@@ -154,7 +137,8 @@ impl D3d12ToGpu {
                 return Err(err("a surface's index"));
             }
             let key = (texture as usize, w, h);
-            if !self.cache.contains_key(&key) {
+            let device = &self.hand.device;
+            let t = self.surfaces.get(key, || {
                 let size = wgpu::Extent3d {
                     width: desc.Width as u32,
                     height: desc.Height,
@@ -171,7 +155,7 @@ impl D3d12ToGpu {
                 );
                 // Read only, and in the common state the decoder leaves it in, from which
                 // Direct3D 12 promotes it to a shader's read implicitly.
-                let t = self.hand.device.create_texture_from_hal::<Dx12>(
+                let t = device.create_texture_from_hal::<Dx12>(
                     hal,
                     &wgpu::TextureDescriptor {
                         label: Some("decoded (D3D12VA)"),
@@ -188,12 +172,8 @@ impl D3d12ToGpu {
                     // (The decoder's picture is in it: nothing to clear.)
                     true,
                 );
-                if self.cache.len() >= 64 {
-                    self.cache.clear();
-                }
-                self.cache.insert(key, t);
-            }
-            let t = &self.cache[&key];
+                Ok(t)
+            })?;
             let plane = |aspect, format| {
                 t.create_view(&wgpu::TextureViewDescriptor {
                     label: None,

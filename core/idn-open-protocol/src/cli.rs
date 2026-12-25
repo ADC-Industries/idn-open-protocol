@@ -112,8 +112,9 @@ impl Iterator for Args {
     }
 }
 
-/// Encryption options shared by the tools (secure/1, §E.8): `--passphrase TEXT` (or the
-/// `IDN_PASSPHRASE` environment variable, which keeps it out of process listings),
+/// Encryption options shared by the tools (secure/1, §E.8): `--passphrase TEXT` (`-`: read
+/// from standard input, `@FILE`: from a file; or the `IDN_PASSPHRASE` environment
+/// variable: each keeps it out of process listings),
 /// `--require-encryption`, `--sticky-file PATH`.
 #[derive(Default)]
 pub struct SecureArgs {
@@ -142,12 +143,18 @@ fn say(stderr: bool, msg: &str) {
 }
 
 impl SecureArgs {
-    pub const USAGE: &'static str = "[--passphrase TEXT | env IDN_PASSPHRASE] [--require-encryption] [--sticky-file PATH] [--trust-dir DIR] [--no-node]";
+    pub const USAGE: &'static str = "[--passphrase TEXT|-|@FILE | env IDN_PASSPHRASE] [--require-encryption] [--sticky-file PATH] [--trust-dir DIR] [--no-node]";
 
     /// Handles `flag` if it is one of ours.
     pub fn take(&mut self, flag: &str, args: &mut Args) -> bool {
         match flag {
-            "--passphrase" => self.passphrase = Some(args.value("--passphrase")),
+            "--passphrase" => {
+                let v: String = args.value("--passphrase");
+                self.passphrase = Some(
+                    idn_common::secret::from_argument(&v)
+                        .unwrap_or_else(|e| args.fail(&format!("--passphrase: {e}"))),
+                );
+            }
             "--require-encryption" => self.require = true,
             "--sticky-file" => {
                 self.sticky_file = Some(args.value::<String>("--sticky-file").into())

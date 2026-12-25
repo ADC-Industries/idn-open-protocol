@@ -7,7 +7,9 @@
 //! checked), says each item's state under the library's names (local, fetching with
 //! progress, not local, failed; and its own waiting and missing), fetches a copy again
 //! when the library's item changed (its SHA-256 or size), and makes room when over its
-//! cap by removing unpinned copies, least recently used first. An id merged into another
+//! cap by removing unpinned copies, least recently used first. A copy taken up without its
+//! list is read against its item's SHA-256, once that is known, before it is used again.
+//! An id merged into another
 //! item (an alias) answers as the kept item's copy: never a second download of one file.
 //! Opening never waits: [`Cache::path`] answers at once, `None` when not here. Kept in
 //! `cache.json` in its folder.
@@ -41,6 +43,8 @@ const MAX_HOLDER_NAME: usize = 128;
 const MAX_KIND_NAME: usize = 32;
 /// At most this many changed items are asked for one by one; more: the catalog read whole.
 const CHANGES_ONE_BY_ONE: usize = 64;
+/// A fetch or a check that failed is tried again after this long.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// The cache's own file in its folder.
 const CACHE_FILE: &str = "cache.json";
 
@@ -57,7 +61,8 @@ pub enum ItemState {
         total: u64,
     },
     /// Wanted or pinned, waiting its turn (or asked for and not yet looked for in the
-    /// library: [`Cache::want`] and [`Cache::pins`] make the cache look at once).
+    /// library: [`Cache::want`] and [`Cache::pins`] make the cache look at once), or a
+    /// copy not yet checked against its item.
     Waiting,
     /// Pinned or wanted, and not in the library (deleted, or not there yet).
     Missing,
@@ -133,6 +138,8 @@ struct Copy {
     sha256: Option<String>,
     /// When last used (Unix seconds): the oldest unpinned go first.
     used: u64,
+    /// Taken up without the list: its bytes not yet checked against the item's SHA-256.
+    unchecked: bool,
 }
 
 #[derive(Default)]
@@ -173,13 +180,68 @@ struct PinChange {
 }
 
 impl State {
+    /// The cache's list in `dir`. Copies it doesn't have (one cut short) are removed: kept,
+    /// they were outside the cap for good. With no list, or one that can't be read (set aside,
+    /// and said), the copies there are taken up in a new one, written at once. (They were all
+    /// removed, and the box had no media until its library was in reach again.)
+    fn open(dir: &Path) -> io::Result<State> {
+        let saved = idn_common::fsutil::load_saved(&dir.join(CACHE_FILE), |b| {
+            serde_json::from_slice::<Value>(b).ok()
+        })
+        .unwrap_or_else(|why| {
+            idn_open_protocol::log::log(&format!("library cache: {why}"));
+            None
+        });
+        let Some(v) = saved else {
+            let copies = copies_in(dir)?;
+            let st = State {
+                copies,
+                ..State::default()
+            };
+            if !st.copies.is_empty() {
+                idn_open_protocol::log::log(&format!(
+                    "library cache: {}: no list of its copies: the {} there taken up again (what \
+                     is pinned isn't known until it is said again)",
+                    dir.display(),
+                    st.copies.len()
+                ));
+                st.save(dir);
+            }
+            return Ok(st);
+        };
+        let st = State::from_json(&v, dir);
+        // (Only its own: an item id and an ending, or a partial copy.)
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let ours = is_id(name.split('.').next().unwrap_or(""));
+                let known = st.copies.values().any(|c| c.file == name);
+                if ours && !known && e.file_type().is_ok_and(|t| t.is_file()) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        Ok(st)
+    }
+
+    /// The list written in `dir` (an error said in the log).
+    fn save(&self, dir: &Path) {
+        if let Err(e) = idn_common::fsutil::write_private(
+            &dir.join(CACHE_FILE),
+            self.to_json().to_string().as_bytes(),
+        ) {
+            idn_open_protocol::log::log(&format!("library cache: saving: {e}"));
+        }
+    }
+
     /// As kept in `cache.json`.
     fn to_json(&self) -> Value {
         json!({
             "pins": self.pins,
             "kinds": self.kinds,
             "copies": self.copies.iter().map(|(id, c)| json!({"id": id, "file": c.file,
-                "size": c.size, "sha256": c.sha256, "used": c.used})).collect::<Vec<_>>(),
+                "size": c.size, "sha256": c.sha256, "used": c.used,
+                "unchecked": c.unchecked})).collect::<Vec<_>>(),
         })
     }
 
@@ -199,6 +261,7 @@ impl State {
                         size: c["size"].as_u64().unwrap_or(0),
                         sha256: c["sha256"].as_str().map(str::to_owned),
                         used: c["used"].as_u64().unwrap_or(0),
+                        unchecked: c["unchecked"].as_bool().unwrap_or(false),
                     },
                 );
             }
@@ -416,6 +479,63 @@ impl State {
         }
     }
 
+    /// The SHA-256 copy `cp` of item `id` is to be read against before it is used: the
+    /// item's, when the copy is unchecked and the catalog knows it.
+    fn check_against(&self, id: &str, cp: &Copy) -> Option<&str> {
+        if !cp.unchecked {
+            return None;
+        }
+        self.catalog.as_ref()?.item(id)?.sha256.as_deref()
+    }
+
+    /// The next copy to read against its item: wanted ones first, then pinned, then the
+    /// rest; one that couldn't be read waits as a failed fetch does. Its id, file and the
+    /// SHA-256 it should have.
+    fn next_check(&self) -> Option<(String, String, String)> {
+        self.wanted
+            .iter()
+            .chain(self.pinned.iter())
+            .chain(self.copies.keys())
+            .filter(|id| {
+                self.failed
+                    .get(*id)
+                    .is_none_or(|(_, at)| at.elapsed() >= RETRY_AFTER)
+            })
+            .find_map(|id| {
+                let cp = self.copies.get(id)?;
+                let sha = self.check_against(id, cp)?;
+                Some((id.clone(), cp.file.clone(), sha.to_owned()))
+            })
+    }
+
+    /// Copy `file` of item `id` was read and should have had SHA-256 `want`: kept as
+    /// checked when it has, removed when not (then fetched again like any item missing
+    /// here), and left unchecked when it couldn't be read.
+    fn checked(&mut self, dir: &Path, id: &str, file: &str, want: &str, read: io::Result<String>) {
+        let Some(cp) = self.copies.get_mut(id).filter(|cp| cp.file == file) else {
+            return;
+        };
+        match read {
+            Ok(got) if got == want => {
+                cp.unchecked = false;
+                cp.sha256 = Some(got);
+                self.failed.remove(id);
+            }
+            Ok(_) => {
+                idn_open_protocol::log::log(&format!(
+                    "library cache: {file}: not the item's bytes: removed"
+                ));
+                let _ = std::fs::remove_file(dir.join(file));
+                self.copies.remove(id);
+                self.failed.remove(id);
+            }
+            Err(e) => {
+                self.failed
+                    .insert(id.to_owned(), (e.to_string(), Instant::now()));
+            }
+        }
+    }
+
     /// How the items `holder` pins (every holder's: `None`) stand.
     fn space(&self, holder: Option<&str>, cap: u64) -> Space {
         let of;
@@ -439,6 +559,71 @@ impl State {
             cap,
         }
     }
+}
+
+/// Whether `s` is an item's id (16 hex digits), as copies are named by.
+fn is_id(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The copies in `dir` by their files alone: each its item's by its name (`ID.EXT`, or
+/// `ID-new.EXT` for one fetched beside an older), its SHA-256 not known, last used when it was
+/// written. Of two of one item the newer; the other, and partial copies, removed.
+fn copies_in(dir: &Path) -> io::Result<BTreeMap<String, Copy>> {
+    Ok(take_up(dir, std::fs::read_dir(dir)?))
+}
+
+/// [`copies_in`] of the entries `entries` of `dir`; one that can't be looked at is passed
+/// over, and said.
+fn take_up(
+    dir: &Path,
+    entries: impl Iterator<Item = io::Result<std::fs::DirEntry>>,
+) -> BTreeMap<String, Copy> {
+    let mut out: BTreeMap<String, Copy> = BTreeMap::new();
+    for e in entries {
+        let (e, m) = match e.and_then(|e| e.metadata().map(|m| (e, m))) {
+            Ok(x) => x,
+            Err(err) => {
+                idn_open_protocol::log::log(&format!(
+                    "library cache: {}: an entry passed over: {err}",
+                    dir.display()
+                ));
+                continue;
+            }
+        };
+        let file = e.file_name().to_string_lossy().into_owned();
+        let stem = file.split('.').next().unwrap_or("");
+        let id = stem.strip_suffix("-new").unwrap_or(stem).to_owned();
+        if !is_id(&id) || !m.is_file() {
+            continue;
+        }
+        if file.ends_with(".part") || file.ends_with(".version") {
+            let _ = std::fs::remove_file(e.path());
+            continue;
+        }
+        let one = Copy {
+            file,
+            size: m.len(),
+            sha256: None,
+            used: crate::index::mtime_of(&m),
+            unchecked: true,
+        };
+        let older = match out.remove(&id) {
+            Some(had) if had.used > one.used => {
+                let older = one.file;
+                out.insert(id, had);
+                Some(older)
+            }
+            had => {
+                out.insert(id, one);
+                had.map(|c| c.file)
+            }
+        };
+        if let Some(older) = older {
+            let _ = std::fs::remove_file(dir.join(older));
+        }
+    }
+    out
 }
 
 /// The strings in JSON list `v` (empty ones left out), at most `max`.
@@ -481,11 +666,8 @@ impl Drop for Cache {
         // would never end), nor while it copies a file (a big one takes minutes: it
         // returns once the copy ends, finding the cache gone).
         let fetching = self.state.lock_ok().fetching.is_some();
-        if let Some(w) = self.worker.lock_ok().take()
-            && w.thread().id() != std::thread::current().id()
-            && !fetching
-        {
-            let _ = w.join();
+        if !fetching {
+            idn_common::worker::join_taken(&self.worker);
         }
     }
 }
@@ -495,29 +677,7 @@ impl Cache {
     /// the copies already there kept.
     pub fn open(dir: &Path, cap: u64, lib: Arc<Library>) -> io::Result<Arc<Cache>> {
         std::fs::create_dir_all(dir)?;
-        // (One that can't be read is set aside and said, not written over at once.)
-        let saved = idn_common::fsutil::load_saved(&dir.join(CACHE_FILE), |b| {
-            serde_json::from_slice::<Value>(b).ok()
-        })
-        .unwrap_or_else(|why| {
-            idn_open_protocol::log::log(&format!("library cache: {why}"));
-            None
-        });
-        let st = saved.map(|v| State::from_json(&v, dir)).unwrap_or_default();
-        // Copies it doesn't know of (its list lost, or a copy cut short) go: kept, they
-        // were outside the cap for good. Only its own: an item id (16 hex
-        // digits) and an ending, or a partial copy.
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                let id = name.split('.').next().unwrap_or("");
-                let ours = id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit());
-                let known = st.copies.values().any(|c| c.file == name);
-                if ours && !known && e.file_type().is_ok_and(|t| t.is_file()) {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
+        let st = State::open(dir)?;
         let c = Arc::new(Cache {
             dir: dir.to_owned(),
             cap: std::sync::atomic::AtomicU64::new(cap),
@@ -537,12 +697,7 @@ impl Cache {
     }
 
     fn save(&self, st: &State) {
-        let v = st.to_json();
-        if let Err(e) =
-            idn_common::fsutil::write_private(&self.dir.join(CACHE_FILE), v.to_string().as_bytes())
-        {
-            idn_open_protocol::log::log(&format!("library cache: saving: {e}"));
-        }
+        st.save(&self.dir);
     }
 
     /// The items this box must keep, as holder "" (replacing its set before): fetched if
@@ -624,10 +779,15 @@ impl Cache {
     }
 
     /// The file to play item `id` from, if here (noted as used: kept longer). Answers at
-    /// once: `None` when not here (nothing fetched: [`want`](Self::want) asks for it).
+    /// once: `None` when not here (nothing fetched: [`want`](Self::want) asks for it) or
+    /// not yet checked against the item.
     pub fn path(&self, id: &str) -> Option<PathBuf> {
         let mut st = self.state.lock_ok();
         let id = st.kept(id);
+        let cp = st.copies.get(&id)?;
+        if st.check_against(&id, cp).is_some() {
+            return None;
+        }
         let c = st.copies.get_mut(&id)?;
         c.used = idn_common::epoch::secs();
         let p = self.dir.join(&c.file);
@@ -667,13 +827,18 @@ fn state_of(dir: &Path, st: &State, id: &str) -> ItemState {
             total: *total,
         };
     }
-    if let Some(c) = st.copies.get(id) {
+    let copy = st.copies.get(id);
+    if let Some(c) = copy.filter(|c| st.check_against(id, c).is_none()) {
         return ItemState::Local(dir.join(&c.file));
     }
     if let Some((e, _)) = st.failed.get(id) {
         return ItemState::Failed(e.clone());
     }
     let asked = st.pinned.contains(id) || st.wanted.iter().any(|w| w == id);
+    // (A copy still to be checked waits its turn, asked for or not.)
+    if copy.is_some() {
+        return ItemState::Waiting;
+    }
     if !asked {
         return ItemState::NotLocal;
     }
@@ -691,19 +856,36 @@ fn work(cache: std::sync::Weak<Cache>, stop: Arc<AtomicBool>) {
         // The library's changes followed (the catalog read whole only at first, when
         // many changed or some were missed, or now and then while it doesn't answer).
         refresh(&c);
+        // A copy taken up without its list: read against its item before anything else
+        // (the state not held meanwhile; a big file takes a while).
+        let check = c.state.lock_ok().next_check();
+        if let Some((id, file, want)) = check {
+            let path = c.dir.join(&file);
+            drop(c);
+            let read = crate::index::sha256_of_until(&path, 0, &stop);
+            let Some(c) = cache.upgrade() else { return };
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut st = c.state.lock_ok();
+            st.checked(&c.dir, &id, &file, &want, read);
+            c.save(&st);
+            continue;
+        }
         // The next to fetch: wanted, then pinned, missing here and in the library.
         let next = {
             let mut st = c.state.lock_ok();
             let retry_ok = |st: &State, id: &str| {
                 st.failed
                     .get(id)
-                    .is_none_or(|(_, at)| at.elapsed() >= Duration::from_secs(30))
+                    .is_none_or(|(_, at)| at.elapsed() >= RETRY_AFTER)
             };
             // (A copy here that is current; one outdated is fetched again.)
             let current = |st: &State, id: &str| {
-                st.copies
-                    .get(id)
-                    .is_some_and(|cp| st.catalog.as_ref().is_none_or(|cat| !outdated(cat, id, cp)))
+                st.copies.get(id).is_some_and(|cp| {
+                    st.check_against(id, cp).is_none()
+                        && st.catalog.as_ref().is_none_or(|cat| !outdated(cat, id, cp))
+                })
             };
             while let Some(w) = st.wanted.front() {
                 if current(&st, w) {
@@ -809,6 +991,7 @@ fn work(cache: std::sync::Weak<Cache>, stop: Arc<AtomicBool>) {
                             size: it.size,
                             sha256: it.sha256.clone(),
                             used: idn_common::epoch::secs(),
+                            unchecked: false,
                         },
                     );
                     // (Merged into another item while it was copied: the kept item's.)

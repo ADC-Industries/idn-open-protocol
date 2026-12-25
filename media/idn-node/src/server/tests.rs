@@ -707,6 +707,96 @@ fn a_name_from_a_site_is_that_sites_only() {
     assert_eq!(named(core.machine_name_in(&slot_a)), set("Front"));
 }
 
+/// A token join still waiting to be admitted ends with what a person chooses instead:
+/// leaving (in no site yet too, the usual way to cancel one), another site made active by
+/// hand, a join by code. The auto-switch, which nobody asked, leaves it alone, and so does a
+/// code that isn't one.
+#[test]
+fn a_waiting_token_join_ends_with_another_choice() {
+    use crate::link::sites::{Joined, SiteStore};
+    use idn_open_protocol::trust::pki::{Ca, KeyFile};
+    let dir = idn_common::testing::TempDir::new("idn-node-cancel-join");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = n.clone();
+    core.set_cancel_join(Arc::new(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    }));
+    let ended = || n.swap(0, Ordering::Relaxed) > 0;
+    assert!(core.settings().site.is_none());
+    core.leave_site().unwrap();
+    assert!(ended(), "leaving, in no site yet");
+    let join = |name: &str| {
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let (cert, _) = ca.issue(&core.device_key.spki(), name, "app").unwrap();
+        core.join_by_token(&Joined {
+            ca: ca.cert_der(),
+            cert,
+            crl: Vec::new(),
+            urls: vec!["wss://sm.example/link".into()],
+            name: name.into(),
+            name_given: true,
+            site_name: None,
+            tags: Default::default(),
+        })
+        .unwrap()
+    };
+    let (a, b) = (join("Stage"), join("Booth"));
+    ended();
+    core.switch_site(&a, true).unwrap();
+    assert!(!ended(), "the auto-switch");
+    core.switch_site(&b, false).unwrap();
+    assert!(ended(), "a switch by hand");
+    core.set(Change {
+        server: Some(Some("10.255.255.1:5959".into())),
+        ..Default::default()
+    })
+    .unwrap();
+    ended();
+    assert!(core.join_code("12").is_err());
+    assert!(!ended(), "no code");
+    core.join_code("482 913").unwrap();
+    assert!(ended(), "a join by code");
+}
+
+/// The active site's certificate, or its link's addresses, not readable now is an error for
+/// the link, never "no site"; read again, the site is as before.
+#[test]
+fn an_active_site_that_cant_be_read_is_not_no_site() {
+    use crate::link::sites::{Joined, LINK_FILE, SiteStore};
+    use idn_open_protocol::trust::pki::{Ca, KeyFile};
+    let dir = idn_common::testing::TempDir::new("idn-node-site-unread");
+    let core = NodeCore::start(dir.path()).unwrap();
+    assert_eq!(core.active_checked().unwrap(), None);
+    let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let (cert, _) = ca.issue(&core.device_key.spki(), "PC", "app").unwrap();
+    let slot = core
+        .join_by_token(&Joined {
+            ca: ca.cert_der(),
+            cert,
+            crl: Vec::new(),
+            urls: vec!["wss://sm.example/link".into()],
+            name: "PC".into(),
+            name_given: true,
+            site_name: None,
+            tags: Default::default(),
+        })
+        .unwrap();
+    let whole = core.active_checked().unwrap().expect("the site");
+    for name in ["device.crt", LINK_FILE] {
+        let p = core.slot_dir(&slot).join(name);
+        let bytes = std::fs::read(&p).unwrap();
+        // (A folder in its place: there, and not readable as a file.)
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        assert!(core.active_checked().is_err(), "{name}");
+        assert!(p.is_dir(), "{name}: left where it is");
+        std::fs::remove_dir(&p).unwrap();
+        std::fs::write(&p, bytes).unwrap();
+        assert_eq!(core.active_checked().unwrap().as_ref(), Some(&whole));
+    }
+}
+
 /// The name is in the settings document only when it was set on purpose, and one there was:
 /// a default isn't taken for a set name once the computer is renamed, and a machine named as
 /// its computer keeps that name as set.

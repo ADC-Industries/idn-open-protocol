@@ -12,7 +12,6 @@ use idn_common::win::wide;
 use idn_vcam::shm;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::KernelStreaming::{
     IKsControl, IKsControl_Impl, KSIDENTIFIER, PINNAME_VIDEO_CAPTURE,
@@ -131,35 +130,11 @@ impl Shm {
         }
     }
 
-    /// The newest picture into `out` (NV12 of the camera's size): `None` if there is none
-    /// (no writer, or none for a while); `Some(false)` if every try met a picture being
-    /// written (`out` then holds a torn copy: the caller keeps its last one).
+    /// The newest picture into `out` ([`shm::read`]).
     fn read(&self, out: &mut [u8]) -> Option<bool> {
-        // SAFETY: the view is `len` bytes; the sequence number is 8-aligned at its offset.
-        unsafe {
-            let seq = &*(self.view.add(shm::OFF_SEQ) as *const AtomicU64);
-            let written = &*(self.view.add(shm::OFF_WRITTEN) as *const AtomicU64);
-            let w = written.load(Ordering::Acquire);
-            if w == 0 || GetTickCount64().saturating_sub(w) > shm::STALE_MS {
-                return None;
-            }
-            let n = out.len().min(self.len - shm::HEADER);
-            for _ in 0..3 {
-                let a = seq.load(Ordering::Acquire);
-                if a % 2 == 1 {
-                    std::thread::yield_now();
-                    continue;
-                }
-                std::ptr::copy_nonoverlapping(self.view.add(shm::HEADER), out.as_mut_ptr(), n);
-                // The copy's reads before the check (a seqlock reader's fence: ARM64 may
-                // otherwise let a torn copy pass).
-                std::sync::atomic::fence(Ordering::Acquire);
-                if seq.load(Ordering::Relaxed) == a {
-                    return Some(true);
-                }
-            }
-            Some(false)
-        }
+        // SAFETY: the view is `len` bytes, the header and a picture, and starts on a page. A
+        // plain Win32 call.
+        unsafe { shm::read(self.view, self.len, out, || GetTickCount64()) }
     }
 }
 

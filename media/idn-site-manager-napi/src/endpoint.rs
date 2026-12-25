@@ -549,13 +549,13 @@ impl NativeEndpoint {
         if let Some(s) = o.stun {
             config.off_site.stun = s.into_iter().filter(|s| !s.trim().is_empty()).collect();
         }
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(o.worker_threads.unwrap_or(2).clamp(1, 16) as usize)
-            .max_blocking_threads(o.max_blocking_threads.unwrap_or(32).clamp(4, 512) as usize)
-            .thread_name("idn-endpoint")
-            .enable_all()
-            .build()
-            .map_err(js_err)?;
+        let rt = idn_common::runtime::Builder::workers(
+            o.worker_threads.unwrap_or(2).clamp(1, 16) as usize
+        )
+        .max_blocking(o.max_blocking_threads.unwrap_or(32).clamp(4, 512) as usize)
+        .name("idn-endpoint")
+        .build()
+        .map_err(js_err)?;
         Ok(NativeEndpoint {
             inner: Arc::new(Inner {
                 config,

@@ -1,6 +1,7 @@
 //! The independent mixes each frame (§S.15), each at its own size; a mix's pictures sent on
 //! a thread of its own: one drawn on the GPU is read back there, when something wants its
-//! samples, so the frame clock never waits for the GPU.
+//! samples, so the frame clock never waits for the GPU; and a frame of a mix that follows
+//! the program, when made on the CPU, is scaled there.
 //! (On the frame clock a 2160p30 service's vertical mix waited 9–16 ms a frame for the
 //! GPU's queue, most of the frame's time.)
 
@@ -11,7 +12,7 @@ use super::*;
 pub(super) struct Mixes {
     /// The planes made from a mix's last shared picture of the other chroma (4:2:0, made
     /// 4:2:2 once and reused while it is shown; one in 4:2:2 is sent as it is).
-    planes: BTreeMap<u32, (std::sync::Weak<Frame>, Arc<Vec<Plane>>)>,
+    planes: BTreeMap<u32, SharedPlanes>,
     /// The mixes' outputs given the compositor's GPU (§E.27).
     #[cfg(feature = "gpu")]
     pub(super) gpu: std::collections::BTreeSet<u32>,
@@ -75,7 +76,19 @@ impl Mixes {
                     }
                     drawer.keep_mix = self.keep_on_gpu;
                 }
-                let composed = compose_mix(m, inputs, scene_defs, drawer, &views, at);
+                let composed = if m.follow {
+                    match compose_following(m, inputs, scene_defs, drawer, &views, at) {
+                        Following::Made(c) => c,
+                        // Its pictures as they are now: scaled on the mix's thread.
+                        Following::ToMake(f) => {
+                            drawer.keep_mix = false;
+                            tx.send(MixJob::Following(f, stamps));
+                            continue;
+                        }
+                    }
+                } else {
+                    compose_mix(m, inputs, scene_defs, drawer, &views, at)
+                };
                 drawer.keep_mix = false;
                 let planes = match composed {
                     #[cfg(feature = "gpu")]
@@ -85,27 +98,10 @@ impl Mixes {
                     }
                     // (In 4:2:2 always: a mix goes to receivers, §S.2a.)
                     Composed::Owned(f) => f.into_422().into_shared_planes(),
-                    // Passed through as it is: its own planes, shared.
-                    Composed::Shared(f) => match f.planes_shared(Some(S422)) {
-                        Some(p) => p,
-                        // The same picture as last frame: the same planes.
-                        None => match self.planes.get(id) {
-                            Some((last, p))
-                                if last.upgrade().is_some_and(|l| Arc::ptr_eq(&l, &f)) =>
-                            {
-                                p.clone()
-                            }
-                            _ => {
-                                // Converted once, straight into the planes.
-                                let p = match f.planes_copied(Some(S422)) {
-                                    Some(p) => Arc::new(p),
-                                    None => (*f).clone().into_422().into_shared_planes(),
-                                };
-                                self.planes.insert(*id, (Arc::downgrade(&f), p.clone()));
-                                p
-                            }
-                        },
-                    },
+                    // Passed through as it is, or converted once while it is shown.
+                    Composed::Shared(f) => {
+                        planes_of_shared(&f, S422, self.planes.entry(*id).or_default()).0
+                    }
                 };
                 let mut pf = planar(planes, m.width, m.height);
                 (pf.timecode, pf.timestamp) = (Some(stamps.0), Some(stamps.1));
@@ -117,7 +113,18 @@ impl Mixes {
     }
 }
 
+/// What a mix's pictures kept on the GPU are read back through.
+#[cfg(feature = "gpu")]
+pub(super) type MixReads = Arc<crate::frame::ReadBack>;
+/// (Without the GPU: nothing.)
+#[cfg(not(feature = "gpu"))]
+#[derive(Default)]
+pub(super) struct MixReads(());
+
 pub(super) enum MixJob {
+    /// A frame of a mix that follows the program, still to be made on the CPU, with the
+    /// frame's stamps (timecode, timestamp).
+    Following(FollowingFrame, (i64, i64)),
     /// Composed on the CPU, ready to send.
     Planes(PlanarFrame),
     /// Kept on the GPU, at its size, with the frame's stamps (timecode, timestamp).
@@ -135,24 +142,43 @@ impl MixSender {
     pub(super) fn new(out: Arc<Output>) -> MixSender {
         let (tx, rx) = std::sync::mpsc::sync_channel::<MixJob>(1);
         let o = out.clone();
-        #[cfg(feature = "gpu")]
-        let reads: Arc<crate::frame::ReadBack> = Arc::default();
+        let reads = MixReads::default();
         let spawned = std::thread::Builder::new()
             .name("idn-switcher-mix".into())
             .spawn(move || {
-                for job in rx {
-                    match job {
-                        MixJob::Planes(pf) => {
-                            let _ = o.send_planes(pf);
-                        }
-                        #[cfg(feature = "gpu")]
-                        MixJob::Gpu(f, (w, h), stamps) => {
-                            send_gpu(&o, f, (w, h), stamps, &reads);
-                            // (Nobody wants its samples for now: no buffers kept for it.)
-                            reads.let_go_unused();
+                let work = || {
+                    for job in &rx {
+                        match job {
+                            MixJob::Following(f, stamps) => {
+                                let (w, h) = f.size();
+                                let made = f.make(&reads);
+                                // (In 4:2:2 always: a mix goes to receivers, §S.2a.)
+                                let mut pf = planar(made.into_422().into_shared_planes(), w, h);
+                                (pf.timecode, pf.timestamp) = (Some(stamps.0), Some(stamps.1));
+                                let _ = o.send_planes(pf);
+                                #[cfg(feature = "gpu")]
+                                reads.let_go_unused();
+                            }
+                            MixJob::Planes(pf) => {
+                                let _ = o.send_planes(pf);
+                            }
+                            #[cfg(feature = "gpu")]
+                            MixJob::Gpu(f, (w, h), stamps) => {
+                                send_gpu(&o, f, (w, h), stamps, &reads);
+                                // (Nobody wants its samples for now: no buffers kept for it.)
+                                reads.let_go_unused();
+                            }
                         }
                     }
-                }
+                };
+                // (Started again after a panic, as the frame clock is: the mix goes on. It
+                // ends with its jobs.)
+                idn_common::heartbeat::keep_running(
+                    "a mix's sender",
+                    &AtomicBool::new(false),
+                    &idn_common::heartbeat::Heartbeat::new(),
+                    work,
+                );
             });
         if let Err(e) = spawned {
             idn_open_protocol::log::log(&format!("switcher: a mix's sender didn't start ({e})"));
@@ -167,23 +193,24 @@ impl MixSender {
     }
 }
 
+/// A mix's picture `f` kept on the GPU, read back through the mix's `reads`.
+#[cfg(feature = "gpu")]
+pub(super) fn read_kept(f: &Frame, reads: &MixReads) -> Frame {
+    match &f.gpu {
+        Some(g) => Frame::on_gpu(g.picture.clone(), g.hand.clone(), reads.clone()).pixels(),
+        None => f.pixels(),
+    }
+}
+
 /// A picture on the GPU: read back if something wants its samples (else only its sizes:
 /// the GPU's receivers, recorder and encoder take it there). `reads`: this mix's.
 #[cfg(feature = "gpu")]
-fn send_gpu(
-    o: &Output,
-    f: Frame,
-    (w, h): (usize, usize),
-    stamps: (i64, i64),
-    reads: &Arc<crate::frame::ReadBack>,
-) {
+fn send_gpu(o: &Output, f: Frame, (w, h): (usize, usize), stamps: (i64, i64), reads: &MixReads) {
     let Some(g) = f.gpu.clone() else { return };
     let from = g.picture.planes.clone();
     let wanted = o.samples_wanted();
     let planes = if wanted {
-        Frame::on_gpu(g.picture.clone(), g.hand.clone(), reads.clone())
-            .pixels()
-            .into_shared_planes()
+        read_kept(&f, reads).into_shared_planes()
     } else {
         Arc::new(
             from.iter()

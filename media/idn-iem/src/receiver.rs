@@ -353,7 +353,9 @@ impl Drop for Life {
         // No callback from here on (one under way waited for): the push channel's thread,
         // let go below, may still have an event before it sees the stop (queued then).
         set_callback(&self.core, None);
-        for t in self.threads.lock_ok().drain(..) {
+        // (Taken out first: the lock is free while they are waited for.)
+        let threads = std::mem::take(&mut *self.threads.lock_ok());
+        for t in threads {
             // The push channel's thread may sit in a blocking connect or request to a desk
             // gone away (5 s and more): let go, not waited for (a phone's UI thread froze
             // that long); it ends by itself at its next look at `stop`.

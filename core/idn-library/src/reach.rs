@@ -1,6 +1,7 @@
 //! Finding a library in the site and asking its machine.
 
 use super::*;
+use idn_open_protocol::channel::FileInfo;
 
 /// Answers nothing: a program's channel only reaches out.
 pub(super) struct Quiet;
@@ -43,6 +44,24 @@ impl Way {
         match self {
             Way::Channel(c) => c.request(host, kind, payload, timeout),
             Way::Streams(s) => s.request(kind, payload, timeout),
+        }
+    }
+
+    /// The file at `path` as upload `id` offers it. An error is this side's own: the file
+    /// gone, or not readable.
+    pub(super) fn describe(&self, id: &str, path: &Path) -> io::Result<FileInfo> {
+        match self {
+            Way::Channel(c) => c.file_info(id, path),
+            Way::Streams(_) => stream::describe(id, path),
+        }
+    }
+
+    /// The file at `path` pushed as `offer` ([`describe`](Self::describe)) to the library's
+    /// machine `host`: its answer; an error when there was none.
+    pub(super) fn push(&self, host: &str, offer: &FileInfo, path: &Path) -> io::Result<Reply> {
+        match self {
+            Way::Channel(c) => c.push(host, &offer.id, path, Duration::from_secs(10)),
+            Way::Streams(s) => s.push(offer, path),
         }
     }
 }
@@ -274,10 +293,18 @@ impl Library {
     }
 
     pub(super) fn ask(&self, kind: &str, payload: &[u8]) -> io::Result<Vec<u8>> {
-        match self
-            .way
-            .request(&self.host, kind, payload, Duration::from_secs(10))?
-        {
+        Self::answered(self.heard(kind, payload)?)
+    }
+
+    /// A request's answer, whatever it says; an error only when none came.
+    pub(super) fn heard(&self, kind: &str, payload: &[u8]) -> io::Result<Reply> {
+        self.way
+            .request(&self.host, kind, payload, Duration::from_secs(10))
+    }
+
+    /// What an answer gives, or why it says no.
+    pub(super) fn answered(reply: Reply) -> io::Result<Vec<u8>> {
+        match reply {
             Reply::Ok(b) => Ok(b),
             Reply::Error(e) => Err(io::Error::other(e)),
             Reply::Refused => Err(io::Error::new(

@@ -195,6 +195,8 @@ impl Large {
 
 /// How often [`start_when`] and [`start_while`] look whether the port is wanted.
 const START_LOOK: std::time::Duration = std::time::Duration::from_secs(3);
+/// How soon [`start_while`] sees its `stop` between two looks.
+const STOP_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
 /// After a failed start, the wait before the next: from the first, doubled each time up
 /// to the most.
 const START_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(3);
@@ -341,7 +343,12 @@ pub fn start_while(
                     }
                     _ => {}
                 }
-                std::thread::sleep(START_LOOK);
+                // In short sleeps: the port is let go soon after `stop`, not at the next
+                // look.
+                let looked = Instant::now();
+                while !stop.load(Ordering::Relaxed) && looked.elapsed() < START_LOOK {
+                    std::thread::sleep(STOP_LOOK);
+                }
             }
             if let Some(r) = running {
                 r.store(true, Ordering::Relaxed);
@@ -409,6 +416,35 @@ mod tests {
     use crate::SiteKeys;
     use idn_open_protocol::trust::pki::KeyFile;
     use idn_open_protocol::trust::token::{self, Claims, Scope};
+
+    /// Stopped, the followed port is free again at once, not at the next look.
+    #[test]
+    fn a_followed_port_is_let_go_when_stopped() {
+        let dir = idn_common::testing::TempDir::new("lan-follow-stop");
+        let port = idn_common::testing::test_port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        start_while(
+            &dir,
+            "data",
+            port,
+            stop.clone(),
+            Arc::new(|_: Request| Response::json("{}")),
+            || true,
+            move |s| {
+                let _ = tx.send(s.to_owned());
+            },
+        );
+        let said = rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        assert!(said.starts_with("on the network"), "{said}");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            idn_common::testing::wait_until(std::time::Duration::from_millis(1500), || {
+                TcpListener::bind(("0.0.0.0", port)).is_ok()
+            }),
+            "the port is still held"
+        );
+    }
 
     /// The larger bodies only from a request carrying a valid token.
     #[test]

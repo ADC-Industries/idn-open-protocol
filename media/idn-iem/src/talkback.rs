@@ -132,7 +132,7 @@ impl VoiceInfo {
 }
 
 /// What [`Talkback::connect`] is given.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct TalkbackConfig {
     pub voice: VoiceInfo,
     /// A site token for IDN Voice (`idn1.…`, audience engine `app:voice`).
@@ -146,6 +146,29 @@ pub struct TalkbackConfig {
     /// The app's name and version (shown to the server).
     pub app: String,
     pub app_version: String,
+}
+
+impl std::fmt::Debug for TalkbackConfig {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            voice,
+            token: _,
+            channel,
+            password: _,
+            app,
+            app_version,
+        } = self;
+        f.debug_struct("TalkbackConfig")
+            .field("voice", voice)
+            .field("token", &format_args!("…"))
+            .field("channel", channel)
+            .field("password", &self.password.as_ref().map(|_| "…"))
+            .field("app", app)
+            .field("app_version", app_version)
+            .finish()
+    }
 }
 
 impl TalkbackConfig {
@@ -534,7 +557,9 @@ impl Talkback {
         }
         i.client.close();
         let inside = self.worker_id == Some(std::thread::current().id());
-        if let Some(w) = self.worker.lock_ok().take()
+        // (Taken out first: the lock is free while it is waited for.)
+        let worker = self.worker.lock_ok().take();
+        if let Some(w) = worker
             && !inside
         {
             let _ = w.join();
@@ -727,14 +752,14 @@ impl Inner {
                 }
             },
             // (A refused talk no longer held: an old one the client sent again.)
-            VoiceEvent::Error { what, error } if what.as_deref() == Some("talk") => {
+            VoiceEvent::Error { what, error, .. } if what.as_deref() == Some("talk") => {
                 if st.asked {
                     self.talk_over(st, error, out);
                 }
             }
             // (Leaving a channel that changed its id: nothing the app needs.)
             VoiceEvent::Error { what, .. } if what.as_deref() == Some("leave") => {}
-            VoiceEvent::Error { what, error } if what.as_deref() == Some("join") => {
+            VoiceEvent::Error { what, error, .. } if what.as_deref() == Some("join") => {
                 let reason = format!("{}: {error}", self.channel);
                 self.refused(st, reason, out);
             }
@@ -865,3 +890,19 @@ fn find_channel(channels: &Value, name: &str) -> Result<u32, String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn a_debug_line_has_no_secret() {
+        let config = TalkbackConfig {
+            token: "hunter2".into(),
+            password: Some("hunter2".into()),
+            ..Default::default()
+        };
+        let line = format!("{:?}", config);
+        assert!(!line.contains("hunter2"), "{line}");
+    }
+}

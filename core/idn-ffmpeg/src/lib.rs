@@ -39,6 +39,10 @@ mod ffi;
 pub mod gateway;
 #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
 mod gpu_convert;
+// (Used by what keeps pictures on the GPU: not all of it is on every system.)
+#[cfg(feature = "gpu")]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+mod gpu_planes;
 mod h264;
 pub mod ingest;
 mod live;
@@ -51,6 +55,8 @@ pub mod player;
 pub mod remote;
 pub mod screens;
 pub mod sitelink;
+#[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+mod surfaces;
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 mod va_gpu;
 #[cfg(feature = "voice")]

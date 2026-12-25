@@ -121,7 +121,7 @@ impl BlockCtx {
 }
 
 pub(super) fn read_dc_diff(r: &mut BitReader, comp: usize) -> Result<i32, DecodeError> {
-    let lut = if comp == 1 || comp == 2 {
+    let lut = if is_chroma(comp) {
         dc_chroma_lut()
     } else {
         dc_luma_lut()
@@ -268,30 +268,4 @@ pub(super) fn stream_done() {
     unsafe {
         std::arch::x86_64::_mm_sfence()
     };
-}
-
-/// Every MB row's chunk, located by its size (§3.3.2): rows are independent, so they can
-/// then be decoded in parallel.
-pub(super) fn row_chunks(payload: &[u8], rows: usize) -> Result<Vec<&[u8]>, DecodeError> {
-    if payload.len() < 8 || (payload.len() - 8) / 4 < rows {
-        return Err(DecodeError::Truncated);
-    }
-    let mut chunks = Vec::with_capacity(rows);
-    let mut pos = 8;
-    for _ in 0..rows {
-        if payload.len() - pos < 3 {
-            return Err(DecodeError::Truncated);
-        }
-        let size = u24(&payload[pos..]);
-        if size < 4 || size > payload.len() - pos {
-            return Err(DecodeError::BadSize);
-        }
-        chunks.push(&payload[pos + 3..pos + size]);
-        pos += size;
-    }
-    Ok(chunks)
-}
-
-pub(super) fn u24(b: &[u8]) -> usize {
-    b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16
 }

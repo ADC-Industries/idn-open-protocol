@@ -84,7 +84,7 @@ const USAGE: &str = "usage: idn recv <ip[:port] | \"HOST (source)\"> [--out DIR]
          \x20               [--name NAME] [--iface IPV4] [--low] [--legacy]\n\
          \x20               [--transport link,quic,tcp,udp,multicast | inline] [--frame-streams] [--regions] [--max-size WxH] [--quic-port P]\n\
          \x20               [--server HOST[:PORT] [--advertise]] [--no-reconnect] [--baseline-audio]\n\
-         \x20               [--passphrase TEXT | env IDN_PASSPHRASE] [--require-encryption] [--sticky-file PATH] [--no-node] [--precise] [--no-420]\n\
+         \x20               [--passphrase TEXT|-|@FILE | env IDN_PASSPHRASE] [--require-encryption] [--sticky-file PATH] [--no-node] [--precise] [--no-420]\n\
          \x20               [--tally program|preview|both|off] [--rgba N] [--sdr-white NITS]\n\
          \x20               [--threads N (decoding threads, default: the IDN Node's setting, else cores up to 6)] [--serial-decode] [--skip-late]\n\
          \x20               (pictures are written to DIR, default idn-recv-out, only with --out or --max-frames)\n\

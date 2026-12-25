@@ -202,10 +202,33 @@ const OPTIONS = {
   FeaturesChange: ['voice', 'messaging', 'data'],
 };
 
-/** Refuses an option of `given` that `kind` doesn't have, naming it after `at`. */
+/**
+ * Refuses a `given` that is no object; `what` names it and `fields` are those it takes.
+ * (The addon refused none or null with JavaScript's own words and the code `internal`, and
+ * took a text or a number for an object with nothing set.)
+ */
+function anObject(what, given, fields) {
+  if (given === null || typeof given !== 'object' || Array.isArray(given)) {
+    throw new IdnError(0, `${what}: an object is needed (${fields.join(', ')})`, null, 'bad_request');
+  }
+}
+
+/**
+ * Refuses a `file` that is no path; `what` names the method. (With none, `putFile` sent an
+ * empty body, which took the kept file's place.)
+ */
+function aFile(what, file) {
+  if (typeof file !== 'string' || file === '') {
+    throw new IdnError(0, `${what}: the path of a file is needed`, null, 'bad_request');
+  }
+}
+
+/**
+ * Refuses a `given` that is no object, and an option of it that `kind` doesn't have, naming
+ * it after `at`. (One that may be left out is looked at only when it is there.)
+ */
 function known(kind, given, at = '') {
-  // (Not an object: the addon refuses it.)
-  if (given === null || typeof given !== 'object') return;
+  anObject(kind, given, OPTIONS[kind]);
   const no = Object.keys(given).find((k) => !OPTIONS[kind].includes(k));
   if (no !== undefined) {
     throw new IdnError(0, `${at}${no}: no such option (${OPTIONS[kind].join(', ')})`, null, 'bad_request');
@@ -224,7 +247,7 @@ class Endpoint {
   /** Makes the endpoint; `start()` runs it. `Endpoint.open()` does both. */
   constructor(options) {
     known('EndpointOptions', options);
-    known('StoreOptions', options?.store, 'store.');
+    if (options.store != null) known('StoreOptions', options.store, 'store.');
     this.#native = now(() => new native.NativeEndpoint(options));
   }
 
@@ -256,8 +279,10 @@ class Endpoint {
    * when empty) for a 2xx status, else rejects with an IdnError carrying `status`.
    */
   async request(method, apiPath, body, opts = {}) {
+    const fromFile = opts.file !== undefined;
+    if (fromFile) aFile('request', opts.file);
     const r = await later(() =>
-      opts.file
+      fromFile
         ? this.#native.requestFile(method, apiPath, opts.file)
         : this.#native.request(method, apiPath, body ?? null, opts.text ?? null),
     );
@@ -442,7 +467,8 @@ class Endpoint {
     return this.#answer({ status: r.status, body });
   }
   /** The file at path `file` kept as `id`, streamed from disk → { id, name, size, sha256 }. */
-  putFile(id, file, { name } = {}) {
+  async putFile(id, file, { name } = {}) {
+    aFile('putFile', file);
     return this.request('PUT', `/api/files/${enc(id)}${query({ name })}`, null, { file });
   }
   removeFile(id) {
@@ -545,7 +571,8 @@ class Endpoint {
     return this.request('GET', '/api/releases');
   }
   /** A signed release file (`idn-release make --product example-player …`) from disk. */
-  addRelease(file) {
+  async addRelease(file) {
+    aFile('addRelease', file);
     return this.request('PUT', '/api/releases', null, { file });
   }
   removeRelease(product, version) {
@@ -560,7 +587,9 @@ class Endpoint {
    * well; `false`: all at once. Another option is refused: one left unread that says which
    * machines would send the update to all of them.
    */
-  async offerUpdate({ product, version, to = 'all', when = 'now', staged = true, ...others }) {
+  async offerUpdate(opts) {
+    anObject('offerUpdate', opts, ['product', 'version', 'to', 'when', 'staged']);
+    const { product, version, to = 'all', when = 'now', staged = true, ...others } = opts;
     const [other] = Object.keys(others);
     if (other !== undefined) {
       const why = `offerUpdate: unknown option \`${other}\`, expected one of: product, version, to, when, staged`;
@@ -605,7 +634,9 @@ class Endpoint {
     return this.request('GET', '/api/users');
   }
   /** { name, password?, role? }: made, or what is given changed. */
-  setUser({ name, password, role }) {
+  async setUser(user) {
+    anObject('setUser', user, ['name', 'password', 'role']);
+    const { name, password, role } = user;
     return this.request('POST', '/api/users', { name, password, role });
   }
   removeUser(name) {
@@ -679,6 +710,8 @@ class Endpoint {
    * Node's `server.on('upgrade', …)`.
    */
   handleUpgrade(req, socket, head) {
+    // Gone before it was handed over: its 'close' doesn't come again.
+    if (socket.destroyed) return;
     const { host, port } = this.linkAddress;
     if (!port) {
       socket.destroy();
@@ -771,6 +804,8 @@ class Endpoint {
    * For Node's `server.on('request', …)` or a framework's raw `req` / `res`.
    */
   handleRequest(req, res) {
+    // Gone before it was handed over: its 'close' doesn't come again.
+    if (res.destroyed) return;
     const { host, port } = this.linkAddress;
     this.#answering.add(res);
     res.once('close', () => this.#answering.delete(res));
@@ -906,7 +941,7 @@ function markRestored(store) {
  */
 function openDoor(addr, opts) {
   return later(() => {
-    known('DoorOptions', opts, 'openDoor: ');
+    if (opts != null) known('DoorOptions', opts, 'openDoor: ');
     return native.openDoor(addr, opts ?? null);
   });
 }

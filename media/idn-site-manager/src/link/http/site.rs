@@ -100,14 +100,14 @@ pub(super) async fn machine_values(
     let Some(m) = app.sm.machine_now(&fp) else {
         return err(StatusCode::NOT_FOUND, "no such machine");
     };
-    let prefix = format!("idn/{}/v/", m.topic);
     let mut out = serde_json::Map::new();
-    for msg in app.sm.broker().retained_matching(&format!("{prefix}#")) {
-        // The prefix taken once: a name that itself starts with it keeps it.
-        let name = msg
-            .topic
-            .strip_prefix(prefix.as_str())
-            .unwrap_or(msg.topic.as_str())
+    for msg in app
+        .sm
+        .broker()
+        .retained_matching(&idn_mqtt::topic::values(&m.topic))
+    {
+        let name = idn_mqtt::topic::value_of(&msg.topic)
+            .map_or(msg.topic.as_str(), |(_, name)| name)
             .to_owned();
         out.insert(
             name,

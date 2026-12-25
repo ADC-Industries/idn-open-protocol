@@ -19,6 +19,15 @@ pub const HLG_A: f64 = 0.17883277;
 pub const HLG_B: f64 = 0.28466892;
 /// HLG c.
 pub const HLG_C: f64 = 0.55991073;
+/// The HLG display every mapping here assumes (BT.2100, BT.2408): its peak in nits.
+pub const HLG_PEAK: f64 = 1000.0;
+/// And its system gamma.
+pub const HLG_GAMMA: f64 = 1.2;
+/// The power of the scene's luminance in its OOTF's gain: gamma less 1.
+pub const HLG_OOTF_POWER: f64 = 0.2;
+/// The most linear light a tone map to SDR takes, 1.0 the SDR white: anything brighter
+/// clips to white whatever the primaries do.
+pub const LIGHT_MOST: f64 = 8.0;
 /// BT.2020's luma weights: Kr.
 pub const KR_2020: f64 = 0.2627;
 /// BT.2020 Kb.
@@ -29,6 +38,12 @@ pub const M709_2020: [[f64; 3]; 3] = [
     [0.069_097, 0.919_540, 0.011_362],
     [0.016_391, 0.088_013, 0.895_595],
 ];
+
+/// BT.2020 → BT.709 primaries, linear light (rows: R, G, B out): the tone map's own
+/// fixed-point matrix as numbers, for the shaders.
+pub fn m2020_709() -> [[f64; 3]; 3] {
+    super::BT2020_TO_709.map(|r| r.map(|v| v as f64 / 2048.0))
+}
 
 /// ST 2084 EOTF: PQ signal 0–1 → nits.
 pub fn pq_eotf(v: f64) -> f64 {
@@ -60,14 +75,16 @@ pub fn hlg_inverse_oetf(v: f64) -> f64 {
     }
 }
 
-/// The constants above as WGSL, for a shader to start with (`PQ_M1` …, `KR`, `KB`,
-/// `M709_2020` as a mat3x3 of rows).
+/// The constants above as WGSL, for a shader to start with (`PQ_M1` …, `HLG_A` …,
+/// `LIGHT_MOST`, `KR`, `KB`, `M709_2020` as three rows).
 pub fn wgsl() -> String {
     let m = M709_2020;
     format!(
         "const PQ_M1: f32 = {PQ_M1:?};\nconst PQ_M2: f32 = {PQ_M2:?};\nconst PQ_C1: f32 = {PQ_C1:?};\n\
          const PQ_C2: f32 = {PQ_C2:?};\nconst PQ_C3: f32 = {PQ_C3:?};\nconst HLG_A: f32 = {HLG_A:?};\n\
-         const HLG_B: f32 = {HLG_B:?};\nconst HLG_C: f32 = {HLG_C:?};\nconst KR: f32 = {KR_2020:?};\n\
+         const HLG_B: f32 = {HLG_B:?};\nconst HLG_C: f32 = {HLG_C:?};\n\
+         const HLG_PEAK: f32 = {HLG_PEAK:?};\nconst HLG_OOTF_POWER: f32 = {HLG_OOTF_POWER:?};\n\
+         const LIGHT_MOST: f32 = {LIGHT_MOST:?};\nconst KR: f32 = {KR_2020:?};\n\
          const KB: f32 = {KB_2020:?};\n\
          const M709_2020_R0: vec3<f32> = vec3<f32>({:?}, {:?}, {:?});\n\
          const M709_2020_R1: vec3<f32> = vec3<f32>({:?}, {:?}, {:?});\n\

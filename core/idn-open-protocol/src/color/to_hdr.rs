@@ -19,6 +19,7 @@
 
 use crate::color::Transfer;
 use crate::ext::ColorInfo;
+use crate::shq::Plane16;
 
 /// BT.709 → BT.2020 primaries, linear light (BT.2087), and BT.2020's luma weights
 /// (`transfer`'s, as f32).
@@ -32,9 +33,6 @@ const M709_2020: [[f32; 3]; 3] = {
 };
 const KR: f32 = super::transfer::KR_2020 as f32;
 const KB: f32 = super::transfer::KB_2020 as f32;
-/// The HLG display the mapping assumes (BT.2408: 1000 nits) and its system gamma.
-const HLG_PEAK: f64 = 1000.0;
-const HLG_GAMMA: f64 = 1.2;
 const N: usize = 4096;
 /// The output tables' size (over the square root of light): read without interpolating.
 const NO: usize = 16384;
@@ -56,6 +54,7 @@ pub fn hdr_color_info(transfer: Transfer) -> ColorInfo {
     }
 }
 
+use super::transfer::{HLG_GAMMA, HLG_PEAK};
 pub(crate) use super::transfer::{hlg_oetf, pq_inverse_eotf};
 
 /// One pixel exactly (f64), for tests and as the reference: 8-bit Y'CbCr (BT.709,
@@ -273,7 +272,8 @@ impl ToHdr {
         h: usize,
         threads: usize,
     ) -> Vec<u16> {
-        let mut out = vec![0u16; p216_len(w, h)];
+        // (Every sample is written, by `rows` or band by band.)
+        let mut out = Plane16::buffer(p216_len(w, h));
         let threads = threads.clamp(1, 16).min(h.max(1));
         if threads == 1 {
             self.rows((y, cb, cr), w, h, 0..h, &mut out);
@@ -287,7 +287,7 @@ impl ToHdr {
         crate::pool::for_each(bands, |t, (yb, cbnd)| {
             let start = t * per;
             let rows = yb.len() / w.max(1);
-            let mut band = vec![0u16; p216_len(w, rows)];
+            let mut band = Plane16::buffer(p216_len(w, rows));
             // Rows start..start+rows, as a picture of their own.
             let cw = w.div_ceil(2);
             let (yy, bb, rr) = (
@@ -298,6 +298,12 @@ impl ToHdr {
             self.rows((yy, bb, rr), w, rows, 0..rows, &mut band);
             yb.copy_from_slice(&band[..rows * w]);
             cbnd.copy_from_slice(&band[rows * w..]);
+            Plane16 {
+                width: w,
+                height: 2 * rows,
+                data: band,
+            }
+            .recycle();
         });
         out
     }
@@ -367,6 +373,22 @@ mod tests {
         let one = t.picture(&y, &cb, &cr, w, h, 1);
         assert_eq!(one.len(), p216_len(w, h));
         assert_eq!(one, t.picture(&y, &cb, &cr, w, h, 5));
+        // Made in memory a larger picture left: the same.
+        for left in [0x5a5a, 0xa5a5] {
+            for threads in [1, 5] {
+                // (What was kept before is taken out first.)
+                (0..8).for_each(|_| drop(Plane16::buffer(1)));
+                for _ in 0..6 {
+                    Plane16 {
+                        width: 1 << 18,
+                        height: 1,
+                        data: vec![left; 1 << 18],
+                    }
+                    .recycle();
+                }
+                assert_eq!(one, t.picture(&y, &cb, &cr, w, h, threads));
+            }
+        }
         // Row 3's second pair: its Cb at 2 × (pair) in the chroma half.
         let e = to_hdr_exact(
             y[3 * w + 2],

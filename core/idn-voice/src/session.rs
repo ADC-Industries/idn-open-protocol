@@ -11,9 +11,11 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use idn_common::code::{Code, Refusal};
 use idn_voice_audio::reason;
+use idn_web::limits::{LOGIN_BUSY, caught};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// JSON messages waiting for one connection past which it is closed rather than any
@@ -738,34 +740,31 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             // (§V.3), checked off the runtime, a few at once. Only a wrong
             // password stays counted: a full or missing channel isn't a guess.
             if password.is_some() {
-                use idn_web::{LoginRefused, NoCheck};
-                let mut other: Option<Refusal> = None;
-                let h = hub.clone();
+                use idn_web::LoginRefused;
+                // What the check said that is no wrong password.
+                let other = Arc::new(OnceLock::new());
+                let (h, said) = (hub.clone(), other.clone());
                 let r = voice
                     .logins
                     .fails
-                    .check_as_async(client, &format!("channel:{c}"), async {
-                        match voice
-                            .logins
-                            .checks
-                            .run(move || h.join(sid, c, password.as_deref()))
-                            .await
-                        {
-                            Ok(Ok(())) => Ok(()),
-                            Ok(Err(e)) if e.code == Code::CodeWrong => Err(LoginRefused::Wrong),
-                            // Taken back, unchecked as far as the limits go.
-                            Ok(Err(e)) => {
-                                other = Some(e);
-                                Err(LoginRefused::TooMany)
-                            }
-                            // No turn in time: answered as too many tries.
-                            Err(NoCheck::Busy) => Err(LoginRefused::TooMany),
-                            Err(NoCheck::Failed) => {
-                                other = Some(Code::Internal.why("join failed"));
-                                Err(LoginRefused::TooMany)
-                            }
-                        }
-                    })
+                    .check_in_turn_async(
+                        client,
+                        Some(&format!("channel:{c}")),
+                        &voice.logins.checks,
+                        move || {
+                            let e = match caught(|| h.join(sid, c, password.as_deref())) {
+                                Ok(Ok(())) => return Ok(()),
+                                Ok(Err(e)) if e.code == Code::CodeWrong => {
+                                    return Err(LoginRefused::Wrong);
+                                }
+                                Ok(Err(e)) => e,
+                                Err(_) => Code::Internal.why("join failed"),
+                            };
+                            // Taken back: unchecked as far as the limits go.
+                            let _ = said.set(e);
+                            Err(LoginRefused::Busy)
+                        },
+                    )
                     .await;
                 return match r {
                     Ok(()) => None,
@@ -774,9 +773,12 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
                     }
                     Err(LoginRefused::TooMany) => Some(join_err(
                         c,
-                        &other
-                            .unwrap_or_else(|| Code::TooMany.why("too many tries; wait a minute")),
+                        &Code::TooMany.why("too many tries; wait a minute"),
                     )),
+                    Err(LoginRefused::Busy) => Some(match other.get() {
+                        Some(e) => join_err(c, e),
+                        None => join_err(c, &Code::Busy.why(LOGIN_BUSY)),
+                    }),
                 };
             }
             hub.join(sid, c, None).err().map(|e| join_err(c, &e))
@@ -919,10 +921,66 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
 
 #[cfg(test)]
 mod tests {
-    use super::{AppOut, PerSecond, err, reference};
+    use super::{AppOut, PerSecond, command, err, reference};
     use crate::data::{DataQueue, Item};
+    use crate::{Host, LoginRefused, User, Voice, VoiceConfig};
     use idn_common::code::Code;
     use serde_json::json;
+    use std::net::IpAddr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct NoUsers;
+
+    impl Host for NoUsers {
+        fn session_user(&self, _: &axum::http::HeaderMap) -> Option<User> {
+            None
+        }
+        fn login(&self, _: &str, _: &str, _: IpAddr) -> Result<User, LoginRefused> {
+            Err(LoginRefused::Wrong)
+        }
+        fn users(&self) -> Vec<User> {
+            Vec::new()
+        }
+        fn audit(&self, _: &str, _: &str, _: serde_json::Value) {}
+    }
+
+    /// A channel's password that got no turn to be checked is refused as busy, however often
+    /// it is tried: never as too many tries, and nothing is counted.
+    #[tokio::test]
+    async fn a_join_with_no_turn_in_time_is_busy() {
+        let d = idn_common::testing::TempDir::new("voice-join-busy");
+        let mut v = Voice::start(VoiceConfig::new(d.to_path_buf()), Arc::new(NoUsers)).unwrap();
+        let mut logins = crate::http::Logins::default();
+        logins.checks = idn_web::PasswordChecks::new(1).with_wait(Duration::from_millis(20));
+        v.logins = Arc::new(logins);
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let l = v.logins.clone();
+        let held = std::thread::spawn(move || {
+            l.checks
+                .run_blocking(|| {
+                    started_tx.send(()).unwrap();
+                    go_rx.recv().ok();
+                })
+                .unwrap();
+        });
+        started_rx.recv().unwrap();
+        let ip = IpAddr::from([10, 0, 0, 1]);
+        let join = json!({"t": "join", "channel": 1, "password": "abc"});
+        for _ in 0..7 {
+            assert_eq!(
+                command(&v, 1, &join, ip).await,
+                Some(json!({
+                    "t": "error", "what": "join", "channel": 1,
+                    "error": "busy: try again in a moment", "code": "busy"
+                }))
+            );
+        }
+        assert!(v.logins.fails.allowed(ip));
+        go_tx.send(()).unwrap();
+        held.join().unwrap();
+    }
 
     /// An error has its code beside its words, and the command's `ref` where it is a number
     /// or a short text.

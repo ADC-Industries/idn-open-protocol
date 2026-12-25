@@ -147,7 +147,7 @@ pub(super) fn process(
             rgba_to_planes
         };
         let p = Arc::new(convert(rgba, w, h, stride, fourcc, alpha, &cfg.color));
-        st.last = Some(LastFrame {
+        let last = st.last.replace(LastFrame {
             rgba: rgba.clone(),
             width: w,
             height: h,
@@ -157,6 +157,10 @@ pub(super) fn process(
             bgr,
             planes: p.clone(),
         });
+        // The replaced picture's memory for the next one's, once nothing sends it still.
+        if let Some(planes) = last.and_then(|l| Arc::try_unwrap(l.planes).ok()) {
+            planes.into_iter().for_each(Plane::recycle);
+        }
         p
     };
     *shared.layout.lock_ok() = Some(fourcc);

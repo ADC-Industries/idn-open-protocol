@@ -25,7 +25,9 @@ impl Service {
         };
         let kept = match place {
             "input" => self.input_to_keep(&v[place]),
-            "destination" => v[place].as_str().and_then(Self::destination_to_keep),
+            "destination" => v[place]
+                .as_str()
+                .and_then(|id| self.destination_to_keep(id)),
             "stream" => v[place]
                 .as_u64()
                 .and_then(|id| self.streams.urls.lock_ok().get(&id).cloned())

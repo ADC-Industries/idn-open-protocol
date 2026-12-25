@@ -1102,27 +1102,16 @@ impl LibraryServer {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let session: Value =
-            idn_common::fsutil::read_capped(&dir.join(rec::SESSION), rec::SESSION_MAX)
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .ok_or("the recording's manifest can't be read")?;
-        let rate = session["rate"]
-            .as_u64()
-            .and_then(|r| u32::try_from(r).ok())
-            .unwrap_or(0);
+        let manifest = rec::RecordingFolder::new(&dir)
+            .manifest()
+            .map_err(|_| "the recording's manifest can't be read")?;
+        let rate = manifest.rate().unwrap_or(0);
         let set = self.play_settings();
         let mut tracks = Vec::new();
         let mut missing = Vec::new();
-        for (k, t) in session["tracks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(rec::TRACKS_MAX)
-            .enumerate()
-        {
-            let label = t["name"].as_str().unwrap_or("").to_owned();
-            let Some(file) = t["file"].as_str().filter(|f| rec::plain(f)) else {
+        for (k, t) in manifest.tracks().take(rec::TRACKS_MAX).enumerate() {
+            let label = t.name().unwrap_or("").to_owned();
+            let Some(file) = t.file() else {
                 missing.push(label);
                 continue;
             };

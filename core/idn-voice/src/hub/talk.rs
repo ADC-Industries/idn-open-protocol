@@ -392,8 +392,10 @@ impl Hub {
     /// calls this first: the hub itself may be held a little longer, by its routes in a
     /// server that stops after it. It waits for the disk and the store; with a store that
     /// doesn't answer, each file is whole and its note complete before the wait for the
-    /// store, so the next start lists it whatever becomes of its entry.
+    /// store, so the next start lists it whatever becomes of its entry. The clean-up ends too
+    /// (waited for at most [`cleanup::STOP_WAIT`]).
     pub fn finish_recordings(&self) {
+        let cleaning = self.cleaner.stop();
         {
             let mut st = self.st.lock_ok();
             st.stopping = true;
@@ -411,6 +413,9 @@ impl Hub {
         // (The entries wait for their files, and this for the entries. One that can't be
         // written now has been told in the log, and its file is closed all the same.)
         let _ = self.store.flush();
+        if let Some(c) = cleaning {
+            c.wait();
+        }
     }
 
     pub(super) fn stop_talk_locked(&self, st: &mut State, id: Sid, why: &str) {

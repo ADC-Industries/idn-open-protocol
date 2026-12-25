@@ -1,8 +1,17 @@
+use super::owed::{OWED_EACH, keep_owed, owed_before};
+use super::plan::{Alike, Here, Version, plan, several, sha256_here, state_at, todo};
+use super::work::{Patience, free_among, restore_with};
 use super::*;
 use crate::Remote;
+use crate::backup::READABLE_INDEX;
 use crate::sources::unlisted;
 use idn_rclone::FolderPlace;
-use std::time::Duration;
+use idn_rclone::place::Entry;
+use idn_rclone::walk::modified_of;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::AtomicUsize;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 fn put(dir: &Path, rel: &str, body: &str, modified: u64) {
     let p = under(dir, rel);
@@ -438,10 +447,10 @@ fn a_restore_says_what_it_cant_do_and_ends_at_a_stop() {
     // are in the copy: not taken for deleted here before a restore ends whole.
     assert_eq!(done.owed, 3);
     assert_eq!(
-        owed_rules(&d.join("owed.json")),
+        owed_rules(&d.join("owed.json")).unwrap(),
         ["/.library/trash/x", "/a.txt", "/songs/b.txt"]
     );
-    assert!(owed_rules(&d.join("none.json")).is_empty());
+    assert!(owed_rules(&d.join("none.json")).unwrap().is_empty());
     // (Many: their top folders instead.)
     let many: Vec<String> = (0..=OWED_EACH)
         .map(|i| format!("songs [a]/{i}.txt"))
@@ -449,7 +458,7 @@ fn a_restore_says_what_it_cant_do_and_ends_at_a_stop() {
         .collect();
     std::fs::write(d.join("many.json"), json!(many).to_string()).unwrap();
     assert_eq!(
-        owed_rules(&d.join("many.json")),
+        owed_rules(&d.join("many.json")).unwrap(),
         [r"/songs \[a\]/**", "/top.txt"]
     );
     // (Of a library's own folder, the folders in it: never the index with them.)
@@ -459,7 +468,7 @@ fn a_restore_says_what_it_cant_do_and_ends_at_a_stop() {
         .collect();
     std::fs::write(d.join("side.json"), json!(many).to_string()).unwrap();
     assert_eq!(
-        owed_rules(&d.join("side.json")),
+        owed_rules(&d.join("side.json")).unwrap(),
         ["/.library/facts.json", "/.library/thumbs/**"]
     );
     // The days a copy can be restored as of.
@@ -470,6 +479,46 @@ fn a_restore_says_what_it_cant_do_and_ends_at_a_stop() {
     put(&target, "x/a.tar.gz", "n", 1);
     assert_eq!(beside(&target, ".notes"), ".notes (2)");
     assert_eq!(beside(&target, "x/a.tar.gz"), "x/a.tar (2).gz");
+}
+
+/// A list of what is owed that can't be read is an error each time it is asked for, and is
+/// left where it is: never nothing owed.
+#[test]
+fn what_is_owed_and_cant_be_read_is_an_error() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-owed-unread");
+    let (blocked, damaged) = (d.join("blocked.json"), d.join("damaged.json"));
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(&damaged, r#"["a.txt", "#).unwrap();
+    for file in [&blocked, &damaged] {
+        for _ in 0..2 {
+            let e = owed_rules(file).unwrap_err().to_string();
+            assert!(e.contains(&file.display().to_string()), "{e}");
+            assert!(file.exists());
+        }
+    }
+    // A restore begins all the same where the list is only damaged.
+    assert!(owed_before(&blocked).is_err());
+    assert!(owed_before(&damaged).unwrap().is_empty());
+    assert!(damaged.exists(), "until the new one is there");
+}
+
+/// A damaged list is set aside once a restore puts its own in its place, or owes nothing.
+#[test]
+fn a_damaged_list_of_what_is_owed_is_set_aside_by_the_next() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-owed-damaged");
+    for owed in [BTreeSet::from(["b.txt".to_owned()]), BTreeSet::new()] {
+        let file = d.join(format!("owed-{}.json", owed.len()));
+        std::fs::write(&file, r#"["a.txt", "#).unwrap();
+        // (Its own list written over by the next one isn't a damaged one.)
+        for _ in 0..2 {
+            keep_owed(&file, &owed);
+            assert_eq!(owed_rules(&file).unwrap().len(), owed.len());
+            assert_eq!(file.exists(), !owed.is_empty());
+            let copies = idn_common::fsutil::set_aside_copies(&file);
+            assert_eq!(copies.len(), 1, "{copies:?}");
+            assert_eq!(std::fs::read(&copies[0]).unwrap(), br#"["a.txt", "#);
+        }
+    }
 }
 
 /// A file coming in beside one of its name passes over a place another file of the copy
@@ -989,7 +1038,7 @@ fn a_destination_that_goes_away_is_waited_for_and_then_given_up_once() {
     assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
     assert!(done.failed[0].contains("run the restore again"));
     assert_eq!((done.fetched, done.owed, done.stopped), (1, 3, false));
-    assert_eq!(owed_rules(&owed), ["/b.txt", "/c.txt", "/d.txt"]);
+    assert_eq!(owed_rules(&owed).unwrap(), ["/b.txt", "/c.txt", "/d.txt"]);
     // Run again: the rest.
     let done = run(&place(&dest), &target, Duration::ZERO);
     assert_eq!((done.fetched, done.owed), (3, 0), "{:?}", done.failed);
@@ -1312,4 +1361,265 @@ fn several_at_once_are_each_done_once_and_end_together() {
     assert_eq!(e.to_string(), "no");
     let e = several(2, 1000, &|| true, &one, &mut |_, _| Ok(())).unwrap_err();
     assert_eq!(trouble(&e), Trouble::Stopped);
+}
+
+/// The plan is told from the two lists alone: what is the same, missing, different and only
+/// here, a name in another case where the place takes the two for one, and files of one
+/// size by what was told of their content.
+#[test]
+fn what_there_is_to_do_is_told_from_two_lists() {
+    let copy = || -> BTreeMap<String, Version> {
+        [
+            ("Case.txt", 3, JAN2),
+            ("differs.txt", 5, JAN2),
+            ("missing.txt", 7, JAN2),
+            ("same.txt", 2, JAN2),
+        ]
+        .into_iter()
+        .map(|(path, size, modified)| {
+            let at = format!("current/{path}");
+            (path.to_owned(), Version { at, size, modified })
+        })
+        .collect()
+    };
+    let here = || -> BTreeMap<String, Here> {
+        [
+            ("cASE.txt", 3, JAN2),
+            ("differs.txt", 5, JAN2 + 60),
+            ("only.txt", 1, JAN2),
+            ("same.txt", 2, JAN2 + 1),
+        ]
+        .into_iter()
+        .map(|(path, size, modified)| (path.to_owned(), Here { size, modified }))
+        .collect()
+    };
+    let names = |l: &[(String, Version)]| l.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();
+    let t = plan(copy(), here(), &Alike::default());
+    assert_eq!(names(&t.fetch), ["Case.txt", "missing.txt"]);
+    assert_eq!(names(&t.differing), ["differs.txt"]);
+    assert_eq!(names(&t.same), ["same.txt"]);
+    assert_eq!(t.only_here, ["cASE.txt", "only.txt"]);
+    assert_eq!(
+        t.preview,
+        Preview {
+            copy_files: 4,
+            copy_bytes: 17,
+            here_files: 4,
+            same: 1,
+            missing: 2,
+            missing_bytes: 10,
+            differing: 1,
+            differing_bytes: 5,
+            only_here: 2,
+            ..Default::default()
+        }
+    );
+    // One name in two cases is one file there; content says what times don't.
+    let alike = Alike {
+        ignores_case: true,
+        by_content: Some(
+            [
+                ("Case.txt", true),
+                ("differs.txt", true),
+                ("same.txt", false),
+            ]
+            .into_iter()
+            .map(|(path, same)| (format!("current/{path}"), same))
+            .collect(),
+        ),
+    };
+    let t = plan(copy(), here(), &alike);
+    assert_eq!(names(&t.fetch), ["missing.txt"]);
+    // (By its name here.)
+    assert_eq!(names(&t.same), ["cASE.txt", "differs.txt"]);
+    assert_eq!(names(&t.differing), ["same.txt"]);
+    assert_eq!(t.only_here, ["only.txt"]);
+    // Nothing in the copy: everything is only here.
+    let t = plan(BTreeMap::new(), here(), &Alike::default());
+    assert_eq!((t.preview.copy_files, t.only_here.len()), (0, 4));
+}
+
+/// As of a day the copy holds nothing of, from a folder and from a store: a look says so, a
+/// merge changes nothing, and a replace is refused with everything here left as it is.
+#[test]
+fn as_of_a_day_with_nothing_in_the_copy_nothing_is_changed() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-empty-day");
+    let (dest, target) = (d.join("dest"), d.join("media"));
+    put(&dest, "IDN/media/box/current/a.txt", "one", JAN2);
+    put(&dest, "IDN/media/box/current/songs/b.txt", "two", JAN2);
+    put(&target, "a.txt", "mine", 1);
+    put(&target, "only.txt", "here", 1);
+    let store = Store(place(&dest), BTreeMap::new());
+    let folder = place(&dest);
+    let owed = d.join("owed.json");
+    for from in [&folder as &dyn Place, &store] {
+        let day = Some("2029-12-01");
+        let filter = Filter::default();
+        let p = look_through(from, "IDN/media/box", &target, &filter, day, &|| false).unwrap();
+        assert_eq!((p.copy_files, p.missing, p.only_here), (0, 0, 2));
+        assert_eq!(p.need(), 0);
+        let go = |mode| {
+            restore(
+                from,
+                "IDN/media/box",
+                &target,
+                &filter,
+                mode,
+                day,
+                &Plain::new(&target),
+                &mut |_| Ok(()),
+                &|| false,
+                Some(&owed),
+            )
+        };
+        let done = go(Mode::Merge).unwrap();
+        assert_eq!((done.fetched, done.aside, done.owed), (0, 0, 0));
+        assert!(done.failed.is_empty() && done.beside.is_empty());
+        let e = go(Mode::Replace).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("2029-12-01"), "{e}");
+        assert_eq!(read(&target, "a.txt").as_deref(), Some("mine"));
+        assert_eq!(read(&target, "only.txt").as_deref(), Some("here"));
+        assert!(!target.join(REPLACED_DIR).exists() && !owed.exists());
+    }
+}
+
+/// A place that hands out only the first half of `a.txt`, as often as said, and says it sent
+/// all of it.
+struct Short(FolderPlace, std::sync::Mutex<u32>);
+
+impl Place for Short {
+    fn reach(&self, folder: &str) -> io::Result<()> {
+        self.0.reach(folder)
+    }
+    fn files(&self, dir: &str, each: &mut dyn FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
+        self.0.files(dir, each)
+    }
+    fn folders(&self, dir: &str) -> io::Result<Vec<String>> {
+        self.0.folders(dir)
+    }
+    fn size(&self, path: &str) -> io::Result<Option<u64>> {
+        self.0.size(path)
+    }
+    fn put(
+        &self,
+        _: &str,
+        _: &Path,
+        _: idn_rclone::place::PutAs<'_>,
+        _: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        panic!("a restore writes nothing there")
+    }
+    fn rename(&self, _: &str, _: &str) -> io::Result<()> {
+        panic!("a restore moves nothing there")
+    }
+    fn remove(&self, _: &str) -> io::Result<()> {
+        panic!("a restore removes nothing there")
+    }
+    fn remove_all(&self, _: &str) -> io::Result<()> {
+        panic!("a restore removes nothing there")
+    }
+    fn read(
+        &self,
+        path: &str,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Option<u64>> {
+        let mut left = self.1.lock().unwrap();
+        if !path.ends_with("/a.txt") || *left == 0 {
+            return self.0.read(path, sink);
+        }
+        *left -= 1;
+        let mut all = Vec::new();
+        let n = self.0.read(path, &mut |b| {
+            all.extend_from_slice(b);
+            Ok(())
+        })?;
+        sink(&all[..all.len() / 2])?;
+        Ok(n)
+    }
+    fn keeps_times(&self) -> bool {
+        self.0.keeps_times()
+    }
+}
+
+/// A file that comes shorter than the copy's listing says is not put in its place: it is
+/// fetched again, and one that stays short is said, owed, and comes with the next restore;
+/// what it was to replace is where it was put aside.
+#[test]
+fn a_file_cut_short_never_becomes_a_restored_one() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-short");
+    let (dest, target) = (d.join("dest"), d.join("media"));
+    put(&dest, "IDN/media/box/current/a.txt", "all of it", JAN2);
+    put(&dest, "IDN/media/box/current/b.txt", "whole", JAN2);
+    put(&target, "a.txt", "mine", JAN2 + 60);
+    let owed = d.join("owed.json");
+    let run = |place: &dyn Place, target: &Path| {
+        restore_with(
+            place,
+            "IDN/media/box",
+            target,
+            &Filter::default(),
+            Mode::Replace,
+            None,
+            &Attached(target),
+            &mut |_| Ok(()),
+            &|| false,
+            Some(&owed),
+            Patience {
+                first: Duration::from_millis(1),
+                most: Duration::from_millis(5),
+                total: Duration::from_secs(60),
+            },
+        )
+        .unwrap()
+    };
+    let names = |dir: &Path| {
+        let mut n: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        n.sort();
+        n
+    };
+    // Always short: not there, nor half of it under any name.
+    let done = run(&Short(place(&dest), u32::MAX.into()), &target);
+    assert_eq!((done.aside, done.fetched, done.owed), (1, 1, 1));
+    assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
+    assert!(done.failed[0].contains("4 bytes came"), "{:?}", done.failed);
+    assert_eq!(names(&target), ["b.txt"]);
+    assert_eq!(owed_rules(&owed).unwrap(), ["/a.txt"]);
+    // Short once: whole at the second try.
+    let done = run(&Short(place(&dest), 1.into()), &target);
+    assert!(done.failed.is_empty(), "{:?}", done.failed);
+    assert_eq!((done.fetched, done.owed), (1, 0));
+    assert_eq!(read(&target, "a.txt").as_deref(), Some("all of it"));
+    assert_eq!(names(&target), ["a.txt", "b.txt"]);
+    // One put aside for it is where it was put aside.
+    let other = d.join("other");
+    put(&other, "a.txt", "mine", JAN2 + 60);
+    let host = Plain::new(&other);
+    let done = restore_with(
+        &Short(place(&dest), u32::MAX.into()),
+        "IDN/media/box",
+        &other,
+        &Filter::new(&["/.replaced/**"]),
+        Mode::Replace,
+        None,
+        &host,
+        &mut |_| Ok(()),
+        &|| false,
+        None,
+        Patience {
+            first: Duration::from_millis(1),
+            most: Duration::from_millis(5),
+            total: Duration::from_secs(60),
+        },
+    )
+    .unwrap();
+    assert_eq!((done.aside, done.fetched, done.owed), (1, 1, 1));
+    let kept = names(&other.join(REPLACED_DIR)).remove(0);
+    assert_eq!(
+        read(&other.join(REPLACED_DIR).join(kept), "a.txt").as_deref(),
+        Some("mine")
+    );
 }

@@ -16,6 +16,7 @@ use idn_common::sync::LockOk as _;
 use idn_open_protocol::node;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The running Node whose log [`library_line`] writes to (the last one started).
 ///
@@ -669,8 +670,8 @@ impl Handle {
     }
 
     /// What makes the media library's transcripts on request: a program hosting the Node
-    /// hands in its own transcriber (`idn_captions::library::for_library` of one it runs
-    /// for the process, which Voice may share), or none (none are made; those kept are
+    /// hands in its own transcriber (an `idn_captions::Transcriber`, a clone of the one
+    /// it runs for the process, which Voice may share), or none (none are made; those kept are
     /// still read, searched and removed). It goes to the library open now and to each
     /// opened after, in place of the one the Node's `transcripts` feature starts.
     pub fn set_library_transcriber(
@@ -897,7 +898,9 @@ impl Handle {
         &self.core
     }
 
-    /// Stops it and the services it runs; returns once they have.
+    /// Stops it and the services it runs; returns once they have. A program's request still
+    /// being worked on then (a large file taken into the library) is waited for 5 s at most,
+    /// and goes on by itself after that.
     pub fn stop(mut self) -> std::io::Result<()> {
         self.end()
     }
@@ -919,6 +922,26 @@ impl Drop for Handle {
     fn drop(&mut self) {
         let _ = self.end();
     }
+}
+
+/// How long a stop waits for the programs' requests still being worked on.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// Ends the Node's runtime, waiting at most `wait` for the requests under way: one that
+/// takes longer (a large file taken into the library, a share that no longer answers) goes
+/// on by itself, with the library it holds. (Waited for without a limit, the host's exit
+/// hung with it.) Whether all had ended.
+fn end_runtime(rt: tokio::runtime::Runtime, wait: Duration) -> bool {
+    let began = std::time::Instant::now();
+    rt.shutdown_timeout(wait);
+    let ended = began.elapsed() < wait;
+    if !ended {
+        idn_open_protocol::log::log(&format!(
+            "stopped, but a program's request is still being worked on after {} s: it goes on by itself, and holds the media library until it ends",
+            wait.as_secs()
+        ));
+    }
+    ended
 }
 
 /// Starts the Node in this process, on a thread of its own, and returns once it is up
@@ -949,12 +972,12 @@ pub fn start(cfg: Config) -> std::io::Result<Handle> {
     let thread = std::thread::Builder::new()
         .name("idn-node-host".into())
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_name("idn-node")
-                .enable_all()
+            let rt = idn_common::runtime::Builder::workers(2)
+                .name("idn-node")
                 .build()?;
-            rt.block_on(serve_with(cfg, Some(stop_rx), Some(ready_tx)))
+            let r = rt.block_on(serve_with(cfg, Some(stop_rx), Some(ready_tx)));
+            end_runtime(rt, STOP_WAIT);
+            r
         })?;
     match ready_rx.recv() {
         Ok((core, panel_port, link)) => Ok(Handle {
@@ -1119,6 +1142,34 @@ mod start_tests {
         cfg.product = Some("Not A Name".into());
         let e = super::start(cfg).err().expect("refused");
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    /// A request that doesn't end doesn't hold up the stop; one runtime with nothing under
+    /// way ends at once.
+    #[test]
+    fn a_request_without_end_doesnt_hold_up_the_stop() {
+        let rt = || {
+            idn_common::runtime::Builder::workers(1)
+                .name("stop-test")
+                .build()
+                .unwrap()
+        };
+        assert!(end_runtime(rt(), Duration::from_secs(60)));
+        let (started, is_started) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let busy = rt();
+        busy.spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = released.recv();
+        });
+        is_started.recv().unwrap();
+        assert!(!end_runtime(busy, Duration::from_millis(50)));
+        drop(release);
     }
 }
 

@@ -773,3 +773,28 @@ fn a_broker_let_go_of_closes_its_store() {
     let (b, _hooks) = Broker::open_as(&path, Role::Local).expect("the store was closed");
     drop(b);
 }
+
+/// A machine's programs that all log in at once with the right password all get in, more of
+/// them than an address may have tries.
+#[tokio::test]
+async fn right_logins_at_once_from_one_address_all_get_in() {
+    let d = idn_common::testing::TempDir::new("mqtt-logins-at-once");
+    let (b, _hooks) = Broker::open(&d.join("mqtt.redb")).unwrap();
+    b.set_user("machine", "a long password").unwrap();
+    let all: Vec<_> = (0..8)
+        .map(|_| {
+            let b = b.clone();
+            tokio::spawn(
+                async move { b.login("machine", "a long password", "10.0.0.5:4000").await },
+            )
+        })
+        .collect();
+    for one in all {
+        assert_eq!(one.await.unwrap(), Ok(()));
+    }
+    assert_eq!(
+        b.login("machine", "another password", "10.0.0.5:4000")
+            .await,
+        Err(ConnectReturnCode::BadUserNamePassword)
+    );
+}

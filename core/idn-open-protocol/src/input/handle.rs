@@ -242,7 +242,7 @@ impl Drop for Input {
         // secure negotiation (up to 5–10 s): then it is left to finish on its own, and
         // the application doesn't wait.
         if let Some(w) = self.worker.take() {
-            crate::pool::join_within(w, Duration::from_millis(500));
+            idn_common::worker::join_within(w, Duration::from_millis(500));
         }
     }
 }
@@ -339,7 +339,7 @@ fn run_local(
                 match Worker::new(cfg.clone(), queue.clone(), stop.clone()) {
                     Ok(mut w) => {
                         // It was connected: the next time counts as a reconnect.
-                        w.ever_connected = true;
+                        w.finding.ever_connected = true;
                         w.tally = tally;
                         if !cfg.receive_video {
                             idn_common::rt::audio_this_thread_quick();

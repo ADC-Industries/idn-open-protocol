@@ -416,7 +416,8 @@ impl Runner {
     }
 
     /// The look or restore `asked` begun, of the copy `from` names (a stop: the one
-    /// running ended, [`ANSWER_WAIT`] at most). Refused while another job runs.
+    /// running ended, [`ANSWER_WAIT`] at most). Refused while another job runs, and when what
+    /// an earlier restore still owes can't be read now (a damaged list is made anew).
     pub fn restore(&self, asked: &Asked, from: Source) -> Result<(), String> {
         if asked.act == Act::Stop {
             self.stop_restore(ANSWER_WAIT);
@@ -437,7 +438,10 @@ impl Runner {
         let owed = engine::owed_file(&self.0.dir, &job.name);
         if let Some(l) = &library {
             // (With the recordings being made, left as they are.)
-            exclude.extend(engine::library_skips(l, &owed));
+            exclude.extend(engine::library_skips(l, &owed).map_err(|e| e.to_string())?);
+        } else if asked.act != Act::Look {
+            // (Asked before this restore writes its own in its place.)
+            engine::owed_before(&owed).map_err(|e| e.to_string())?;
         }
         // (What this machine still owes, and what it sent, stay its own: only the folder
         // read is another's.)
@@ -961,20 +965,20 @@ fn growing_recordings(job: &Job) -> Vec<String> {
 }
 
 /// What is done before each job's run: what a restore here still owes stays as it is in
-/// the copy; a library's index written beside it as JSON; the recordings being made, a
-/// library's or a program's own, left to a later run; so is what the program says
-/// ([`Program::leave_out`]).
+/// the copy (the run fails when that can't be read or is damaged); a library's index written beside it as
+/// JSON; the recordings being made, a library's or a program's own, left to a later run; so is
+/// what the program says ([`Program::leave_out`]).
 fn before_run(dir: &Path, program: Arc<dyn Program>) -> BeforeRun {
     let dir = dir.to_owned();
     Arc::new(move |j: &Job| {
-        let mut rules = engine::owed_rules(&engine::owed_file(&dir, &j.name));
+        let mut rules = engine::owed_rules(&engine::owed_file(&dir, &j.name))?;
         rules.extend(program.leave_out(&j.name));
         if j.name == backup::LIBRARY_JOB {
             backup::put_readable_index(&j.source, idn_library::index::readable_index(&j.source));
             rules.extend(idn_library::recording::growing_excludes(&j.source));
         }
         rules.extend(growing_recordings(j));
-        rules
+        Ok(rules)
     })
 }
 

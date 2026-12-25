@@ -21,6 +21,8 @@ pub const OP_FILE: u8 = 4;
 /// Keeps a WebSocket's path open (Cloudflare closes one idle for about 100 s); sent every
 /// `ping_s` of the link's timings (idn-link.md §L.4.4).
 pub const OP_PING: u8 = 9;
+/// How long either side waits for the answer to its ping ([`OP_PING`]).
+pub const PING_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// The Node's hello after connecting (JSON: name, version).
 pub const OP_HELLO: u8 = 10;
 /// Joining with a token (idn-site-manager.md §SM.4.4).

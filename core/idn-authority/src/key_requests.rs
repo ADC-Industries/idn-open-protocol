@@ -24,7 +24,7 @@ pub const PAIRING_CODE_LIFE: Duration = idn_open_protocol::trust::codes::CODE_LI
 pub(crate) type PairingCode = idn_open_protocol::trust::codes::OneTimeCode;
 
 /// A relayed request waiting, as the authority holds it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct Pending {
     /// The relay's own number for it (in its answer).
     req: String,
@@ -38,8 +38,37 @@ pub(crate) struct Pending {
     asked_at: u64,
 }
 
+impl std::fmt::Debug for Pending {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            req,
+            conn,
+            via,
+            via_fingerprint,
+            client,
+            pin: _,
+            code_ok,
+            asked,
+            asked_at,
+        } = self;
+        f.debug_struct("Pending")
+            .field("req", req)
+            .field("conn", conn)
+            .field("via", via)
+            .field("via_fingerprint", via_fingerprint)
+            .field("client", client)
+            .field("pin", &idn_common::secret::hidden(&self.pin))
+            .field("code_ok", code_ok)
+            .field("asked", asked)
+            .field("asked_at", asked_at)
+            .finish()
+    }
+}
+
 /// A relayed key request waiting for the host ([`Authority::key_requests`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyRequest {
     /// Its id, for [`Authority::answer_key_request`].
     pub id: u64,
@@ -55,6 +84,31 @@ pub struct KeyRequest {
     pub code_ok: bool,
     /// When it was asked (Unix seconds).
     pub asked_at: u64,
+}
+
+impl std::fmt::Debug for KeyRequest {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            id,
+            client,
+            via,
+            via_fingerprint,
+            pin: _,
+            code_ok,
+            asked_at,
+        } = self;
+        f.debug_struct("KeyRequest")
+            .field("id", id)
+            .field("client", client)
+            .field("via", via)
+            .field("via_fingerprint", via_fingerprint)
+            .field("pin", &idn_common::secret::hidden(&self.pin))
+            .field("code_ok", code_ok)
+            .field("asked_at", asked_at)
+            .finish()
+    }
 }
 
 /// Text from a relay, for people: at most `n` characters, no control characters.
@@ -429,5 +483,31 @@ impl Authority {
         });
         self.directory_changed(Vec::new(), 0);
         saved.and(crl)
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn a_debug_line_has_no_secret() {
+        let request = KeyRequest {
+            id: 1,
+            client: "Stage iPad".into(),
+            via: "BOOTH".into(),
+            via_fingerprint: "ab".into(),
+            pin: Some("hunter2".into()),
+            code_ok: false,
+            asked_at: 0,
+        };
+        let line = format!("{:?}", request);
+        assert!(!line.contains("hunter2"), "{line}");
+        let config = crate::AuthorityConfig {
+            state_dir: "d".into(),
+            passphrase: Some("hunter2".into()),
+        };
+        let line = format!("{:?}", config);
+        assert!(!line.contains("hunter2"), "{line}");
     }
 }

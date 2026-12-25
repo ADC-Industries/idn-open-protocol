@@ -1,7 +1,6 @@
 //! Per-block coding: gathering samples, quantising, and the AC symbols.
 
 use super::*;
-use crate::shq::ac_table::AC_CODES;
 use std::sync::OnceLock;
 
 /// AC symbols of the blocks of one MB, each one code word (VLC with its sign bit, or
@@ -53,25 +52,11 @@ impl AcSymbols {
     };
 }
 
-/// (run, |level|) → code word with its length in the top 8 bits; 0 = needs an escape.
-/// Every run 0–62 has a row (runs from 32 on are all escapes), so lookups need no check.
-fn ac_flat() -> &'static [[u32; 41]; 64] {
-    static T: OnceLock<[[u32; 41]; 64]> = OnceLock::new();
-    T.get_or_init(|| {
-        let mut t = [[0u32; 41]; 64];
-        for &(r, l, c) in AC_CODES.iter() {
-            let v = vlc(c);
-            t[r as usize][l as usize] = v.0 | (v.1 << 24);
-        }
-        t
-    })
-}
-
 /// The AC symbols of quantised levels (transposed layout, as the DCT gives them; index 0
 /// ignored), into `arena`. Visits only the non-zero levels, by a bit mask in scan order.
 #[inline(always)]
 pub(super) fn ac_symbols(lv: &[i32; 64], arena: &mut SymArena) -> AcSymbols {
-    let t = ac_flat();
+    let t = ac_words();
     let mut s = AcSymbols {
         start: arena.n as u32,
         n: 0,
@@ -131,27 +116,6 @@ fn scan_perm() -> &'static [[u64; 16]; 16] {
         }
         t
     })
-}
-
-/// Bit i set when `v[i]` is non-zero.
-#[inline(always)]
-fn nonzero_mask(v: &[i32; 64]) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: SSE2 is part of the x86-64 baseline; each load reads v[4c..4c+4].
-    unsafe {
-        use std::arch::x86_64::*;
-        let z = _mm_setzero_si128();
-        let mut zero = 0u64;
-        for c in 0..16 {
-            let x = _mm_loadu_si128(v.as_ptr().add(4 * c).cast());
-            zero |= (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(x, z))) as u64) << (4 * c);
-        }
-        !zero
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    v.iter()
-        .enumerate()
-        .fold(0u64, |m, (i, &l)| m | u64::from(l != 0) << i)
 }
 
 /// One block: DC value `D` (normal mode) and its AC symbols.

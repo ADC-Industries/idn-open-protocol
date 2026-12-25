@@ -86,12 +86,14 @@ pub use crate::codec::Codec;
 mod worker;
 
 mod connect;
+mod intake;
 mod messages;
 mod monitor;
 mod multicast;
 mod rings;
 mod session;
 mod sound;
+mod state;
 mod streams;
 mod video;
 
@@ -102,10 +104,12 @@ mod plumbing;
 pub use config::{InputConfig, Transport};
 pub use events::{AudioIn, CompressedAudio, CompressedVideo, InputEvent, InputStats, VideoIn};
 pub use handle::weave_fields;
+use intake::Intake;
 pub(crate) use plumbing::conversion_config;
 use plumbing::*;
 pub use plumbing::{resolve, resolve_within};
 use session::Session;
+use state::{Finding, Linking, Reporting, Router, SoundState, VideoState};
 
 /// Why a new or reconnected HX input waits (§7.1.4, §7.2).
 const HX_WAIT_NEW: &str = "new connection: the sender gives no video until its next keyframe";
@@ -281,7 +285,7 @@ pub struct Input {
 enum Incoming {
     Tcp(u32, io::Result<Option<Frame>>),
     Quic(QEvent),
-    /// A media message, with the session it came in under ([`Worker::media_epoch`]):
+    /// A media message, with the session it came in under ([`Intake::media_epoch`]):
     /// those queued for a session that ended are dropped.
     Media(MediaKind, &'static str, Result<Frame, FrameError>, u64),
     /// A link connected in the background to the sender of a TCP session (§E.11.3).
@@ -430,127 +434,38 @@ struct Worker {
     stop: Arc<AtomicBool>,
     tx: Inbox,
     rx: Receiver<Incoming>,
-    sink: Sink,
-    endpoints: Vec<Endpoint>,
-    /// Bumped at each new control session: UDP streams start afresh.
-    udp_session: Option<Arc<std::sync::atomic::AtomicU64>>,
-    /// The current session's sender: the only host multi-TCP media is taken from.
-    sender_ip: trx::Allowed,
-    /// The session media now belongs to: moved on when a session ends and when one
-    /// starts (media queued before is dropped; multi-TCP pairs of the last one close).
-    media_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// What belongs to the session, and to its source ([`Worker::replace_session`]).
     session: Session,
-    /// The tally last set by the application, sent again on every new session.
-    tally: (bool, bool),
-    /// Set when a routed connection failed: the next `handle` reports the source lost.
-    pending_lost: Option<String>,
-    /// The name the session's source announced (`ndi_identify`), and after a fast
-    /// reconnect the one it must announce again, until when: since IDN's ports are one
-    /// block, the last address could be another source of that machine after its program
-    /// restarted.
-    peer_name: Option<String>,
-    expect_name: Option<(String, Instant)>,
-    /// The routing source left while its target stays (§1.8): when to look for it again.
-    /// A router that ends and starts again (its machine's Node restarted) is followed
-    /// again.
-    router_gone: Option<Instant>,
-    /// When the routing source last routed this input, and whether that was a follow
-    /// after it left: one that drops the connection again within [`ROUTER_STEADY`] of
-    /// being followed closes its connections itself, and following it again would loop. (A
-    /// first fix judged that by its address, and a router started again on the same port
-    /// was never followed.)
-    routed_at: Option<Instant>,
-    followed_again: bool,
-    threads: Vec<JoinHandle<()>>,
-    /// This input's endpoints for media in the clear; the UDP and QUIC identifiers are
-    /// renewed for each session.
-    ports: streams::MediaPorts,
-    /// Whether lossless sound was wanted when the input was opened
-    /// ([`InputConfig::wants_lossless`]): what its sessions ask for, except those with
-    /// secure QUIC, which ask as the settings are then.
-    lossless: bool,
-    stream_ids: [Option<crate::quic::server::StreamIds>; 2],
-    /// The secure QUIC media endpoint (secure/1, §E.8.4), when a site key is configured.
-    squic: Option<crate::squic::SquicServer>,
-    /// When `secure.require` was last looked at for an unencrypted session.
-    require_checked: Instant,
-    /// When an idle decoder was last polled for pictures ([`Worker::tick`]).
-    decoder_polled: Instant,
-    full_name: String,
-    quality: &'static str,
+    /// The endpoints media comes in on.
+    intake: Intake,
+    video: VideoState,
+    sound: SoundState,
+    linking: Linking,
+    finding: Finding,
+    router: Router,
+    /// Frame-accurate presentation (§E.14), when on.
+    sync: Option<crate::sync::Receiver>,
+    report: Reporting,
+    /// The control connections, by number: the session's (`active`) and, on a routed
+    /// session, the routing source's (`routing`).
     conns: BTreeMap<u32, TcpStream>,
     next_conn: u32,
     active: u32,
     routing: Option<u32>,
-    ever_connected: bool,
-    /// Why the last attempt to connect failed, as logged (each reason once, not every
-    /// retry).
-    last_failure: Option<String>,
-    /// The last compressed picture's counter (§7.1.4). Kept from session to session: a
-    /// resume says it (§E.4), and a session's first picture is a keyframe whatever it is.
-    hx_last_counter: Option<u64>,
-    /// Instance of the sender before the last reconnect, for `x_idn_resume`.
-    resume_from: Option<String>,
-    last_addr: Option<SocketAddr>,
-    fast_until: Option<Instant>,
-    next_fast: Instant,
-    /// When the source was last lost (cleared on reconnecting): for 30 s after, it is
-    /// looked for every second rather than every 2 s.
-    lost_at: Option<Instant>,
-    last_report: Instant,
-    next_ping: Instant,
-    ping_id: u64,
-    started: Instant,
-    /// Pictures from shared memory on their way to the GPU (for an input given one).
-    #[cfg(feature = "gpu")]
-    uploads: Option<crate::gpu::Uploads>,
-    /// SpeedHQ pictures decoding on the side ([`InputConfig::parallel_decode`]).
-    ahead: Ahead,
+    /// Set when a routed connection failed: the next `handle` reports the source lost.
+    pending_lost: Option<String>,
+    /// The tally last set by the application, sent again on every new session.
+    tally: (bool, bool),
+    full_name: String,
+    /// When `secure.require` was last looked at for an unencrypted session.
+    require_checked: Instant,
+    /// Site enrolment seen; a new enrolment re-opens a session not yet using it.
+    site_seen_enrolled: bool,
     /// Rings taken so far (each set's watcher tagged with its number).
     machine_epoch: u64,
-    /// A background resolution is in progress.
-    resolving: bool,
-    /// Field messages received that [`InputStats::video`] doesn't count (two make one
-    /// frame): the report to the source counts messages (§E.5).
-    more_fields: usize,
-    /// The buffers of the sound handed on, used again: a block's go back when the program
-    /// drops it ([`AudioIn`]'s drop), so none is made per block.
-    sound_pool: crate::samples::SamplePool,
-    /// The IDN link (§E.11), when [`Transport::Link`] is on.
-    link_cfg: Option<crate::link::LinkConfig>,
-    /// Whether the source's discovery hint offers the link (`None`: unknown).
-    link_hint: Option<bool>,
-    /// Addresses whose link attempt failed, and when: TCP straight away for a while.
-    link_failed: BTreeMap<SocketAddr, Instant>,
-    /// Senders whose link timed out once while TCP worked: a second time within the
-    /// memory period, and UDP is taken as blocked (`link_failed`).
-    link_suspect: BTreeMap<SocketAddr, Instant>,
-    /// When a running TCP session last tried to move to a link (§E.11.3).
-    last_upgrade: Option<Instant>,
-    /// After moving to a link: the TCP session to close, and when at the latest.
-    retiring: Option<(u32, Instant)>,
-    /// Frame-accurate presentation (§E.14), when on.
-    sync: Option<crate::sync::Receiver>,
-    /// A link attempt still running after TCP won the race.
-    link_probe: Option<(SocketAddr, mpsc::Receiver<Attempt>)>,
     /// When joining a session's multicast groups last failed: sessions until
     /// [`MULTICAST_FAILED_PAUSE`] after don't ask for multicast.
     mc_failed: Option<Instant>,
-    /// When the source's identify request was last logged: at most once a second (§E.29).
-    identify_logged: Option<Instant>,
-    /// Live status on the Discovery Server's monitoring channel (§E.5.1).
-    monitor: Option<crate::discovery::ds::Advertiser>,
-    monitor_at: Instant,
-    monitor_video: usize,
-    /// Site enrolment seen; a new enrolment re-opens a session not yet using it.
-    site_seen_enrolled: bool,
-    /// How many sessions in a row ended soon without media (a refusal): those back off
-    /// instead of retrying at once.
-    quick_drops: u32,
-    /// The waits while the source keeps refusing (closing before any media, three
-    /// times running): 2 s, doubling, up to 30 s.
-    refused_backoff: idn_common::backoff::Backoff,
 }
 
 // Inputs are shared between threads by applications.

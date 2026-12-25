@@ -167,21 +167,14 @@ impl FileSink for PathSink {
     }
 
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
-        if self.part.is_none() {
-            if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir)?;
-            }
-            let f = open_plain(
-                &self.part_path(),
-                std::fs::OpenOptions::new().create(true).append(true),
-                true,
-            )?;
-            self.part = Some(f);
-        }
-        self.part.as_mut().expect("opened above").write_all(data)
+        self.open_part()?.write_all(data)
     }
 
     fn finish(&mut self, info: &FileInfo) -> io::Result<()> {
+        // (No byte of an empty file ever came to make its partial file: it failed here.)
+        if info.size == 0 {
+            self.open_part()?;
+        }
         if let Some(f) = self.part.take() {
             f.sync_all()?;
         }
@@ -201,6 +194,22 @@ impl FileSink for PathSink {
 }
 
 impl PathSink {
+    /// The partial file, opened after what it holds; made, with its folder, when missing.
+    fn open_part(&mut self) -> io::Result<&mut std::fs::File> {
+        if self.part.is_none() {
+            if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            let f = open_plain(
+                &self.part_path(),
+                std::fs::OpenOptions::new().create(true).append(true),
+                true,
+            )?;
+            self.part = Some(f);
+        }
+        Ok(self.part.as_mut().expect("opened above"))
+    }
+
     /// Records the version being fetched next to the partial file, for resuming.
     pub(super) fn note_version(&self, version: &str) -> io::Result<()> {
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {

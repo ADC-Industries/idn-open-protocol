@@ -518,3 +518,139 @@ fn a_recordings_place() {
         assert!(!item_path(not), "{not}");
     }
 }
+
+/// What a listing reads of every WAV it may meet.
+#[test]
+fn the_heads_of_odd_wavs() {
+    let d = idn_common::testing::TempDir::new("lib-rec-odd-wavs");
+    let want = [
+        ("as written", Some(("float32", 48_000, 4, 16))),
+        ("not brought up to date", Some(("float32", 48_000, 4, 16))),
+        ("no size known", Some(("float32", 48_000, 4, 16))),
+        ("cut short", Some(("float32", 48_000, 4, 8))),
+        ("header behind its sound", Some(("float32", 48_000, 4, 8))),
+        ("markers after its sound", Some(("float32", 48_000, 4, 16))),
+        ("chunks before its sound", Some(("pcm16", 44_100, 4, 8))),
+        ("an extensible format", Some(("pcm24", 48_000, 3, 6))),
+        ("sixty-four chunks first", None),
+        ("its sound past 64 KB", Some(("pcm16", 48_000, 2, 4))),
+        ("a long format", None),
+        ("8-bit samples", None),
+        ("no channels", Some(("pcm16", 48_000, 2, 4))),
+        ("no rate", Some(("pcm16", 0, 2, 4))),
+        ("a short format", None),
+        ("sound before its format", None),
+        ("no sound", None),
+        ("cut in its format", None),
+        ("cut in its head", None),
+        ("an RF64", None),
+    ];
+    let files = idn_common::testing::odd_wavs();
+    assert_eq!(files.len(), want.len());
+    for ((name, bytes), (of, want)) in files.into_iter().zip(want) {
+        assert_eq!(name, of);
+        let path = d.join("x.wav");
+        std::fs::write(&path, bytes).unwrap();
+        let got = wav_head(&path).map(|h| (h.format, h.rate, h.frame, h.data));
+        assert_eq!(got, want, "{name}");
+    }
+}
+
+/// A track's parts: named after its first file, as far as they follow each other.
+#[test]
+fn a_tracks_parts() {
+    let lib = idn_common::testing::TempDir::new("lib-rec-parts");
+    let dir = fake(&lib, "Sunday", 48);
+    let folder = RecordingFolder::new(&dir);
+    std::fs::write(dir.join("02 Keys part 4.wav"), b"x").unwrap();
+    assert_eq!(
+        folder.parts("02 Keys.wav"),
+        ["02 Keys.wav", "02 Keys part 2.wav"]
+    );
+    assert_eq!(part_name("01 a.b.WAV", 3), "01 a.b part 3.wav");
+    assert_eq!(
+        part_path(&dir.join("01 Vox.wav"), 2),
+        dir.join("01 Vox part 2.wav")
+    );
+    let most = parts_where("x.wav", |_| true);
+    assert_eq!(most.len(), PARTS_MAX as usize);
+    assert_eq!(most.last().unwrap(), "x part 1000.wav");
+}
+
+/// A recording's tracks: by its manifest, only files of its folder; without one its WAVs
+/// by name, a later part none of them; one that is no JSON an error.
+#[test]
+fn a_recordings_tracks() {
+    let lib = idn_common::testing::TempDir::new("lib-rec-tracks");
+    let dir = fake(&lib, "Sunday", 48);
+    let folder = RecordingFolder::new(&dir);
+    let of = |v: Vec<(usize, PathBuf)>| -> Vec<(usize, String)> {
+        v.into_iter()
+            .map(|(n, p)| (n, p.file_name().unwrap().to_string_lossy().into_owned()))
+            .collect()
+    };
+    let session = json!({"id": "abcd1234", "rate": 48_000, "tracks": [
+        {"channel": 7, "name": "Vox", "file": "01 Vox.wav"},
+        {"name": "Out", "file": "../out.wav"},
+        {"name": "Drive", "file": "C:out.wav"},
+        {"name": "None"},
+        {"name": "Keys", "file": "02 Keys.wav"},
+    ]});
+    std::fs::write(dir.join(SESSION), session.to_string()).unwrap();
+    assert_eq!(
+        of(folder.track_files().unwrap()),
+        [(7, "01 Vox.wav".to_owned()), (2, "02 Keys.wav".to_owned())]
+    );
+    assert_eq!(folder.id().as_deref(), Some("abcd1234"));
+    let m = folder.manifest().unwrap();
+    assert_eq!((m.rate(), m.tracks().count()), (Some(48_000), 5));
+    std::fs::write(dir.join(SESSION), b"{ no").unwrap();
+    let e = folder.track_files().unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    std::fs::remove_file(dir.join(SESSION)).unwrap();
+    // (A part whose first file isn't there is a track.)
+    std::fs::write(dir.join("Bass part 2.WAV"), b"x").unwrap();
+    assert_eq!(
+        of(folder.track_files().unwrap()),
+        [
+            (1, "01 Vox.wav".to_owned()),
+            (2, "02 Keys.wav".to_owned()),
+            (3, "Bass part 2.WAV".to_owned())
+        ]
+    );
+    assert!(folder.finished() && folder.id().is_none());
+    mark_growing(&dir).unwrap();
+    assert!(!folder.finished());
+}
+
+/// What counts as a change of a folder: with no depth its own files, else all in it that
+/// deep.
+#[cfg(unix)]
+#[test]
+fn a_folder_touched() {
+    let d = idn_common::testing::TempDir::new("lib-rec-touched");
+    let dir = d.join("Take");
+    let deep = dir.join("a").join("b").join("c");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(dir.join("x.wav"), b"x").unwrap();
+    let old = SystemTime::now() - Duration::from_secs(600);
+    let set = |p: &Path| {
+        std::fs::File::open(p).unwrap().set_modified(old).unwrap();
+    };
+    let within = Duration::from_secs(60);
+    assert!(touched_within(&dir, within, 0));
+    set(&dir.join("x.wav"));
+    // (The folder's own time counts only with a depth.)
+    assert!(!touched_within(&dir, within, 0));
+    assert!(touched_within(&dir, within, 2));
+    set(&dir);
+    assert!(touched_within(&dir, within, 2));
+    set(&dir.join("a"));
+    set(&dir.join("a").join("b"));
+    // (`c` is itself in the second folder down.)
+    assert!(touched_within(&dir, within, 2));
+    assert!(!touched_within(&dir, within, 1));
+    set(&deep);
+    assert!(!touched_within(&dir, within, 2));
+    assert!(!touched_within(&d.join("nowhere"), within, 2));
+}

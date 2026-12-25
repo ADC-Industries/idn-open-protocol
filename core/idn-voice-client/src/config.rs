@@ -58,14 +58,26 @@ impl Latency {
 /// A session to come back to: the newest `resume` token of a `hello`, and `have` (the
 /// last `seq` received from each talker, `TALKER:SEQ,…`). An app that restarts within the
 /// site's `resume_s` keeps its channels and gets what it missed.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct ResumeState {
     pub token: String,
     pub have: String,
 }
 
+impl std::fmt::Debug for ResumeState {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self { token: _, have } = self;
+        f.debug_struct("ResumeState")
+            .field("token", &idn_common::secret::Hidden)
+            .field("have", have)
+            .finish()
+    }
+}
+
 /// A client's configuration (see [`Config::from_json`] for the JSON).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     /// Who the client is: a handset's credential (`idnv1.<id>.<secret>`), a program's API
     /// key, or a Site Manager site token for Voice (`idn1.…`, audience engine
@@ -137,6 +149,65 @@ pub struct Config {
     /// a loopback address (`localhost`, `127.0.0.0/8`, `::1`) is taken either way. On
     /// only for a site that allows plain handsets on a network the app trusts.
     pub allow_plain: bool,
+}
+
+impl std::fmt::Debug for Config {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            credential: _,
+            link,
+            link_cert_sha256,
+            link_server_name,
+            link_busy,
+            urls,
+            cert_sha256,
+            resume,
+            app,
+            app_version,
+            transport,
+            link_connect_ms,
+            link_retry_s,
+            link_keepalive_ms,
+            ws_connect_ms,
+            retry_overlap_ms,
+            hold_mic_s,
+            hold_cmd_s,
+            hold_message_s,
+            hold_sos_s,
+            hold_cmds,
+            fec_loss_pct,
+            listen,
+            allow_plain,
+        } = self;
+        f.debug_struct("Config")
+            .field("credential", &idn_common::secret::Hidden)
+            .field("link", link)
+            .field("link_cert_sha256", link_cert_sha256)
+            .field("link_server_name", link_server_name)
+            .field("link_busy", link_busy)
+            .field("urls", urls)
+            .field("cert_sha256", cert_sha256)
+            .field("resume", resume)
+            .field("app", app)
+            .field("app_version", app_version)
+            .field("transport", transport)
+            .field("link_connect_ms", link_connect_ms)
+            .field("link_retry_s", link_retry_s)
+            .field("link_keepalive_ms", link_keepalive_ms)
+            .field("ws_connect_ms", ws_connect_ms)
+            .field("retry_overlap_ms", retry_overlap_ms)
+            .field("hold_mic_s", hold_mic_s)
+            .field("hold_cmd_s", hold_cmd_s)
+            .field("hold_message_s", hold_message_s)
+            .field("hold_sos_s", hold_sos_s)
+            .field("hold_cmds", hold_cmds)
+            .field("fec_loss_pct", fec_loss_pct)
+            .field("listen", listen)
+            .field("allow_plain", allow_plain)
+            .finish()
+    }
 }
 
 impl Config {
@@ -871,5 +942,21 @@ mod tests {
         );
         assert_eq!(parse_fingerprint(&"ab".repeat(32)), Some([0xab; 32]));
         assert_eq!(parse_fingerprint(&"zz".repeat(32)), None);
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn a_debug_line_has_no_secret() {
+        let mut config = Config::new("hunter2");
+        config.resume = Some(ResumeState {
+            token: "hunter2".into(),
+            have: String::new(),
+        });
+        let line = format!("{:?}", config);
+        assert!(!line.contains("hunter2"), "{line}");
     }
 }

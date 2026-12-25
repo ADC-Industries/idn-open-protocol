@@ -22,12 +22,14 @@ use vlc::{AcSym, INTRA_QUANT, ZIGZAG, ac_lut, dc_chroma_lut, dc_luma_lut};
 mod block;
 mod canvas;
 mod coefs;
+mod layout;
 mod legacy;
 mod new_format;
 mod scratch;
 pub use block::*;
 use canvas::*;
 pub use coefs::*;
+use layout::*;
 use legacy::*;
 use new_format::*;
 
@@ -87,9 +89,6 @@ pub enum Fourcc {
     Shq9,
 }
 
-/// Blocks of a macroblock as (plane, x offset, y offset).
-type BlockLayout = &'static [(usize, usize, usize)];
-
 impl Fourcc {
     /// The layout for a FourCC code such as `*b"SHQ2"`, if known.
     pub fn from_bytes(b: [u8; 4]) -> Option<Self> {
@@ -117,68 +116,6 @@ impl Fourcc {
     /// Pictures with this layout have a fourth (alpha) plane.
     pub fn has_alpha(self) -> bool {
         matches!(self, Fourcc::Shq7 | Fourcc::Shq9)
-    }
-
-    /// The planes of a `w` × `h` picture in this layout, (width, height) each: Y, Cb and Cr
-    /// subsampled as the layout says, and A the size of Y for layouts with alpha.
-    pub fn plane_sizes(self, w: usize, h: usize) -> Vec<(usize, usize)> {
-        let chroma = match self {
-            Fourcc::Shq0 => (w.div_ceil(2), h.div_ceil(2)),
-            Fourcc::Shq2 | Fourcc::Shq7 => (w.div_ceil(2), h),
-            Fourcc::Shq4 | Fourcc::Shq9 => (w, h),
-        };
-        let mut sizes = vec![(w, h), chroma, chroma];
-        if self.has_alpha() {
-            sizes.push((w, h));
-        }
-        sizes
-    }
-
-    /// Chroma samples per MB (width, height).
-    fn chroma_mb(self) -> (usize, usize) {
-        match self {
-            Fourcc::Shq0 => (8, 8),
-            Fourcc::Shq2 | Fourcc::Shq7 => (8, 16),
-            Fourcc::Shq4 | Fourcc::Shq9 => (16, 16),
-        }
-    }
-
-    /// Colour then alpha blocks of one MB, in bitstream order (§3.4.1): (plane, dx, dy)
-    /// relative to the MB's origin in that plane.
-    fn blocks(self) -> (BlockLayout, BlockLayout) {
-        const Y: [(usize, usize, usize); 4] = [(0, 0, 0), (0, 8, 0), (0, 0, 8), (0, 8, 8)];
-        const A: [(usize, usize, usize); 4] = [(3, 0, 0), (3, 8, 0), (3, 0, 8), (3, 8, 8)];
-        const C420: [(usize, usize, usize); 6] = [Y[0], Y[1], Y[2], Y[3], (1, 0, 0), (2, 0, 0)];
-        const C422: [(usize, usize, usize); 8] = [
-            Y[0],
-            Y[1],
-            Y[2],
-            Y[3],
-            (1, 0, 0),
-            (2, 0, 0),
-            (1, 0, 8),
-            (2, 0, 8),
-        ];
-        const C444: [(usize, usize, usize); 12] = [
-            Y[0],
-            Y[1],
-            Y[2],
-            Y[3],
-            (1, 0, 0),
-            (2, 0, 0),
-            (1, 0, 8),
-            (2, 0, 8),
-            (1, 8, 0),
-            (2, 8, 0),
-            (1, 8, 8),
-            (2, 8, 8),
-        ];
-        let colour: &[_] = match self {
-            Fourcc::Shq0 => &C420,
-            Fourcc::Shq2 | Fourcc::Shq7 => &C422,
-            Fourcc::Shq4 | Fourcc::Shq9 => &C444,
-        };
-        (colour, if self.has_alpha() { &A } else { &[] })
     }
 }
 
@@ -442,31 +379,14 @@ fn decode_scaled(
     precise: bool,
     shift: usize,
 ) -> Result<(Picture, Vec<Plane>), DecodeError> {
-    let fourcc = Fourcc::from_bytes(p.fourcc).ok_or(DecodeError::BadFourcc)?;
-    if p.field_id > 3 {
-        return Err(DecodeError::BadFieldId);
-    }
-    if p.width == 0 || p.height == 0 {
-        return Err(DecodeError::BadDimensions);
-    }
-    if p.width > limits.max_width
-        || p.height > limits.max_height
-        || p.width as u64 * p.height as u64 > limits.max_pixels
-    {
-        return Err(DecodeError::TooLarge);
-    }
-    let (w, h) = (p.width as usize, p.height as usize);
-    let b0 = *payload.first().ok_or(DecodeError::Truncated)?;
-    match b0 {
-        101..=199 => {
-            if p.field_id == 3 {
-                return Err(DecodeError::BadFieldId);
-            }
-            decode_new(fourcc, w, h, b0 - 100, payload, track_ac, precise, shift)
-        }
-        50..=99 => decode_legacy(fourcc, w, h, p.field_id, b0, payload, track_ac),
-        _ => Err(DecodeError::BadFirstByte),
+    let c = check(p, payload, limits)?;
+    let (fourcc, w, h, q) = (c.fourcc, c.w, c.h, c.quality);
+    match c.format {
+        Format::New => decode_new(fourcc, w, h, q, payload, track_ac, precise, shift),
+        Format::Legacy => decode_legacy(fourcc, w, h, p.field_id, q, payload, track_ac),
     }
 }
+#[cfg(test)]
+mod golden;
 #[cfg(test)]
 mod tests;

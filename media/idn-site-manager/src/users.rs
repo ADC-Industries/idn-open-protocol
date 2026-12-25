@@ -127,12 +127,6 @@ impl Users {
         }
     }
 
-    /// The users for a check that only reads: none when they can't be read (logged by
-    /// [`load`](Self::load)), so the check refuses rather than allows.
-    fn load_or_none(&self) -> serde_json::Map<String, Value> {
-        self.load().unwrap_or_default()
-    }
-
     fn save(&self, users: serde_json::Map<String, Value>) -> io::Result<()> {
         let text = json!({ "users": users }).to_string();
         *self.cache.lock_ok() = None;
@@ -163,32 +157,34 @@ impl Users {
     /// A user's stored password hash (not the built-in administrator's: the site
     /// password's file), for IDN Voice's password stamp: its logins and sessions end when
     /// it changes.
-    pub(crate) fn password_hash(&self, name: &str) -> Option<String> {
-        Some(
-            self.load_or_none()
-                .get(name)?
-                .get("hash")?
-                .as_str()?
-                .to_owned(),
-        )
+    /// `Ok(None)`: no such user; `Err`: the users can't be read, so nobody can tell now.
+    pub(crate) fn password_hash(&self, name: &str) -> io::Result<Option<String>> {
+        Ok(self
+            .load()?
+            .get(name)
+            .and_then(|u| u.get("hash"))
+            .and_then(Value::as_str)
+            .map(str::to_owned))
     }
 
     /// Checks a login (`name` empty or `admin`: the site password, whose hash is given).
     /// A name that isn't a user's is checked against [`unknown_hash`].
-    /// Returns the session's user and role.
+    /// Returns the session's user and role; `Ok(None)`: a wrong name or password. `Err`:
+    /// the users can't be read, so the password wasn't checked (answered as "wrong" it
+    /// counted towards the lock-out).
     pub fn verify(
         &self,
         name: &str,
         password: &str,
         site_hash: Option<&str>,
-    ) -> Option<(String, Role)> {
+    ) -> io::Result<Option<(String, Role)>> {
         let name = name.trim();
         if name.is_empty() || name == ADMIN {
-            return site_hash
+            return Ok(site_hash
                 .filter(|h| web::verify_password(h, password))
-                .map(|_| (ADMIN.to_owned(), Role::Admin));
+                .map(|_| (ADMIN.to_owned(), Role::Admin)));
         }
-        let users = self.load_or_none();
+        let users = self.load()?;
         let found = users
             .get(name)
             .and_then(|u| Some((u, u.get("hash")?.as_str()?)));
@@ -196,12 +192,43 @@ impl Users {
             // Checked all the same, against a hash of nothing: refused as slowly as a wrong
             // password, the time doesn't tell which names are users.
             let _ = unknown_hash().is_some_and(|h| web::verify_password(h, password));
-            return None;
+            return Ok(None);
         };
         if !web::verify_password(hash, password) {
-            return None;
+            return Ok(None);
         }
-        Some((name.to_owned(), Role::parse(u.get("role")?.as_str()?)?))
+        Ok(u.get("role")
+            .and_then(Value::as_str)
+            .and_then(Role::parse)
+            .map(|role| (name.to_owned(), role)))
+    }
+
+    /// [`verify`](Self::verify) as every sign-in is counted: a wrong name or password is
+    /// [`Wrong`](web::LoginRefused::Wrong); users or a site password that can't be read
+    /// now are [`Busy`](web::LoginRefused::Busy), not counted. `site` reads the site
+    /// password's hash, asked for the built-in administrator only.
+    pub(crate) fn check_login(
+        &self,
+        name: &str,
+        password: &str,
+        site: impl FnOnce() -> io::Result<Option<String>>,
+    ) -> Result<(String, Role), web::LoginRefused> {
+        let site = match name.trim() {
+            "" | ADMIN => site().map_err(|e| {
+                crate::link::server::log_as(
+                    self.log_name(),
+                    &format!("site manager: the site password can't be read: {e}"),
+                );
+                web::LoginRefused::Busy
+            })?,
+            _ => None,
+        };
+        match self.verify(name, password, site.as_deref()) {
+            Ok(Some(who)) => Ok(who),
+            Ok(None) => Err(web::LoginRefused::Wrong),
+            // (Said by `load`.)
+            Err(_) => Err(web::LoginRefused::Busy),
+        }
     }
 
     /// Adds a user or changes one: a new password (8 characters or more; needed for a
@@ -529,8 +556,9 @@ pub(crate) fn remove_user(
 /// new hash remembered as seen in the site's store `store` ([`follow_site_password`]).
 /// The same password as stored: nothing written, nothing withdrawn. The withdrawal not
 /// written: an error (the password is changed; the old tokens still hold until the next
-/// start withdraws them). Ending the sessions is the caller's. Its log line after
-/// `log_name` when there is one.
+/// start withdraws them). A stored one that can't be read now: refused, nothing changed
+/// ([`reset_site_password`] goes over it). Ending the sessions is the caller's. Its log line
+/// after `log_name` when there is one.
 pub(crate) fn set_site_password(
     a: &idn_authority::Authority,
     dir: &Path,
@@ -538,10 +566,56 @@ pub(crate) fn set_site_password(
     password: &str,
     log_name: Option<&str>,
 ) -> io::Result<()> {
+    let stored = crate::read_site_password_hash(dir).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("the site password can't be read ({e}): not changed"),
+        )
+    })?;
+    save_site_password(a, dir, store, password, stored, log_name)
+}
+
+/// The site password given by someone with access to the machine (`IDN_SITE_PASSWORD`, a
+/// host's at its start): as [`set_site_password`], but a stored one that can't be read counts
+/// as another one: written over, and the administrator's tokens withdrawn. (It was refused:
+/// the fault it is there to repair kept it from working.)
+pub(crate) fn reset_site_password(
+    a: &idn_authority::Authority,
+    dir: &Path,
+    store: &idn_store::Store,
+    password: &str,
+    log_name: Option<&str>,
+) -> io::Result<()> {
+    let (stored, unread) = match crate::read_site_password_hash(dir) {
+        Ok(h) => (h, None),
+        Err(e) => (None, Some(e)),
+    };
+    save_site_password(a, dir, store, password, stored, log_name)?;
+    if let Some(e) = unread {
+        crate::link::server::log_as(
+            log_name,
+            &format!(
+                "site manager: the stored site password couldn't be read ({e}): replaced by \
+                 the one given at the start, the administrator's tokens withdrawn"
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// [`set_site_password`] once the hash `stored` is known.
+fn save_site_password(
+    a: &idn_authority::Authority,
+    dir: &Path,
+    store: &idn_store::Store,
+    password: &str,
+    stored: Option<String>,
+    log_name: Option<&str>,
+) -> io::Result<()> {
     // The tokens end exactly when the password changed: IDN_SITE_PASSWORD given again at
     // each start isn't a change. (The hash is salted: the password is checked against the
     // stored one, not the files compared.)
-    if crate::site_password_hash(dir).is_some_and(|h| web::verify_password(&h, password)) {
+    if stored.is_some_and(|h| web::verify_password(&h, password)) {
         return Ok(());
     }
     crate::set_password(dir, password)?;
@@ -559,7 +633,7 @@ pub(crate) fn set_site_password(
 /// replaces another one. For the start's line when `IDN_SITE_PASSWORD` does so (a password reset with `admin-password` was gone at the next start, and
 /// nothing said why).
 pub fn replaces_another(dir: &Path, password: &str) -> bool {
-    crate::site_password_hash(dir).is_some_and(|h| !web::verify_password(&h, password))
+    matches!(crate::read_site_password_hash(dir), Ok(Some(h)) if !web::verify_password(&h, password))
 }
 
 /// What the start says once `IDN_SITE_PASSWORD` was set as the site password: plainly
@@ -580,10 +654,10 @@ pub fn env_password_set_line(replaced: bool) -> &'static str {
 /// the hash itself.
 const PASSWORD_SEEN: &str = "site-password-seen";
 
-/// The site password's hash in `dir` as it is remembered: the hash's SHA-256 (hex);
-/// `none` when no password is set.
-fn password_stamp(dir: &Path) -> String {
-    crate::site_password_hash(dir).map_or_else(
+/// The site password's hash as it is remembered: the hash's SHA-256 (hex); `none` when
+/// no password is set.
+fn password_stamp(hash: Option<&str>) -> String {
+    hash.map_or_else(
         || "none".to_owned(),
         |h| idn_open_protocol::hash::sha256_hex(h.as_bytes()),
     )
@@ -594,7 +668,9 @@ fn password_stamp(dir: &Path) -> String {
 /// withdraws the administrator's tokens once more, nothing worse), after `log_name` when
 /// there is one.
 pub(crate) fn remember_site_password(store: &idn_store::Store, dir: &Path, log_name: Option<&str>) {
-    if let Err(e) = crate::site_state::save(store, PASSWORD_SEEN, &password_stamp(dir)) {
+    let saved = crate::read_site_password_hash(dir)
+        .and_then(|h| crate::site_state::save(store, PASSWORD_SEEN, &password_stamp(h.as_deref())));
+    if let Err(e) = saved {
         crate::link::server::log_as(
             log_name,
             &format!("site manager: the site password's hash not remembered: {e}"),
@@ -617,7 +693,9 @@ pub(crate) fn follow_site_password(
     store: &idn_store::Store,
     log_name: Option<&str>,
 ) -> io::Result<bool> {
-    let now = password_stamp(dir);
+    // (A file that can't be read is not "no password": an error, tried again.)
+    let hash = crate::read_site_password_hash(dir)?;
+    let now = password_stamp(hash.as_deref());
     let seen: Option<String> = crate::site_state::load(store, dir, PASSWORD_SEEN, log_name)?;
     if seen.as_deref() == Some(now.as_str()) {
         return Ok(false);
@@ -625,7 +703,7 @@ pub(crate) fn follow_site_password(
     let changed = seen.is_some();
     // (The choice is read, and so taken away, at a first start too: it must not wait for
     // a later change made another way.)
-    let kept = crate::admin_tokens_kept(dir, log_name);
+    let kept = crate::admin_tokens_kept(dir, hash.as_deref(), log_name);
     if changed && kept {
         // (Said too: a change that keeps the tokens otherwise leaves no line.)
         crate::link::server::log_as(

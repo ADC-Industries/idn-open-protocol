@@ -9,6 +9,7 @@
 
 use crate::archive::ArchivedSource;
 use idn_common::pcm::{self, Pcm};
+use idn_common::wav::{WavChunks, WavFmt, said_data};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -92,59 +93,44 @@ fn bad(what: &str) -> io::Error {
 pub(crate) fn part(bytes: Bytes) -> io::Result<Part> {
     let size = bytes.size()?;
     let head = bytes.read(0, HEAD_READ.min(size))?;
-    if head.len() < 12 || &head[..4] != b"RIFF" || &head[8..12] != b"WAVE" {
-        return Err(bad("not a WAV file"));
-    }
-    let u32_at = |i: usize| u32::from_le_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
-    let u16_at = |i: usize| u16::from_le_bytes([head[i], head[i + 1]]);
-    let mut at = 12usize;
+    let mut w = WavChunks::open(io::Cursor::new(head.as_slice()))
+        .ok()
+        .flatten()
+        .ok_or_else(|| bad("not a WAV file"))?;
     let mut format = None;
-    while at + 8 <= head.len() {
-        let len = u64::from(u32_at(at + 4));
-        let body = at + 8;
-        match &head[at..at + 4] {
+    while let Some(c) = w.chunk()? {
+        match &c.id {
             b"fmt " => {
-                if len < 16 || body + 16 > head.len() {
-                    return Err(bad("a WAV format cut short"));
-                }
-                let mut tag = u16_at(body);
-                // WAVE_FORMAT_EXTENSIBLE: the sub-format's first two bytes.
-                if tag == 0xFFFE && len >= 26 && body + 26 <= head.len() {
-                    tag = u16_at(body + 24);
-                }
-                format = Some((tag, u16_at(body + 2), u32_at(body + 4), u16_at(body + 14)));
+                // (Of a long one cut off by what was read, its first 16 bytes will do.)
+                let b = w
+                    .contents(&c, c.len.min(26))
+                    .or_else(|_| w.contents(&c, c.len.min(16)));
+                format = Some(
+                    b.ok()
+                        .and_then(|b| WavFmt::of(&b))
+                        .ok_or_else(|| bad("a WAV format cut short"))?,
+                );
             }
             b"data" => {
-                let (tag, channels, rate, bits) =
-                    format.ok_or_else(|| bad("no WAV format before its sound"))?;
-                let fmt = Pcm::of(usize::from(bits), tag == 3)
-                    .filter(|_| tag == 1 || tag == 3)
-                    .ok_or_else(|| {
-                        bad("a WAV of other samples than 16, 24 or 32-bit PCM or 32-bit float")
-                    })?;
-                if channels == 0 || rate == 0 {
+                let f = format.ok_or_else(|| bad("no WAV format before its sound"))?;
+                let fmt = f.pcm().ok_or_else(|| {
+                    bad("a WAV of other samples than 16, 24 or 32-bit PCM or 32-bit float")
+                })?;
+                if f.channels == 0 || f.rate == 0 {
                     return Err(bad("a WAV of no channels or no rate"));
                 }
-                let frame = u64::from(channels) * fmt.bytes() as u64;
-                let data_at = body as u64;
-                let left = size.saturating_sub(data_at);
-                let data = if len == 0 || len == 0xFFFF_FFFF || len > left {
-                    left
-                } else {
-                    len
-                };
+                let left = size.saturating_sub(c.at);
                 return Ok(Part {
                     bytes,
                     fmt,
-                    channels,
-                    rate,
-                    data_at,
-                    frames: data / frame,
+                    channels: f.channels,
+                    rate: f.rate,
+                    data_at: c.at,
+                    frames: said_data(c.len, left).unwrap_or(left) / f.frame(),
                 });
             }
             _ => {}
         }
-        at = body.saturating_add(usize::try_from(len + len % 2).unwrap_or(usize::MAX));
     }
     Err(bad("no sound found in the WAV's first 64 KB"))
 }

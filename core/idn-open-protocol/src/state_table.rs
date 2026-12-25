@@ -411,6 +411,11 @@ pub const LIBRARY: &[LibraryRow] = &[
     ),
     lib("/.library/versions/**", BULKY, "versions replaced"),
     lib(
+        "/.library/aside.json",
+        TEMPORARY,
+        "what a restore is moving to the trash now",
+    ),
+    lib(
         "/.library/cloud/**",
         SECRET.and(MACHINE_ONLY),
         "a copy's work files",

@@ -222,11 +222,11 @@ impl OpusRead {
         let mut pages = OggPages::new(bytes, size);
         let head = pages.packet().map_err(unread)?.unwrap_or_default();
         if head.len() < 19 || !head.starts_with(b"OpusHead") {
-            return Err(unread(bad("no OpusHead: not Ogg Opus")));
+            return Err(unread(ogg::invalid("no OpusHead: not Ogg Opus")));
         }
         let tags = pages.packet().map_err(unread)?.unwrap_or_default();
         if !tags.starts_with(b"OpusTags") {
-            return Err(unread(bad("no OpusTags: not Ogg Opus")));
+            return Err(unread(ogg::invalid("no OpusTags: not Ogg Opus")));
         }
         let channels = head[9];
         if !(1..=2).contains(&channels) {
@@ -249,37 +249,10 @@ impl OpusRead {
     }
 }
 
-/// A page's header flag: its first packet goes on from the page before.
-const GOES_ON: u8 = 0x01;
 /// The longest Ogg page (bytes): its header, 255 lacing values, 255 × 255 bytes.
 const PAGE_MOST: u64 = 27 + 255 + 255 * 255;
 /// Bytes read at a time (in tests, a few pages' worth: pages over pieces' ends read).
 const PIECE: u64 = if cfg!(test) { 4096 } else { 1 << 20 };
-
-fn bad(what: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("ogg: {what}"))
-}
-
-/// An Ogg page at the start of `b`, whole and with its CRC right: its length, its header
-/// flags, granule position and serial number. `None`: not one (yet: `b` may stop short).
-fn page_at(b: &[u8]) -> Option<(usize, u8, u64, u32)> {
-    if b.len() < 27 || &b[..4] != b"OggS" || b[4] != 0 {
-        return None;
-    }
-    let n = usize::from(b[26]);
-    let table = b.get(27..27 + n)?;
-    let len = 27 + n + table.iter().map(|&v| usize::from(v)).sum::<usize>();
-    let page = b.get(..len)?;
-    let mut zeroed = page.to_vec();
-    zeroed[22..26].fill(0);
-    if ogg::crc32(&zeroed) != u32::from_le_bytes([page[22], page[23], page[24], page[25]]) {
-        return None;
-    }
-    let mut g = [0u8; 8];
-    g.copy_from_slice(&page[6..14]);
-    let serial = u32::from_le_bytes([page[14], page[15], page[16], page[17]]);
-    Some((len, page[5], u64::from_le_bytes(g), serial))
-}
 
 /// The granule position of the stream's last page (the samples to its end, its
 /// pre-skip with them), read from the file's end: `None` when no page is found there.
@@ -289,8 +262,9 @@ fn last_granule(bytes: &Bytes, size: u64) -> io::Result<Option<u64>> {
     Ok((0..tail.len().saturating_sub(26))
         .rev()
         .filter(|&i| &tail[i..i + 4] == b"OggS")
-        .find_map(|i| page_at(&tail[i..]).filter(|p| i + p.0 == tail.len()))
-        .map(|p| p.2)
+        .filter_map(|i| Some((i, ogg::page_at(&tail[i..]).ok()?)))
+        .find(|(i, p)| i + p.bytes() == tail.len())
+        .map(|(_, p)| p.granule)
         .filter(|&g| g != u64::MAX))
 }
 
@@ -304,9 +278,7 @@ struct OggPages {
     buf: Vec<u8>,
     /// Where in `buf` the next page starts.
     pos: usize,
-    /// A packet the last page went on with.
-    part: Vec<u8>,
-    serial: Option<u32>,
+    joiner: ogg::Joiner,
     packets: std::collections::VecDeque<Vec<u8>>,
 }
 
@@ -318,8 +290,7 @@ impl OggPages {
             at: 0,
             buf: Vec::new(),
             pos: 0,
-            part: Vec::new(),
-            serial: None,
+            joiner: ogg::Joiner::default(),
             packets: std::collections::VecDeque::new(),
         }
     }
@@ -338,24 +309,9 @@ impl OggPages {
     fn page(&mut self) -> io::Result<bool> {
         loop {
             let rest = &self.buf[self.pos..];
-            if let Some((len, flags, _, serial)) = page_at(rest) {
-                if *self.serial.get_or_insert(serial) != serial {
-                    return Err(bad("more than one stream"));
-                }
-                if flags & GOES_ON == 0 {
-                    self.part.clear();
-                }
-                let page = &rest[..len];
-                let n = usize::from(page[26]);
-                let mut at = 27 + n;
-                for &v in &page[27..27 + n] {
-                    self.part.extend_from_slice(&page[at..at + usize::from(v)]);
-                    at += usize::from(v);
-                    if v < 255 {
-                        self.packets.push_back(std::mem::take(&mut self.part));
-                    }
-                }
-                self.pos += len;
+            if let Ok(page) = ogg::page_at(rest) {
+                self.joiner.take(&page, |p| self.packets.push_back(p))?;
+                self.pos += page.bytes();
                 return Ok(true);
             }
             // (Not a whole page in what is read: more read, unless that was all.)
@@ -364,17 +320,17 @@ impl OggPages {
                 return if rest.is_empty() {
                     Ok(false)
                 } else if rest.len() < 27 || &rest[..4] != b"OggS" {
-                    Err(bad("not an Ogg page"))
+                    Err(ogg::invalid("not an Ogg page"))
                 } else {
-                    Err(bad("a page cut short, or its CRC doesn't match"))
+                    Err(ogg::invalid("a page cut short, or its CRC doesn't match"))
                 };
             }
             if rest.len() as u64 >= PAGE_MOST {
-                return Err(bad("not an Ogg page, or its CRC doesn't match"));
+                return Err(ogg::invalid("not an Ogg page, or its CRC doesn't match"));
             }
             let more = self.bytes.read(read_to, PIECE)?;
             if more.is_empty() {
-                return Err(bad("a page cut short"));
+                return Err(ogg::invalid("a page cut short"));
             }
             self.buf.drain(..self.pos);
             self.at += self.pos as u64;

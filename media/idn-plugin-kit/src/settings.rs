@@ -78,13 +78,32 @@ fn s(v: &str) -> Value {
 /// The four network settings the sources and the outputs share: whether the IDN Node's
 /// site identity is used, the site passphrase, the Discovery Server and the site trust
 /// directory.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct NetSettings {
     /// Encryption and identity from the machine's IDN Node.
     pub use_node: bool,
     pub passphrase: Option<String>,
     pub server: Option<String>,
     pub trust_dir: Option<String>,
+}
+
+impl std::fmt::Debug for NetSettings {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            use_node,
+            passphrase: _,
+            server,
+            trust_dir,
+        } = self;
+        f.debug_struct("NetSettings")
+            .field("use_node", use_node)
+            .field("passphrase", &idn_common::secret::hidden(&self.passphrase))
+            .field("server", server)
+            .field("trust_dir", trust_dir)
+            .finish()
+    }
 }
 
 impl NetSettings {
@@ -358,5 +377,20 @@ mod tests {
         assert!(o.preview);
         let r = RoutedSettings::read(&Map(HashMap::from([("channels", "12")])));
         assert_eq!((r.name.as_str(), r.channels), (crate::host().name, 8));
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn a_debug_line_has_no_secret() {
+        let settings = NetSettings {
+            passphrase: Some("hunter2".into()),
+            ..Default::default()
+        };
+        let line = format!("{:?}", settings);
+        assert!(!line.contains("hunter2"), "{line}");
     }
 }

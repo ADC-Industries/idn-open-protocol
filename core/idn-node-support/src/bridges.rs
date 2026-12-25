@@ -10,9 +10,9 @@
 //! [`Aes67Bridges`] and listening on phones (G3) as [`ListenSetting`]. Each one is a [`Service`] the panel lists, switched on and off
 //! without losing its settings (§N.14.4).
 
+use idn_common::text::on_off_setting;
 use idn_open_protocol::node::video::Encoding;
 use idn_open_protocol::xml::Element;
-use idn_common::text::on_off_setting;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
@@ -370,21 +370,11 @@ impl CaptionsSetting {
                 }
             }
             "model" => {
-                // (idn_captions::MODEL_LIST's names; that crate isn't a dependency here.)
-                const MODELS: [&str; 10] = [
-                    "auto",
-                    "tiny.en",
-                    "base.en",
-                    "small.en",
-                    "medium.en",
-                    "large-v3-turbo",
-                    "tiny",
-                    "base",
-                    "small",
-                    "medium",
-                ];
-                if !v.is_empty() && !MODELS.contains(&v) {
-                    return Err(format!("captions.model {v:?}: {}", MODELS.join(", ")));
+                if !v.is_empty() && v != "auto" && idn_common::speech::model(v).is_none() {
+                    return Err(format!(
+                        "captions.model {v:?}: auto, {}",
+                        idn_common::speech::names()
+                    ));
                 }
                 self.model = Some(v.to_owned()).filter(|m| !m.is_empty() && m != "auto");
             }

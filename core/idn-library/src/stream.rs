@@ -323,6 +323,20 @@ fn failed(r: Reply) -> io::Error {
     }
 }
 
+/// The file at `path` as upload `id` offers it: its name, size and SHA-256.
+pub(crate) fn describe(id: &str, path: &Path) -> io::Result<FileInfo> {
+    Ok(FileInfo {
+        id: id.to_owned(),
+        name: path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        size: std::fs::metadata(path)?.len(),
+        version: crate::index::sha256_of(path, 0)?,
+    })
+}
+
 impl Streams {
     /// One of the library's requests, answered within `timeout`.
     pub(crate) fn request(
@@ -382,17 +396,16 @@ impl Streams {
         sink.finish(&info)
     }
 
-    /// The file at `path` to the library as upload `id` (what its `upload` request gave),
-    /// after the bytes the library holds of it (`from`).
-    pub(crate) fn push(&self, id: &str, path: &Path) -> io::Result<Reply> {
-        let size = std::fs::metadata(path)?.len();
-        let version = crate::index::sha256_of(path, 0)?;
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
+    /// The file at `path` to the library as `offer` ([`describe`], its id what the library's
+    /// `upload` request gave), after the bytes the library holds of it (`from`).
+    pub(crate) fn push(&self, offer: &FileInfo, path: &Path) -> io::Result<Reply> {
+        let size = offer.size;
         let mut s = self.0.dial(true)?;
         s.set_read_timeout(Some(FILE_WAIT));
         write_json(
             s.as_mut(),
-            &json!({"op": "push", "id": id, "name": name, "size": size, "version": version}),
+            &json!({"op": "push", "id": offer.id, "name": offer.name, "size": size,
+                    "version": offer.version}),
         )?;
         let v = match answer(read_json(s.as_mut())?)? {
             Ok(v) => v,
@@ -537,6 +550,24 @@ mod tests {
         assert!(lib.catalog().unwrap().items.is_empty());
     }
 
+    /// An empty file goes both ways like any other: uploaded, listed, fetched.
+    #[test]
+    fn an_empty_file_goes_over_streams() {
+        let base = idn_common::testing::TempDir::new("lib-streams-empty");
+        let dir = base.join("library");
+        let server = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        let lib = Library::over(served(&server), Duration::from_secs(5)).unwrap();
+        let local = base.join("Nothing yet.mp4");
+        std::fs::write(&local, b"").unwrap();
+        let (id, existing) = lib.upload(&local, "", &mut |_, _| {}).unwrap();
+        assert!(!existing);
+        assert_eq!(std::fs::read(dir.join("Nothing yet.mp4")).unwrap(), b"");
+        assert_eq!(lib.item(&id).unwrap().size, 0);
+        let to = base.join("cache/Nothing yet.mp4");
+        lib.fetch(&id, &to, &mut |_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"");
+    }
+
     /// A stream that counts the bytes written to it and, when `left` is set, fails after
     /// that many (a connection cut).
     struct Cutting {
@@ -620,6 +651,40 @@ mod tests {
         let sent = sent.load(Ordering::Relaxed);
         assert!(sent >= bytes.len() as u64, "{sent}");
         assert!(sent < bytes.len() as u64 + 10_000, "{sent}");
+    }
+
+    /// Whether a push goes again is the upload's state to say, not the kind of its error: a
+    /// way that breaks with an error of no kind of its own is a cut too. A file that isn't
+    /// there on this side ends the upload at once, as does the library's refusal.
+    #[test]
+    fn a_push_goes_again_however_the_way_broke() {
+        let base = idn_common::testing::TempDir::new("lib-streams-broke");
+        let dir = base.join("library");
+        let server = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        let inner = served(&server);
+        let pushes = Arc::new(AtomicU64::new(0));
+        let pushes2 = pushes.clone();
+        let dial = move |bulk: bool| -> io::Result<Box<dyn LibraryStream>> {
+            if bulk && pushes2.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(io::Error::other("the connection was lost"));
+            }
+            inner.dial(bulk)
+        };
+        let lib = Library::over(dial, Duration::from_secs(5)).unwrap();
+        let local = base.join("Welcome.mp4");
+        std::fs::write(&local, [5u8; 1000]).unwrap();
+        lib.upload(&local, "", &mut |_, _| {}).unwrap();
+        assert_eq!(pushes.load(Ordering::Relaxed), 2, "lost once, pushed again");
+        assert_eq!(std::fs::read(dir.join("Welcome.mp4")).unwrap(), [5u8; 1000]);
+
+        let nobodys = json!({"token": "nobody", "file_id": "upload:nobody"});
+        let gone = base.join("gone.mp4");
+        let e = lib.push_offered(&gone, 3, &nobodys, &mut |_, _| {});
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(pushes.load(Ordering::Relaxed), 2, "nothing pushed");
+        let e = lib.push_offered(&local, 1000, &nobodys, &mut |_, _| {});
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(pushes.load(Ordering::Relaxed), 3, "refused: not again");
     }
 
     /// What isn't the protocol is answered or ended, never taken: an unknown operation,

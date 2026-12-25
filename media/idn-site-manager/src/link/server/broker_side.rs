@@ -2,23 +2,36 @@
 //! status and the site's events, what they sent as messages, commands and requests.
 
 use super::*;
+use idn_mqtt::topic;
 
 impl SiteManager {
-    /// A machine's own topic level ([`idn_mqtt::topic::unique_machine_level`]), told apart
-    /// from the machines this Site Manager already knows. Kept with the machine's record,
-    /// so it is settled once at enrolment.
-    pub(super) fn unique_topic(&self, name: &str, fp: &str) -> String {
-        let known = self.machines().unwrap_or_default();
-        idn_mqtt::topic::unique_machine_level(name, fp, |t| {
-            known.iter().any(|m| m.topic == t && m.fingerprint != fp)
-        })
+    /// A machine's own topic level: the one it has ([`crate::topics::Topics`]), else one
+    /// given now for its name, told apart from every other machine's of the site.
+    pub(super) fn unique_topic(&self, name: &str, fp: &str) -> io::Result<String> {
+        self.0
+            .topics
+            .give_one(fp, name, &|o| self.0.authority.has_active_certificate(o))
     }
 
-    pub(super) fn machine_by_topic(&self, topic: &str) -> Option<Machine> {
-        self.machines()
-            .ok()?
-            .into_iter()
-            .find(|m| m.topic == topic && !m.revoked)
+    /// The machine with the topic level `level`, but for a revoked one. Its record is read
+    /// from the store: not on the runtime's workers
+    /// ([`machine_by_topic_off`](Self::machine_by_topic_off) there).
+    pub(super) fn machine_by_topic(&self, level: &str) -> Option<Machine> {
+        self.0
+            .topics
+            .holders(level)
+            .iter()
+            .filter_map(|fp| self.machine(fp))
+            .find(|m| !m.revoked)
+    }
+
+    /// [`machine_by_topic`](Self::machine_by_topic), its read off the runtime's workers.
+    async fn machine_by_topic_off(&self, level: &str) -> Option<Machine> {
+        let (me, level) = (self.clone(), level.to_owned());
+        tokio::task::spawn_blocking(move || me.machine_by_topic(&level))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// `idn/<machine>/status`, retained.
@@ -43,7 +56,7 @@ impl SiteManager {
             "last_seen_ms": m.last_seen_ms,
         });
         let msg = Msg::new(
-            &format!("idn/{}/status", m.topic),
+            &topic::status(&m.topic),
             serde_json::to_vec(&body).unwrap_or_default(),
             1,
             true,
@@ -74,7 +87,7 @@ impl SiteManager {
     /// as the newest of machine `fp`: retained on the broker, where the list reads them.
     /// For an application's endpoint, whose inbox never goes to the broker.
     pub(super) fn keep_listed_values(&self, fp: &str, vals: &[idn_link::Value]) {
-        let Some(topic) = self.topic_of(fp) else {
+        let Some(level) = self.topic_of(fp) else {
             return;
         };
         for v in vals {
@@ -88,7 +101,7 @@ impl SiteManager {
                 "value": v.value, "time_ms": v.time_ms, "quality": v.quality,
             });
             let msg = Msg::new(
-                &format!("idn/{topic}/v/{point}"),
+                &topic::value(&level, &point),
                 serde_json::to_vec(&body).unwrap_or_default(),
                 1,
                 true,
@@ -123,7 +136,7 @@ impl SiteManager {
                             "value": v.value, "time_ms": v.time_ms, "quality": v.quality,
                         });
                         let mut msg = Msg::new(
-                            &format!("idn/{}/v/{point}", m.topic),
+                            &topic::value(&m.topic, &point),
                             serde_json::to_vec(&body).unwrap_or_default(),
                             1,
                             true,
@@ -141,7 +154,7 @@ impl SiteManager {
                 if !rumqttc::v5::mqttbytes::valid_topic(&msg.topic) {
                     return Vec::new();
                 }
-                msg.topic = format!("idn/{}/local/{}", m.topic, msg.topic);
+                msg.topic = topic::local(&m.topic, &msg.topic);
                 msg.qos = 1;
                 // The item's id and times added to the message's own user properties; the
                 // machine's own of those names dropped first (they are the Site Manager's
@@ -158,13 +171,12 @@ impl SiteManager {
                 vec![msg]
             }
             wire::OP_MESSAGE | wire::OP_FILE => {
-                let level = if it.op == wire::OP_FILE { "f" } else { "m" };
-                let mut msg = Msg::new(
-                    &format!("idn/{}/{level}/{}", m.topic, it.kind),
-                    it.payload.clone(),
-                    1,
-                    false,
-                );
+                let made = if it.op == wire::OP_FILE {
+                    topic::file
+                } else {
+                    topic::message
+                };
+                let mut msg = Msg::new(&made(&m.topic, &it.kind), it.payload.clone(), 1, false);
                 props(&mut msg);
                 vec![msg]
             }
@@ -485,25 +497,29 @@ impl SiteManager {
         saved: idn_mqtt::Saved,
     ) {
         let deadline = msg.props.expires_ms.unwrap_or(wire::now_ms() + 300_000);
-        let m = match self.machine_by_topic(&machine) {
+        let m = match self.machine_by_topic_off(&machine).await {
             None => {
-                return self.answer_command(
-                    &machine,
-                    &msg.props.response_topic,
-                    &msg.props.correlation,
-                    (
-                        wire::ST_UNKNOWN,
-                        format!("no machine \"{machine}\"").into_bytes(),
-                    ),
-                );
+                return self
+                    .answer_command(
+                        &machine,
+                        &msg.props.response_topic,
+                        &msg.props.correlation,
+                        (
+                            wire::ST_UNKNOWN,
+                            format!("no machine \"{machine}\"").into_bytes(),
+                        ),
+                    )
+                    .await;
             }
             Some(_) if !wire::valid_kind(&kind) || wire::reserved_kind(&kind) => {
-                return self.answer_command(
-                    &machine,
-                    &msg.props.response_topic,
-                    &msg.props.correlation,
-                    (wire::ST_REFUSED, b"bad type".to_vec()),
-                );
+                return self
+                    .answer_command(
+                        &machine,
+                        &msg.props.response_topic,
+                        &msg.props.correlation,
+                        (wire::ST_REFUSED, b"bad type".to_vec()),
+                    )
+                    .await;
             }
             Some(m) => m,
         };
@@ -527,24 +543,30 @@ impl SiteManager {
         saved.done(matches!(r, Ok(Ok(()))));
         match r {
             Ok(Ok(())) => self.run_held(held).await,
-            Ok(Err(e)) => self.answer_command(
-                &held.machine,
-                &held.response_topic,
-                &msg.props.correlation,
-                (
-                    wire::ST_ERROR,
-                    format!("the command couldn't be held: {e}").into_bytes(),
-                ),
-            ),
-            Err(e) => self.answer_command(
-                &held.machine,
-                &held.response_topic,
-                &msg.props.correlation,
-                (
-                    wire::ST_ERROR,
-                    format!("the command couldn't be held: {e}").into_bytes(),
-                ),
-            ),
+            Ok(Err(e)) => {
+                self.answer_command(
+                    &held.machine,
+                    &held.response_topic,
+                    &msg.props.correlation,
+                    (
+                        wire::ST_ERROR,
+                        format!("the command couldn't be held: {e}").into_bytes(),
+                    ),
+                )
+                .await
+            }
+            Err(e) => {
+                self.answer_command(
+                    &held.machine,
+                    &held.response_topic,
+                    &msg.props.correlation,
+                    (
+                        wire::ST_ERROR,
+                        format!("the command couldn't be held: {e}").into_bytes(),
+                    ),
+                )
+                .await
+            }
         }
     }
 
@@ -814,12 +836,13 @@ impl SiteManager {
             &h.response_topic,
             &correlation,
             (status, payload),
-        );
+        )
+        .await;
         let me = self.clone();
         let _ = tokio::task::spawn_blocking(move || me.release_command(&id)).await;
     }
 
-    fn answer_command(
+    async fn answer_command(
         &self,
         machine: &str,
         response_topic: &Option<String>,
@@ -832,7 +855,8 @@ impl SiteManager {
         let mut answer = Msg::new(&rt, payload, 1, false);
         answer.props.correlation = correlation.clone();
         let tags = self
-            .machine_by_topic(machine)
+            .machine_by_topic_off(machine)
+            .await
             .map(|m| tags_text(&m.tags))
             .unwrap_or_default();
         answer.props.user = vec![
@@ -878,12 +902,12 @@ impl SiteManager {
             );
         }
         let mut msg = Msg::new(
-            &format!("idn/{}/req/{}", m.topic, it.kind),
+            &topic::request(&m.topic, &it.kind),
             it.payload.clone(),
             1,
             false,
         );
-        msg.props.response_topic = Some(format!("idn/{}/res/{id}", m.topic));
+        msg.props.response_topic = Some(topic::response(&m.topic, &id));
         msg.props.correlation = Some(it.id.to_vec());
         msg.props.user = vec![
             ("id".into(), id.clone()),
@@ -1317,12 +1341,8 @@ mod rescan_tests {
 mod bridge_tests {
     use super::*;
 
-    /// A machine's bridged message can't speak for the Site Manager: its own `machine`,
-    /// `fingerprint`, `tags`, `id` and times are replaced, its other user properties kept,
-    /// and its response topic and correlation data dropped.
-    #[test]
-    fn a_bridged_message_carries_only_the_site_managers_word() {
-        let m = Machine {
+    fn press() -> Machine {
+        Machine {
             fingerprint: "ab".repeat(32),
             name: "Press 1".into(),
             topic: "press-1".into(),
@@ -1334,7 +1354,42 @@ mod bridge_tests {
             revoked: false,
             left: false,
             online: None,
+        }
+    }
+
+    /// The topic of each kind of item a machine sends, letter for letter: programs
+    /// subscribe to them.
+    #[test]
+    fn each_kind_of_item_has_its_topic() {
+        let m = press();
+        let topics = |op: u8, kind: &str, payload: &[u8]| -> Vec<String> {
+            SiteManager::to_mqtt(&m, 5, &Item::new(op, kind, payload.to_vec()), "")
+                .into_iter()
+                .map(|msg| msg.topic)
+                .collect()
         };
+        let vals = br#"[{"name": "line//speed", "value": 1, "time_ms": 1, "quality": "good"},
+            {"name": "health/file/a+b #1/bytes", "value": 1, "time_ms": 1, "quality": "good"}]"#;
+        assert_eq!(
+            topics(wire::OP_VALUES, "values", vals),
+            [
+                "idn/press-1/v/line/speed",
+                "idn/press-1/v/health/file/a%2Bb %231/bytes"
+            ]
+        );
+        assert_eq!(
+            topics(wire::OP_MESSAGE, "batch.ticket", b"{}"),
+            ["idn/press-1/m/batch.ticket"]
+        );
+        assert_eq!(topics(wire::OP_FILE, "scan", b"x"), ["idn/press-1/f/scan"]);
+    }
+
+    /// A machine's bridged message can't speak for the Site Manager: its own `machine`,
+    /// `fingerprint`, `tags`, `id` and times are replaced, its other user properties kept,
+    /// and its response topic and correlation data dropped.
+    #[test]
+    fn a_bridged_message_carries_only_the_site_managers_word() {
+        let m = press();
         let mut local = Msg::new("line/speed", b"12".to_vec(), 1, false);
         local.props.user = vec![
             ("machine".into(), "other".into()),

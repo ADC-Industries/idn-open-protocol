@@ -6,10 +6,11 @@
 //! encoder expects (common state before and after), on the application's queue. Nothing
 //! comes to the CPU's memory.
 
+use super::nv12::{Nv12At, Nv12Draw};
 use crate::d3d12_gpu::{device_of, frame_layout};
 use crate::ffi;
 use crate::gpu_convert::err;
-use idn_open_protocol::gpu::{Bind, GpuHandIn, GpuPicture, compute_pipeline};
+use idn_open_protocol::gpu::{GpuHandIn, GpuPicture};
 use std::io;
 use std::mem::ManuallyDrop;
 use wgpu::hal::api::Dx12;
@@ -18,51 +19,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
-const NV12_WGSL: &str = r#"
-struct P { yoff: u32, yrow: u32, sw: u32, sh: u32, cboff: u32, croff: u32, crow: u32, scw: u32, sch: u32, dw: u32, dh: u32, ypitch: u32, uvoff: u32, uvpitch: u32, p1: u32, p2: u32 };
-@group(0) @binding(0) var<storage, read> src: array<u32>;
-@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
-@group(0) @binding(2) var<uniform> p: P;
-
-@compute @workgroup_size(64, 1, 1)
-fn main(@builtin(global_invocation_id) g: vec3<u32>) {
-    let y = g.y;
-    var word = 0u;
-    if (g.z == 0u) {
-        let x4 = g.x * 4u;
-        if (x4 >= p.dw || y >= p.dh) { return; }
-        let fy = (f32(y) + 0.5) * f32(p.sh) / f32(p.dh) - 0.5;
-        for (var i = 0u; i < 4u; i = i + 1u) {
-            let x = min(x4 + i, p.dw - 1u);
-            let fx = (f32(x) + 0.5) * f32(p.sw) / f32(p.dw) - 0.5;
-            word = word | (byte(sample(p.yoff, p.yrow, p.sw, p.sh, fx, fy)) << (8u * i));
-        }
-        dst[(y * p.ypitch) / 4u + g.x] = word;
-    } else {
-        let cw = (p.dw + 1u) / 2u;
-        let ch = (p.dh + 1u) / 2u;
-        let x2 = g.x * 2u;
-        if (x2 >= cw || y >= ch) { return; }
-        let fy = (f32(y) + 0.5) * f32(p.sch) / f32(ch) - 0.5;
-        for (var j = 0u; j < 2u; j = j + 1u) {
-            let x = min(x2 + j, cw - 1u);
-            let fx = (f32(x) + 0.5) * f32(p.scw) / f32(cw) - 0.5;
-            let cb = byte(sample(p.cboff, p.crow, p.scw, p.sch, fx, fy));
-            let cr = byte(sample(p.croff, p.crow, p.scw, p.sch, fx, fy));
-            word = word | (cb << (16u * j)) | (cr << (16u * j + 8u));
-        }
-        dst[(p.uvoff + y * p.uvpitch) / 4u + g.x] = word;
-    }
-}
-"#;
-
 pub(crate) struct D3d12Writer {
     hand: GpuHandIn,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
-    pipeline: wgpu::ComputePipeline,
-    layout: wgpu::BindGroupLayout,
-    params: wgpu::Buffer,
+    draw: Nv12Draw,
     /// The NV12 picture as the copy takes it (grown when a picture needs more).
     staging: Option<wgpu::Buffer>,
     alloc: ID3D12CommandAllocator,
@@ -152,19 +113,6 @@ impl D3d12Writer {
         let queue = unsafe { hand.queue.as_hal::<Dx12>() }
             .map(|q| q.as_raw().clone())
             .ok_or_else(|| err("the application's queue isn't on Direct3D 12"))?;
-        let d = &hand.device;
-        let (pipeline, layout) = compute_pipeline(
-            d,
-            "into the encoder (D3D12)",
-            super::shader(NV12_WGSL),
-            &[Bind::Read, Bind::Write, Bind::Uniform],
-        );
-        let params = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("into the encoder (D3D12)"),
-            size: 64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         // SAFETY: Direct3D 12 calls on a live device.
         unsafe {
             let alloc: ID3D12CommandAllocator = d3d(
@@ -182,9 +130,7 @@ impl D3d12Writer {
                 hand: hand.clone(),
                 device,
                 queue,
-                pipeline,
-                layout,
-                params,
+                draw: Nv12Draw::new(hand),
                 staging: None,
                 alloc,
                 list,
@@ -204,7 +150,6 @@ impl D3d12Writer {
         (dw, dh): (usize, usize),
     ) -> io::Result<()> {
         let (dw, dh) = (dw as u32, dh as u32);
-        let mut words = super::sample_params(pic, (dw, dh))?.to_vec();
         // SAFETY: FFmpeg's frame and its texture are live while `hw` is; the GPU's work
         // on them is waited for before this returns.
         unsafe {
@@ -256,46 +201,12 @@ impl D3d12Writer {
                 }));
             }
             let staging = self.staging.as_ref().expect("made above");
-            words.extend([
-                fp[0].Footprint.RowPitch,
-                fp[1].Offset as u32,
-                fp[1].Footprint.RowPitch,
-                0,
-                0,
-            ]);
-            let bytes = super::param_bytes(&words);
-            self.hand.queue.write_buffer(&self.params, 0, &bytes);
-            let group = self
-                .hand
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &self.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: pic.buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: staging.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.params.as_entire_binding(),
-                        },
-                    ],
-                });
-            let mut enc = self.hand.device.create_command_encoder(&Default::default());
-            {
-                // z 0: luma rows; z 1: chroma rows (half as many, as many words each).
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &group, &[]);
-                pass.dispatch_workgroups(dw.div_ceil(4).div_ceil(64), dh, 2);
-            }
-            let sub = self.hand.queue.submit([enc.finish()]);
-            super::wait(&self.hand, sub)?;
+            let at = Nv12At {
+                ypitch: fp[0].Footprint.RowPitch,
+                uvoff: fp[1].Offset as u32,
+                uvpitch: fp[1].Footprint.RowPitch,
+            };
+            self.draw.draw(pic, staging, (dw, dh), at)?;
             // The copy into the texture's planes, on the application's queue.
             let src = staging
                 .as_hal::<Dx12>()

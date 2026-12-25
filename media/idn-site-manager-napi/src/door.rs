@@ -44,10 +44,8 @@ fn runtime() -> napi::Result<&'static tokio::runtime::Runtime> {
     if let Some(rt) = RT.get() {
         return Ok(rt);
     }
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("idn-door")
-        .enable_all()
+    let rt = idn_common::runtime::Builder::workers(1)
+        .name("idn-door")
         .build()
         .map_err(js_err)?;
     // (Two first calls at once: one runtime kept, the other dropped unused.)

@@ -25,6 +25,7 @@ mod journal;
 mod set_map;
 mod shared;
 
+pub(crate) use journal::FolderNow;
 pub use journal::{JOURNAL_FILE, OLD_JOURNAL_FILE};
 pub(crate) use set_map::{Sets, Touch};
 pub use shared::{LOCK_STALE, LOCK_WAIT};
@@ -36,6 +37,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+mod aside;
 mod expected;
 mod forms;
 mod scan;
@@ -46,7 +48,7 @@ pub use expected::ExpectedBack;
 pub(crate) use expected::in_recording;
 pub use forms::Stamped;
 use forms::*;
-pub(crate) use scan::{Checked, END_BYTES, Righted, sha256_paced};
+pub(crate) use scan::{Checked, END_BYTES, EndsOf, Righted, sha256_paced};
 pub use scan::{Look, look, sha256_of, sha256_of_until};
 pub use trash::PROTECTED;
 pub(crate) use trash::protected_refusal;

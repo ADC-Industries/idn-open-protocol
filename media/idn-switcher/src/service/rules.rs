@@ -325,17 +325,6 @@ pub fn has_extension(p: &str) -> bool {
     })
 }
 
-/// The show's version: a hash of its content (what `show_set`'s and the cue edits'
-/// `if_version` is checked against), at most 2^53 (exact in JavaScript).
-pub fn show_version(show: &crate::show::Show) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in show.to_json().to_string().bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h & ((1 << 53) - 1)
-}
-
 /// How far back a stream's sent-rate history goes, in seconds.
 pub const HISTORY_SECS: u64 = 120;
 
@@ -590,14 +579,5 @@ mod tests {
         // Pushed into the picture at its edge.
         let c = shot_crop(&json!({"x": 0.0, "y": 1.0, "zoom": 2.0}), 0, 0, 1280, 720);
         assert_eq!(c, json!([0.0, 0.5, 0.5, 0.5]));
-    }
-
-    #[test]
-    fn the_show_version_follows_its_content() {
-        let mut s = crate::show::Show::default();
-        let a = show_version(&s);
-        s.name = "Sunday".into();
-        assert_ne!(a, show_version(&s));
-        assert!(show_version(&s) < 1 << 53);
     }
 }

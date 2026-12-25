@@ -7,6 +7,7 @@
 //! sound late. The chains of a block run at once on their audio threads (
 //! on one thread, ten heavy plugins filled the block).
 
+use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 mod clap;
 use idn_common::rt as priority;
@@ -186,6 +187,25 @@ fn open(
     }
 }
 
+/// Plugin `p` of a `chain` command (`{"key", "state"}`), with its saved state in it.
+fn load_one(
+    p: &Value,
+    channels: usize,
+    rate: f64,
+    block: usize,
+    ui: Ui,
+) -> Result<Box<dyn Plugin>, String> {
+    let key = p["key"].as_str().ok_or("plugins: each with a key")?;
+    let mut plugin = open(key, channels, rate, block, ui).map_err(|e| format!("{key}: {e}"))?;
+    if let Some(s) = p["state"].as_str().filter(|s| !s.is_empty()) {
+        let bytes = idn_common::text::unbase64_r(s).map_err(|e| format!("{key}: state: {e}"))?;
+        plugin
+            .load(&bytes)
+            .map_err(|e| format!("{key}: state: {e}"))?;
+    }
+    Ok(plugin)
+}
+
 /// A chain's plugins on its main thread.
 struct Chain {
     plugins: Vec<Slot>,
@@ -208,7 +228,13 @@ struct Restart {
     stopping: Option<Receiver<()>>,
     /// Why it couldn't be started again, while its chain plays without it.
     failed: Option<String>,
+    /// When it is tried again by itself while it can't be, and the waits after.
+    again: Option<(Backoff, Instant)>,
 }
+
+/// The first and the longest wait before a plugin that couldn't be started again is tried
+/// again by itself.
+const TRY_AGAIN: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(60));
 
 /// A plugin is stopped and started at most this often (one that asks each time it is
 /// started would never play).
@@ -534,8 +560,9 @@ fn service(id: u32, c: &mut Chain, rl: &RunLoop, events: &Sender<Msg>, cell: Opt
 /// The plugins that asked for it stopped and started, their chain playing on without them
 /// meanwhile; the desk reads the chain's latency again by itself. (Not acted on, a plugin
 /// whose look-ahead was changed kept the old one, or its sound was out of line.) One that
-/// couldn't be started again is told to the desk by its place, and told again once a later
-/// restart of it works.
+/// couldn't be started again is told to the desk by its place, tried again by itself
+/// ([`TRY_AGAIN`]; its place in the chain passes the sound meanwhile), and told again once a
+/// later restart of it works.
 fn restarts(
     id: u32,
     c: &mut Chain,
@@ -546,6 +573,8 @@ fn restarts(
     for (i, s) in c.plugins.iter_mut().enumerate() {
         let r = &mut s.restart;
         r.asked |= s.plugin.take_restart();
+        let now = Instant::now();
+        r.asked |= r.stopping.is_none() && r.again.as_ref().is_some_and(|(_, at)| now >= *at);
         if r.stopping.is_none() && r.asked && r.last.is_none_or(|t| t.elapsed() >= RESTART_EVERY) {
             let (ack, stopping) = channel();
             if audio.send(AudioJob::Take(i, ack)).is_ok() {
@@ -568,6 +597,7 @@ fn restarts(
         match s.plugin.restart() {
             Ok(p) => {
                 let _ = audio.send(AudioJob::Put(i, p));
+                s.restart.again = None;
                 if s.restart.failed.take().is_some() {
                     let _ = events.send(Msg::Json(
                         json!({"event": "plugin_running", "chain": id, "index": i}),
@@ -588,6 +618,12 @@ fn restarts(
                     ));
                 }
                 s.restart.failed = Some(e);
+                let mut waits = match s.restart.again.take() {
+                    Some((waits, _)) => waits,
+                    None => Backoff::new(TRY_AGAIN.0, TRY_AGAIN.1),
+                };
+                let at = Instant::now() + waits.next();
+                s.restart.again = Some((waits, at));
             }
         }
         mark_busy(cell, 0);
@@ -973,35 +1009,25 @@ fn command(
             }
             let block = v["block"].as_u64().unwrap_or(96).clamp(1, 8192) as usize;
             let mut plugins = Vec::new();
-            for p in v["plugins"].as_array().cloned().unwrap_or_default() {
-                let key = p["key"].as_str().ok_or("plugins: each with a key")?;
-                mark_busy(cell, busy_mark(id, Some(plugins.len()), true));
+            for (i, p) in v["plugins"].as_array().into_iter().flatten().enumerate() {
+                mark_busy(cell, busy_mark(id, Some(i), true));
                 let owner = *next_owner;
                 *next_owner += 1;
-                let mut plug = open(
-                    key,
-                    channels,
-                    rate,
-                    block,
-                    Ui {
-                        runloop: rl.clone(),
-                        owner,
-                    },
-                )
-                .map_err(|e| format!("{key}: {e}"))?;
-                if let Some(s) = p["state"].as_str().filter(|s| !s.is_empty()) {
-                    let bytes =
-                        idn_common::text::unbase64_r(s).map_err(|e| format!("state: {e}"))?;
-                    plug.load(&bytes)
-                        .map_err(|e| format!("{key}: state: {e}"))?;
-                }
-                plugins.push(Slot {
-                    plugin: plug,
+                let ui = Ui {
+                    runloop: rl.clone(),
                     owner,
-                    bypass: p["bypass"].as_bool().unwrap_or(false),
-                    window: None,
-                    restart: Restart::default(),
-                });
+                };
+                match load_one(p, channels, rate, block, ui) {
+                    Ok(plugin) => plugins.push(Slot {
+                        plugin,
+                        owner,
+                        bypass: p["bypass"].as_bool().unwrap_or(false),
+                        window: None,
+                        restart: Restart::default(),
+                    }),
+                    // (With its place: the desk says which of the strip's plugins it was.)
+                    Err(e) => return Ok(json!({"error": e, "index": i})),
+                }
             }
             mark_busy(cell, busy_mark(id, None, true));
             let procs: Vec<(Box<dyn Processor>, bool)> = plugins
@@ -1221,12 +1247,14 @@ mod tests {
         }
     }
 
-    /// A plugin that always asks to be restarted; its first `refuses` restarts fail.
+    /// A plugin that asks to be restarted, always or `only_once`; its first `refuses`
+    /// restarts fail.
     #[derive(Default)]
     struct Asks {
         alive: Arc<()>,
         starts: u32,
         refuses: u32,
+        only_once: bool,
     }
 
     impl Asks {
@@ -1269,7 +1297,7 @@ mod tests {
         }
         fn close_editor(&mut self) {}
         fn take_restart(&mut self) -> bool {
-            true
+            !self.only_once || self.starts == 0
         }
         fn restart(&mut self) -> Result<Box<dyn Processor>, String> {
             assert_eq!(Arc::strong_count(&self.alive), 1, "the old one is gone");
@@ -1372,6 +1400,68 @@ mod tests {
         );
         assert_eq!(c.latency(), 128);
         assert_eq!(half_through(&audio, &results), [1.5; 4], "it plays again");
+    }
+
+    /// A plugin that couldn't be started again and doesn't ask any more is tried again once
+    /// its wait is over (it stayed out for good), and then no more.
+    #[test]
+    fn a_plugin_that_cant_start_again_is_tried_by_itself() {
+        let (done, results) = channel();
+        let audio = audio_worker(5, done, Levels::default(), None);
+        let plugin = Asks {
+            refuses: 1,
+            only_once: true,
+            ..Default::default()
+        };
+        let mut c = chain_of(plugin, &audio);
+        let (events, heard) = channel();
+        let until = Instant::now() + Duration::from_secs(10);
+        while c.plugins[0].restart.failed.is_none() && Instant::now() < until {
+            restarts(5, &mut c, &audio, &events, None);
+        }
+        let r = &mut c.plugins[0].restart;
+        assert!(r.failed.is_some());
+        let (waits, at) = r.again.as_mut().expect("to be tried again");
+        assert_eq!(waits.current(), Some(TRY_AGAIN.0));
+        // Its wait over, and the least time between two restarts.
+        *at = Instant::now();
+        r.last = None;
+        while c.plugins[0].restart.failed.is_some() && Instant::now() < until {
+            restarts(5, &mut c, &audio, &events, None);
+        }
+        assert!(c.plugins[0].restart.failed.is_none());
+        assert!(c.plugins[0].restart.again.is_none(), "nothing more to try");
+        assert_eq!(half_through(&audio, &results), [1.5; 4], "it plays again");
+        let told: Vec<String> = heard
+            .try_iter()
+            .filter_map(|m| match m {
+                Msg::Json(v) => v["event"].as_str().map(str::to_owned),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, ["plugin_failed", "plugin_running"]);
+    }
+
+    /// A chain command says which plugin couldn't be loaded.
+    #[test]
+    fn a_chain_that_cant_load_says_which_plugin() {
+        let (audio, _jobs) = channel::<AudioJob>();
+        let rl = Rc::new(RunLoop::default());
+        let v = json!({"cmd": "chain", "chain": 5, "channels": 1,
+            "plugins": [{"key": "other:/a#x"}]});
+        let r = command(
+            &v,
+            &mut None,
+            &rl,
+            &mut 1,
+            &audio,
+            5,
+            &Levels::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(r["index"], 0);
+        assert!(r["error"].as_str().unwrap().contains("other:/a#x"), "{r}");
     }
 
     /// A mono chain feeds both inputs of a stereo plugin; a mono plugin's output goes on

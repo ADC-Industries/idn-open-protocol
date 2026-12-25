@@ -21,15 +21,17 @@ impl Service {
         done(self.setup_save(c.v["name"].as_str().unwrap_or("")))
     }
 
-    /// A setup loaded (§S.28): {"name"}.
+    /// A setup loaded (§S.28): {"name"}; answers what of it isn't here as it was saved.
     pub(super) fn cmd_setup_load(&self, c: &Call<'_>) -> Result<Value, String> {
-        done(self.setup_load(c.v["name"].as_str().unwrap_or("")))
+        let missing = self.setup_load(c.v["name"].as_str().unwrap_or(""))?;
+        Ok(json!({ "missing": missing }))
     }
 
     /// A setup deleted (§S.28): {"name"}.
     pub(super) fn cmd_setup_delete(&self, c: &Call<'_>) -> Result<Value, String> {
         done(
-            std::fs::remove_file(Self::setup_path(c.v["name"].as_str().unwrap_or(""))?)
+            self.store
+                .remove(&Self::setup_file(c.v["name"].as_str().unwrap_or(""))?)
                 .map_err(|e| format!("deleting the setup: {e}")),
         )
     }
@@ -97,12 +99,12 @@ impl Service {
         Self::whole_show(&mut given, &r.show);
         let show = crate::show::Show::from_json(&given).map_err(|e| hide_in_text(&e, &given))?;
         // (`if_version`: only over the show it was read from.)
-        Self::check_show_version(&r.show, v)?;
-        Self::write_state_file(SHOW_FILE, &show.to_json())?;
+        Self::check_show_version(&mut r, v)?;
+        self.store.write(SHOW_FILE, &show.to_json())?;
         r.replace(show);
         // (Its cues' errors were the old show's.)
         self.show_errors.lock_ok().clear();
-        Ok(json!({"version": rules::show_version(&r.show)}))
+        Ok(json!({"version": r.version()}))
     }
 
     /// One cue's edits (each with `if_version`, optional): added at `at` (from 1; the
@@ -212,16 +214,16 @@ impl Service {
         let mut saved = self.saved_shows();
         if c.name == "show_delete" {
             saved.remove(&name).ok_or(format!("no show {name:?}"))?;
-            return done(Self::write_state_file(SHOWS_FILE, &Value::Object(saved)));
+            return done(self.store.write(SHOWS_FILE, &Value::Object(saved)));
         }
         let mut show = r.show.clone();
         show.name = name.clone();
         let v = show.to_json();
         saved.insert(name, v.clone());
-        Self::write_state_file(SHOWS_FILE, &Value::Object(saved))?;
+        self.store.write(SHOWS_FILE, &Value::Object(saved))?;
         // The show has this name from now on, after a restart too.
-        r.show.name = show.name;
-        done(Self::write_state_file(SHOW_FILE, &v))
+        r.rename(show.name);
+        done(self.store.write(SHOW_FILE, &v))
     }
 
     /// Planning Center (§S.27): the user's personal access token, kept on this
@@ -240,7 +242,9 @@ impl Service {
         // is one); its set-aside copies keep that mode.
         let body = json!({"app_id": pco.app_id, "secret": pco.secret}).to_string();
         done(
-            idn_common::fsutil::write_private(&state_dir().join(PCO_FILE), body.as_bytes())
+            self.store
+                .saving()
+                .write_bytes(PCO_FILE, body.as_bytes())
                 .map_err(|e| format!("saving {PCO_FILE}: {e}")),
         )
     }
@@ -249,9 +253,8 @@ impl Service {
     pub(super) fn cmd_pco_logout(&self, _c: &Call<'_>) -> Result<Value, String> {
         // The token gone from the disk: the file, and any copy of it set aside as
         // damaged.
-        let path = state_dir().join(PCO_FILE);
-        let _ = std::fs::remove_file(&path);
-        idn_common::fsutil::remove_set_asides(&path);
+        let _ = self.store.remove(PCO_FILE);
+        idn_common::fsutil::remove_set_asides(&self.store.path(PCO_FILE));
         Ok(json!({}))
     }
 

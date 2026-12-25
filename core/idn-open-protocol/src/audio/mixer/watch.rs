@@ -75,6 +75,14 @@ pub(super) struct Watch {
 /// How long a cut or a pad waits for a quiet moment.
 pub(super) const QUIET_WAIT: Duration = Duration::from_secs(5);
 
+/// Passing through, an offset against the clocks of up to this many ms that finds no quiet
+/// moment is resampled in, not cut ([`Watch::filter_fix`]). By site time a step of over
+/// 5 ms is a jump and never comes here; a lane held by its fill has no such rule, and a
+/// card whose callbacks beat against the mixer's blocks showed a block's length (5.3 ms)
+/// as an offset standing still: cut, and played twice when the beat came round. At the
+/// largest correction 20 ms are in within half a minute.
+const FIX_FILTERED_MS: f64 = 20.0;
+
 /// Passing through, a level moving down gradually with more than this left to move, ms, is
 /// filtered at once ([`Watch::filter_far`]).
 const FAR_MS: f64 = 2.5;
@@ -274,6 +282,31 @@ impl Watch {
         true
     }
 
+    /// Passing through, a cut or a pad of `off` ms that is not the level's own, asked for at
+    /// `since`, has found no quiet moment for [`QUIET_WAIT`]: whether to filter again and
+    /// let the servo bring the offset in, up to [`FIX_FILTERED_MS`]. (Made at the front,
+    /// crossfaded, it was a dip and a phase step in steady sound: clocks 10 ppm apart, an
+    /// ordinary sound card's, made one every two minutes or so in a tone.) The fix still
+    /// counts against the clocks ([`hold`](Self::hold)): the third the same way ends
+    /// passing through for drift as before.
+    pub(super) fn filter_fix(
+        &mut self,
+        rate: &mut Rate,
+        off: f64,
+        since: Instant,
+        now: Instant,
+    ) -> bool {
+        if !rate.is_through()
+            || self.own == Some(since)
+            || off.abs() > FIX_FILTERED_MS
+            || now.duration_since(since) < QUIET_WAIT
+        {
+            return false;
+        }
+        self.leave(rate, "offset");
+        true
+    }
+
     /// Passing through, the level moving down with `left` ms still to go: whether to filter
     /// now, without waiting for a quiet moment. A target that comes down quickly moves the
     /// offset by nearly a millisecond a second: waiting, it would reach a jump's 5 ms and be
@@ -369,6 +402,15 @@ impl Watch {
         }
     }
 
+    /// Passing through again: the last fix against the clocks is forgotten, but not one the
+    /// filter brought in ([`filter_fix`](Self::filter_fix)): the next the same way within
+    /// 5 minutes of it goes on counting, as after a cut.
+    fn forget_fix(&mut self) {
+        if self.ended != "offset" {
+            self.fix = None;
+        }
+    }
+
     /// Filtering, once a second: the correction applied (ppm) and the offset. Steady for
     /// the calm time with under 10 ppm of drift and within a millisecond, the samples
     /// pass through (the switch crossfaded over a chunk; what offset is left, a cut or a
@@ -404,7 +446,7 @@ impl Watch {
             if rate.is_through() {
                 self.calm = None;
                 self.moved = 0.0;
-                self.fix = None;
+                self.forget_fix();
                 self.timed = timed;
                 self.slewed = false;
                 return None;
@@ -419,7 +461,7 @@ impl Watch {
             rate.set_through(true);
             self.slewed = false;
             self.moved = 0.0;
-            self.fix = None;
+            self.forget_fix();
             self.timed = timed;
         }
         Some(drift)

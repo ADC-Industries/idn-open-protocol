@@ -402,19 +402,6 @@ pub(crate) fn set_machine_threads(n: Option<usize>) {
     }
 }
 
-/// Waits at most `limit` for a thread to end, then leaves it to end on its own: a drop
-/// must not hang the application while a thread sits in a connect or a blocked write
-/// to a half-dead peer (it notices its stop flag afterwards).
-pub(crate) fn join_within(t: std::thread::JoinHandle<()>, limit: std::time::Duration) {
-    let end = std::time::Instant::now() + limit;
-    while !t.is_finished() && std::time::Instant::now() < end {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    if t.is_finished() {
-        let _ = t.join();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     /// The CPU time of work spread over the pool, nested work included, comes back to

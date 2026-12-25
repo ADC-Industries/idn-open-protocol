@@ -91,7 +91,6 @@ pub struct SwitcherState {
     pub encodes: Option<u64>,
     /// The starters built in.
     pub starters: Vec<Value>,
-    pub stream_alerts: Vec<Value>,
     /// What is wrong now (§S.37).
     pub problems: Vec<Problem>,
     /// Media players.
@@ -516,13 +515,13 @@ pub struct Stream {
 /// Something wrong now.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Problem {
-    /// Its name (`lost`, `format_mismatch`, `stream_failed`, …).
+    /// Its name (`lost`, `format_mismatch`, `stream_failed`, `stream_trouble`, `disk_low`, …).
     pub problem: String,
     /// `info`, `warning` or `error`.
     pub level: String,
     /// For people.
     pub text: String,
-    /// Its subject: `input`, `label`, `stream`, … as the problem has them.
+    /// Its subject: `input`, `label`, `destination`, … as the problem has them.
     #[serde(flatten)]
     pub about: Map<String, Value>,
 }

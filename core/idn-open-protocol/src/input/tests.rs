@@ -479,7 +479,7 @@ fn an_interlaced_source_gives_whole_frames() {
     let st = w.queue.stats.lock_ok().clone();
     assert_eq!((st.video, st.fields_unpaired), (2, 0));
     // Told to the source as the four messages they were.
-    assert_eq!(st.video + w.more_fields, 4);
+    assert_eq!(st.video + w.video.more_fields, 4);
 }
 
 /// A field whose other one was lost is left out: no picture of half the height, and no
@@ -572,9 +572,12 @@ fn a_progressive_source_is_untouched() {
         assert_eq!(v.header.timecode, n as i64 * 400_000);
     }
     assert_lines(&got[1], 180, 180);
-    assert_eq!(w.ahead.seq, 2, "both decoded on the side");
+    assert_eq!(w.video.ahead.seq, 2, "both decoded on the side");
     let st = w.queue.stats.lock_ok().clone();
-    assert_eq!((st.video, st.fields_unpaired, w.more_fields), (2, 0, 0));
+    assert_eq!(
+        (st.video, st.fields_unpaired, w.video.more_fields),
+        (2, 0, 0)
+    );
 }
 
 /// The size limit is the frame's: a field of more than half of it is refused.
@@ -816,11 +819,11 @@ fn a_link_probe_never_moves_the_routing_sources_session() {
     w.conns.insert(1, c);
     w.active = 1;
     w.routing = Some(1);
-    w.last_addr = Some(router);
+    w.finding.last_addr = Some(router);
     w.on_upgrade(router, Ok(link));
     assert_eq!(w.active, 1);
     assert!(
-        w.retiring.is_none(),
+        w.linking.retiring.is_none(),
         "the routing connection is not retired"
     );
     assert!(w.link.is_none());
@@ -829,10 +832,10 @@ fn a_link_probe_never_moves_the_routing_sources_session() {
     let (t, _peer2) = tcp_pair();
     w.conns.insert(2, t);
     w.active = 2;
-    w.last_addr = Some(target);
+    w.finding.last_addr = Some(target);
     let timed_out = io::Error::new(io::ErrorKind::TimedOut, "no answer");
     w.on_upgrade(target, Err(timed_out));
-    assert!(w.link_suspect.contains_key(&target));
+    assert!(w.linking.suspect.contains_key(&target));
 }
 
 /// The control connection gives up on data left unacknowledged: the
@@ -912,13 +915,13 @@ fn a_failed_rejoin_for_another_quality_keeps_the_groups_joined() {
         0,
         Limits::default(),
         trx::Allowed::default(),
-        w.sink.clone(),
+        w.intake.sink.clone(),
         Arc::default(),
     )
     .unwrap();
     w.multicast = Some(u.endpoint);
     w.mc_announcement = Some(UNJOINABLE.to_owned());
-    w.quality = "low";
+    w.video.quality = "low";
     w.join_multicast(UNJOINABLE);
     assert!(w.multicast.is_some(), "the groups joined stay");
     assert!(w.pending_lost.is_none());
@@ -989,7 +992,7 @@ fn a_wrong_secure_quic_token_ends_the_session() {
     let (c, _peer) = tcp_pair();
     w.conns.insert(1, c);
     w.active = 1;
-    let epoch = w.media_epoch.load(Ordering::Relaxed);
+    let epoch = w.intake.media_epoch.load(Ordering::Relaxed);
     let lost = w.handle(Incoming::Media(
         MediaKind::Video,
         crate::squic::WRONG_TOKEN,
@@ -1009,8 +1012,8 @@ fn a_wrong_secure_quic_token_ends_the_session() {
 #[test]
 fn only_the_senders_quic_connection_ends_the_session_when_idle() {
     let mut w = worker();
-    let epoch = w.media_epoch.load(Ordering::Relaxed);
-    *w.sender_ip.lock_ok() = Some(([10, 0, 0, 1].into(), epoch));
+    let epoch = w.intake.media_epoch.load(Ordering::Relaxed);
+    *w.intake.sender_ip.lock_ok() = Some(([10, 0, 0, 1].into(), epoch));
     let (c, _peer) = tcp_pair();
     w.conns.insert(1, c);
     w.active = 1;
@@ -1034,6 +1037,54 @@ fn only_the_senders_quic_connection_ends_the_session_when_idle() {
     assert_eq!(w.quic_peer, Some(sender));
     assert!(w.handle(idle(sender)).is_some(), "the sender's went silent");
     assert!(w.conns.is_empty());
+}
+
+/// Which ways a session takes media by: any in the clear, only its own when encrypted. The
+/// fallback to the control connection is said once.
+#[test]
+fn an_encrypted_session_takes_media_by_its_own_ways_only() {
+    let taken = |w: &mut Worker| {
+        [
+            "control",
+            "squic",
+            "quic",
+            "udp",
+            "tcp",
+            "multicast",
+            "link",
+        ]
+        .into_iter()
+        .filter(|via| w.takes_media_by(via))
+        .collect::<Vec<_>>()
+    };
+    let mut w = worker();
+    assert_eq!(taken(&mut w).len(), 7, "in the clear, whatever the way");
+    w.secure = true;
+    assert_eq!(taken(&mut w), ["control", "squic"]);
+    assert!(errors(&w).is_empty(), "secure QUIC was not offered");
+    w.squic_offered = true;
+    assert_eq!(taken(&mut w), ["control", "squic"]);
+    assert_eq!(taken(&mut w), ["control", "squic"]);
+    assert_eq!(errors(&w).len(), 1, "the fallback is said once");
+    assert!(w.queue.stats.lock_ok().secure_fallback);
+}
+
+/// The worker's wait is 50 ms, or up to the moment a held multicast message is due.
+#[test]
+fn the_worker_wakes_up_for_a_held_message() {
+    let mut w = worker();
+    assert_eq!(w.longest_wait(), Duration::from_millis(50));
+    let msg = || Frame {
+        kind: kind::VIDEO,
+        scrambled: false,
+        version: 0,
+        ext: Vec::new(),
+        payload: Vec::new(),
+    };
+    w.mc_seq[0].push(1, msg(), Duration::from_millis(10));
+    // 2 lost: 3 waits for it.
+    w.mc_seq[0].push(3, msg(), Duration::from_millis(10));
+    assert!(w.longest_wait() <= Duration::from_millis(10));
 }
 
 /// Multicast messages held for a lost one go with their session: they
@@ -1104,8 +1155,8 @@ fn a_picture_decoded_for_an_ended_session_is_not_handed_over() {
         timestamp: 50_000_000,
         metadata: None,
     };
-    let epoch = w.media_epoch.load(Ordering::Relaxed);
-    w.ahead.in_flight.push_back((
+    let epoch = w.intake.media_epoch.load(Ordering::Relaxed);
+    w.video.ahead.in_flight.push_back((
         0,
         AheadPicture {
             vh,
@@ -1118,7 +1169,7 @@ fn a_picture_decoded_for_an_ended_session_is_not_handed_over() {
             epoch,
         },
     ));
-    w.ahead.done.insert(
+    w.video.ahead.done.insert(
         0,
         AheadDone {
             picture: Ok(Ok(picture)),
@@ -1129,7 +1180,7 @@ fn a_picture_decoded_for_an_ended_session_is_not_handed_over() {
     );
     w.end_session();
     w.hand_over_ahead();
-    assert!(w.ahead.in_flight.is_empty());
+    assert!(w.video.ahead.in_flight.is_empty());
     assert_eq!(w.delivered, None);
 }
 
@@ -1258,13 +1309,13 @@ fn messages_lost_on_the_way_are_counted() {
     // An HX picture held back, and one more of each lost, one of them come but unreadable.
     w.stat(|s| s.hx_discarded += 1);
     w.queue.media_lost.add(MediaKind::Audio, 1);
-    let epoch = w.media_epoch.load(Ordering::Relaxed);
+    let epoch = w.intake.media_epoch.load(Ordering::Relaxed);
     let bad = Incoming::Media(MediaKind::Video, "udp", Err(FrameError::BadText), epoch);
     assert!(w.handle(bad).is_none());
     let st = w.queue.stats_now();
     assert_eq!((st.video_lost, st.audio_lost), (4, 3));
     w.ext = crate::ext::Active::negotiate_with(Some("stats/1"), false);
-    w.last_report = Instant::now() - Duration::from_secs(2);
+    w.report.last_report = Instant::now() - Duration::from_secs(2);
     w.tick(&mut None);
     source
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1582,7 +1633,7 @@ fn worker_in_a_used_session() -> Worker {
         0,
         Limits::default(),
         trx::Allowed::default(),
-        w.sink.clone(),
+        w.intake.sink.clone(),
         Arc::default(),
     )
     .unwrap();
@@ -1758,7 +1809,7 @@ fn a_new_session_has_nothing_of_the_last_one() {
     assert_eq!(s.bye, Some(crate::ext::Departure::Shutdown));
     assert!(s.source.last_video.is_some() && s.source.last_audio.is_some());
     assert_eq!(s.source.last_via, "quic");
-    assert_eq!(w.resume_from.as_deref(), Some("A"));
+    assert_eq!(w.finding.resume_from.as_deref(), Some("A"));
 
     let started_new = |w: &Worker| {
         let s = &w.session;
@@ -1769,7 +1820,7 @@ fn a_new_session_has_nothing_of_the_last_one() {
         assert_eq!(s.source.last_via, "inline");
         assert_nothing_of_a_session(s);
         assert_nothing_of_a_source(&s.source);
-        assert_eq!(w.resume_from.as_deref(), Some("A"));
+        assert_eq!(w.finding.resume_from.as_deref(), Some("A"));
     };
     let (addr, sock, _source) = control_connection();
     w.start_session(addr, sock, None).unwrap();

@@ -15,12 +15,12 @@ default = ["opus"]
 opus = ["idn-voice-audio/opus"]
 
 [dependencies]
-idn-common = { path = "../idn-common" }
+idn-common = { path = "../idn-common", features = ["tokio"] }
 idn-open-protocol = { path = "../idn-open-protocol" }
 idn-web = { path = "../idn-web", features = ["axum"] }
 # The sound frame's bytes, as the clients read them (one definition); Opus coding with the
-# `opus` feature.
-idn-voice-audio = { path = "../idn-voice-audio", default-features = false, features = ["link"] }
+# `opus` feature; the queue of transcript jobs, the media library's too.
+idn-voice-audio = { path = "../idn-voice-audio", default-features = false, features = ["link", "transcribe"] }
 # Waveform pairs, loudness, the limiter and chapters: the desk's own, shared (no noise
 # suppression: plain Rust, no dependency).
 idn-dsp = { path = "../idn-dsp", default-features = false }

@@ -27,7 +27,7 @@ pub struct LaneConfig {
     /// fifth more; the largest among the mixer's adapting lanes, so that sources mixed
     /// together stay in line): grown at once when the path gets worse, brought back 1 ms at a time
     /// (every 5 s, up to four times as often while it is over 10 ms above the need; after 30
-    /// calm seconds) when it is better, never below what the consumer's own late callbacks
+    /// calm seconds) when it is better, to the most the path needed in `fall_after_s`, never below what the consumer's own late callbacks
     /// need on top ([`LaneStats::card_late_ms`]). An underrun grows it by up to 2 ms, or by
     /// what was measured short of the need up to 8 ms, and it isn't brought back under that
     /// for 10 minutes. Dry again after 30 calm seconds, before that time has passed twice
@@ -55,6 +55,12 @@ pub struct LaneConfig {
     /// of the group for nothing. 1: grown at the first. An underrun always grows it
     /// at once.
     pub rise_after: u32,
+    /// Adapting: the latency comes down to the most the path needed at any time in this
+    /// many seconds, no lower. Default 900: on the last half minute alone it stepped 1 ms
+    /// under what a block needs that comes late once every few minutes, and ran dry some
+    /// seconds to minutes after the step. A need a stall's step above the rest (20 ms) is
+    /// not counted. 0: the last half minute alone.
+    pub fall_after_s: u32,
     /// How fast a small step down of the latency (an adapting lane's 1 ms, a margin given
     /// back) moves in, ppm: the correction it takes, and so the change in pitch while it
     /// does. Default 200: 1 ms in the 5 s between two steps; less, and the latency held
@@ -75,6 +81,7 @@ impl Default for LaneConfig {
             keep_start_level: false,
             extra_ms: 0,
             rise_after: 2,
+            fall_after_s: ADAPT_FALL_S,
             slew_ppm: 200.0,
         }
     }
@@ -155,9 +162,10 @@ pub struct LaneStats {
     /// 10 the samples pass through, with `IDN_LANE_THROUGH`).
     pub calm_drift_ppm: f64,
     /// Why passing through last ended: `pause`, `jump`, `drift` (three fixes the same way,
-    /// each within 5 minutes of the last), `measure` (site time came or went) or `level`
+    /// each within 5 minutes of the last), `measure` (site time came or went), `level`
     /// (the latency held changed in sound with no quiet moment: resampled until it has
-    /// stood still); empty if it never has.
+    /// stood still) or `offset` (a millisecond or more off in sound with no quiet moment:
+    /// resampled in, not cut); empty if it never has.
     pub through_ended: &'static str,
     /// No block has come from the source for over 2 s ([`Lane::stats`]): what the lane
     /// last said of its lock is no longer news (a stopped source's
@@ -243,6 +251,7 @@ impl LaneLock {
             "drift" => "drift",
             "measure" => "measure",
             "level" => "level",
+            "offset" => "offset",
             _ => "",
         }
     }
@@ -294,6 +303,7 @@ impl LaneLock {
             "drift" => "the clocks drifted",
             "measure" => "the site clock came or went",
             "level" => "the latency held changed",
+            "offset" => "the sound moved against the clock",
             _ if !self.through => "it has not been locked yet",
             _ => "",
         }
@@ -609,6 +619,8 @@ struct Inner {
     /// run dry there again: for [`ADAPT_FLOOR`] (doubled for each of those times) it
     /// comes down to 1 ms above it at the lowest.
     dry: Option<(f64, Instant, u32)>,
+    /// What the path needed over [`LaneConfig::fall_after_s`]: the way down's floor.
+    needed: needed::Needed,
     /// When it last ran dry short by more than [`ADAPT_SHORT_MAX_MS`] but no more than
     /// [`ADAPT_STALL_MS`]: once is a stall, again within [`ADAPT_MEMORY`] is the path.
     spike_at: Option<Instant>,
@@ -647,6 +659,12 @@ const ADAPT_WINDOW_S: u64 = 3;
 const ADAPT_RISE_S: u64 = 3;
 #[cfg(test)]
 const ADAPT_RISE_S: u64 = 1;
+/// Adapting: [`LaneConfig::fall_after_s`]'s default. (Off in this crate's tests, which
+/// watch a latency come down in seconds; the tests of the rule set it.)
+#[cfg(not(test))]
+const ADAPT_FALL_S: u32 = 900;
+#[cfg(test)]
+const ADAPT_FALL_S: u32 = 0;
 /// Adapting: the target comes down 1 ms at a time, at most this often, after this long
 /// without an underrun or a rise.
 #[cfg(not(test))]
@@ -917,6 +935,7 @@ impl Lane {
                 raised_ms: 0.0,
                 kept_at: None,
                 dry: None,
+                needed: Default::default(),
                 spike_at: None,
                 underran_n: 0,
                 resumed_at: None,
@@ -1071,6 +1090,7 @@ impl Lane {
                     inner.raised_ms = 0.0;
                     inner.kept_at = None;
                     inner.dry = None;
+                    inner.needed.clear();
                     inner.spike_at = None;
                     inner.underran_n = 0;
                     self.stats.lock_ok().adaptive = true;
@@ -1625,6 +1645,7 @@ fn add_frames(
 
 mod card_late;
 mod cost;
+mod needed;
 mod ramp;
 mod sync_group;
 mod watch;

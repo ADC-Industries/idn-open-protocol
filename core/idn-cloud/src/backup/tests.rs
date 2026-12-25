@@ -752,7 +752,7 @@ fn a_night_copied_is_not_copied_again_after_a_restart() {
             plan,
             Arc::new(move |_: &Job| {
                 *runs.lock_ok() += 1;
-                Vec::new()
+                Ok(Vec::new())
             }),
             storage(&d),
             Arc::default(),
@@ -794,7 +794,7 @@ fn a_copy_waits_for_a_restore() {
         None,
         d.join("work"),
         plan,
-        Arc::new(|_: &Job| Vec::new()),
+        Arc::new(|_: &Job| Ok(Vec::new())),
         storage(&d),
         gate.clone(),
     );
@@ -830,7 +830,7 @@ fn a_copy_under_way_is_said_to_be_held_by_a_restore() {
         None,
         d.join("work"),
         plan,
-        Arc::new(|_: &Job| Vec::new()),
+        Arc::new(|_: &Job| Ok(Vec::new())),
         storage.clone(),
         gate.clone(),
     );

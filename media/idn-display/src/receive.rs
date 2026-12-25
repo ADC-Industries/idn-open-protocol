@@ -3,6 +3,7 @@
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::color::{AlphaMode, ColorConfig, Transfer};
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
+use idn_open_protocol::shq::Plane;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -18,6 +19,26 @@ pub struct Picture {
     pub width: u32,
     pub height: u32,
     pub kind: Kind,
+}
+
+impl Drop for Picture {
+    /// Its samples' memory goes back for the next picture's ([`Plane::recycle`]), shown or
+    /// not (a 2160p picture tone-mapped here is 33 MB, made and freed each time).
+    fn drop(&mut self) {
+        let recycle = |v: &mut Vec<u8>| {
+            Plane {
+                width: 0,
+                height: 0,
+                data: std::mem::take(v),
+            }
+            .recycle();
+        };
+        match &mut self.kind {
+            Kind::Rgba(v) => recycle(v),
+            Kind::Planes { y, cb, cr, .. } => [y, cb, cr].into_iter().for_each(recycle),
+            Kind::Gpu { .. } | Kind::GpuRgba(_) => {}
+        }
+    }
 }
 
 pub enum Kind {
@@ -381,6 +402,7 @@ fn receive(
     // sound block came.
     let mut sound_said: Option<std::time::Instant> = None;
     let mut sound_last: Option<std::time::Instant> = None;
+    let mut picked = Picked::default();
     // A picture too large for the GPU's buffers on the CPU alone; every one once the
     // GPU fails (one 8K picture kept a display on the CPU for good: A2).
     let mut pics = Pictures {
@@ -435,7 +457,14 @@ fn receive(
             Some(InputEvent::State(st)) => on_state(st, link),
             Some(InputEvent::Audio(a)) => {
                 let lane = card.as_ref().and_then(|c| c.lane());
-                on_audio(a, lane.as_deref(), link, &mut sound_last, &mut sound_said);
+                on_audio(
+                    a,
+                    lane.as_deref(),
+                    link,
+                    &mut picked,
+                    &mut sound_last,
+                    &mut sound_said,
+                );
             }
             _ => {}
         }

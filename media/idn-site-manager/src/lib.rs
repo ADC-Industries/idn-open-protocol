@@ -43,6 +43,7 @@ mod status;
 mod storage;
 mod sync;
 mod tokens;
+mod topics;
 mod voice;
 /// The audiences of the Site Manager's own `/api/…` API for named keys and access tokens
 /// (§SM.3.5, §SM.11), and of Voice's sign-in with a site token (§SM.12); a site token
@@ -396,7 +397,7 @@ pub(crate) fn give_dir_owner(dir: &Path, file: &Path) -> io::Result<()> {
 /// in its own (the choice, then the hash), so the change is followed as any other (at the
 /// start [`users::follow_site_password`], running `State::sessions_follow_password`);
 /// then the note taken. One whose hash is the folder's already (the command line wrote
-/// this folder too) is only taken; one that can't be read is taken and said, nothing
+/// this folder too) is only taken; a note that can't be read is taken and said, nothing
 /// changed. `Ok(true)`: the folder's password changed. Nothing with the built-in
 /// database.
 pub(crate) fn take_password_note(store: &idn_store::Store, dir: &Path) -> io::Result<bool> {
@@ -417,24 +418,34 @@ pub(crate) fn take_password_note(store: &idn_store::Store, dir: &Path) -> io::Re
              nothing changed",
         ));
     };
-    let changed = site_password_hash(dir).as_deref() != Some(hash.as_str());
-    if changed {
-        put_password(dir, &hash, keep)?;
-    }
+    let changed = put_reset(dir, &hash, keep)?;
     store.take_note(PASSWORD_NOTE, &text)?;
     Ok(changed)
 }
 
+/// A reset's `hash` and choice put in the folder `dir` ([`put_password`]) unless its password
+/// is that one already; `Ok(true)`: put there. A password file that can't be read is written
+/// over: the reset is how someone with access to the machine repairs it. (The reset waited
+/// for the file to be readable, and nobody could sign in meanwhile.)
+fn put_reset(dir: &Path, hash: &str, keep_tokens: bool) -> io::Result<bool> {
+    if matches!(read_site_password_hash(dir), Ok(Some(h)) if h == hash) {
+        return Ok(false);
+    }
+    put_password(dir, hash, keep_tokens)?;
+    Ok(true)
+}
+
 /// Whether the site password's change just seen keeps the administrator's tokens
 /// ([`set_password_choosing`]): the choice beside it, taken away as it is read. Kept only
-/// when it says `keep` for the hash in the folder now ([`choice_text`]): a choice left
+/// when it says `keep` for `hash`, the one in the folder now ([`choice_text`]; the caller
+/// has read it: while it can't be read the choice isn't looked at, and stays): a choice left
 /// from a reset that never wrote its password, or from before another change, keeps
 /// nothing. None there, or one that can't be read (said, after `log_name` when there is
 /// one): not kept.
-pub(crate) fn admin_tokens_kept(dir: &Path, log_name: Option<&str>) -> bool {
+pub(crate) fn admin_tokens_kept(dir: &Path, hash: Option<&str>, log_name: Option<&str>) -> bool {
     let path = dir.join(ADMIN_TOKENS_CHOICE);
     let keep = match std::fs::read_to_string(&path) {
-        Ok(c) => site_password_hash(dir).is_some_and(|h| c.trim() == choice_text(&h, true)),
+        Ok(c) => hash.is_some_and(|h| c.trim() == choice_text(h, true)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => {
             link::server::log_as(
@@ -468,13 +479,40 @@ pub fn set_password(dir: &Path, password: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// The site password's file in the Site Manager's folder `dir` as it is now; `None` when
+/// there is no file. Tried a few times; any other failure is an error, never "no password"
+/// (one failed read signed everybody out and withdrew the administrator's tokens).
+pub(crate) fn read_password_file(dir: &Path) -> io::Result<Option<Vec<u8>>> {
+    let path = dir.join(PASSWORD_FILE);
+    let mut pauses = [20, 80].into_iter();
+    loop {
+        match std::fs::read(&path) {
+            Ok(b) => return Ok(Some(b)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => match pauses.next() {
+                Some(ms) => std::thread::sleep(Duration::from_millis(ms)),
+                None => return Err(e),
+            },
+        }
+    }
+}
+
+/// The password's hash in what [`read_password_file`] read, if it holds one.
+fn hash_in(file: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(file).ok()?.trim();
+    text.starts_with("$argon2").then(|| text.to_owned())
+}
+
 /// The site password's hash in the Site Manager's folder `dir` (the built-in
-/// administrator's), if one is set.
+/// administrator's), `None` when none is set; `Err` when nobody can tell now.
+pub(crate) fn read_site_password_hash(dir: &Path) -> io::Result<Option<String>> {
+    Ok(read_password_file(dir)?.as_deref().and_then(hash_in))
+}
+
+/// [`read_site_password_hash`] for a test.
+#[cfg(test)]
 pub(crate) fn site_password_hash(dir: &Path) -> Option<String> {
-    std::fs::read_to_string(dir.join(PASSWORD_FILE))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| s.starts_with("$argon2"))
+    read_site_password_hash(dir).expect("the password file read")
 }
 
 /// The running panel; stops when dropped.
@@ -562,11 +600,13 @@ impl SiteManagerPanel {
         let settings = site_settings::SiteSettings::open(&store)?;
         authority.keep_options_in(Arc::new(settings.clone()))?;
         let journal = journal::Journal::open(&store, None)?;
+        let topics = topics::Topics::open(&store)?;
         journal.take_alerts(&authority);
         let parts = SiteParts {
             journal,
             updates: updates::Updates::new(dir, authority.clone(), store, None),
             settings,
+            topics,
             log_name: None,
         };
         Self::start_on(authority, dir, ds_port, port, None, None, parts)
@@ -591,6 +631,7 @@ impl SiteManagerPanel {
             journal,
             updates,
             settings,
+            topics,
             log_name,
         } = parts;
         // Before the API answers: a key the list calls revoked is stopped (a backup or a
@@ -621,7 +662,7 @@ impl SiteManagerPanel {
             dir: dir.to_owned(),
             ds_port,
             sessions: Sessions::new(idn_web::login_life()),
-            password_seen: Mutex::new(std::fs::read(dir.join(PASSWORD_FILE)).ok()),
+            password_seen: Mutex::new(read_password_file(dir).ok()),
             admin_tokens_owed: Mutex::new(false),
             marks_said: Mutex::default(),
             logins: Arc::new(Logins::default()),
@@ -632,7 +673,7 @@ impl SiteManagerPanel {
             settings,
             watch: watch::Watch::start(ds_port, journal.clone(), log_name.as_deref()),
             users: users.unwrap_or_else(|| Arc::new(users::Users::new(dir, log_name.clone()))),
-            mqtt: site_mqtt(dir, broker, &journal, log_name.clone()),
+            mqtt: site_mqtt(dir, broker, topics, &journal, log_name.clone()),
             http_seq: Mutex::default(),
             keys_lock: Mutex::default(),
             status_seen: Mutex::new((0, 0, serde_json::Value::Null, std::time::Instant::now())),
@@ -740,10 +781,13 @@ impl SiteManagerPanel {
                             // The storage locations, the same way.
                             s.storage_poll();
                         }
-                        if rounds.is_multiple_of(6) {
+                        // (Not while the presets can't be read: their routes would
+                        // count as unused.)
+                        if rounds.is_multiple_of(6)
+                            && let Ok(kept) = s.kept_presets()
+                        {
                             // Saved presets' routes count as in use.
-                            let held: Vec<(String, u16)> = s
-                                .presets()
+                            let held: Vec<(String, u16)> = kept
                                 .iter()
                                 .flat_map(|p| {
                                     p["receivers"].as_array().cloned().unwrap_or_default()
@@ -804,7 +848,7 @@ struct State {
     sessions: Sessions,
     /// When the password file was last seen changed: the Node sets the site password in
     /// it too (its settings), and the sessions went on.
-    password_seen: Mutex<Option<Vec<u8>>>,
+    password_seen: Mutex<Option<Option<Vec<u8>>>>,
     /// The administrator's tokens still to be withdrawn after a change of the password
     /// ([`State::withdraw_admin_tokens_owed`]).
     admin_tokens_owed: Mutex<bool>,
@@ -865,28 +909,30 @@ fn ok() -> Response {
 }
 
 /// What the Site Manager's parts share, made once as it starts: the site's one event log,
-/// its one update manager and its one settings store; and the name their log lines start
-/// with (the link server's `Config::log_name`), when it has one.
+/// its one update manager, its one settings store and its machines' topics; and the name
+/// their log lines start with (the link server's `Config::log_name`), when it has one.
 #[derive(Clone)]
 pub(crate) struct SiteParts {
     pub(crate) journal: journal::Journal,
     pub(crate) updates: Arc<updates::Updates>,
     pub(crate) settings: site_settings::SiteSettings,
+    pub(crate) topics: topics::Topics,
     pub(crate) log_name: Option<String>,
 }
 
 /// The site's broker (`broker`, the link component's, else its own in `dir`); a broker of
-/// its own is where the site's journal publishes. `None`
-/// (said, after `log_name` when there is one) when its store can't be opened.
+/// its own is where the site's journal publishes. The machines' levels are `topics`'.
+/// `None` (said, after `log_name` when there is one) when its store can't be opened.
 fn site_mqtt(
     dir: &Path,
     broker: Option<idn_mqtt::Broker>,
+    topics: topics::Topics,
     journal: &journal::Journal,
     log_name: Option<String>,
 ) -> Option<mqtt_site::SiteMqtt> {
     let own = broker.is_none();
     let said = log_name.clone();
-    let m = mqtt_site::SiteMqtt::with_broker(dir, broker, log_name)
+    let m = mqtt_site::SiteMqtt::with_broker(dir, broker, topics, log_name)
         .map_err(|e| link::server::log_as(said.as_deref(), &format!("site MQTT: {e}")))
         .ok()?;
     if own {
@@ -946,15 +992,36 @@ impl State {
 
     /// Everyone signed out if the password file changed since last looked at (by its
     /// contents: two changes within one tick of the file's time were missed by its time).
+    /// While the file can't be read nothing is done: the next look tries again.
     fn sessions_follow_password(&self) {
-        let now = std::fs::read(self.dir.join(PASSWORD_FILE)).ok();
+        // (The 5-second look says why it couldn't; a request's look says nothing.)
+        let _ = self.follow_password_file();
+    }
+
+    /// [`sessions_follow_password`](Self::sessions_follow_password), with why it couldn't.
+    fn follow_password_file(&self) -> io::Result<()> {
+        let now = read_password_file(&self.dir)?;
         let mut seen = self.password_seen.lock_ok();
-        if *seen != now {
-            *seen = now;
+        if seen.is_none() {
+            // Not read since the start: compared with the one the store last saw.
+            if users::follow_site_password(
+                &self.authority,
+                &self.dir,
+                self.settings.store(),
+                self.log_name.as_deref(),
+            )? {
+                self.sessions.end_all();
+            }
+            *seen = Some(now);
+            return Ok(());
+        }
+        if seen.as_ref() != Some(&now) {
+            let hash = now.as_deref().and_then(hash_in);
+            *seen = Some(now);
             // A reset from the command line that keeps the administrator's tokens
             // (`set_password_choosing`): nobody signed out, nothing withdrawn; the new
             // hash remembered, so the next start doesn't take it for a change.
-            if admin_tokens_kept(&self.dir, self.log_name.as_deref()) {
+            if admin_tokens_kept(&self.dir, hash.as_deref(), self.log_name.as_deref()) {
                 drop(seen);
                 *self.admin_tokens_owed.lock_ok() = false;
                 users::remember_site_password(
@@ -962,7 +1029,7 @@ impl State {
                     &self.dir,
                     self.log_name.as_deref(),
                 );
-                return;
+                return Ok(());
             }
             // (Under `seen`: a request that comes meanwhile waits until they are ended.)
             self.sessions.end_all();
@@ -976,6 +1043,7 @@ impl State {
                 self.log(&format!("panel: {e}"));
             }
         }
+        Ok(())
     }
 
     /// The administrator's tokens withdrawn, when a change of the password still owes it.
@@ -1031,7 +1099,11 @@ impl State {
         {
             wrong.push(e.to_string());
         }
-        self.sessions_follow_password();
+        if let Err(e) = self.follow_password_file() {
+            wrong.push(format!(
+                "the site password not checked for a change (tried again): {e}"
+            ));
+        }
         if let Err(e) = self.withdraw_admin_tokens_owed() {
             wrong.push(e);
         }
@@ -1064,10 +1136,6 @@ impl State {
             }
             *said = wrong;
         }
-    }
-
-    fn password(&self) -> Option<String> {
-        site_password_hash(&self.dir)
     }
 }
 
@@ -1232,6 +1300,35 @@ mod tests {
         assert!(store.notes("").unwrap().is_empty());
     }
 
+    /// A reset from the command line, straight into the folder or by its note, goes over a
+    /// password file that can't be read, with its choice; the same one again writes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_reset_goes_over_a_password_file_that_cant_be_read() {
+        let d = idn_common::testing::TempDir::new("idn-sm-reset-unreadable");
+        let file = d.join(PASSWORD_FILE);
+        // (A link to itself: there, and read by nobody, whoever runs the test.)
+        let unreadable = || {
+            let _ = std::fs::remove_file(&file);
+            std::os::unix::fs::symlink(PASSWORD_FILE, &file).unwrap();
+            assert!(read_site_password_hash(&d).is_err());
+        };
+        std::fs::create_dir_all(&*d).unwrap();
+        unreadable();
+        let hash = web::hash_password("password-one").unwrap();
+        assert!(put_reset(&d, &hash, false).unwrap());
+        assert_eq!(site_password_hash(&d).as_deref(), Some(hash.as_str()));
+        assert_eq!(
+            std::fs::read_to_string(d.join(ADMIN_TOKENS_CHOICE)).unwrap(),
+            choice_text(&hash, false)
+        );
+        assert!(!put_reset(&d, &hash, false).unwrap(), "there already");
+        unreadable();
+        password_chosen(&d, None, "password-two", false).unwrap();
+        let h = site_password_hash(&d).unwrap();
+        assert!(web::verify_password(&h, "password-two"));
+    }
+
     /// A "keep" choice holds for the one password it was written with: left behind (its
     /// password never written, or another change made since), it keeps nothing; read, it
     /// goes.
@@ -1239,16 +1336,17 @@ mod tests {
     fn a_keep_choice_holds_for_its_own_password_only() {
         let d = idn_common::testing::TempDir::new("idn-sm-choice-once");
         password_chosen(&d, None, "password-one", true).unwrap();
-        assert!(admin_tokens_kept(&d, None), "kept for its own change");
+        let kept = |d: &Path| admin_tokens_kept(d, site_password_hash(d).as_deref(), None);
+        assert!(kept(&d), "kept for its own change");
         assert!(!d.join(ADMIN_TOKENS_CHOICE).exists(), "taken as it is read");
-        assert!(!admin_tokens_kept(&d, None), "once");
+        assert!(!kept(&d), "once");
         // A choice left behind, then the password changed another way.
         password_chosen(&d, None, "password-two", true).unwrap();
         set_password(&d, "password-three").unwrap();
-        assert!(!admin_tokens_kept(&d, None), "not for another change");
+        assert!(!kept(&d), "not for another change");
         // One without the hash it is for (as written before): keeps nothing.
         std::fs::write(d.join(ADMIN_TOKENS_CHOICE), "keep").unwrap();
-        assert!(!admin_tokens_kept(&d, None));
+        assert!(!kept(&d));
         assert!(
             backup_skip().contains(&ADMIN_TOKENS_CHOICE),
             "never in a backup"

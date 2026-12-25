@@ -7,6 +7,9 @@ use idn_open_protocol::trust::pki::KeyFile;
 use idn_open_protocol::trust::token::{self, Claims, Scope};
 use idn_web::{Request, SiteKeys, TokenCheck};
 
+/// What a test has called before each look at the disk ([`Service`]'s `on_look`).
+pub(super) type OnLook = Arc<dyn Fn() + Send + Sync>;
+
 /// What the fake screens were sent, and what they are to say next, by screen.
 #[derive(Default)]
 struct Shared {
@@ -753,6 +756,64 @@ fn settings_are_resolved_again_only_when_changed() {
     assert_eq!(all.len(), 2);
     assert_eq!(all[1].view.rotation, 90);
     assert_eq!(all[1].fallback.logo, "", "the logo gone");
+}
+
+/// The disk is never looked at with the service locked: a media folder on a share that
+/// stopped answering held up the state and every command. A setting changed during a look
+/// is resolved at the next one, and what the look found isn't sent for it.
+#[test]
+fn files_are_looked_for_outside_the_lock() {
+    let d = dir("look-unlocked");
+    std::fs::create_dir_all(d.join("media/slides")).unwrap();
+    let logo = idn_common::jpeg::encode_rgba(8, 8, &[255u8; 8 * 8 * 4], 80);
+    std::fs::write(d.join("media/church.jpg"), &logo).unwrap();
+    let (svc, shared, _, _) = service(&d);
+    svc.tend();
+    // How many looks, and how many of them with the lock held.
+    let looks = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
+    let turn = Arc::new(AtomicBool::new(false));
+    let (me, n, t) = (Arc::downgrade(&svc), looks.clone(), turn.clone());
+    *svc.on_look.lock_ok() = Some(Arc::new(move || {
+        let svc = me.upgrade().expect("the service");
+        n.0.fetch_add(1, Ordering::Relaxed);
+        let Some(mut g) = svc.inner.try_lock_ok() else {
+            n.1.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if t.swap(false, Ordering::Relaxed) {
+            let s = g.saved.get_mut("DP-1").expect("saved");
+            s.settings.view.rotation = 180;
+        }
+    }));
+    let fallback = json!({"screen": "DP-1", "fallback":
+        {"show": "slideshow", "logo": "church.jpg", "slideshow": "slides"}});
+    let r = post(&svc, "settings", fallback);
+    assert_eq!(r.status, "200 OK", "{}", String::from_utf8_lossy(&r.body));
+    let checked = looks.0.load(Ordering::Relaxed);
+    assert!(checked > 0, "its files looked for");
+    let feed = json!({"screen": "DP-1", "source": "BOOTH (Program)"});
+    assert_eq!(post(&svc, "feed", feed).status, "200 OK");
+    svc.tend();
+    assert!(looks.0.load(Ordering::Relaxed) > checked, "and again");
+    let rotations = || -> Vec<u16> {
+        shared.lock_ok().sent["DP-1"]
+            .iter()
+            .filter_map(|m| match m {
+                ToChild::Settings { settings } => Some(settings.view.rotation),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(rotations(), [0]);
+    // Changed by a command, and once more while its files are looked for.
+    let r = post(&svc, "settings", json!({"screen": "DP-1", "rotation": 90}));
+    assert_eq!(r.status, "200 OK");
+    turn.store(true, Ordering::Relaxed);
+    svc.tend();
+    assert_eq!(rotations(), [0], "not the settings of before");
+    svc.tend();
+    assert_eq!(rotations(), [0, 180]);
+    assert_eq!(looks.1.load(Ordering::Relaxed), 0, "looked at while locked");
 }
 
 /// A damaged `screens.json` (a power cut mid-write) is set aside, not read as no screens

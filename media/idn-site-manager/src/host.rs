@@ -52,7 +52,7 @@ use startup::*;
 pub(crate) use startup::{CommandLineFollow, follow_password, open_authority, take_password_note};
 
 /// How a program starts the Site Manager ([`start`]).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     /// Its folder: the site's keys, users, templates, audit, saved routes (§N.11).
     pub dir: PathBuf,
@@ -73,7 +73,7 @@ pub struct Config {
     /// (the Node's own machine is the first to ask).
     pub open_new_site: Option<Duration>,
     /// The site password, set at the start (one refused, too short, is said and the site
-    /// keeps its own).
+    /// keeps its own); one stored that can't be read is replaced.
     pub password: Option<String>,
     /// A backup restored just before (its folder replaced): this machine's certificate is
     /// made from the restored keys for its Node.
@@ -115,6 +115,47 @@ pub struct Config {
     pub link: Option<LinkComponent>,
 }
 
+impl std::fmt::Debug for Config {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            dir,
+            passphrase: _,
+            discovery_port,
+            api_port,
+            announce,
+            open_new_site,
+            password: _,
+            restored,
+            host,
+            node,
+            voice,
+            messaging,
+            programs_dir,
+            log_name,
+            link,
+        } = self;
+        f.debug_struct("Config")
+            .field("dir", dir)
+            .field("passphrase", &idn_common::secret::hidden(&self.passphrase))
+            .field("discovery_port", discovery_port)
+            .field("api_port", api_port)
+            .field("announce", announce)
+            .field("open_new_site", open_new_site)
+            .field("password", &idn_common::secret::hidden(&self.password))
+            .field("restored", restored)
+            .field("host", host)
+            .field("node", node)
+            .field("voice", voice)
+            .field("messaging", messaging)
+            .field("programs_dir", programs_dir)
+            .field("log_name", log_name)
+            .field("link", link)
+            .finish()
+    }
+}
+
 impl Config {
     /// What Voice is started with: each option sets the site's switch (`voice_on`,
     /// `messaging_on`) only where it differs from the last start's, so a switch changed
@@ -143,7 +184,7 @@ impl Config {
 }
 
 /// How the link component runs inside the Site Manager ([`Config::link`]).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LinkComponent {
     /// Its HTTP address (`/healthz`, `/idn/link`, `/api/…`, `/mqtt`, `/voice`):
     /// `IDN_HTTP`, 0.0.0.0:8080 by default; what a tunnel points at.
@@ -156,6 +197,23 @@ pub struct LinkComponent {
     /// site authority, store, users, event log and update manager are the Site
     /// Manager's too.
     pub server: crate::link::server::Config,
+}
+
+impl std::fmt::Debug for LinkComponent {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            http,
+            api_key: _,
+            server,
+        } = self;
+        f.debug_struct("LinkComponent")
+            .field("http", http)
+            .field("api_key", &idn_common::secret::Hidden)
+            .field("server", server)
+            .finish()
+    }
 }
 
 /// The link component running: its own runtime, its Site Manager side and its HTTP

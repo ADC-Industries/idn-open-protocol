@@ -116,17 +116,24 @@ export function nextTalkNumber(n) {
 
 /** The longest wait between reconnect tries, ms. */
 export const BACKOFF_MAX_MS = 10_000;
+/**
+ * Each wait is up to this much shorter, at random: the pages a site's server lost together
+ * (a restart) don't all come back in the same instants.
+ */
+export const BACKOFF_RANDOM = 0.3;
 /** A connection that lived this long dropping is tried again at once, ms. */
 export const LIVED_MS = 5_000;
 
 /**
  * How long to wait before a reconnect try, ms: at once after a connection that lived,
- * then 1, 2, 4, 8, 10, 10… s.
+ * then 1, 2, 4, 8, 10, 10… s, each up to `BACKOFF_RANDOM` shorter.
  * @param {number} failures tries that failed in a row since the last good connection
+ * @param {() => number} [random] numbers from 0 to 1 (tests)
  */
-export function backoffMs(failures) {
+export function backoffMs(failures, random = Math.random) {
   if (failures <= 0) return 0;
-  return Math.min(BACKOFF_MAX_MS, 1000 * 2 ** Math.min(failures - 1, 10));
+  const plain = Math.min(BACKOFF_MAX_MS, 1000 * 2 ** Math.min(failures - 1, 10));
+  return Math.round(plain * (1 - BACKOFF_RANDOM * random()));
 }
 
 /**

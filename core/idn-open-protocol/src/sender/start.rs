@@ -17,13 +17,7 @@ impl Sender {
         if on.is_loopback() {
             cfg.link = None;
         }
-        let (l, twin) = if on.is_loopback() {
-            (TcpListener::bind((on, port))?, None)
-        } else if port == 0 {
-            media_listener(cfg.link.is_some())?
-        } else {
-            (TcpListener::bind((on, port))?, None)
-        };
+        let (l, twin) = listen(on, port, cfg.link.is_some())?;
         let port = l.local_addr()?.port();
         l.set_nonblocking(true)?;
         // The link listens on UDP at the same port number (§E.11.1). If that port is
@@ -34,58 +28,26 @@ impl Sender {
             cfg.link = None;
         }
         let color_info = cfg.color.ndi_color_info();
-        let color = Arc::new(Mutex::new(cfg.color.clone()));
-        let clients: Arc<Mutex<Vec<ClientSlot>>> = Default::default();
-        let tally_hub: Arc<TallyHub> = Arc::default();
-        let stop = Arc::new(AtomicBool::new(false));
-        let metadata: Arc<Mutex<Vec<(String, String, Trust)>>> = Default::default();
-        let identify_in: IdentifyQueue = Default::default();
-        let mc_demand: Arc<Mutex<(usize, usize)>> = Default::default();
-        let cache: Arc<EncodeCache> = Default::default();
-        let codec_hub = codec_hub(&cfg, &cache);
-        if let Some(h) = &codec_hub {
-            let _ = cache.codec.set(h.clone());
-        }
-        let totals: Arc<SendTotals> = Default::default();
-        let (multicast, announcement) = if cfg.multicast {
-            let (tx, offer) = start_multicast(
-                cfg.quality,
-                &cfg.mc,
-                stop.clone(),
-                mc_demand.clone(),
-                cache.clone(),
-            )?;
-            (Some(tx), Some(Arc::new(offer)))
-        } else {
-            (None, None)
-        };
-        let mc_group = announcement.as_ref().and_then(|a| a.group.clone());
+        let Output {
+            shared,
+            multicast,
+            codec_hub,
+        } = Output::start(cfg)?;
+        let mc_group = shared.announcement.as_ref().and_then(|a| a.group.clone());
+        // What the sender keeps of it: the door takes the rest with it.
+        let (clients, stop) = (shared.clients.clone(), shared.stop.clone());
+        let (totals, cache) = (shared.totals.clone(), shared.cache.clone());
+        let (metadata, identify_in) = (shared.metadata.clone(), shared.identify_in.clone());
+        let color = shared.color.clone();
         let door = Door {
             listener: l,
             links: link_rx,
             by_ip: Default::default(),
-            output: Shared {
-                cfg,
-                clients: clients.clone(),
-                stop: stop.clone(),
-                metadata: metadata.clone(),
-                announcement,
-                mc_demand,
-                cache: cache.clone(),
-                totals: totals.clone(),
-                tally_hub,
-                identify_in: identify_in.clone(),
-                color: color.clone(),
-            },
+            output: shared,
         };
         let accepting = std::thread::spawn(move || door.run());
         let departing = Arc::new(AtomicBool::new(false));
-        let on_signal = {
-            let (clients, stop, departing) = (clients.clone(), stop.clone(), departing.clone());
-            crate::shutdown::register(move || {
-                depart_all(&clients, &stop, &departing, crate::ext::Departure::Shutdown)
-            })
-        };
+        let on_signal = depart_on_shutdown(&clients, &stop, &departing);
         Ok(Sender {
             port,
             accepting: Mutex::new(Some(accepting)),
@@ -115,6 +77,33 @@ impl Sender {
             link,
         })
     }
+}
+
+/// The listener on `on`: at `port`, or with 0 on one the system picks (the loopback
+/// address) or the next free one of IDN's media range, there with its UDP twin when the
+/// link wants it (`with_link`).
+fn listen(
+    on: std::net::Ipv4Addr,
+    port: u16,
+    with_link: bool,
+) -> io::Result<(TcpListener, Option<std::net::UdpSocket>)> {
+    if port == 0 && !on.is_loopback() {
+        media_listener(with_link)
+    } else {
+        Ok((TcpListener::bind((on, port))?, None))
+    }
+}
+
+/// Says goodbye to the receivers when the process is told to end.
+fn depart_on_shutdown(
+    clients: &Arc<Mutex<Vec<ClientSlot>>>,
+    stop: &Arc<AtomicBool>,
+    departing: &Arc<AtomicBool>,
+) -> crate::shutdown::Registration {
+    let (clients, stop, departing) = (clients.clone(), stop.clone(), departing.clone());
+    crate::shutdown::register(move || {
+        depart_all(&clients, &stop, &departing, crate::ext::Departure::Shutdown)
+    })
 }
 
 /// The link's server, on UDP at the listener's port number (§E.11.1): on `twin` when the
@@ -171,6 +160,57 @@ fn codec_hub(cfg: &SenderConfig, cache: &EncodeCache) -> Option<Arc<CodecHub>> {
         #[cfg(feature = "gpu")]
         gpu: Mutex::default(),
     }))
+}
+
+/// An output as it starts: what its sessions share with it, its multicast stream's queue
+/// and its hardware encoders, if any.
+struct Output {
+    shared: Shared,
+    multicast: Option<Arc<FrameQueue>>,
+    codec_hub: Option<Arc<CodecHub>>,
+}
+
+impl Output {
+    /// Looks for the encoders, then starts the multicast stream where `cfg` has one.
+    fn start(cfg: SenderConfig) -> io::Result<Self> {
+        let color = Arc::new(Mutex::new(cfg.color.clone()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mc_demand: Arc<Mutex<(usize, usize)>> = Default::default();
+        let cache: Arc<EncodeCache> = Default::default();
+        let codec_hub = codec_hub(&cfg, &cache);
+        if let Some(h) = &codec_hub {
+            let _ = cache.codec.set(h.clone());
+        }
+        let (multicast, announcement) = if cfg.multicast {
+            let (tx, offer) = start_multicast(
+                cfg.quality,
+                &cfg.mc,
+                stop.clone(),
+                mc_demand.clone(),
+                cache.clone(),
+            )?;
+            (Some(tx), Some(Arc::new(offer)))
+        } else {
+            (None, None)
+        };
+        Ok(Output {
+            shared: Shared {
+                cfg,
+                clients: Default::default(),
+                stop,
+                metadata: Default::default(),
+                announcement,
+                mc_demand,
+                cache,
+                totals: Default::default(),
+                tally_hub: Default::default(),
+                identify_in: Default::default(),
+                color,
+            },
+            multicast,
+            codec_hub,
+        })
+    }
 }
 
 /// What an output's sessions share with it: each session is made from this

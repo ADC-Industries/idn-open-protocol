@@ -303,6 +303,35 @@ fn a_layer_far_past_the_edges_scales_only_what_shows() {
     assert_eq!(at(&f, 31, 17).1, 0, "nothing above or left of it");
 }
 
+/// A small box of a picture of fine lines (every fourth column white) is their mean grey,
+/// upright, with round corners and turned: its samples were made of two columns each, and
+/// the lines came and went as anything moved.
+#[test]
+fn a_small_box_shows_the_mean_of_fine_lines() {
+    let (w, h) = (4 * W, 4 * H);
+    let mut p = Frame::black(w, h);
+    for (i, v) in p.y_mut().iter_mut().enumerate() {
+        *v = if i % w % 4 == 0 { 236 } else { 16 };
+    }
+    let p = Arc::new(p);
+    let small = item(ItemSource::Input(1), (0.25, 0.25, 0.5, 0.5));
+    for (radius, rotation) in [(0.0, 0.0), (0.2, 0.0), (0.0, 180.0), (0.0, 90.0)] {
+        let it = Item {
+            radius,
+            rotation,
+            ..small.clone()
+        };
+        let f = render(W, H, &[it], &|_| Some(p.clone()));
+        for dx in 0..4 {
+            let (y, a) = at(&f, W / 2 - 2 + dx, H / 2);
+            assert!(
+                y.abs_diff(71) <= 1 && a == 255,
+                "{radius} {rotation}: {y}, {a}"
+            );
+        }
+    }
+}
+
 #[test]
 fn ids_stay_and_new_layers_get_new_ones() {
     let on = |id, src| Item {

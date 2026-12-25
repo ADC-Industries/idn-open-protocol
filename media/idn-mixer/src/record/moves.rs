@@ -940,10 +940,7 @@ impl Player {
 }
 
 mod version;
-pub use version::{
-    DEFAULT_VERSION, LOCAL_FOLDER, Store, Version, VersionLine, listing, local_dir, move_version,
-    version_file, version_name_ok, versions,
-};
+pub use version::{DEFAULT_VERSION, LOCAL_FOLDER, Store, Version, VersionLine, local_dir};
 
 #[cfg(test)]
 mod tests;

@@ -144,7 +144,8 @@ pub(super) fn triggers_watch(sh: &Arc<Shared>, seen: &mut Seen) {
     }
 }
 
-/// Runs one trigger action: an internal state change, bumping the version.
+/// Runs one trigger action: an internal state change, by what the program's API changes
+/// the state with, bumping the version.
 pub(super) fn fire(sh: &Arc<Shared>, action: &TriggerAction) {
     if let TriggerAction::Slide { input, action } = action {
         let _ = slide(sh, *input, *action);
@@ -171,19 +172,9 @@ pub(super) fn fire(sh: &Arc<Shared>, action: &TriggerAction) {
     match action {
         TriggerAction::Slide { .. } => {}
         TriggerAction::Cut => complete(&mut s),
-        TriggerAction::Ftb { on } => s.ftb = *on,
-        TriggerAction::Program(id) => {
-            if s.preview == Some(*id) {
-                s.preview = s.program;
-            }
-            s.program = Some(*id);
-            s.running = false;
-            s.position = 0.0;
-            // As `Switcher::program`: a stinger's swap ends with it (left set, the next
-            // transition played out and snapped back).
-            s.cut_done = false;
-        }
-        TriggerAction::Preview(id) => s.preview = Some(*id),
+        TriggerAction::Ftb { on } => set_ftb(&mut s, *on),
+        TriggerAction::Program(id) => put_on_program(&mut s, *id),
+        TriggerAction::Preview(id) => put_on_preview(&mut s, *id),
         TriggerAction::LayerVisible { .. } => {}
     }
     bump(&mut s, &sh.changed);

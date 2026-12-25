@@ -116,7 +116,8 @@ impl Drop for QueuedHost {
     fn drop(&mut self) {
         self.queue.q.lock_ok().stop = true;
         self.queue.ready.notify_all();
-        if let Some((id, ended)) = self.ended.lock_ok().take()
+        let ended = self.ended.lock_ok().take();
+        if let Some((id, ended)) = ended
             && id != std::thread::current().id()
         {
             let _ = ended.recv_timeout(ENDED_WITHIN);

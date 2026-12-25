@@ -118,13 +118,47 @@ async fn a_sign_in_that_cannot_be_checked_is_not_a_wrong_password() {
     for _ in 0..7 {
         let body = json!({"user": "bob", "password": "pw-bob"});
         let (st, _, r) = http(addr, "POST", "/voice/api/login", "", &body).await;
-        assert_eq!(st, 429, "{r}");
-        assert_eq!(r["code"], "too_many");
+        assert_eq!(st, 503, "{r}");
+        assert_eq!(r["code"], "busy");
     }
     // None stayed counted.
     host.mended
         .store(true, std::sync::atomic::Ordering::Relaxed);
     login(addr, "bob").await;
+}
+
+/// A host whose password checks take a while.
+struct SlowHost;
+
+impl Host for SlowHost {
+    fn session_user(&self, _: &axum::http::HeaderMap) -> Option<User> {
+        None
+    }
+    fn login(
+        &self,
+        name: &str,
+        password: &str,
+        from: std::net::IpAddr,
+    ) -> Result<User, idn_voice::LoginRefused> {
+        std::thread::sleep(Duration::from_millis(50));
+        TestHost.login(name, password, from)
+    }
+    fn users(&self) -> Vec<User> {
+        users()
+    }
+    fn audit(&self, _: &str, _: &str, _: Value) {}
+}
+
+/// More right sign-ins at once from one address than its limit all get in.
+#[tokio::test(flavor = "multi_thread")]
+async fn right_sign_ins_at_once_all_get_in() {
+    let (addr, _v) = server_with(Arc::new(SlowHost)).await;
+    let all: Vec<_> = (0..12)
+        .map(|_| tokio::spawn(async move { login(addr, "bob").await }))
+        .collect();
+    for one in all {
+        one.await.unwrap();
+    }
 }
 
 async fn server() -> (SocketAddr, Voice) {

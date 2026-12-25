@@ -353,6 +353,9 @@ pub(crate) struct HostParts {
     /// The site's one update manager (§SM.9), shared with the Site Manager it is part of
     /// (its API's LAN way beside this link's); `None`: made here.
     pub(crate) updates: Option<Arc<crate::updates::Updates>>,
+    /// The machines' topics on [`store`](Self::store), shared with the Site Manager it is
+    /// part of; `None`: opened here on the store.
+    pub(crate) topics: Option<crate::topics::Topics>,
 }
 
 /// A tenant's or an application's own [`InboxLimits`], as JSON: each key left out leaves

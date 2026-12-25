@@ -346,8 +346,8 @@ fn a_mix_version_plays_over_the_recorded_moves() {
         .unwrap();
     assert_eq!(n, 2);
     let local = c.local_versions("Service");
-    assert_eq!(mv::versions(&local), ["podcast"]);
-    assert!(mv::versions(&dir).is_empty());
+    assert_eq!(NamedFiles::Mix.names(&local), ["podcast"]);
+    assert!(NamedFiles::Mix.names(&dir).is_empty());
     let v = c
         .moves("Service", None, None, &Select::default(), Some("podcast"))
         .unwrap();
@@ -394,8 +394,8 @@ fn a_mix_version_plays_over_the_recorded_moves() {
     assert_eq!(std::fs::read_to_string(dir.join(mv::FILE)).unwrap(), text);
     c.mix_open(Some("other"), None).unwrap();
     c.mix_delete("Service", "podcast").unwrap();
-    assert_eq!(mv::versions(&local), [mv::DEFAULT_VERSION]);
-    assert!(mv::versions(&dir).is_empty());
+    assert_eq!(NamedFiles::Mix.names(&local), [mv::DEFAULT_VERSION]);
+    assert!(NamedFiles::Mix.names(&dir).is_empty());
 }
 
 /// A recording started while a touch is under way has its moves written with it: the
@@ -604,7 +604,7 @@ fn mix_versions_are_stored_locally_or_with_the_recording() {
     assert!(before.contains("-20"), "{before}");
     c.mix_delete("Service", "notes").unwrap();
     c.mix_delete("Service", "fresh").unwrap();
-    assert!(mv::versions(&dir).is_empty());
+    assert!(NamedFiles::Mix.names(&dir).is_empty());
     c.mix_delete("Service", "podcast").unwrap();
     assert!(
         !local.exists(),

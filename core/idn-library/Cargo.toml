@@ -22,8 +22,9 @@ idn-rclone = { path = "../idn-rclone" }
 idn-storage = { path = "../idn-storage" }
 # (A recording played in a browser: its tracks coded as Opus a segment at a time, each an
 # Ogg stream of its own. libopus, a C build the programs that serve a library build
-# already, for IDN Voice and the in-ear mixes.)
-idn-voice-audio = { path = "../idn-voice-audio" }
+# already, for IDN Voice and the in-ear mixes. And the queue of transcript jobs, IDN
+# Voice's too.)
+idn-voice-audio = { path = "../idn-voice-audio", features = ["transcribe"] }
 # (The same recording's waveform data reduced to a player's density: the desk's own
 # pairs, plain Rust without the noise suppression.)
 idn-dsp = { path = "../idn-dsp", default-features = false }

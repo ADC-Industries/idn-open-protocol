@@ -36,7 +36,7 @@ idn-cloud = { path = "../../core/idn-cloud" }
 idn-rclone = { path = "../../core/idn-rclone" }
 idn-storage = { path = "../../core/idn-storage" }
 # Voice's transcripts on request (the `transcripts` feature).
-idn-captions = { path = "../idn-captions", default-features = false, features = ["voice"], optional = true }
+idn-captions = { path = "../idn-captions", default-features = false, optional = true }
 idn-web = { path = "../../core/idn-web", features = ["http-client", "axum"] }
 idn-common = { path = "../../core/idn-common", features = ["tokio"] }
 # The site's MQTT broker (§N.33).

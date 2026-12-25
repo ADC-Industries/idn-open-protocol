@@ -2,15 +2,14 @@
 
 use super::*;
 
-/// Said when this process's switcher service already has another folder.
-const ANOTHER_FOLDER: &str = "a switcher service with another folder runs in this process";
-
 /// What the service's streams and media are made with ([`Service::start`]'s steps).
 struct Makings {
     /// The machine's Node, once there.
     node: NodeCell,
     /// The folders local files may be in (§S.17a).
     roots: Vec<std::path::PathBuf>,
+    /// The switcher's own files' folder ([`files_dir_in`]).
+    own_files: std::path::PathBuf,
     /// The folder recordings go in.
     recordings: Option<std::path::PathBuf>,
     #[cfg(feature = "ffmpeg")]
@@ -22,9 +21,9 @@ struct Makings {
 
 impl Service {
     /// Starts the switcher and what runs it: its saved setup restored, its show, its
-    /// streams' watch. One a process (its folder is the process's). What can fail is done
-    /// before the engine starts, so a start that fails leaves no engine, thread or output
-    /// running.
+    /// streams' watch. Several may run in one process, each with a folder of its own. What
+    /// can fail is done before the engine starts, so a start that fails leaves no engine,
+    /// thread or output running.
     pub fn start(sc: ServiceConfig) -> Result<Arc<Service>, String> {
         let ServiceConfig {
             switcher: mut cfg,
@@ -35,13 +34,7 @@ impl Service {
             machine_rate,
             recordings,
         } = sc;
-        // The folder (none given: the default) is set once the start can no longer fail
-        // (a failed first start kept its folder for good, and a later one
-        // with none given took it silently).
         let dir = dir.unwrap_or_else(|| idn_common::paths::program_dir("switcher"));
-        if STATE_DIR.get().is_some_and(|had| *had != dir) {
-            return Err(ANOTHER_FOLDER.into());
-        }
         let recordings = recordings.map(|p| set_recordings(&p, &dir)).transpose()?;
         let recordings = recordings_dir(recordings);
         let roots = prepare(
@@ -62,6 +55,7 @@ impl Service {
         let mk = Makings {
             node: cell.clone(),
             roots,
+            own_files: files_dir_in(&dir),
             recordings: recordings.clone(),
             #[cfg(feature = "ffmpeg")]
             publisher: media_publisher(cfg.secure.clone())?,
@@ -82,17 +76,14 @@ impl Service {
         }
         let streams = Arc::new(Streams::make(&sw, &mk, events.clone()));
         let media = Media::make(&sw, &cfg, mk);
-        // (Should it fail after all, everything made so far stops as it is dropped: the
-        // engine, its outputs, the streams' gateway.)
-        if STATE_DIR.set(dir.clone()).is_err() && STATE_DIR.get() != Some(&dir) {
-            return Err(ANOTHER_FOLDER.into());
-        }
+        let show_version: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+        let store = Arc::new(store::Store::new(dir.clone(), show_version.clone()));
         let displays = start_displays(&sw);
         let (retry_now, retry_asked) = std::sync::mpsc::channel();
         let api = Arc::new(Service {
-            show: Mutex::new(crate::show::Runner::new(load_show())),
+            show: Mutex::new(crate::show::Runner::new(load_show(&store))),
             show_errors: Arc::default(),
-            show_version: Arc::default(),
+            show_version,
             cpu_seen: Mutex::new(None),
             gpu_seen: Mutex::default(),
             undo: Mutex::default(),
@@ -103,7 +94,10 @@ impl Service {
             unrestored: Mutex::new(Vec::new()),
             restoring: Mutex::new(()),
             retry_now: Mutex::new(Some(retry_now)),
-            saving: Mutex::new(()),
+            store,
+            kept_settings: OnceLock::new(),
+            starting: Mutex::new(()),
+            local_cue_web: cfg.local_cue_web,
             unplaced_items: Mutex::new(std::collections::BTreeMap::new()),
             unplaced_globals: Mutex::new(std::collections::BTreeMap::new()),
             unapplied: Mutex::default(),
@@ -158,9 +152,11 @@ impl Service {
     fn set_picture_loaders(self: &Arc<Self>) {
         let api = Arc::downgrade(self);
         // (Each read checked: inside the allowed folders, §S.17a.)
-        let resolve = move |path: &str| match api.upgrade() {
-            Some(a) => a.media.files.resolve(path),
-            None => Err("the switcher service has stopped".into()),
+        // (The service isn't held while the library is waited for.)
+        let resolve = move |path: &str| -> Result<String, String> {
+            let files = api.upgrade().map(|a| a.media.files.clone());
+            let files = files.ok_or("the switcher service has stopped")?;
+            files.resolve_until(path, &|| api.strong_count() == 0)
         };
         let r = resolve.clone();
         self.sw
@@ -181,26 +177,31 @@ impl Service {
     /// `restart_within` ago at most. A saved input that isn't here yet holds its place, so
     /// all that names it is put back as it was; none is waited for on the network.
     fn restore_saved(&self, restart_within: Duration) {
-        self.restore_timers();
+        // (What can't be is said in the log, and what waits is a problem in the state.)
+        let missing = &mut setups::Missing::default();
+        let list = |file: &str| self.store.list(file).unwrap_or_default();
+        self.restore_timers(list(TIMERS_FILE), missing);
         self.restore_monitor();
         self.restore_chroma();
         self.restore_clock();
         let inputs = self.restore_sources();
-        self.restore_globals(saved::load_saved_list(GLOBALS_FILE).unwrap_or_default());
-        let scenes = saved::load_saved_list(SCENES_FILE);
+        self.restore_globals(list(GLOBALS_FILE), missing);
+        let scenes = self.store.list(SCENES_FILE);
         let scenes_read = scenes.is_some();
-        self.restore_scenes(scenes.unwrap_or_default());
+        self.restore_scenes(scenes.unwrap_or_default(), missing);
         // (Only when both files were read: with one set aside as damaged, its inputs
         // aren't gone.)
         if inputs && scenes_read {
             self.forget_gone_inputs();
         }
-        self.restore_mixes(saved::load_saved_list(MIXES_FILE).unwrap_or_default());
+        self.restore_mixes(list(MIXES_FILE), missing);
         self.restore_program();
         // Black, unless the switcher restarted itself a moment ago.
         self.sw.empty_buses();
         self.restore_on_air(restart_within);
-        self.restore_multiview(true);
+        if let Some(saved) = self.store.value(MULTIVIEW_FILE) {
+            self.restore_multiview(&saved, true, missing);
+        }
         // Screens last, once the mixes they may show exist.
         self.restore_screens();
     }
@@ -236,10 +237,10 @@ impl Service {
         self.keep_program_saved();
         self.keep_pending_shots();
         // Inputs' filters (§S.17) and cameras' control (§S.21).
-        self.keep_by_input(FILTERS_FILE, "filters", Value::clone, |sw, id, v| {
+        let filters = self.keep_by_input(FILTERS_FILE, "filters", Value::clone, |sw, id, v| {
             crate::filter::items_from_json(v).and_then(|f| sw.set_filters(id, f))
         });
-        self.keep_by_input(
+        let cameras = self.keep_by_input(
             CAMERAS_FILE,
             "camera",
             |v| v["control"].clone(),
@@ -252,14 +253,14 @@ impl Service {
             },
         );
         // Inputs kept receiving while not in use (§S.3).
-        self.keep_by_input(
+        let active = self.keep_by_input(
             KEEP_ACTIVE_FILE,
             "keep_active",
             Value::clone,
             |sw, id, v| sw.keep_active(id, v.as_bool().unwrap_or(false)),
         );
         // Scenes' desk snapshots recalled as they go live.
-        self.keep_by_input(
+        let snapshots = self.keep_by_input(
             SCENE_SNAPSHOTS_FILE,
             "on_air_snapshot",
             Value::clone,
@@ -274,7 +275,7 @@ impl Service {
             },
         );
         // Inputs' delays (§S.28).
-        self.keep_by_input(
+        let delays = self.keep_by_input(
             AUDIO_OFFSETS_FILE,
             "delay",
             super::setups::saved_delay,
@@ -283,6 +284,9 @@ impl Service {
                 sw.input_delays(id, picture, sound)
             },
         );
+        let _ = self
+            .kept_settings
+            .set(vec![filters, cameras, active, snapshots, delays]);
     }
 
     /// A stinger whose clip is a file input plays it from its start (§S.14); and the
@@ -406,8 +410,8 @@ fn start_displays(sw: &Arc<Switcher>) -> crate::displays::Displays {
 /// The show saved last (§S.27). Unreadable: set aside and said; an action this build
 /// can't read: left out and said, the file copied aside, not the whole show lost (bug
 /// round 2026-11-09).
-fn load_show() -> crate::show::Show {
-    let show_path = state_dir().join(SHOW_FILE);
+fn load_show(store: &store::Store) -> crate::show::Show {
+    let show_path = store.path(SHOW_FILE);
     match idn_common::fsutil::load_saved(&show_path, |b| serde_json::from_slice::<Value>(b).ok()) {
         Ok(Some(v)) => {
             let (show, notes) = crate::show::Show::from_saved(&v);
@@ -465,10 +469,10 @@ impl Streams {
             urls: Mutex::default(),
             saved: Mutex::default(),
             watch: Mutex::default(),
-            alerts: Mutex::default(),
             history: Mutex::default(),
             node: mk.node.clone(),
             roots: mk.roots.clone(),
+            own_files: mk.own_files.clone(),
             recordings: mk.recordings.clone(),
         }
     }
@@ -501,7 +505,8 @@ impl Media {
                 node: mk.node,
                 late: std::sync::atomic::AtomicBool::new(false),
                 roots: mk.roots,
-                library: Mutex::new(None),
+                own: mk.own_files,
+                library: Default::default(),
                 fetching: Arc::default(),
                 trying: Arc::default(),
                 asking: Arc::default(),
@@ -518,7 +523,7 @@ impl Media {
 impl Service {
     /// Its folder.
     pub fn dir(&self) -> std::path::PathBuf {
-        state_dir()
+        self.store.dir().to_path_buf()
     }
 
     /// The switcher's typed events (§S.37): for a host's own push channel or log.
@@ -543,45 +548,6 @@ impl Service {
         for (name, level, text, f) in evs {
             self.events.emit(name, level, &text, f);
         }
-    }
-
-    /// What is wrong now (§S.37): in the state `s` (the inputs, cameras, feeds, streams),
-    /// the sources gone, the load.
-    pub(super) fn problems_of(&self, s: &Value) -> Vec<Value> {
-        use idn_web::problems::problem;
-        let mut out = problems::problems(s);
-        out.extend(self.unapplied_problems(s));
-        out.extend(self.unrestored_problems());
-        let w = self.watcher.lock_ok();
-        out.extend(w.sources.values().cloned());
-        if let Some((since, part)) = w.overloaded {
-            out.push(problem(
-                "overloaded",
-                "warning",
-                &format!("the {part} can't keep up"),
-                json!({"part": part, "for_s": since.elapsed().as_secs()}),
-            ));
-        }
-        drop(w);
-        for d in s["streams"].as_array().into_iter().flatten() {
-            let name = d["name"].as_str().unwrap_or("");
-            match (d["reason"].as_str(), d["state"].as_str()) {
-                (Some("auth_expired"), _) => out.push(problem(
-                    "stream_auth_expired",
-                    "error",
-                    &format!("{name}: the platform refused the stream's key or login"),
-                    json!({"destination": d["id"], "error": d["error"]}),
-                )),
-                (_, Some("failed")) => out.push(problem(
-                    "stream_failed",
-                    "error",
-                    &format!("{name}: {}", d["error"].as_str().unwrap_or("failed")),
-                    json!({"destination": d["id"], "error": d["error"]}),
-                )),
-                _ => {}
-            }
-        }
-        out
     }
 
     /// Its audit: every change, who made it and from where (§S.35).
@@ -634,7 +600,7 @@ impl Service {
             .late
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = self.node.set(node.clone());
-        tell_folders(&node, &self.folder(), self.streams.recordings.as_deref());
+        tell_folders(&node, self.store.dir(), self.streams.recordings.as_deref());
         self.events.log.to_node(node);
         // (The program's sound kept as the routed one: possible from now on.)
         self.place_waiting();
@@ -645,11 +611,16 @@ impl Service {
 
     /// Every recording finishes its file and every stream closes, the inputs' own (ISO),
     /// the mixes' and those with extra tracks too, all within `within`: before the program
-    /// ends. The program's settings are saved as they are. Saved inputs that couldn't be
-    /// made are no longer tried again (they stay in the saved inputs).
+    /// ends. The mixes, the inputs' settings and the program's are saved as they are. Saved
+    /// inputs that couldn't be made are no longer tried again (they stay in the saved
+    /// inputs).
     pub fn close(&self, within: Duration) {
         *self.retry_now.lock_ok() = None;
         self.save_program();
+        // (Their threads save them a moment after a change, and not once the service is
+        // dropped: a change made just before was lost.)
+        self.save_mixes();
+        self.flush_settings();
         #[cfg(feature = "ffmpeg")]
         self.streams.close(within);
         #[cfg(not(feature = "ffmpeg"))]

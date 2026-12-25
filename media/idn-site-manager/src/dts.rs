@@ -105,6 +105,10 @@ fn health_is_the_engine_s() {
         interface("Health"),
         schema_fields::<crate::link::server::sidecar::Health>()
     );
+    assert_eq!(
+        interface("StoreHealth"),
+        schema_fields::<crate::link::server::sidecar::StoreHealth>()
+    );
 }
 
 #[test]

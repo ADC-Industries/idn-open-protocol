@@ -274,6 +274,26 @@ fn trim_oldest<V>(res: &mut BTreeMap<u64, V>, keep: usize) -> Option<V> {
     last
 }
 
+/// Why a request wasn't done ([`Host::request_told`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub error: String,
+    /// The plugin of the chain it was refused for (from 0), where the host names one.
+    pub index: Option<usize>,
+    /// No answer in time, the host still running.
+    pub late: bool,
+}
+
+impl From<&str> for Refused {
+    fn from(error: &str) -> Refused {
+        Refused {
+            error: error.to_owned(),
+            index: None,
+            late: false,
+        }
+    }
+}
+
 impl Host {
     /// Starts the host program `program` ([`default_host_program`], [`host_program_at`]).
     pub fn spawn(program: &Helper) -> io::Result<Host> {
@@ -434,7 +454,12 @@ impl Host {
     }
 
     /// A control request (`{"cmd": …}`), answered within `timeout`.
-    pub fn request(&self, mut v: Value, timeout: Duration) -> Result<Value, String> {
+    pub fn request(&self, v: Value, timeout: Duration) -> Result<Value, String> {
+        self.request_told(v, timeout).map_err(|e| e.error)
+    }
+
+    /// [`request`](Self::request), a refusal with what the host told of it.
+    pub fn request_told(&self, mut v: Value, timeout: Duration) -> Result<Value, Refused> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         v["id"] = json!(id);
         let (tx, rx) = channel();
@@ -445,27 +470,34 @@ impl Host {
         // its whole timeout).
         if !self.alive() {
             self.pending.lock_ok().remove(&id);
-            return Err("the plugin host isn't running".into());
+            return Err(Refused::from("the plugin host isn't running"));
         }
         // (Never waiting for room: a host that stopped reading would hold the caller.)
         if let Err(e) = self.out.try_send(Msg::Json(v)) {
             self.pending.lock_ok().remove(&id);
-            return Err(match e {
-                TrySendError::Full(_) => "the plugin host isn't keeping up".into(),
-                TrySendError::Disconnected(_) => "the plugin host isn't running".into(),
-            });
+            return Err(Refused::from(match e {
+                TrySendError::Full(_) => "the plugin host isn't keeping up",
+                TrySendError::Disconnected(_) => "the plugin host isn't running",
+            }));
         }
         match rx.recv_timeout(timeout) {
             Ok(r) => match r["error"].as_str() {
-                Some(e) => Err(e.to_owned()),
+                Some(e) => Err(Refused {
+                    error: e.to_owned(),
+                    index: r["index"].as_u64().map(|i| i as usize),
+                    late: false,
+                }),
                 None => Ok(r),
             },
             Err(_) => {
                 self.pending.lock_ok().remove(&id);
                 Err(if self.alive() {
-                    "the plugin host didn't answer in time".into()
+                    Refused {
+                        late: true,
+                        ..Refused::from("the plugin host didn't answer in time")
+                    }
                 } else {
-                    "the plugin host stopped".into()
+                    Refused::from("the plugin host stopped")
                 })
             }
         }

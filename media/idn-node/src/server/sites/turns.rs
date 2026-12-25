@@ -110,14 +110,21 @@ impl NodeCore {
             // per site, its pushed values carried over when this one has none. (Every
             // round: the id may have been noted from the CA above already, which skipped
             // this.)
+            // (Not while either slot's record can't be read: what it holds isn't known, and
+            // the older slot may be the one with the values. An older one that couldn't be
+            // read was dropped, the settings in it with it.)
             for other in self.slots() {
-                if other != slot && self.record(&other).id == id {
-                    let o = self.record(&other);
-                    if r.pushed.is_empty() {
-                        r.pushed = o.pushed;
-                    }
-                    self.drop_slot(&other);
+                if r.unread || other == slot {
+                    continue;
                 }
+                let o = self.record(&other);
+                if o.unread || o.id != id {
+                    continue;
+                }
+                if r.pushed.is_empty() {
+                    r.pushed = o.pushed;
+                }
+                self.drop_slot(&other);
             }
             if let Some(f) = self
                 .sites_found()
@@ -387,6 +394,68 @@ impl NodeCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An older slot of the active site is dropped only once its record could be read: the
+    /// settings in it are carried over first.
+    #[test]
+    fn an_older_slot_that_cant_be_read_keeps_its_settings() {
+        use idn_open_protocol::trust::pki::{Ca, KeyFile};
+        let dir = idn_common::testing::TempDir::new("idn-node-older-slot-unread");
+        let core = NodeCore::start(dir.path()).unwrap();
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let (cert, _) = ca.issue(&core.device_key.spki(), "PC", "app").unwrap();
+        let slot = core
+            .join_by_token(&crate::link::sites::Joined {
+                ca: ca.cert_der(),
+                cert,
+                crl: Vec::new(),
+                urls: vec!["ws://127.0.0.1:1/l".into()],
+                name: "PC".into(),
+                name_given: false,
+                site_name: None,
+                tags: Default::default(),
+            })
+            .unwrap();
+        assert!(core.stored_record(&slot).pushed.is_empty());
+        let older = SiteRecord {
+            id: core.record(&slot).id,
+            pushed: BTreeMap::from([("a_setting".to_owned(), "its value".to_owned())]),
+            ..Default::default()
+        };
+        // (Under the hold the site loop's own rounds take: none sees it half made.)
+        let other = {
+            let _one_at_a_time = core.changing.lock_ok();
+            let other = core.new_slot().unwrap();
+            let d = core.slot_dir(&other);
+            for f in ["ca.crt", "device.crt"] {
+                std::fs::copy(core.slot_dir(&slot).join(f), d.join(f)).unwrap();
+            }
+            // (A folder in its place: there, and not readable as a file.)
+            std::fs::remove_file(d.join(RECORD)).unwrap();
+            std::fs::create_dir(d.join(RECORD)).unwrap();
+            other
+        };
+        let r = core.record(&other);
+        assert!(r.unread && r.id == older.id, "{r:?}");
+        core.settle_site();
+        assert!(core.slots().contains(&other), "kept while it can't be read");
+        {
+            let _one_at_a_time = core.changing.lock_ok();
+            let d = core.slot_dir(&other);
+            std::fs::remove_dir(d.join(RECORD)).unwrap();
+            older.save(&d).unwrap();
+        }
+        // (A round while the site loop has its own is skipped: again.)
+        let done = || {
+            core.settle_site();
+            !core.slots().contains(&other) && core.stored_record(&slot).pushed == older.pushed
+        };
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "carried over, and the older one gone");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     /// The auto-switch's choice (§N.43.2): the one other remembered site found; none
     /// while the active site's Site Manager is there; none of several.

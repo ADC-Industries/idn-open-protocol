@@ -8,7 +8,7 @@ description = "IDN's machine link: a machine's outbound link to its Site Manager
 publish = false
 
 [dependencies]
-idn-common = { path = "../idn-common" }
+idn-common = { path = "../idn-common", features = ["tokio"] }
 # Site certificates and keys (`trust::pki`), random ids and secrets, the log.
 idn-open-protocol = { path = "../idn-open-protocol" }
 idn-web = { path = "../idn-web" }

@@ -18,10 +18,8 @@ pub(crate) const STREAM_WINDOW: u32 = 2 << 20;
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("idn-quic")
-            .enable_all()
+        idn_common::runtime::Builder::workers(2)
+            .name("idn-quic")
             .build()
             .expect("tokio runtime")
     })

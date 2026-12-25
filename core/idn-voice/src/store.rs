@@ -52,6 +52,15 @@ const NOTES: Table<u64, [u8]> = Table::new("notes");
 /// id (u64 BE) then the language's code. Removed with their recording (in the same write),
 /// kept as long as it is.
 const TRANSCRIPTS: Table<[u8], [u8]> = Table::new("transcripts");
+/// Recordings' waveforms ([`Peaks`]), by transmission id: read only when they are asked for
+/// (in the entries, every list and search read and parsed up to 200 kB each). An entry
+/// written before they had this table carries its own ([`Transmission::peaks`]), used while
+/// there is none here. Removed with their recording (in the same write).
+const PEAKS: Table<u64, [u8]> = Table::new("peaks");
+
+/// Records the clean-up removes in one write at most: a talk's entry or a message waits for
+/// one such write, never for the whole clean-up.
+const PRUNE_BATCH: usize = 100;
 
 /// Every table of Voice's store, for a program moving an old `voice.redb` into its own
 /// store (`idn_store::snapshot::move_from_redb`).
@@ -69,6 +78,7 @@ pub const TABLES: &[&dyn idn_store::snapshot::AnyTable] = &[
     &SOS_LOG,
     &NOTES,
     &TRANSCRIPTS,
+    &PEAKS,
 ];
 
 fn db_err(e: impl std::fmt::Display) -> io::Error {
@@ -191,6 +201,53 @@ fn forget_upload(w: &idn_store::Write<'_>, id: u64) -> io::Result<()> {
     }
 }
 
+/// Recording `id` forgotten: its entry, its waveform, its transcripts and its mark to be sent
+/// to the bucket; its object there, if it has one, is marked to be removed. What it was, if
+/// it was there (and its entry can be read). Every table that belongs to a recording is
+/// cleared here, whichever way it goes. (Its file is the caller's.)
+fn forget(w: &idn_store::Write<'_>, id: u64) -> io::Result<Option<Transmission>> {
+    let gone = w
+        .remove(TRANSMISSIONS, &id)?
+        .and_then(|v| serde_json::from_slice::<Transmission>(&v).ok());
+    forget_upload(w, id)?;
+    let (lo, hi) = transcripts_of_key(id);
+    w.remove_range(TRANSCRIPTS, lo.as_slice()..hi.as_slice())?;
+    w.remove(PEAKS, &id)?;
+    if let Some(at) = gone.as_ref().and_then(Transmission::clip) {
+        owe_removal(w, &at)?;
+    }
+    Ok(gone)
+}
+
+/// Transmission `id`'s entry changed: what it is now, or none when there is none.
+fn change(
+    w: &idn_store::Write<'_>,
+    id: u64,
+    f: impl FnOnce(&mut Transmission),
+) -> io::Result<Option<Transmission>> {
+    let Some(mut t) = w
+        .get(TRANSMISSIONS, &id)?
+        .and_then(|v| serde_json::from_slice::<Transmission>(&v).ok())
+    else {
+        return Ok(None);
+    };
+    f(&mut t);
+    let v = serde_json::to_vec(&t).map_err(db_err)?;
+    w.insert(TRANSMISSIONS, &id, v.as_slice())?;
+    Ok(Some(t))
+}
+
+/// `t` with its waveform: the one kept by itself, else its entry's own.
+fn with_peaks(r: &idn_store::Read<'_>, t: &mut Transmission) -> io::Result<()> {
+    let kept = r
+        .get(PEAKS, &t.id)?
+        .and_then(|v| serde_json::from_slice::<Peaks>(&v).ok());
+    if kept.is_some() {
+        t.peaks = kept;
+    }
+    Ok(())
+}
+
 /// What a recording about to be put in the bucket is told ([`Store::clip_upload_to`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PutTo {
@@ -238,7 +295,9 @@ pub struct Transmission {
     /// The handset's id, when a handset talked (`handset` is its name as it was then).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handset_id: Option<String>,
-    /// Its waveform, made once its talk ended (or when asked, for one from before).
+    /// Its waveform, made once its talk ended (or when asked, for one from before): given by
+    /// [`Store::transmission_with_peaks`] and [`Store::transmissions_with_peaks`]. It is kept
+    /// by itself, not in the entry; one written before that has it here in every read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peaks: Option<Peaks>,
     /// Its integrated loudness, LUFS (one decimal); none for silence, or a talk shorter
@@ -598,7 +657,8 @@ impl Store {
             w.create_table(LISTENED)?;
             w.create_table(SOS_LOG)?;
             w.create_table(NOTES)?;
-            w.create_table(TRANSCRIPTS)
+            w.create_table(TRANSCRIPTS)?;
+            w.create_table(PEAKS)
         })?;
         let (next_message, next_transmission, next_sos) = kv.read(|r| {
             let get = |k: &str| -> io::Result<u64> { Ok(meta_u64(r.get(META, k)?).max(1)) };
@@ -609,10 +669,12 @@ impl Store {
             ))
         })?;
         // The numbers of what still waits from before are taken.
-        let held = dir.map_or_else(Vec::new, |d| writer::waiting_in(d, log_name.as_deref()));
+        let waited = dir
+            .map(|d| writer::waiting_in(d, log_name.as_deref()))
+            .unwrap_or_default();
         let (mut next_message, mut next_transmission, mut next_sos) =
             (next_message, next_transmission, next_sos);
-        for e in &held {
+        for e in &waited.entries {
             match e {
                 Entry::Message(m) => next_message = next_message.max(m.seq + 1),
                 Entry::Transmission(t) | Entry::Recorded(t) => {
@@ -627,7 +689,7 @@ impl Store {
             writes,
             dir.map(Path::to_path_buf),
             log_name.clone(),
-            held,
+            waited,
         );
         let (recorded, indexed, shared) = (w.to_send.clone(), w.to_tell.clone(), w.shared.clone());
         let here = w.here.clone();
@@ -1020,6 +1082,15 @@ impl Store {
         }
     }
 
+    /// [`transmission`](Self::transmission), with its waveform if it has one.
+    pub fn transmission_with_peaks(&self, id: u64) -> io::Result<Option<Transmission>> {
+        let Some(mut t) = self.transmission(id)? else {
+            return Ok(None);
+        };
+        self.kv.read(|r| with_peaks(r, &mut t))?;
+        Ok(Some(t))
+    }
+
     /// Every transmission's number, and whether its sound is in the site's bucket: read in
     /// one scan, for the files on disk to be held against. (An entry that can't be read
     /// counts, as one whose sound is on disk.) [`sounds_here`](Self::sounds_here) knows
@@ -1075,6 +1146,24 @@ impl Store {
         pick: &Pick,
         keep: impl Fn(&Transmission) -> bool,
     ) -> io::Result<Vec<Transmission>> {
+        self.picked(pick, keep, false)
+    }
+
+    /// [`transmissions`](Self::transmissions), each with its waveform if it has one.
+    pub fn transmissions_with_peaks(
+        &self,
+        pick: &Pick,
+        keep: impl Fn(&Transmission) -> bool,
+    ) -> io::Result<Vec<Transmission>> {
+        self.picked(pick, keep, true)
+    }
+
+    fn picked(
+        &self,
+        pick: &Pick,
+        keep: impl Fn(&Transmission) -> bool,
+        peaks: bool,
+    ) -> io::Result<Vec<Transmission>> {
         use std::ops::Bound;
         let _ = self.flush();
         let mut out = Vec::new();
@@ -1095,7 +1184,14 @@ impl Store {
                 }
                 out.push(x);
                 Ok(out.len() < pick.limit)
-            })
+            })?;
+            // (In the same read, for those given only.)
+            if peaks {
+                for t in &mut out {
+                    with_peaks(r, t)?;
+                }
+            }
+            Ok(())
         })?;
         if !pick.newest_first {
             out.reverse();
@@ -1104,22 +1200,11 @@ impl Store {
     }
 
     /// Forgets transmission `id`: what it was, if it was there. Its mark to be sent to the
-    /// bucket and its transcripts go with it, and its object there, if it has one, is
-    /// marked to be removed ([`Store::clip_deletes`]), in the same write.
+    /// bucket, its waveform and its transcripts go with it, and its object there, if it has
+    /// one, is marked to be removed ([`Store::clip_deletes`]), in the same write.
     pub fn remove_transmission(&self, id: u64) -> io::Result<Option<Transmission>> {
         self.flush()?;
-        let gone = self.kv.write(|w| {
-            let gone = w
-                .remove(TRANSMISSIONS, &id)?
-                .and_then(|v| serde_json::from_slice::<Transmission>(&v).ok());
-            forget_upload(w, id)?;
-            let (lo, hi) = transcripts_of_key(id);
-            w.remove_range(TRANSCRIPTS, lo.as_slice()..hi.as_slice())?;
-            if let Some(at) = gone.as_ref().and_then(Transmission::clip) {
-                owe_removal(w, &at)?;
-            }
-            Ok(gone)
-        })?;
+        let gone = self.kv.write(|w| forget(w, id))?;
         self.here.forget([id]);
         Ok(gone)
     }
@@ -1138,13 +1223,7 @@ impl Store {
             if t.protected {
                 return Ok(Removal::Protected);
             }
-            w.remove(TRANSMISSIONS, &id)?;
-            forget_upload(w, id)?;
-            let (lo, hi) = transcripts_of_key(id);
-            w.remove_range(TRANSCRIPTS, lo.as_slice()..hi.as_slice())?;
-            if let Some(at) = t.clip() {
-                owe_removal(w, &at)?;
-            }
+            forget(w, id)?;
             Ok(Removal::Gone(Box::new(t)))
         })?;
         if matches!(done, Removal::Gone(_)) {
@@ -1161,34 +1240,40 @@ impl Store {
         f: impl FnOnce(&mut Transmission),
     ) -> io::Result<Option<Transmission>> {
         self.flush()?;
-        self.kv.write(|w| {
-            let Some(mut t) = w
-                .get(TRANSMISSIONS, &id)?
-                .and_then(|v| serde_json::from_slice::<Transmission>(&v).ok())
-            else {
-                return Ok(None);
-            };
-            f(&mut t);
-            let v = serde_json::to_vec(&t).map_err(db_err)?;
-            w.insert(TRANSMISSIONS, &id, v.as_slice())?;
-            Ok(Some(t))
-        })
+        self.kv.write(|w| change(w, id, f))
     }
 
-    /// Transmission `id`'s waveform and loudness, worked out: kept in its entry (`false`
-    /// when the entry is gone).
+    /// Transmission `id`'s waveform and loudness, worked out: the loudness kept in its entry,
+    /// the waveform by itself, in one write (`false` when the entry is gone: nothing is kept
+    /// then).
     pub fn set_analysis(
         &self,
         id: u64,
         peaks: Option<Peaks>,
         loudness_db: Option<f32>,
     ) -> io::Result<bool> {
-        let t = self.change_transmission(id, |t| {
-            t.peaks = peaks;
-            t.loudness_db = loudness_db;
-            t.analysed = true;
-        })?;
-        Ok(t.is_some())
+        self.flush()?;
+        self.kv.write(|w| {
+            let noted = change(w, id, |t| {
+                // (One the entry carried from before is out of date now.)
+                t.peaks = None;
+                t.loudness_db = loudness_db;
+                t.analysed = true;
+            })?;
+            if noted.is_none() {
+                return Ok(false);
+            }
+            match &peaks {
+                Some(p) => {
+                    let v = serde_json::to_vec(p).map_err(db_err)?;
+                    w.insert(PEAKS, &id, v.as_slice())?;
+                }
+                None => {
+                    w.remove(PEAKS, &id)?;
+                }
+            }
+            Ok(true)
+        })
     }
 
     /// Protects transmission `id` (`by` who, at what ms) or (none) unprotects it: its
@@ -1212,54 +1297,115 @@ impl Store {
         })
     }
 
-    /// Forgets messages, transmissions (with their transcripts), SOS records and notes older
+    /// Forgets messages, transmissions (with all that is theirs), SOS records and notes older
     /// than `before_ms` (protected transmissions stay): the transmissions' ids and their objects
     /// (their files are the caller's to delete; their objects are marked to be
-    /// removed, [`Store::clip_deletes`], in the same write).
+    /// removed, [`Store::clip_deletes`], in the same write). An error part-way leaves what
+    /// went before it gone: [`Store::prune_batches`] tells each as it goes.
     pub fn prune(&self, before_ms: i64) -> io::Result<Vec<(u64, Option<ClipAt>)>> {
-        self.flush()?;
-        let gone = self.kv.write(|w| {
-            let mut gone = Vec::new();
-            // A record that doesn't read as a transmission is kept (it names no file).
-            w.retain(TRANSMISSIONS, |id, v| {
-                let old = serde_json::from_slice::<Transmission>(v)
-                    .ok()
-                    .filter(|x| x.end_ms < before_ms && !x.protected);
-                match old {
-                    Some(x) => {
-                        gone.push((*id, x.clip()));
-                        false
-                    }
-                    None => true,
-                }
-            })?;
-            for (id, object) in &gone {
-                forget_upload(w, *id)?;
-                let (lo, hi) = transcripts_of_key(*id);
-                w.remove_range(TRANSCRIPTS, lo.as_slice()..hi.as_slice())?;
-                if let Some(at) = object {
-                    owe_removal(w, at)?;
-                }
-            }
-            w.retain(MESSAGES, |_, v| {
-                serde_json::from_slice::<Message>(v)
-                    .map(|x| x.time_ms >= before_ms)
-                    .unwrap_or(false)
-            })?;
-            w.retain(SOS_LOG, |_, v| {
-                serde_json::from_slice::<SosRecord>(v)
-                    .map(|x| x.ack_ms.unwrap_or(x.time_ms).max(x.time_ms) >= before_ms)
-                    .unwrap_or(false)
-            })?;
-            w.retain(NOTES, |_, v| {
-                serde_json::from_slice::<Note>(v)
-                    .map(|x| x.end_ms.unwrap_or(x.at_ms).max(x.at_ms) >= before_ms)
-                    .unwrap_or(false)
-            })?;
-            Ok(gone)
+        let mut all = Vec::new();
+        self.prune_batches(before_ms, |gone| {
+            all.extend(gone);
+            true
         })?;
-        self.here.forget(gone.iter().map(|(id, _)| *id));
-        Ok(gone)
+        Ok(all)
+    }
+
+    /// [`prune`](Self::prune), [`PRUNE_BATCH`] records a write, so what else is written
+    /// waits for one of them alone. `each` is told the transmissions gone after each write
+    /// of theirs (and none, before each of the other records'), and says whether to go on;
+    /// what is left when it says no is the next call's.
+    pub(crate) fn prune_batches(
+        &self,
+        before_ms: i64,
+        mut each: impl FnMut(Vec<(u64, Option<ClipAt>)>) -> bool,
+    ) -> io::Result<()> {
+        self.flush()?;
+        // (A record that doesn't read as a transmission is kept: it names no file.)
+        let old = |v: &[u8]| {
+            serde_json::from_slice::<Transmission>(v)
+                .is_ok_and(|x| x.end_ms < before_ms && !x.protected)
+        };
+        for batch in self.keys_of(TRANSMISSIONS, old)?.chunks(PRUNE_BATCH) {
+            let gone = self.kv.write(|w| {
+                let mut gone = Vec::with_capacity(batch.len());
+                for &id in batch {
+                    // (Protected, or removed, since it was looked up.)
+                    if w.get(TRANSMISSIONS, &id)?.is_some_and(|v| old(&v)) {
+                        gone.push((id, forget(w, id)?.and_then(|t| t.clip())));
+                    }
+                }
+                Ok(gone)
+            })?;
+            self.here.forget(gone.iter().map(|(id, _)| *id));
+            if !each(gone) {
+                return Ok(());
+            }
+        }
+        let mut go = || each(Vec::new());
+        let message =
+            |v: &[u8]| serde_json::from_slice::<Message>(v).map_or(true, |x| x.time_ms < before_ms);
+        let sos = |v: &[u8]| {
+            serde_json::from_slice::<SosRecord>(v).map_or(true, |x| {
+                x.ack_ms.unwrap_or(x.time_ms).max(x.time_ms) < before_ms
+            })
+        };
+        let note = |v: &[u8]| {
+            serde_json::from_slice::<Note>(v).map_or(true, |x| {
+                x.end_ms.unwrap_or(x.at_ms).max(x.at_ms) < before_ms
+            })
+        };
+        self.prune_table(MESSAGES, message, &mut go)?;
+        self.prune_table(SOS_LOG, sos, &mut go)?;
+        self.prune_table(NOTES, note, &mut go)?;
+        Ok(())
+    }
+
+    /// The keys of `t`'s records that `old` says yes to. (A read: no write waits for it.)
+    fn keys_of<K: idn_store::KeyCodec + ?Sized>(
+        &self,
+        t: Table<K, [u8]>,
+        old: impl Fn(&[u8]) -> bool,
+    ) -> io::Result<Vec<K::Owned>> {
+        let mut keys = Vec::new();
+        self.kv.read(|r| {
+            r.scan(t, .., false, |k, v| {
+                if old(&v) {
+                    keys.push(k);
+                }
+                Ok(true)
+            })
+        })?;
+        Ok(keys)
+    }
+
+    /// Removes `t`'s records that `old` says yes to, [`PRUNE_BATCH`] a write, while `go`
+    /// (asked before each) says so; how many went.
+    fn prune_table<K: idn_store::KeyCodec + ?Sized>(
+        &self,
+        t: Table<K, [u8]>,
+        old: impl Fn(&[u8]) -> bool,
+        go: &mut dyn FnMut() -> bool,
+    ) -> io::Result<u64> {
+        let mut n = 0;
+        for batch in self.keys_of(t, &old)?.chunks(PRUNE_BATCH) {
+            if !go() {
+                break;
+            }
+            n += self.kv.write(|w| {
+                let mut n = 0u64;
+                for k in batch {
+                    let k = <K::Owned as std::borrow::Borrow<K>>::borrow(k);
+                    // (Written again since it was looked up: an SOS pressed again.)
+                    if w.get(t, k)?.is_some_and(|v| old(&v)) {
+                        w.remove(t, k)?;
+                        n += 1;
+                    }
+                }
+                Ok(n)
+            })?;
+        }
+        Ok(n)
     }
 
     /// Messages sent from `since_ms` until before `until_ms`, oldest first: a channel's
@@ -1360,13 +1506,19 @@ impl Store {
 
     /// Forgets listens before `before_ms`; how many went.
     pub fn prune_listened(&self, before_ms: i64) -> io::Result<u64> {
-        self.kv.write(|w| {
-            w.retain(LISTENED, |_, v| {
-                serde_json::from_slice::<Listened>(v)
-                    .map(|x| x.at_ms >= before_ms)
-                    .unwrap_or(false)
-            })
-        })
+        self.prune_listened_while(before_ms, &mut || true)
+    }
+
+    /// [`prune_listened`](Self::prune_listened) in small writes, while `go` (asked before
+    /// each) says so.
+    pub(crate) fn prune_listened_while(
+        &self,
+        before_ms: i64,
+        go: &mut dyn FnMut() -> bool,
+    ) -> io::Result<u64> {
+        let old =
+            |v: &[u8]| serde_json::from_slice::<Listened>(v).map_or(true, |x| x.at_ms < before_ms);
+        self.prune_table(LISTENED, old, go)
     }
 
     // ---- the SOS log
@@ -1785,9 +1937,7 @@ impl Drop for Store {
     /// What was handed in is written before the database closes.
     fn drop(&mut self) {
         self.writer.lock_ok().take();
-        if let Some(t) = self.thread.lock_ok().take() {
-            let _ = t.join();
-        }
+        idn_common::worker::join_taken(&self.thread);
     }
 }
 
@@ -2321,5 +2471,224 @@ mod tests {
         assert_eq!(texts(&s).len(), 3);
         assert_eq!(s.sos_records(0, i64::MAX).unwrap().len(), 4);
         assert_eq!(s.add_message("c:1", "ann", "again", 20).unwrap().seq, 4);
+    }
+
+    /// A waveform.
+    fn waveform(pairs: &str) -> Peaks {
+        Peaks {
+            per_s: 50,
+            pairs: pairs.into(),
+        }
+    }
+
+    /// A transcript in `language`.
+    fn words(language: &str) -> Transcript {
+        Transcript {
+            language: language.into(),
+            model: "small".into(),
+            made_ms: 1,
+            duration_ms: 1,
+            text: "copy that".into(),
+            segments: Vec::new(),
+        }
+    }
+
+    /// The three ways a recording goes (removed, removed unless protected, by its age) each
+    /// leave nothing of it: its entry, that its sound is here, its waveform, its transcripts,
+    /// its mark to be sent; what was or may have been put in the bucket is owed. Who listened
+    /// to it is kept, and so is all of a recording that stays.
+    #[test]
+    fn a_recording_goes_whole_each_way() {
+        type Way = fn(&Store);
+        let ways: [(&str, Way); 3] = [
+            ("removed", |s| {
+                for id in [1, 2] {
+                    assert_eq!(s.remove_transmission(id).unwrap().unwrap().id, id);
+                }
+            }),
+            ("unprotected", |s| {
+                for id in [1, 2] {
+                    let gone = s.remove_unprotected(id).unwrap();
+                    assert!(matches!(gone, Removal::Gone(t) if t.id == id));
+                }
+            }),
+            ("aged", |s| {
+                let gone = s.prune(500).unwrap();
+                assert_eq!(gone.iter().map(|g| g.0).collect::<Vec<_>>(), [1, 2]);
+                assert_eq!((&gone[0].1, &gone[1].1), (&None, &Some(put(2))));
+            }),
+        ];
+        fn put(id: u64) -> ClipAt {
+            ClipAt {
+                key: format!("gate/{id}"),
+                place: Some(ClipPlace {
+                    location: "a".into(),
+                    folder: "voice".into(),
+                }),
+            }
+        }
+        for (name, way) in ways {
+            let d = dir(&format!("whole-{name}"));
+            let s = Store::open_with(&d, None, quick()).unwrap();
+            s.on_recorded(|_| {});
+            for id in [1, 2, 3] {
+                let end_ms = if id == 3 { 1000 } else { 2 };
+                s.put_transmission_when_recorded(move || {
+                    Some(Transmission {
+                        end_ms,
+                        ..entry(id)
+                    })
+                });
+            }
+            s.flush().unwrap();
+            assert_eq!(s.transmission_ids().unwrap().len(), 3);
+            for id in [1, 2, 3] {
+                assert!(
+                    s.set_analysis(id, Some(waveform("AAAA")), Some(-20.0))
+                        .unwrap()
+                );
+                for language in ["en", "es"] {
+                    assert!(s.put_transcript(id, &words(language)).unwrap());
+                }
+                assert_eq!(s.clip_upload_to(id, &put(id)).unwrap(), PutTo::Go);
+                s.add_listened(id, "Sam", 1, None).unwrap();
+            }
+            // (The second is in the bucket, the first on its way there.)
+            assert!(s.set_object(2, &put(2), 10).unwrap());
+            way(&s);
+            let here = s.sounds_here();
+            for id in [1, 2] {
+                assert_eq!(s.transmission(id).unwrap(), None, "{name}");
+                assert!(s.transcripts_of(id).unwrap().is_empty(), "{name}");
+                let peaks = s.kv.read(|r| r.get(PEAKS, &id)).unwrap();
+                assert_eq!(peaks, None, "{name}");
+                assert_eq!(here.has(id), Some(false), "{name}");
+            }
+            assert_eq!(s.clip_uploads().unwrap(), [3], "{name}");
+            let mut owed = s.clip_deletes().unwrap();
+            owed.sort();
+            assert_eq!(owed, [put(1), put(2)], "{name}");
+            assert_eq!(s.transcripts_of(3).unwrap().len(), 2, "{name}");
+            let third = s.transmission_with_peaks(3).unwrap().unwrap();
+            assert_eq!(third.peaks, Some(waveform("AAAA")), "{name}");
+            assert_eq!(here.has(3), Some(true), "{name}");
+            let all = ListenedPick {
+                limit: 10,
+                ..Default::default()
+            };
+            assert_eq!(s.listened(&all).unwrap().len(), 3, "{name}");
+        }
+    }
+
+    /// The clean-up goes in small writes: each is told, it stops when asked to, and the next
+    /// one takes what was left. What was protected meanwhile stays.
+    #[test]
+    fn the_clean_up_goes_in_small_writes_and_stops_when_asked() {
+        let d = dir("batches");
+        let s = Store::open_with(&d, None, quick()).unwrap();
+        let many = PRUNE_BATCH as u64 * 2 + 1;
+        for id in 1..=many {
+            s.put_transmission(&entry(id)).unwrap();
+            s.add_message("c:1", "ann", "old", 1).unwrap();
+        }
+        s.add_message("c:1", "ann", "new", 1000).unwrap();
+        s.flush().unwrap();
+        // Stopped after the first write.
+        let mut told = Vec::new();
+        s.prune_batches(500, |gone| {
+            told.push(gone.len());
+            false
+        })
+        .unwrap();
+        assert_eq!(told, [PRUNE_BATCH]);
+        assert_eq!(
+            s.transmission_ids().unwrap().len() as u64,
+            many - PRUNE_BATCH as u64
+        );
+        assert_eq!(s.history("c:1", 1000).unwrap().len() as u64, many + 1);
+        // The rest; the last one protected once the clean-up has begun.
+        let mut ids = Vec::new();
+        s.prune_batches(500, |gone| {
+            if ids.is_empty() {
+                s.set_protected(many, Some(("ann", 1))).unwrap();
+            }
+            ids.extend(gone.into_iter().map(|g| g.0));
+            true
+        })
+        .unwrap();
+        let want: Vec<u64> = (PRUNE_BATCH as u64 + 1..many).collect();
+        assert_eq!(ids, want);
+        assert_eq!(s.sounds_here().has(many - 1), Some(false));
+        assert!(s.transmission(many).unwrap().is_some_and(|t| t.protected));
+        assert_eq!(texts(&s), ["new"]);
+    }
+
+    /// Where the three ways differ: an entry that can't be read is removed when asked by its
+    /// number, is missing to a removal that must know it isn't protected, and is no recording
+    /// of any age.
+    #[test]
+    fn an_entry_that_cant_be_read_goes_only_when_named() {
+        let d = dir("unread");
+        let s = Store::open_with(&d, None, quick()).unwrap();
+        s.kv.write(|w| {
+            w.insert(TRANSMISSIONS, &4, &b"noise"[..])?;
+            w.insert(CLIP_UPLOADS, &4, &[][..])
+        })
+        .unwrap();
+        let rows = || s.kv.read(|r| r.len(TRANSMISSIONS)).unwrap();
+        assert!(s.prune(i64::MAX).unwrap().is_empty());
+        assert_eq!(s.remove_unprotected(4).unwrap(), Removal::Missing);
+        assert_eq!((rows(), s.clip_uploads().unwrap()), (1, vec![4]));
+        assert_eq!(s.remove_transmission(4).unwrap(), None);
+        assert_eq!((rows(), s.clip_uploads().unwrap()), (0, vec![]));
+    }
+
+    /// A waveform is kept by itself: read when asked for, not with the entry. One an entry
+    /// carries from before is given all the same, until it is made again, and goes with it.
+    #[test]
+    fn waveforms_are_read_when_asked_for() {
+        let d = dir("peaks");
+        let s = Store::open_with(&d, None, quick()).unwrap();
+        s.put_transmission(&entry(1)).unwrap();
+        s.put_transmission(&Transmission {
+            peaks: Some(waveform("AH+B")),
+            analysed: true,
+            ..entry(2)
+        })
+        .unwrap();
+        s.put_transmission(&entry(3)).unwrap();
+        assert!(
+            s.set_analysis(1, Some(waveform("AAAA")), Some(-20.0))
+                .unwrap()
+        );
+        assert!(!s.set_analysis(9, Some(waveform("AAAA")), None).unwrap());
+        let peaks = || -> Vec<Option<String>> {
+            let all = s.transmissions_with_peaks(&Pick::default(), |_| true);
+            let pairs = |t: Transmission| t.peaks.map(|p| p.pairs);
+            all.unwrap().into_iter().map(pairs).collect()
+        };
+        let some = |p: &str| Some(p.to_owned());
+        assert_eq!(peaks(), [some("AAAA"), some("AH+B"), None]);
+        // Not in the entry, whose other fields are as they were.
+        let t = s.transmission(1).unwrap().unwrap();
+        assert_eq!(
+            (t.peaks, t.loudness_db, t.analysed),
+            (None, Some(-20.0), true)
+        );
+        let rows = || s.kv.read(|r| r.len(PEAKS)).unwrap();
+        assert_eq!(rows(), 1, "none for a recording there is none of");
+        // What the entry carries stays as it is through another change of it.
+        s.set_protected(2, Some(("ann", 5))).unwrap().unwrap();
+        assert_eq!(peaks()[1], some("AH+B"));
+        // Made again: the new one, the old no longer in the entry.
+        assert!(s.set_analysis(2, Some(waveform("AQID")), None).unwrap());
+        assert_eq!(peaks()[1], some("AQID"));
+        assert_eq!(s.transmission(2).unwrap().unwrap().peaks, None);
+        assert!(s.set_analysis(2, None, None).unwrap());
+        assert_eq!(peaks()[1], None);
+        // An entry put in place of another brings its own waveform, or none.
+        s.put_transmission(&entry(1)).unwrap();
+        assert_eq!(peaks(), [None, None, None]);
+        assert_eq!(rows(), 0);
     }
 }

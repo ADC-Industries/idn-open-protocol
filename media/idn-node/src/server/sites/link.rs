@@ -12,10 +12,27 @@ impl crate::link::sites::SiteStore for NodeCore {
     }
 
     fn active(&self) -> Option<crate::link::sites::LinkSite> {
-        let slot = self.settings().site?;
+        self.active_checked().ok().flatten()
+    }
+
+    fn active_checked(&self) -> io::Result<Option<crate::link::sites::LinkSite>> {
+        let Some(slot) = self.settings().site else {
+            return Ok(None);
+        };
+        // The record says whether the site let this machine go and may hold the link's
+        // addresses: there and not readable now, neither is known.
+        let file = self.slot_dir(&slot).join(RECORD);
+        if let Err(e) = std::fs::read(&file)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(io::Error::new(e.kind(), format!("{}: {e}", file.display())));
+        }
         let r = self.record(&slot);
+        if r.unread {
+            return Err(io::Error::other(format!("{}: not read", file.display())));
+        }
         if r.revoked {
-            return None;
+            return Ok(None);
         }
         // A slot joined on the LAN: its link addresses, if the site gives them, come with
         // its pushed settings (`link_urls`, space-separated).
@@ -25,6 +42,10 @@ impl crate::link::sites::SiteStore for NodeCore {
             .map(|v| v.split_whitespace().map(str::to_owned).collect())
             .unwrap_or_default();
         crate::link::sites::read_slot(&self.slot_dir(&slot), &slot, pushed)
+    }
+
+    fn switched_from(&self, slot: &str) -> bool {
+        self.settings().site.as_deref() != Some(slot)
     }
 
     fn site_manager_beside(&self) -> bool {
@@ -104,6 +125,10 @@ impl crate::link::sites::SiteStore for NodeCore {
 
     fn set_token_join(&self, f: crate::link::sites::TokenJoin) {
         *self.token_join.lock_ok() = Some(f);
+    }
+
+    fn set_cancel_join(&self, f: crate::link::sites::CancelJoin) {
+        *self.cancel_join.lock_ok() = Some(f);
     }
 
     fn set_pushed_settings(&self, f: crate::link::sites::PushedSettings) {
@@ -231,6 +256,16 @@ impl NodeCore {
     pub(in crate::server) fn take_site_settings(&self, cfg: serde_json::Value) -> bool {
         let f = self.pushed_settings.lock_ok().clone();
         f.map(|f| f(cfg)).is_some()
+    }
+
+    /// Ends a token join still waiting to be admitted, once a person chose something else
+    /// (a join by code, a switch by hand, leaving). Not the auto-switch: nobody asked it to.
+    pub(in crate::server) fn cancel_waiting_join(&self) {
+        // (Called outside the lock: the link takes its own.)
+        let f = self.cancel_join.lock_ok().clone();
+        if let Some(f) = f {
+            f();
+        }
     }
 
     /// Whether a token join may go ahead (asked before the token is used, and again

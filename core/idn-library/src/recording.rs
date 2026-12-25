@@ -16,13 +16,26 @@
 //! tracks' headers are then put right to what the files hold, and the lock removed
 //! ([`finish_abandoned`]).
 
+use idn_common::pcm::Pcm;
 use idn_common::sync::LockOk as _;
+use idn_common::wav::{WavChunks, WavFmt};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
+
+mod folder;
+mod store;
+pub(crate) use folder::parts_where;
+pub use folder::{
+    DEPTH_MAX, Manifest, ManifestTrack, PARTS_MAX, RecordingFolder, part_name, part_path,
+};
+pub use store::{
+    DeskFiles, NamedFiles, Places, Store, desk_files, desk_files_gone, desk_files_unsent,
+    file_name_ok,
+};
 
 /// The library's top-level folder of recordings: each folder directly in it that holds a
 /// [`SESSION`] is a recording.
@@ -77,10 +90,6 @@ pub(crate) const SESSION_MAX: u64 = 1 << 20;
 pub(crate) const MARKERS_MAX: u64 = 16 << 20;
 /// Tracks read from a manifest, at most.
 pub(crate) const TRACKS_MAX: usize = 1024;
-/// Parts of one track looked for, at most.
-const PARTS_MAX: u32 = 1000;
-/// Folders inside a recording looked into, at most this deep.
-const DEPTH_MAX: usize = 8;
 /// Recordings whose facts are kept in memory, at most.
 const KNOWN_MAX: usize = 4096;
 
@@ -146,22 +155,37 @@ pub fn changed_within(dir: &Path, within: Duration) -> bool {
     let Ok(m) = std::fs::metadata(dir.join(LOCK)) else {
         return false;
     };
-    let now = SystemTime::now();
-    // (A time ahead of this clock counts as now.)
-    let fresh = |t: io::Result<SystemTime>| {
-        t.is_ok_and(|t| now.duration_since(t).map_or(true, |age| age < within))
-    };
-    if fresh(m.modified()) {
-        return true;
+    fresh(&m, SystemTime::now(), within) || touched_within(dir, within, 0)
+}
+
+/// Whether what `m` is of changed within `within` before `now` (a time ahead of this clock
+/// counts as now).
+fn fresh(m: &std::fs::Metadata, now: SystemTime, within: Duration) -> bool {
+    m.modified()
+        .is_ok_and(|t| now.duration_since(t).map_or(true, |age| age < within))
+}
+
+/// Whether anything of the folder `dir` changed within `within`. With `depth` 0 only the
+/// files directly in it are looked at (not the folder's own time, which a file taken away
+/// changes too); else the folder itself and all that is in it, `depth` folders deep.
+pub fn touched_within(dir: &Path, within: Duration, depth: usize) -> bool {
+    fn inside(dir: &Path, left: usize, is: &dyn Fn(&std::fs::Metadata) -> bool) -> bool {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                e.metadata().is_ok_and(|m| {
+                    is(&m) || (m.is_dir() && left > 0 && inside(&e.path(), left - 1, is))
+                })
+            })
     }
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| {
-            e.metadata()
-                .is_ok_and(|m| m.is_file() && fresh(m.modified()))
-        })
+    let now = SystemTime::now();
+    if depth == 0 {
+        return inside(dir, 0, &|m| m.is_file() && fresh(m, now, within));
+    }
+    std::fs::metadata(dir).is_ok_and(|m| fresh(&m, now, within))
+        || inside(dir, depth, &|m| fresh(m, now, within))
 }
 
 /// Puts right the recording in `dir` that its desk left unfinished (killed, or the machine
@@ -179,27 +203,14 @@ pub fn changed_within(dir: &Path, within: Duration) -> bool {
 /// is done for a recording being made, a copy being fetched (its mark says its whole
 /// length), or a folder that is no recording.
 pub fn finish_abandoned(dir: &Path) -> io::Result<bool> {
-    if !dir.join(LOCK).is_file()
-        || growing(dir)
-        || whole_seconds(dir).is_some()
-        || !is_recording(dir)
-    {
+    let folder = RecordingFolder::new(dir);
+    if folder.finished() || growing(dir) || whole_seconds(dir).is_some() || !is_recording(dir) {
         return Ok(false);
     }
-    let session: Value = idn_common::fsutil::read_capped(&dir.join(SESSION), SESSION_MAX)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or(Value::Null);
-    for t in session["tracks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(TRACKS_MAX)
-    {
-        let Some(file) = t["file"].as_str().filter(|f| plain(f)) else {
-            continue;
-        };
-        for p in parts(dir, file) {
+    let manifest = folder.manifest().unwrap_or_default();
+    let files = manifest.tracks().take(TRACKS_MAX);
+    for file in files.filter_map(|t| t.file()) {
+        for p in folder.parts(file) {
             match header_put_right(&dir.join(p)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => {}
@@ -260,52 +271,38 @@ pub fn finish_abandoned_in(library: &Path) -> Vec<String> {
 fn header_put_right(path: &Path) -> io::Result<bool> {
     let mut f = std::fs::File::options().read(true).write(true).open(path)?;
     let size = f.metadata()?.len();
-    let mut head = [0u8; 20];
-    if size < 20 || f.read_exact(&mut head).is_err() {
+    let Ok(Some(mut w)) = WavChunks::open(&mut f) else {
         return Ok(false);
-    }
-    let u32_at = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-    if &head[..4] != b"RIFF" || &head[8..16] != b"WAVEfmt " {
-        return Ok(false);
-    }
+    };
     // The format: 16 bytes for PCM, 18 for float (then a `fact`), as the desk writes them.
-    let fmt_len = u32_at(&head[..], 16);
-    if fmt_len != 16 && fmt_len != 18 {
-        return Ok(false);
-    }
     // (A file shorter than its header: none of a desk's, left as it is.)
-    let mut fmt = [0u8; 18];
-    if f.read_exact(&mut fmt[..fmt_len as usize]).is_err() {
-        return Ok(false);
-    }
-    let u16_at = |i: usize| u16::from_le_bytes([fmt[i], fmt[i + 1]]);
-    let (tag, channels, align, bits) = (u16_at(0), u16_at(2), u16_at(12), u16_at(14));
-    let float = match (tag, bits, fmt_len) {
-        (1, 16 | 24 | 32, 16) => false,
-        (3, 32, 18) => true,
+    let c = match w.chunk() {
+        Ok(Some(c)) if &c.id == b"fmt " && matches!(c.len, 16 | 18) => c,
         _ => return Ok(false),
     };
-    let frame = u64::from(channels) * u64::from(bits) / 8;
-    if channels == 0 || u64::from(align) != frame {
+    let Some(fmt) = w.contents(&c, c.len).ok().and_then(|b| WavFmt::of(&b)) else {
+        return Ok(false);
+    };
+    let float = match (fmt.pcm(), c.len) {
+        (Some(Pcm::F32), 18) => true,
+        (Some(Pcm::I16 | Pcm::I24 | Pcm::I32), 16) => false,
+        _ => return Ok(false),
+    };
+    let frame = fmt.frame();
+    if fmt.channels == 0 || u64::from(fmt.align) != frame {
         return Ok(false);
     }
-    let mut at = 20 + u64::from(fmt_len);
-    let mut chunk = [0u8; 8];
     let mut fact_at = None;
     if float {
-        if f.read_exact(&mut chunk).is_err() || &chunk[..4] != b"fact" || u32_at(&chunk[..], 4) != 4
-        {
-            return Ok(false);
+        match w.chunk() {
+            Ok(Some(c)) if &c.id == b"fact" && c.len == 4 => fact_at = Some(c.at),
+            _ => return Ok(false),
         }
-        fact_at = Some(at + 8);
-        at += 12;
-        f.seek(SeekFrom::Start(at))?;
     }
-    if f.read_exact(&mut chunk).is_err() || &chunk[..4] != b"data" {
-        return Ok(false);
-    }
-    let data_at = at + 8;
-    let said = u32_at(&chunk[..], 4);
+    let (data_at, said) = match w.chunk() {
+        Ok(Some(c)) if &c.id == b"data" => (c.at, c.len),
+        _ => return Ok(false),
+    };
     let room = size.saturating_sub(data_at);
     let whole = room / frame * frame;
     // Behind what the file holds: never brought up to date (0, or the "unknown" size), or
@@ -344,32 +341,12 @@ fn header_put_right(path: &Path) -> io::Result<bool> {
 /// Whether chunks follow from `at` to the file's end `end` in `f`: a marker chunk (`cue `,
 /// `LIST`) starts there (one being written when its desk stopped), or chunks, each a
 /// four-character id and a size that fits, run exactly to the end.
-fn chunks_follow(f: &mut std::fs::File, mut at: u64, end: u64) -> io::Result<bool> {
+fn chunks_follow(f: &mut std::fs::File, at: u64, end: u64) -> io::Result<bool> {
     if at + 4 > end {
         return Ok(false);
     }
-    let mut ch = [0u8; 8];
-    f.seek(SeekFrom::Start(at))?;
-    f.read_exact(&mut ch[..4])?;
-    if matches!(&ch[..4], b"cue " | b"LIST") {
-        return Ok(true);
-    }
-    while at < end {
-        if at + 8 > end {
-            return Ok(false);
-        }
-        f.seek(SeekFrom::Start(at))?;
-        f.read_exact(&mut ch)?;
-        if !ch[..4].iter().all(|c| (0x20..0x7f).contains(c)) {
-            return Ok(false);
-        }
-        let len = u64::from(u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]));
-        if at + 8 + len > end {
-            return Ok(false);
-        }
-        at = (at + 8 + len + len % 2).min(end);
-    }
-    Ok(true)
+    Ok(idn_common::wav::marker_chunk_at(f, at)?
+        || idn_common::wav::chunks_to(f, at, end)?.is_some())
 }
 
 /// The recording in `dir` in full: `{"rate", "tracks": [{"channel", "name", "input",
@@ -398,7 +375,9 @@ fn facts_kept(dir: &Path) -> Value {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or(Value::Null)
     };
-    let session = read(SESSION, SESSION_MAX);
+    let folder = RecordingFolder::new(dir);
+    let manifest = folder.manifest().unwrap_or_default();
+    let session = manifest.value();
     let markers = match read(MARKERS, MARKERS_MAX)
         .get_mut("markers")
         .map(Value::take)
@@ -406,22 +385,14 @@ fn facts_kept(dir: &Path) -> Value {
         Some(Value::Array(m)) => Value::Array(m),
         _ => json!([]),
     };
-    let mut rate = session["rate"]
-        .as_u64()
-        .and_then(|r| u32::try_from(r).ok())
-        .unwrap_or(0);
+    let mut rate = manifest.rate().unwrap_or(0);
     let mut format: Option<&'static str> = None;
     let mut longest = 0u64;
     let mut tracks = Vec::new();
-    for t in session["tracks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(TRACKS_MAX)
-    {
-        let file = t["file"].as_str().filter(|f| plain(f));
+    for t in manifest.tracks().take(TRACKS_MAX) {
+        let file = t.file();
         let (mut files, mut bytes, mut frames) = (Vec::new(), 0u64, 0u64);
-        for p in file.map(|f| parts(dir, f)).unwrap_or_default() {
+        for p in file.map(|f| folder.parts(f)).unwrap_or_default() {
             let path = dir.join(&p);
             bytes += std::fs::metadata(&path).map_or(0, |m| m.len());
             if let Some(h) = wav_head(&path) {
@@ -434,6 +405,7 @@ fn facts_kept(dir: &Path) -> Value {
             files.push(p);
         }
         longest = longest.max(frames);
+        let t = t.value();
         tracks.push(
             json!({"channel": t["channel"], "name": t["name"], "input": t["input"],
             "file": file, "files": files, "bytes": bytes}),
@@ -555,17 +527,13 @@ pub fn file_in(dir: &Path, rel: &str) -> Option<PathBuf> {
 fn named(file: &str, prefix: &str, suffix: &str) -> bool {
     file.strip_prefix(prefix)
         .and_then(|r| r.strip_suffix(suffix))
-        .is_some_and(|n| {
-            (1..=MIX_NAME_MAX).contains(&n.len())
-                && n.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
+        .is_some_and(file_name_ok)
 }
 
 /// Whether `file` is a mix version's file (idn-mixer.md §M.36): `mix.NAME.jsonl` directly
 /// in the recording, `NAME` 1–40 of `A–Z a–z 0–9 - _`.
 pub fn mix_file(file: &str) -> bool {
-    named(file, "mix.", ".jsonl")
+    named(file, store::MIX_PREFIX, store::MIX_SUFFIX)
 }
 
 /// Whether `file` is a clip edit list's file or its history's (idn-mixer.md §M.37):
@@ -878,31 +846,6 @@ pub(crate) fn plain(f: &str) -> bool {
     !f.is_empty() && f != "." && f != ".." && !f.contains(['/', '\\', '\0'])
 }
 
-/// A track's file `file` and the later parts the desk wrote after it (`STEM part 2.wav`,
-/// `part 3`…), those there.
-fn parts(dir: &Path, file: &str) -> Vec<String> {
-    parts_where(file, |p| dir.join(p).is_file())
-}
-
-/// [`parts`] for files that may be elsewhere (an archived recording's, in the bucket):
-/// those `there` says are there.
-pub(crate) fn parts_where(file: &str, there: impl Fn(&str) -> bool) -> Vec<String> {
-    let mut out = vec![file.to_owned()];
-    let stem = file
-        .len()
-        .checked_sub(4)
-        .filter(|&n| file.is_char_boundary(n) && file[n..].eq_ignore_ascii_case(".wav"))
-        .map_or(file, |n| &file[..n]);
-    for n in 2..=PARTS_MAX {
-        let next = format!("{stem} part {n}.wav");
-        if !there(&next) {
-            break;
-        }
-        out.push(next);
-    }
-    out
-}
-
 /// What a WAV's header says.
 struct WavHead {
     /// `float32`, `pcm24`, `pcm16` or `pcm32`.
@@ -920,60 +863,35 @@ struct WavHead {
 fn wav_head(path: &Path) -> Option<WavHead> {
     let mut f = std::fs::File::open(path).ok()?;
     let size = f.metadata().ok()?.len();
-    let mut head = [0u8; 12];
-    f.read_exact(&mut head).ok()?;
-    if &head[..4] != b"RIFF" || &head[8..12] != b"WAVE" {
-        return None;
-    }
-    let (mut fmt, mut at) = (None, 12u64);
+    let mut w = WavChunks::open(&mut f).ok()??;
+    let mut fmt = None;
     // (A WAV of ours has three chunks before its sound; another program's a few more.)
     for _ in 0..64 {
-        let mut ch = [0u8; 8];
-        f.read_exact(&mut ch).ok()?;
-        let len = u64::from(u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]));
-        at += 8;
-        match &ch[..4] {
+        let c = w.chunk().ok()??;
+        match &c.id {
             b"fmt " => {
-                if !(16..=1024).contains(&len) {
+                if c.len > 1024 {
                     return None;
                 }
-                let mut b = vec![0u8; len as usize];
-                f.read_exact(&mut b).ok()?;
-                let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
-                let mut tag = u16_at(0);
-                // WAVE_FORMAT_EXTENSIBLE: the sub-format's first two bytes.
-                if tag == 0xFFFE && b.len() >= 26 {
-                    tag = u16_at(24);
-                }
-                let rate = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-                fmt = Some((tag, u16_at(2), rate, u16_at(14)));
+                fmt = Some(WavFmt::of(&w.contents(&c, c.len).ok()?)?);
             }
             b"data" => {
-                let (tag, channels, rate, bits) = fmt?;
-                let format = match (tag, bits) {
-                    (3, 32) => "float32",
-                    (1, 24) => "pcm24",
-                    (1, 16) => "pcm16",
-                    (1, 32) => "pcm32",
-                    _ => return None,
-                };
-                let left = size.saturating_sub(at);
-                let data = if len == 0 || len == 0xFFFF_FFFF || len > left {
-                    left
-                } else {
-                    len
-                };
+                let fmt = fmt?;
+                let left = size.saturating_sub(c.at);
                 return Some(WavHead {
-                    format,
-                    rate,
-                    frame: u64::from(channels.max(1)) * u64::from(bits) / 8,
-                    data,
+                    format: match fmt.pcm()? {
+                        Pcm::F32 => "float32",
+                        Pcm::I24 => "pcm24",
+                        Pcm::I16 => "pcm16",
+                        Pcm::I32 => "pcm32",
+                    },
+                    rate: fmt.rate,
+                    frame: fmt.frame(),
+                    data: idn_common::wav::said_data(c.len, left).unwrap_or(left),
                 });
             }
             _ => {}
         }
-        at += len + len % 2;
-        f.seek(SeekFrom::Start(at)).ok()?;
     }
     None
 }

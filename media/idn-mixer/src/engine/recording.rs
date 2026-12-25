@@ -4,7 +4,9 @@
 
 use super::*;
 
+mod in_use;
 mod places;
+pub(super) use in_use::To;
 pub(super) use places::{Places, works_locked};
 #[cfg(test)]
 mod tests;
@@ -145,7 +147,7 @@ impl Console {
             None => None,
             Some(n) => {
                 let dir = self.recording_dir(n)?;
-                self.not_moving(&dir)?;
+                self.not_in_use(&dir, To::Use)?;
                 if crate::record::made_here(&dir) {
                     return Err(format!(
                         "{n} is still being recorded by this desk: stop the recording first \
@@ -157,15 +159,15 @@ impl Console {
                 if sh.player.lock_ok().is_some() {
                     return Err(super::player::BUSY_PLAYER.into());
                 }
-                let inputs = sh.desk.lock_ok().io().0;
+                // (The desk let go before the files are opened: its guard in the call's
+                // arguments lived until all were, and the clock made no block meanwhile.)
+                let (block, inputs) = {
+                    let d = sh.desk.lock_ok();
+                    (d.block(), d.io().0)
+                };
                 Some(
-                    crate::record::Soundcheck::open(
-                        &dir,
-                        sh.desk.lock_ok().block(),
-                        inputs,
-                        sh.rate,
-                    )
-                    .map_err(|e| e.to_string())?,
+                    crate::record::Soundcheck::open(&dir, block, inputs, sh.rate)
+                        .map_err(|e| e.to_string())?,
                 )
             }
         };

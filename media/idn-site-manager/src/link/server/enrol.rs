@@ -7,8 +7,9 @@ use idn_common::code::Code;
 /// What a join's token check found.
 enum Redeem {
     /// Enrol it: the token's record, its secret, and the machine's entry taken off the
-    /// revoked list (put back if the enrolment is refused).
-    Go(Box<TokenRecord>, [u8; 32], Option<Vec<u8>>),
+    /// revoked list (put back if the enrolment is refused); and whether the token had
+    /// enrolled it before (its answer lost).
+    Go(Box<TokenRecord>, [u8; 32], Option<Vec<u8>>, bool),
     /// A waiting token not decided yet: its record, its secret, and whether this
     /// asking was the first.
     Wait(Box<TokenRecord>, [u8; 32], bool),
@@ -136,6 +137,7 @@ impl SiteManager {
             waiting,
             asked: None,
             withdrawn: false,
+            unlinked: false,
         };
         let bytes = serde_json::to_vec(&rec).map_err(err)?;
         self.0
@@ -201,7 +203,10 @@ impl SiteManager {
     }
 
     /// Checks a join against its token and enrols the machine (idn-site-manager.md §SM.4.4).
-    pub(super) async fn redeem(&self, it: &Item) -> io::Result<Vec<u8>> {
+    /// A token enrols one machine; that machine may ask again with it until it has linked
+    /// ([`TokenRecord::unlinked`]). Blocking (the store, and a lock held over it): not on a
+    /// runtime's worker.
+    pub(super) fn redeem(&self, it: &Item) -> io::Result<Vec<u8>> {
         if it.op != wire::OP_JOIN {
             return Err(Code::BadRequest.io_as(io::ErrorKind::Other, "not a join"));
         }
@@ -218,7 +223,7 @@ impl SiteManager {
         // Its record is this enrolment's to make (with the token's tags), not the
         // authority's join event's (`machine_joined`).
         let _enrolling = Enrolling::mark(self, idn_open_protocol::trust::pki::fingerprint(&spki));
-        // One new record at a time: its topic picked against the records there now.
+        // One new record at a time.
         let _one = self.0.new_records.lock_ok();
         let keep_revoked = self.sidecar().is_some();
         // The token checked and used up in one transaction, committed before the site CA
@@ -241,6 +246,8 @@ impl SiteManager {
                 on_site.then(|| crate::machines::name_on_site(&self.0.authority, &fp, None))
             })
             .filter(|n| !n.is_empty());
+        // Revoked, denied or left: a token it used before does nothing for it any more.
+        let gone = self.gone_from_site(&fp);
         let redeemed = self.0.store.write(|w| {
             let mut rec: TokenRecord = w
                 .get(TOKENS, id.as_str())?
@@ -253,11 +260,20 @@ impl SiteManager {
             }
             // A waiting token's own machine asks again and again until it is decided:
             // not "used" for it, and not held to the token's life once it has asked.
-            let asking_again = rec.waiting && rec.used_by.as_deref() == Some(fp.as_str());
-            if rec.used_by.is_some() && !asking_again {
+            let its_own = rec.used_by.as_deref() == Some(fp.as_str());
+            let asking_again = rec.waiting && its_own;
+            // Enrolled with it, and not linked since: the answer was lost on its way, or a
+            // step after the enrolment failed. It gets another. (It was told that its token
+            // was used, and stayed out of the site for good.)
+            let once_more = !rec.waiting
+                && its_own
+                && rec.unlinked
+                && !gone
+                && w.get(sidecar::REVOKED, fp.as_str())?.is_none();
+            if rec.used_by.is_some() && !asking_again && !once_more {
                 return Err(Code::CodeUsed.io_as(io::ErrorKind::Other, "token already used"));
             }
-            if wire::now_ms() > rec.expires_ms && !asking_again {
+            if wire::now_ms() > rec.expires_ms && !asking_again && !once_more {
                 return Err(Code::CodeExpired.io_as(io::ErrorKind::Other, "token expired"));
             }
             let secret: [u8; 32] = unb64(&rec.secret)
@@ -308,6 +324,7 @@ impl SiteManager {
                 );
             }
             rec.used_by = Some(fp.clone());
+            rec.unlinked = true;
             w.insert(
                 TOKENS,
                 id.as_str(),
@@ -321,10 +338,10 @@ impl SiteManager {
             } else {
                 w.remove(sidecar::REVOKED, fp.as_str())?
             };
-            Ok(Redeem::Go(Box::new(rec), secret, unrevoked))
+            Ok(Redeem::Go(Box::new(rec), secret, unrevoked, once_more))
         })?;
-        let (rec, unrevoked) = match redeemed {
-            Redeem::Go(rec, secret, unrevoked) => ((*rec, secret), unrevoked),
+        let (rec, unrevoked, once_more) = match redeemed {
+            Redeem::Go(rec, secret, unrevoked, again) => ((*rec, secret), unrevoked, again),
             Redeem::Wait(rec, secret, new) => {
                 if new {
                     let asked = rec.asked.as_ref().map_or("", |a| a.name.as_str());
@@ -358,6 +375,10 @@ impl SiteManager {
                 return serde_json::to_vec(&answer).map_err(err);
             }
         };
+        // (Its next link looks for its token's mark.)
+        if let Some(l) = self.0.unlinked.lock_ok().as_mut() {
+            l.insert(fp.clone());
+        }
         let name_given = own_name.is_none()
             && (known_as.as_ref().is_some_and(|k| *k != asked_name) || rec.0.name.is_some());
         let name = rec
@@ -378,9 +399,11 @@ impl SiteManager {
                         .get(TOKENS, id.as_str())?
                         .and_then(|v| serde_json::from_slice::<TokenRecord>(&v).ok())
                         .filter(|t| t.used_by.as_deref() == Some(fp.as_str()));
-                    // (A waiting token stays its machine's: it asks again.)
-                    if let Some(mut t) = mine.filter(|t| !t.waiting) {
+                    // (A waiting token stays its machine's: it asks again. So does one
+                    // that enrolled it before: never free for another machine.)
+                    if let Some(mut t) = mine.filter(|t| !t.waiting && !once_more) {
                         t.used_by = None;
+                        t.unlinked = false;
                         w.insert(
                             TOKENS,
                             id.as_str(),
@@ -424,11 +447,13 @@ impl SiteManager {
             }
         }
         let now = wire::now_ms();
+        // (Its join told already: only its answer was lost.)
+        let told = once_more && there.is_some();
         // (A known machine's topic stays as made.)
-        let topic = there
-            .map(|m| m.topic)
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| self.unique_topic(&dev.name, &dev.fingerprint));
+        let topic = match there.map(|m| m.topic).filter(|t| !t.is_empty()) {
+            Some(t) => t,
+            None => self.unique_topic(&dev.name, &dev.fingerprint)?,
+        };
         let m = Machine {
             fingerprint: dev.fingerprint.clone(),
             name: own_name.or(known_as).unwrap_or_else(|| dev.name.clone()),
@@ -474,7 +499,9 @@ impl SiteManager {
         self.records_changed();
         // The site CA's new device, sent to the store's copy of the folder.
         self.files_changed();
-        self.emit(Event::Enrolled(Box::new(m.clone()), "token"));
+        if !told {
+            self.emit(Event::Enrolled(Box::new(m.clone()), "token"));
+        }
         self.audit(
             "machine",
             &m.topic,
@@ -512,14 +539,97 @@ impl SiteManager {
         let it = tokio::time::timeout(Duration::from_secs(10), wire::read_item(&mut capped))
             .await
             .map_err(|_| Code::Timeout.io_as(io::ErrorKind::Other, "no join in time"))??;
-        match self.redeem(&it).await {
+        // (Off the runtime's workers: with a database that gives no answer, the joins that
+        // waited for each other held every worker up.)
+        let redeemed = sidecar::blocking(self, move |sm| {
+            Ok(sm.redeem(&it).map_err(|e| {
+                let by_itself = !join_refused(&e) && sm.asks_by_itself(&it);
+                (e, by_itself)
+            }))
+        })
+        .await
+        .unwrap_or_else(|e| Err((e, true)));
+        match redeemed {
             Ok(answer) => wire::write_answer(&mut s, wire::ST_OK, &answer).await,
-            Err(e) => {
+            // A failure here, no refusal: a machine that waits takes any refusal as the end
+            // of its asking, and no answer as a reason to ask again.
+            Err((e, true)) => Err(e),
+            Err((e, false)) => {
+                let e = if join_refused(&e) {
+                    e
+                } else {
+                    idn_common::code::said_as(&e, format!("{e}; try again with the same token"))
+                };
                 self.log(&format!("site manager: join refused: {e}"));
                 let said = idn_common::code::Refusal::from(&e).wire();
                 wire::write_answer(&mut s, wire::ST_REFUSED, &said).await
             }
         }
+    }
+
+    /// Whether the machine that sent the join `it` asks again by itself: its token is one
+    /// that waits (or waited) to be admitted, or can't be read now.
+    fn asks_by_itself(&self, it: &Item) -> bool {
+        let j: serde_json::Value = serde_json::from_slice(&it.payload).unwrap_or_default();
+        let id = j["token"].as_str().unwrap_or("");
+        match self.0.store.read(|r| r.get(TOKENS, id)) {
+            Ok(v) => v
+                .and_then(|v| serde_json::from_slice::<TokenRecord>(&v).ok())
+                .is_some_and(|t| t.asked.is_some()),
+            Err(_) => true,
+        }
+    }
+
+    /// The machine `fp` is admitted at its link: the token it was enrolled with has done its
+    /// work and enrols it no more ([`TokenRecord::unlinked`]). Called before the link's hello
+    /// is answered. Blocking. A store that doesn't take it is said; its next link tries again.
+    pub(super) fn token_done(&self, fp: &str) {
+        let mut unlinked = self.0.unlinked.lock_ok();
+        if let Err(e) = self.token_done_in(&mut unlinked, fp) {
+            self.log(&format!("site manager: the token {fp} joined with: {e}"));
+        }
+    }
+
+    fn token_done_in(
+        &self,
+        unlinked: &mut Option<std::collections::HashSet<String>>,
+        fp: &str,
+    ) -> io::Result<()> {
+        let known = match unlinked {
+            Some(known) => known,
+            None => {
+                let of = |t: TokenRecord| t.used_by.filter(|_| t.unlinked);
+                unlinked.insert(self.tokens()?.into_iter().filter_map(of).collect())
+            }
+        };
+        if !known.contains(fp) {
+            return Ok(());
+        }
+        self.0.store.write(|w| {
+            let mut done = Vec::new();
+            w.scan(TOKENS, .., false, |id, b| {
+                if let Ok(t) = serde_json::from_slice::<TokenRecord>(&b)
+                    && t.unlinked
+                    && t.used_by.as_deref() == Some(fp)
+                {
+                    done.push((id, t));
+                }
+                Ok(true)
+            })?;
+            for (id, mut t) in done {
+                t.unlinked = false;
+                // (Should its mark as spent have failed after it was admitted.)
+                t.waiting = false;
+                w.insert(
+                    TOKENS,
+                    id.as_str(),
+                    serde_json::to_vec(&t).map_err(err)?.as_slice(),
+                )?;
+            }
+            Ok(())
+        })?;
+        known.remove(fp);
+        Ok(())
     }
 
     /// A machine that joined by code or approval (the site's trust connection, §SM.4.1):
@@ -581,14 +691,15 @@ impl SiteManager {
                 return;
             }
             Ok(Rejoined::NoRecord) => {
-                // Told as a join with a record would be, its topic the one the site's
-                // broker gives a machine by its name.
-                self.journal_joined(fp, name, idn_mqtt::topic::machine_level(name), method);
+                // Told as a join with a record would be, its topic the one it has, else the
+                // one the site's broker gives a machine by its name.
+                let topic = self
+                    .topic_of(fp)
+                    .or_else(|| idn_mqtt::topic::machine_level(name));
+                self.journal_joined(fp, name, topic.clone(), method);
                 self.audit(
                     "machine",
-                    idn_mqtt::topic::machine_level(name)
-                        .as_deref()
-                        .unwrap_or(""),
+                    topic.as_deref().unwrap_or(""),
                     "machine.join",
                     serde_json::json!({ "fingerprint": fp, "name": name, "method": method }),
                 );
@@ -670,10 +781,17 @@ impl SiteManager {
             .filter(|n| !n.is_empty())
             .or_else(|| hello_name(hello))
             .unwrap_or_default();
+        let topic = match self.unique_topic(&name, fp) {
+            Ok(t) => t,
+            Err(e) => {
+                self.log(&format!("site manager: {name}'s record: {e}"));
+                return None;
+            }
+        };
         let now = wire::now_ms();
         let m = Machine {
             fingerprint: fp.to_owned(),
-            topic: self.unique_topic(&name, fp),
+            topic,
             name,
             tags: BTreeMap::new(),
             enrolled_ms: now,
@@ -859,9 +977,10 @@ impl SiteManager {
             .unwrap_or_else(idn_open_protocol::discovery::hostname)
     }
 
-    /// A machine's topic (`idn/<topic>/…`) from its record, if it has one.
+    /// A machine's topic (`idn/<topic>/…`), if it was given one
+    /// ([`Topics`](crate::topics::Topics)).
     pub(crate) fn topic_of(&self, fp: &str) -> Option<String> {
-        self.machine(fp).map(|m| m.topic).filter(|t| !t.is_empty())
+        self.0.topics.level_of(fp)
     }
 
     /// What the link knows of each machine with a record (idn-site-manager.md §SM.7): its
@@ -883,7 +1002,10 @@ impl SiteManager {
         {
             return sides.clone();
         }
-        let sides = self.build_link_sides();
+        let sides = match self.machines() {
+            Ok(machines) => self.build_link_sides(&machines),
+            Err(_) => return self.last_link_sides(),
+        };
         *self.0.sides.lock_ok() = Some((std::time::Instant::now(), generation, sides.clone()));
         sides
     }
@@ -896,8 +1018,22 @@ impl SiteManager {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
-    fn build_link_sides(&self) -> crate::machines::LinkSides {
-        let machines = self.machines().unwrap_or_default();
+    /// [`link_sides`](Self::link_sides) while the records can't be read: as last built, each
+    /// machine connected or not as it is now. (Every machine was gone from the lists while
+    /// the database was away.)
+    fn last_link_sides(&self) -> crate::machines::LinkSides {
+        let last = self.0.sides.lock_ok().as_ref().map(|(_, _, s)| s.clone());
+        let mut sides = last.unwrap_or_default();
+        let online = self.0.online.lock_ok();
+        for (fp, side) in &mut sides {
+            let now = online.get(fp).map(|(_, o, _)| o);
+            side.online = now.is_some();
+            side.record["online"] = serde_json::to_value(now).unwrap_or_default();
+        }
+        sides
+    }
+
+    fn build_link_sides(&self, machines: &[Machine]) -> crate::machines::LinkSides {
         let by_topic: HashMap<&str, &str> = machines
             .iter()
             .filter(|m| !m.topic.is_empty())
@@ -908,15 +1044,11 @@ impl SiteManager {
         // device's values on the site.
         let prefixes: Vec<String> = by_topic
             .keys()
-            .flat_map(|t| super::LISTED_VALUES.map(|p| format!("idn/{t}/v/{p}")))
+            .flat_map(|t| super::LISTED_VALUES.map(|p| idn_mqtt::topic::value(t, p)))
             .collect();
         {
             for msg in self.0.broker.retained_under(&prefixes) {
-                let Some((topic, point)) = msg
-                    .topic
-                    .strip_prefix("idn/")
-                    .and_then(|t| t.split_once("/v/"))
-                else {
+                let Some((topic, point)) = idn_mqtt::topic::value_of(&msg.topic) else {
                     continue;
                 };
                 let Some(fp) = by_topic.get(topic) else {
@@ -1233,6 +1365,21 @@ fn check_tags(tags: &BTreeMap<String, String>) -> io::Result<()> {
     }
 }
 
+/// Whether `e` is the site's answer to a join (this token, machine or request won't do); else
+/// something failed here, and the same join may do later.
+fn join_refused(e: &io::Error) -> bool {
+    matches!(
+        idn_common::code::code_of(e),
+        Code::BadRequest
+            | Code::NotAllowed
+            | Code::NotFound
+            | Code::CodeWrong
+            | Code::CodeUsed
+            | Code::CodeExpired
+            | Code::CodeRevoked
+    )
+}
+
 /// The most bytes a join item may take on the wire (header included), read before the
 /// machine has proved anything.
 const MAX_JOIN_ITEM: u64 = 64 << 10;
@@ -1300,9 +1447,7 @@ mod tests {
         let mk = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
         let fp = idn_open_protocol::trust::pki::fingerprint(&mk.spki());
         let joined = async |t: Token, name: &str, default: bool| {
-            sm.redeem(&join_as(&sm, &t, &mk, name, default))
-                .await
-                .unwrap();
+            sm.redeem(&join_as(&sm, &t, &mk, name, default)).unwrap();
             let m = sm.machine(&fp).expect("its record");
             (m.name, m.topic)
         };
@@ -1336,7 +1481,6 @@ mod tests {
                           default: bool| {
             let a = sm
                 .redeem(&join_as(&sm, &token(t), mk, name, default))
-                .await
                 .unwrap();
             let a: serde_json::Value = serde_json::from_slice(&a).unwrap();
             (
@@ -1387,7 +1531,7 @@ mod tests {
         let hour = Duration::from_secs(3600);
         let mk = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
         let other = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
-        let why = async |it: Item| code_of(&sm.redeem(&it).await.unwrap_err());
+        let why = async |it: Item| code_of(&sm.redeem(&it).unwrap_err());
 
         let gone = mint(hour);
         assert!(sm.revoke_token(&gone.id_hex()).unwrap());
@@ -1410,8 +1554,80 @@ mod tests {
         let mut forged = mint(hour);
         forged.id = once.id;
         assert_eq!(why(join(&sm, &forged, &mk)).await, Code::CodeWrong);
-        sm.redeem(&join(&sm, &once, &mk)).await.unwrap();
+        sm.redeem(&join(&sm, &once, &mk)).unwrap();
         assert_eq!(why(join(&sm, &once, &other)).await, Code::CodeUsed);
         sm.shutdown().await;
+    }
+
+    /// A machine whose answer was lost asks again with its token, past the token's time too,
+    /// until it has linked; no other machine can, nor it once it was removed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_answer_is_given_again_until_the_machine_links() {
+        let d = idn_common::testing::TempDir::new("idn-sm-join-again");
+        let sm = started(d.path()).await;
+        let key = || idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+        let fp = |k: &idn_open_protocol::trust::pki::KeyFile| {
+            idn_open_protocol::trust::pki::fingerprint(&k.spki())
+        };
+        let used = |it: Item| code_of(&sm.redeem(&it).unwrap_err()) == Code::CodeUsed;
+        let has_cert = |a: Vec<u8>| {
+            let a: serde_json::Value = serde_json::from_slice(&a).unwrap();
+            a["cert"].is_string()
+        };
+        let mint = |waiting: bool| {
+            let hour = Duration::from_secs(3600);
+            let (text, rec) = sm.mint(None, BTreeMap::new(), hour, waiting).unwrap();
+            (Token::decode(&text).unwrap(), rec.id)
+        };
+        // Its time run out meanwhile.
+        let run_out = |id: &str| {
+            sm.0.store
+                .write(|w| {
+                    let b = w.get(TOKENS, id)?.expect("the token");
+                    let mut t: TokenRecord = serde_json::from_slice(&b).unwrap();
+                    t.expires_ms = wire::now_ms() - 1000;
+                    w.insert(TOKENS, id, serde_json::to_vec(&t).unwrap().as_slice())
+                })
+                .unwrap()
+        };
+        let (mk, other) = (key(), key());
+        let (plain, id) = mint(false);
+        sm.redeem(&join(&sm, &plain, &mk)).unwrap();
+        run_out(&id);
+        assert!(has_cert(sm.redeem(&join(&sm, &plain, &mk)).unwrap()));
+        assert!(used(join(&sm, &plain, &other)));
+        assert_eq!(sm.machines().unwrap().len(), 1);
+        sm.token_done(&fp(&mk));
+        assert!(used(join(&sm, &plain, &mk)), "it has linked");
+        // The same with one that had to be admitted.
+        let (waits, id) = mint(true);
+        assert!(!has_cert(sm.redeem(&join(&sm, &waits, &other)).unwrap()));
+        assert!(sm.admit_waiting(&id).unwrap());
+        for _ in 0..2 {
+            assert!(has_cert(sm.redeem(&join(&sm, &waits, &other)).unwrap()));
+        }
+        assert!(used(join(&sm, &waits, &mk)));
+        sm.token_done(&fp(&other));
+        assert!(used(join(&sm, &waits, &other)));
+        // Removed before it ever linked.
+        let (third, gone) = (mint(false).0, key());
+        sm.redeem(&join(&sm, &third, &gone)).unwrap();
+        sm.revoke(&fp(&gone)).unwrap();
+        assert!(used(join(&sm, &third, &gone)));
+        // Each join told once.
+        sm.shutdown().await;
+        let joined = sm.journal_after(0, 100).unwrap();
+        let joined = joined.iter().filter(|e| e["event"] == "joined").count();
+        assert_eq!(joined, 3);
+    }
+
+    /// Only the site's own answers end a machine's asking; a failure here doesn't.
+    #[test]
+    fn a_failure_is_no_refusal() {
+        assert!(join_refused(&Code::CodeUsed.io("used")));
+        assert!(join_refused(&Code::CodeRevoked.io("revoked")));
+        assert!(!join_refused(&io::Error::other("the database is away")));
+        assert!(!join_refused(&io::ErrorKind::TimedOut.into()));
+        assert!(!join_refused(&io::Error::from_raw_os_error(28)));
     }
 }

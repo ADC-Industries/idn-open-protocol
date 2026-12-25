@@ -24,6 +24,7 @@
 
 import { VoiceError } from './client.js';
 import { Emitter } from './events.js';
+import { SoundStore } from './fetching.js';
 import { parsePeaks, summarize, summaryRange } from './level.js';
 import { PCM_SCALE, segmentLength } from './recording-engine.js';
 import { Resampler } from './resample.js';
@@ -36,6 +37,7 @@ export const RECORDING_DEFAULTS = Object.freeze({
   behindMs: 3_000,
   maxDecodedMb: 256,
   fetchConcurrency: 6,
+  fetchTimeoutMs: 60_000,
   fetchInaudible: true,
   rampMs: 8,
   scrubPreviewMs: 0,
@@ -220,10 +222,13 @@ export class RecordingPlayer extends Emitter {
     this._waiting = [];
     this._seq = 0;
     this._gen = 0;
-    /** @type {Map<number, {key: number, t: object, k: number, state: string, ctrl: AbortController | null, bytes: number, summary: object | null, cancelled: boolean, error?: string}>} */
+    /** @type {Map<number, {key: number, t: object, k: number, state: string, bytes: number, summary: object | null, error: string | null}>} */
     this._segs = new Map();
-    this._decodedBytes = 0;
-    this._fetching = 0;
+    /** The segments' sounds: on their way, and held decoded. */
+    this._sounds = new SoundStore({
+      limitMs: () => this.options.fetchTimeoutMs,
+      dropped: (e) => this._post({ type: 'drop', gen: this._gen, id: e.t.id, k: e.k }),
+    });
     this._lastPosClock = -Infinity;
     this._lastSchedClock = -Infinity;
     this._rangesQueued = false;
@@ -281,7 +286,7 @@ export class RecordingPlayer extends Emitter {
 
   /** Decoded sound held now, bytes. */
   get decodedBytes() {
-    return this._decodedBytes;
+    return this._sounds.bytes;
   }
 
   /** The AudioContext played through (the page's, or one made here), or null before there is one. */
@@ -556,7 +561,7 @@ export class RecordingPlayer extends Emitter {
       dropped = true;
     }
     for (const p of plan) {
-      if (this._fetching >= Math.max(1, this.options.fetchConcurrency)) break;
+      if (this._sounds.fetching >= Math.max(1, this.options.fetchConcurrency)) break;
       if (this._segs.has(p.key)) continue;
       this._fetch(p);
     }
@@ -565,79 +570,56 @@ export class RecordingPlayer extends Emitter {
 
   /** A segment let go: its fetch cancelled, or its sound dropped in the player too. */
   _forget(e) {
-    if (e.state === 'loading') {
-      e.cancelled = true;
-      this._fetching--;
-      if (e.ctrl) e.ctrl.abort();
-    } else if (e.state === 'ready') {
-      this._post({ type: 'drop', gen: this._gen, id: e.t.id, k: e.k });
-      this._decodedBytes -= e.bytes;
-    }
     this._segs.delete(e.key);
+    if (!this._sounds.cancel(e)) this._sounds.evict(e);
   }
 
   _cancelAll() {
     for (const e of [...this._segs.values()]) this._forget(e);
-    this._segs.clear();
-    this._decodedBytes = 0;
   }
 
-  async _fetch({ key, t, k }) {
+  _fetch({ key, t, k }) {
     const gen = this._gen;
     const r = this._rec;
-    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-    const e = { key, t, k, state: 'loading', ctrl, bytes: 0, summary: null, cancelled: false };
+    const e = { key, t, k, state: 'idle', bytes: 0, summary: null, error: null };
     this._segs.set(key, e);
-    this._fetching++;
     const fromMs = k * r.segMs;
     const toMs = Math.min(r.durationMs, (k + 1) * r.segMs);
-    const gone = () => e.cancelled || gen !== this._gen || this._closed;
-    let stage = 'fetch-failed';
-    try {
-      const got = await this._soundFn(t.id, fromMs, toMs, { signal: ctrl ? ctrl.signal : undefined, index: k });
-      if (gone()) return;
-      stage = 'decode-failed';
-      const rate = this._rate();
-      const planes = await this._decodeSegment(got, t.channels, segmentLength(k, r.segMs, r.durationMs, rate), rate);
-      if (gone()) return;
-      e.summary = planes ? summarizePlanes(planes, rate, this.options.waveformPerS) : null;
-      const ints = planes ? planes.map(toInt16) : null;
-      e.bytes = ints ? ints.reduce((s, p) => s + p.byteLength, 0) : 0;
-      this._decodedBytes += e.bytes;
-      e.state = 'ready';
-      e.ctrl = null;
-      if (ints) {
-        this._post(
-          { type: 'seg', gen, id: t.id, k, planes: ints },
-          ints.map((p) => p.buffer),
-        );
-      } else {
+    const rate = this._rate();
+    this._sounds.fetch(e, {
+      get: (signal) => this._soundFn(t.id, fromMs, toMs, { signal, index: k }),
+      decode: (got) => this._decodeSegment(got, t.channels, segmentLength(k, r.segMs, r.durationMs, rate), rate),
+      take: (planes) => {
+        e.summary = planes ? summarizePlanes(planes, rate, this.options.waveformPerS) : null;
+        const ints = planes ? planes.map(toInt16) : null;
+        return {
+          bytes: ints ? ints.reduce((s, p) => s + p.byteLength, 0) : 0,
+          post: () => {
+            const m = { type: 'seg', gen, id: t.id, k, planes: ints };
+            if (ints) this._post(m, ints.map((p) => p.buffer));
+            else this._post(m);
+          },
+        };
+      },
+      failed: (err, stage) => {
+        // Silence there, so the playhead never waits for a segment that will not come.
         this._post({ type: 'seg', gen, id: t.id, k, planes: null });
-      }
-    } catch (err) {
-      if (gone()) return;
-      e.state = 'failed';
-      e.ctrl = null;
-      e.error = errText(err);
-      // Silence there, so the playhead never waits for a segment that will not come.
-      this._post({ type: 'seg', gen, id: t.id, k, planes: null });
-      const what = stage === 'fetch-failed' ? 'fetched' : 'decoded';
-      this.emit(
-        'error',
-        new VoiceError(`track ${String(t.id)} at ${fromMs}–${toMs} ms could not be ${what}: ${errText(err)}`, stage, {
-          trackId: t.id,
-          fromMs,
-          toMs,
-          cause: err,
-        }),
-      );
-    } finally {
-      if (!e.cancelled) this._fetching--;
-      if (gen === this._gen && !this._closed) {
+        const what = stage === 'fetch-failed' ? 'fetched' : 'decoded';
+        this.emit(
+          'error',
+          new VoiceError(`track ${String(t.id)} at ${fromMs}–${toMs} ms could not be ${what}: ${errText(err)}`, stage, {
+            trackId: t.id,
+            fromMs,
+            toMs,
+            cause: err,
+          }),
+        );
+      },
+      after: () => {
         this._rangesChanged();
         this._schedule();
-      }
-    }
+      },
+    });
   }
 
   /**

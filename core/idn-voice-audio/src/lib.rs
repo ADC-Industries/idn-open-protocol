@@ -3,8 +3,7 @@
 //! library (idn-voice-client), the phone IEM library (idn-iem) and the Voice programs in
 //! idn-ffmpeg (`voice-feed`, `voice-out`).
 //!
-//! - [`opus`]: Opus encoders and decoders as each user configures them, and an Opus
-//!   packet's own length ([`opus::packet_samples`]).
+//! - [`opus`]: Opus encoders and decoders as each user configures them.
 //! - [`jitter`]: one talker's sequence jitter buffer; how it treats a gap is its
 //!   [`jitter::Policy`] (a handset's reliable link jumps it, a live desk input conceals it).
 //! - [`talker`]: one talker played: its jitter buffer, its decoder, catching up when more
@@ -14,16 +13,23 @@
 //! - [`hello`]: the timing settings in `hello`'s `link` block; [`have`]: a resume's
 //!   `have` text; [`reason`]: the `bye` and `talking` off reasons clients act on (the
 //!   server's and the handset library's one copy).
+//! - `message` (the feature of that name): the server's JSON messages and the commands of the
+//!   Voice programs, as types; `feed` (the same): those programs' connection.
 //! - [`resample`]: a small streaming sample-rate converter (a 44.1 kHz microphone to
 //!   48 kHz, a mix to a sound card's rate).
-//! - [`ogg`]: whole Ogg Opus streams made at once and read back, each with its own
-//!   pre-skip and exact end (a media library's recording played in a browser, a segment
-//!   at a time).
+//! - [`ogg`]: Ogg Opus streams written page by page (Voice's recordings and exports) or
+//!   made at once with an exact end (a media library's recording played in a browser, a
+//!   segment at a time), and read back; an Opus packet's own length
+//!   ([`ogg::packet_samples`]).
+//! - `transcribe` (feature `transcribe`): transcripts of recorded sound made on request:
+//!   what the askers and a host's transcriber share, and an asker's queue of jobs.
 //!
-//! It depends on nothing but libopus (opusic-c), so it builds for Android and iOS; with
+//! With the features the phones use it depends on nothing but libopus (opusic-c), so it builds for Android and iOS; with
 //! the default feature `opus` off, `opus` and `talker` are left out and nothing of C is
 //! built (the Site Manager's Voice, which needs only the frame's header).
 
+#[cfg(feature = "feed")]
+pub mod feed;
 pub mod frame;
 pub mod have;
 pub mod hello;
@@ -31,6 +37,8 @@ pub mod jitter;
 pub mod limit;
 #[cfg(feature = "link")]
 pub mod link;
+#[cfg(feature = "message")]
+pub mod message;
 pub mod ogg;
 #[cfg(feature = "opus")]
 pub mod opus;
@@ -38,12 +46,15 @@ pub mod reason;
 pub mod resample;
 #[cfg(feature = "opus")]
 pub mod talker;
+#[cfg(feature = "transcribe")]
+pub mod transcribe;
 
 pub use frame::AudioFrame;
 pub use jitter::{Gap, Jitter, Policy, Pop};
 pub use limit::{Limiter, soft_clip};
+pub use ogg::packet_samples;
 #[cfg(feature = "opus")]
-pub use opus::{App, Decoder, Encoder, EncoderConfig, StreamEncoder, packet_samples};
+pub use opus::{App, Decoder, Encoder, EncoderConfig, StreamEncoder};
 pub use resample::Resampler;
 #[cfg(feature = "opus")]
 pub use talker::{Talker, TalkerPolicy};

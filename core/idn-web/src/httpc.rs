@@ -1,16 +1,24 @@
-//! A small HTTP/1.1 client (feature `http-client`): one request per connection, TLS
-//! through rustls with the web's authorities (or, for a plant device with a self-signed
-//! certificate, `insecure`), answers up to 16 MiB, chunked or not. The Node's
-//! polling (idn-node.md §N.47, `http`) and the switcher's data sources (titles from a sheet, a feed)
-//! use it. Its errors name an address by its scheme and host only ([`url_host_only`]): they
+//! A small HTTP/1.1 client (feature `http-client`): TLS through rustls with the web's
+//! authorities (or, for a plant device with a self-signed certificate, `insecure`), answers up
+//! to 16 MiB, chunked or not, or of any size read as they come ([`open`]). One request per
+//! connection, unless its caller keeps them ([`Kept`]). The Node's polling (idn-node.md §N.47,
+//! `http`), the switcher's data sources (titles from a sheet, a feed) and the S3 client use
+//! it. Its errors name an address by its scheme and host only ([`url_host_only`]): they
 //! are shown, logged and sent on (a feed's to every receiver), and the rest of an address
 //! may hold a key.
+
+mod kept;
+mod wire;
+
+pub use kept::Kept;
+pub use wire::{Body, Opened, STEP};
 
 use idn_common::text::url_host_only;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 const MAX_BODY: usize = 16 << 20;
 
@@ -50,10 +58,19 @@ pub fn request_with(
     timeout: Duration,
     policy: &Policy,
 ) -> io::Result<(u16, Vec<u8>)> {
-    exchange(
-        method, url, headers, body, insecure, timeout, MAX_BODY, policy,
-    )
-    .map(|(s, _, b)| (s, b))
+    let ask = Ask {
+        method,
+        url,
+        headers,
+        body,
+        tls: None,
+        timeout,
+        kept: None,
+    };
+    let answer = once(&ask, insecure, policy, None)
+        .and_then(|a| a.whole(MAX_BODY))
+        .map_err(cut_off)?;
+    Ok((answer.status, answer.body))
 }
 
 /// GETs `url`, following redirects (up to 5): the body of a 2xx answer, else an error
@@ -205,32 +222,56 @@ pub fn get_with_up_to(
     limit: usize,
     policy: &Policy,
 ) -> io::Result<Vec<u8>> {
-    let mut url = url.to_owned();
-    for hop in 0..=policy.redirects {
-        let (status, location, body) =
-            exchange("GET", &url, &[], None, false, timeout, limit, policy)?;
-        match status {
-            200..=299 => return Ok(body),
-            301 | 302 | 303 | 307 | 308 => {
-                let to = location.ok_or_else(|| bad("a redirect without a Location"))?;
-                let to = resolve(&url, &to);
-                if hop == policy.redirects {
-                    return Err(bad(if policy.redirects == 0 {
-                        format!(
-                            "{} redirects to {} (redirects not followed)",
-                            url_host_only(&url),
-                            url_host_only(&to)
-                        )
-                    } else {
-                        format!("too many redirects (last to {})", url_host_only(&to))
-                    }));
-                }
-                url = to;
-            }
-            s => return Err(bad(format!("{s} from {}", url_host_only(&url)))),
-        }
+    let (answer, url) = follow(url, timeout, policy, None)?;
+    match answer.status {
+        200..=299 => answer.whole(limit).map(|a| a.body).map_err(cut_off),
+        s => Err(bad(format!("{s} from {}", url_host_only(&url)))),
     }
-    Err(bad("too many redirects"))
+}
+
+/// GETs `url`, following its redirects under `policy` (its limit, and its address check on
+/// every connection): the first answer that is none, its body still to be read, and the
+/// address that gave it. `stop`: as [`connect_stoppable`], and while the answer is read.
+fn follow<'s>(
+    url: &str,
+    timeout: Duration,
+    policy: &Policy,
+    stop: Option<&'s AtomicBool>,
+) -> io::Result<(Opened<'s>, String)> {
+    let mut url = url.to_owned();
+    let mut left = policy.redirects;
+    loop {
+        let answer = once(&Ask::get(&url, timeout), false, policy, stop).map_err(cut_off)?;
+        let Some(to) = redirected(&answer, &url)? else {
+            return Ok((answer, url));
+        };
+        if left == 0 {
+            return Err(bad(if policy.redirects == 0 {
+                format!(
+                    "{} redirects to {} (redirects not followed)",
+                    url_host_only(&url),
+                    url_host_only(&to)
+                )
+            } else {
+                format!("too many redirects (last to {})", url_host_only(&to))
+            }));
+        }
+        left -= 1;
+        url = to;
+    }
+}
+
+/// Where the answer of `url` sends its caller, when it is a redirect.
+fn redirected(answer: &Opened<'_>, url: &str) -> io::Result<Option<String>> {
+    match answer.status {
+        301 | 302 | 303 | 307 | 308 => {
+            let to = answer
+                .header("location")
+                .ok_or_else(|| bad("a redirect without a Location"))?;
+            Ok(Some(resolve(url, to)))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// The addresses to connect to for `host`, in the lookup's order: all of them, or under
@@ -268,12 +309,12 @@ fn addresses_for(
 fn connect_any(
     addrs: &[std::net::SocketAddr],
     timeout: Duration,
-    stop: Option<&std::sync::atomic::AtomicBool>,
+    stop: Option<&AtomicBool>,
 ) -> io::Result<TcpStream> {
     let mut last = Err(bad("no address"));
     for addr in addrs {
         last = connect_stoppable(addr, timeout, stop);
-        let stopped = stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
+        let stopped = stop.is_some_and(|s| s.load(Ordering::Relaxed));
         if last.is_ok() || stopped {
             break;
         }
@@ -282,22 +323,21 @@ fn connect_any(
 }
 
 /// One address connected; when `stop` may end it, a second at a time, the stop looked at
-/// between tries (a host dropping the connection held a stop up to the whole timeout; a bug
-/// run).
+/// between tries (a host dropping the connection held a stop up to the whole timeout).
 fn connect_stoppable(
     addr: &std::net::SocketAddr,
     timeout: Duration,
-    stop: Option<&std::sync::atomic::AtomicBool>,
+    stop: Option<&AtomicBool>,
 ) -> io::Result<TcpStream> {
     let Some(stop) = stop else {
         return TcpStream::connect_timeout(addr, timeout);
     };
-    let since = std::time::Instant::now();
+    let since = Instant::now();
     loop {
         match TcpStream::connect_timeout(addr, Duration::from_secs(1).min(timeout)) {
             Ok(t) => return Ok(t),
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if stop.load(Ordering::Relaxed) {
                     return Err(io::Error::other(STOPPED));
                 }
                 if since.elapsed() >= timeout {
@@ -310,25 +350,18 @@ fn connect_stoppable(
 }
 
 /// Where `url` redirects to (one step), or `None` when it answers itself: e.g. which
-/// release a project's `releases/latest` is, so its files are all fetched from that one
+/// release a project's `releases/latest` is, so its files are all fetched from that one.
 pub fn redirect_of(url: &str, timeout: Duration) -> io::Result<Option<String>> {
-    let (status, location, _) = exchange(
-        "GET",
-        url,
-        &[],
-        None,
-        false,
-        timeout,
-        MAX_BODY,
-        &Policy::default(),
-    )?;
-    match status {
-        301 | 302 | 303 | 307 | 308 => {
-            let to = location.ok_or_else(|| bad("a redirect without a Location"))?;
-            Ok(Some(resolve(url, &to)))
-        }
-        200..=299 => Ok(None),
-        s => Err(bad(format!("{s} from {}", url_host_only(url)))),
+    let ask = Ask::get(url, timeout);
+    let answer = once(&ask, false, &Policy::default(), None).map_err(cut_off)?;
+    match redirected(&answer, url)? {
+        Some(to) => Ok(Some(to)),
+        None if (200..300).contains(&answer.status) => Ok(None),
+        None => Err(bad(format!(
+            "{} from {}",
+            answer.status,
+            url_host_only(url)
+        ))),
     }
 }
 
@@ -340,60 +373,8 @@ pub struct Expected {
     pub sha256: [u8; 32],
 }
 
-/// A connection whose reads go on through short timeouts until the whole `timeout` has
-/// passed with nothing, or `stop` is set (then `Interrupted`).
-/// (A stop is told as `Other` "stopped" here, made `Interrupted` by
-/// [`download_stoppable`]: `Interrupted` from a transport means "read again" to TLS, which
-/// would go round for good. The time with nothing counts across reads.)
-struct Patient<'a> {
-    inner: TcpStream,
-    stop: Option<&'a std::sync::atomic::AtomicBool>,
-    timeout: Duration,
-    heard: std::time::Instant,
-}
-
-/// The error text a stop is told by ([`Patient`]).
+/// The error text a stop is told by ([`wire::Patient`]).
 const STOPPED: &str = "stopped";
-
-impl Read for Patient<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            match self.inner.read(buf) {
-                Err(e)
-                    if self.stop.is_some()
-                        && matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                {
-                    if self
-                        .stop
-                        .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
-                    {
-                        return Err(io::Error::other(STOPPED));
-                    }
-                    if self.heard.elapsed() >= self.timeout {
-                        return Err(e);
-                    }
-                }
-                Ok(n) => {
-                    self.heard = std::time::Instant::now();
-                    return Ok(n);
-                }
-                r => return r,
-            }
-        }
-    }
-}
-
-impl Write for Patient<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner.write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
 
 /// GETs `url` (following redirects, up to 5) into the file `to`, without holding it in
 /// memory (a speech model of a gigabyte or more): written to a part file of its own beside `to` and renamed when
@@ -419,12 +400,27 @@ pub fn download_stoppable(
     timeout: Duration,
     expect: Option<Expected>,
     progress: &mut dyn FnMut(u64, Option<u64>),
-    stop: Option<&std::sync::atomic::AtomicBool>,
+    stop: Option<&AtomicBool>,
+) -> io::Result<u64> {
+    let policy = Policy::default();
+    download_with(url, to, timeout, expect, progress, stop, &policy)
+}
+
+/// As [`download_stoppable`], under `policy`: its redirect limit, and its address check on
+/// every connection (the first and each redirect's).
+pub fn download_with(
+    url: &str,
+    to: &std::path::Path,
+    timeout: Duration,
+    expect: Option<Expected>,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+    stop: Option<&AtomicBool>,
+    policy: &Policy,
 ) -> io::Result<u64> {
     // Any error once stopped (the reader's "stopped", or what it cut short) is told as
     // `Interrupted`.
-    download_inner(url, to, timeout, expect, progress, stop).map_err(|e| {
-        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+    download_inner(url, to, timeout, expect, progress, stop, policy).map_err(|e| {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             io::Error::new(io::ErrorKind::Interrupted, STOPPED)
         } else {
             e
@@ -438,190 +434,137 @@ fn download_inner(
     timeout: Duration,
     expect: Option<Expected>,
     progress: &mut dyn FnMut(u64, Option<u64>),
-    stop: Option<&std::sync::atomic::AtomicBool>,
+    stop: Option<&AtomicBool>,
+    policy: &Policy,
 ) -> io::Result<u64> {
     use sha2::Digest;
-    let stopped = || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
-    let mut url = url.to_owned();
-    for _ in 0..6 {
-        let (tls, host, port, path, hostport) = split_url(&url)?;
-        let addrs = addresses_for(&host, port, None)?;
+    let stopped = || stop.is_some_and(|s| s.load(Ordering::Relaxed));
+    let (mut answer, url) = follow(url, timeout, policy, stop)?;
+    if answer.status != 200 {
+        return Err(bad(format!(
+            "{} from {}",
+            answer.status,
+            url_host_only(&url)
+        )));
+    }
+    let length = answer
+        .header("content-length")
+        .and_then(|n| n.parse::<u64>().ok());
+    if wire::is_chunked(&answer.headers) {
+        return Err(bad("a chunked answer (not taken for a download)"));
+    }
+    if let (Some(e), Some(l)) = (expect, length)
+        && e.size != l
+    {
+        return Err(bad(format!(
+            "{}: {l} bytes offered, {} expected (not the pinned file)",
+            url_host_only(&url),
+            e.size
+        )));
+    }
+    let mut hash = sha2::Sha256::new();
+    // A part file of this download's own (two programs fetching the same file wrote
+    // over each other's, and the one whose own bytes hashed right renamed a mixed
+    // file into place), removed on every way out but the rename.
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut part = to.as_os_str().to_owned();
+    part.push(format!(
+        ".{}-{}.part",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let part = std::path::PathBuf::from(part);
+    if let Some(d) = to.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)?;
+    struct Gone<'a>(&'a std::path::Path, bool);
+    impl Drop for Gone<'_> {
+        fn drop(&mut self) {
+            if !self.1 {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+    }
+    let mut guard = Gone(&part, false);
+    let mut buf = vec![0u8; 1 << 16];
+    let mut got = 0u64;
+    loop {
         if stopped() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
         }
-        // Stoppable, each of the lookup's addresses in turn ([`connect_any`]).
-        let tcp = connect_any(&addrs, timeout, stop)?;
-        // Stoppable: reads of a second at a time, the stop looked at between them
-        // ([`Patient`]), the timeout counted across them.
-        tcp.set_read_timeout(Some(if stop.is_some() {
-            Duration::from_secs(1).min(timeout)
-        } else {
-            timeout
-        }))?;
-        tcp.set_write_timeout(Some(timeout))?;
-        let tcp = Patient {
-            inner: tcp,
-            stop,
-            timeout,
-            heard: std::time::Instant::now(),
-        };
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: idn-open-protocol\r\nConnection: close\r\n\r\n"
-        );
-        let mut s: Box<dyn Read + '_> = if tls {
-            let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(bad)?;
-            let conn = rustls::ClientConnection::new(Arc::new(client_config(false)?), name)
-                .map_err(bad)?;
-            let mut st = rustls::StreamOwned::new(conn, tcp);
-            st.write_all(req.as_bytes())?;
-            Box::new(st)
-        } else {
-            let mut st = tcp;
-            st.write_all(req.as_bytes())?;
-            Box::new(st)
-        };
-        // The head, a byte at a time up to its end (it is small).
-        let mut head = Vec::new();
-        let mut b = [0u8; 1];
-        while !head.ends_with(b"\r\n\r\n") {
-            if s.read(&mut b)? == 0 || head.len() > 65536 {
-                return Err(bad("no answer"));
-            }
-            head.push(b[0]);
-        }
-        let head = String::from_utf8_lossy(&head);
-        let mut lines = head.split("\r\n");
-        let status: u16 = lines
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|c| c.parse().ok())
-            .ok_or_else(|| bad("no status"))?;
-        let (mut length, mut location, mut chunked) = (None::<u64>, None::<String>, false);
-        for l in lines {
-            if let Some((k, v)) = l.split_once(':') {
-                match k.trim().to_ascii_lowercase().as_str() {
-                    "content-length" => length = v.trim().parse().ok(),
-                    "location" => location = Some(v.trim().to_owned()),
-                    "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
-                    _ => {}
-                }
-            }
-        }
-        match status {
-            301 | 302 | 303 | 307 | 308 => {
-                let to = location.ok_or_else(|| bad("a redirect without a Location"))?;
-                url = resolve(&url, &to);
-                continue;
-            }
-            200 => {}
-            s => return Err(bad(format!("{s} from {}", url_host_only(&url)))),
-        }
-        if chunked {
-            return Err(bad("a chunked answer (not taken for a download)"));
-        }
-        if let (Some(e), Some(l)) = (expect, length)
-            && e.size != l
-        {
-            return Err(bad(format!(
-                "{}: {l} bytes offered, {} expected (not the pinned file)",
-                url_host_only(&url),
-                e.size
-            )));
-        }
-        let mut hash = sha2::Sha256::new();
-        // A part file of this download's own (two programs fetching the same file wrote
-        // over each other's, and the one whose own bytes hashed right renamed a mixed
-        // file into place), removed on every way out but the rename.
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let mut part = to.as_os_str().to_owned();
-        part.push(format!(
-            ".{}-{}.part",
-            std::process::id(),
-            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let part = std::path::PathBuf::from(part);
-        if let Some(d) = to.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&part)?;
-        struct Gone<'a>(&'a std::path::Path, bool);
-        impl Drop for Gone<'_> {
-            fn drop(&mut self) {
-                if !self.1 {
-                    let _ = std::fs::remove_file(self.0);
-                }
-            }
-        }
-        let mut guard = Gone(&part, false);
-        let mut buf = vec![0u8; 1 << 16];
-        let mut got = 0u64;
-        loop {
-            if stopped() {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
-            }
-            let n = match s.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                // A TLS connection that ended without its closing message: the end only
-                // when the length says so (without one, a cut-off download passed as
-                // whole).
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && length.is_some() => break,
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    let _ = std::fs::remove_file(&part);
-                    return Err(bad(format!("cut off at {got} bytes (no length given)")));
-                }
-                Err(e) => return Err(e),
-            };
-            if expect.is_some_and(|e| got + n as u64 > e.size) {
-                drop(f);
+        let n = match answer.body.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            // A TLS connection that ended without its closing message: the end only
+            // when the length says so (without one, a cut-off download passed as
+            // whole).
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && length.is_some() => break,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 let _ = std::fs::remove_file(&part);
-                return Err(bad(format!(
-                    "{}: longer than the pinned file",
-                    url_host_only(&url)
-                )));
+                return Err(bad(format!("cut off at {got} bytes (no length given)")));
             }
-            f.write_all(&buf[..n])?;
-            hash.update(&buf[..n]);
-            got += n as u64;
-            progress(got, length);
-            if length.is_some_and(|l| got >= l) {
-                break;
-            }
-        }
-        f.sync_all()?;
-        drop(f);
-        if length.is_some_and(|l| got != l) {
+            Err(e) => return Err(e),
+        };
+        if expect.is_some_and(|e| got + n as u64 > e.size) {
+            drop(f);
             let _ = std::fs::remove_file(&part);
             return Err(bad(format!(
-                "cut off at {got} of {} bytes",
-                length.unwrap_or(0)
+                "{}: longer than the pinned file",
+                url_host_only(&url)
             )));
         }
-        if let Some(e) = expect {
-            let sum: [u8; 32] = hash.finalize().into();
-            if got != e.size || sum != e.sha256 {
-                let _ = std::fs::remove_file(&part);
-                return Err(bad(format!(
-                    "{}: {got} bytes, SHA-256 {}: not the pinned file ({} bytes, {}); not kept",
-                    url_host_only(&url),
-                    idn_common::hex::hex(&sum),
-                    e.size,
-                    idn_common::hex::hex(&e.sha256)
-                )));
-            }
+        f.write_all(&buf[..n])?;
+        hash.update(&buf[..n]);
+        got += n as u64;
+        progress(got, length);
+        if length.is_some_and(|l| got >= l) {
+            break;
         }
-        std::fs::rename(&part, to)?;
-        guard.1 = true;
-        return Ok(got);
     }
-    Err(bad("too many redirects"))
+    f.sync_all()?;
+    drop(f);
+    if length.is_some_and(|l| got != l) {
+        let _ = std::fs::remove_file(&part);
+        return Err(bad(format!(
+            "cut off at {got} of {} bytes",
+            length.unwrap_or(0)
+        )));
+    }
+    if let Some(e) = expect {
+        let sum: [u8; 32] = hash.finalize().into();
+        if got != e.size || sum != e.sha256 {
+            let _ = std::fs::remove_file(&part);
+            return Err(bad(format!(
+                "{}: {got} bytes, SHA-256 {}: not the pinned file ({} bytes, {}); not kept",
+                url_host_only(&url),
+                idn_common::hex::hex(&sum),
+                e.size,
+                idn_common::hex::hex(&e.sha256)
+            )));
+        }
+    }
+    std::fs::rename(&part, to)?;
+    guard.1 = true;
+    Ok(got)
 }
 
-/// (TLS, host, port, path, host:port as given) of an `http(s)://` address.
-fn split_url(url: &str) -> io::Result<(bool, String, u16, String, String)> {
+/// An `http(s)://` address in its parts.
+struct At {
+    tls: bool,
+    host: String,
+    port: u16,
+    /// The path and the query, as they are sent.
+    path: String,
+    /// `host[:port]` as given: what the `Host` header says.
+    hostport: String,
+}
+
+/// `url` in its parts; an error for one that can't be asked.
+fn split_url(url: &str) -> io::Result<At> {
     // (No control characters: a redirect's `Location` with bare line feeds put headers
     // of the far server's choosing into the next request, to an inner host.
     // A space, as typed in an address, is sent as `%20`.)
@@ -651,7 +594,13 @@ fn split_url(url: &str) -> io::Result<(bool, String, u16, String, String)> {
     let path = path.replace(' ', "%20");
     let (host, port) = super::split_host(hostport);
     let port = port.unwrap_or(if tls { 443 } else { 80 });
-    Ok((tls, host.to_owned(), port, path, hostport.to_owned()))
+    Ok(At {
+        tls,
+        host: host.to_owned(),
+        port,
+        path,
+        hostport: hostport.to_owned(),
+    })
 }
 
 /// A redirect's `Location` against the address it came from.
@@ -678,29 +627,7 @@ fn resolve(from: &str, to: &str) -> String {
     }
 }
 
-/// (status, Location, body).
-#[allow(clippy::too_many_arguments)]
-fn exchange(
-    method: &str,
-    url: &str,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
-    insecure: bool,
-    timeout: Duration,
-    limit: usize,
-    policy: &Policy,
-) -> io::Result<(u16, Option<String>, Vec<u8>)> {
-    let (raw, cut) = exchange_raw(
-        method, url, headers, body, insecure, timeout, limit, policy, None,
-    )?;
-    let (status, location, b) = parse_full(&raw, cut)?;
-    if b.len() > limit {
-        return Err(too_long(limit));
-    }
-    Ok((status, location, b))
-}
-
-/// An answer with its headers ([`request_full`]).
+/// An answer with its headers and its body ([`Opened::whole`], [`Opened::small`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
     pub status: u16,
@@ -712,140 +639,198 @@ pub struct Answer {
 impl Answer {
     /// The first header `name` (given in lower case).
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
+        wire::header(&self.headers, name)
     }
 }
 
-/// As [`request`], with the answer's headers and a body of up to `limit` bytes (a store's
-/// objects read in ranges, an upload's part tags). `tls`: the TLS settings for an `https`
-/// address when not the web's own authorities ([`client_config_with_ca`]). Redirects are
-/// not followed.
-pub fn request_full(
-    method: &str,
-    url: &str,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
-    tls: Option<&Arc<rustls::ClientConfig>>,
-    timeout: Duration,
-    limit: usize,
-) -> io::Result<Answer> {
+/// One request, for [`open`].
+#[derive(Clone, Copy)]
+pub struct Ask<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    /// Sent in this order, after `Host` and `User-Agent`.
+    pub headers: &'a [(String, String)],
+    pub body: Option<&'a [u8]>,
+    /// The TLS settings for an `https` address when not the web's own authorities
+    /// ([`client_config_with_ca`]).
+    pub tls: Option<&'a Arc<rustls::ClientConfig>>,
+    /// How long a connection may take, and one read or write may wait.
+    pub timeout: Duration,
+    /// Where a connection is taken from, and left for the next request. `None`: one of its
+    /// own, which the request asks the server to close.
+    pub kept: Option<&'a Kept>,
+}
+
+impl<'a> Ask<'a> {
+    /// A plain `GET` of `url`.
+    pub fn get(url: &'a str, timeout: Duration) -> Ask<'a> {
+        Ask {
+            method: "GET",
+            url,
+            headers: &[],
+            body: None,
+            tls: None,
+            timeout,
+            kept: None,
+        }
+    }
+}
+
+/// One request whose body goes a slice at a time (up to [`STEP`]) and whose answer's body is
+/// left to be read as it comes (a store's objects, of any size). `sent` is told the bytes of
+/// each slice as it goes; an error from it ends the request there and is returned as it is.
+/// (A request sent again, [`Kept`], tells it 0 for each slice it was told of already.)
+/// Redirects are not followed.
+pub fn open(
+    ask: &Ask<'_>,
+    sent: &mut dyn FnMut(usize) -> io::Result<()>,
+) -> io::Result<Opened<'static>> {
     let policy = Policy::default();
-    let (raw, cut) = exchange_raw(
-        method, url, headers, body, false, timeout, limit, &policy, tls,
-    )?;
-    // (A HEAD's answer names a length and carries no body.)
-    let (status, _, body) = if method.eq_ignore_ascii_case("HEAD") {
-        let end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| bad("no answer"))?;
-        let text = String::from_utf8_lossy(&raw[..end]).into_owned();
-        let status = text
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse().ok())
-            .ok_or_else(|| bad("no status"))?;
-        (status, None, Vec::new())
-    } else {
-        parse_full(&raw, cut)?
+    let Some(kept) = ask.kept else {
+        return exchange(ask, false, &policy, None, sent);
     };
-    if body.len() > limit {
-        return Err(too_long(limit));
+    let at = split_url(ask.url)?;
+    let head = request_head(ask, &at)?;
+    let head_only = ask.method.eq_ignore_ascii_case("HEAD");
+    let door = kept::Door {
+        secure: at.tls,
+        tls: ask.tls.cloned(),
+        host: at.host.clone(),
+        port: at.port,
+    };
+    let mut told = 0;
+    // (Only what may be asked twice: a kept connection may end as the request goes.)
+    if matches!(ask.method, "GET" | "HEAD" | "PUT" | "DELETE")
+        && let Some(mut link) = kept.take(&door, ask.timeout)
+    {
+        let asked = wire::send(&mut link, &head, ask.body, &mut told, sent)
+            .and_then(|()| wire::wait_answer(&mut link));
+        match asked {
+            Ok(()) => return wire::read_answer(link, head_only, Some(kept.keep(door))),
+            Err(wire::Fail::Caller(e)) => return Err(e),
+            Err(wire::Fail::Link(_)) => {}
+        }
     }
-    Ok(Answer {
-        status,
-        headers: headers_of(&raw),
-        body,
-    })
+    let mut link = dial(&at, ask, false, &policy, None)?;
+    wire::send(&mut link, &head, ask.body, &mut told, sent)?;
+    wire::read_answer(link, head_only, Some(kept.keep(door)))
 }
 
-/// The headers of a raw answer, names in lower case.
-fn headers_of(raw: &[u8]) -> Vec<(String, String)> {
-    let end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or(raw.len());
-    String::from_utf8_lossy(&raw[..end])
-        .split("\r\n")
-        .skip(1)
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
-        .collect()
-}
-
-/// The raw answer, and whether the connection ended without TLS's closing notice.
-#[allow(clippy::too_many_arguments)]
-fn exchange_raw(
-    method: &str,
-    url: &str,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
+/// One request over a connection of its own, under `policy` ([`Policy::allow`]). `stop`: as
+/// [`connect_stoppable`], and while the answer is read.
+fn once<'s>(
+    ask: &Ask<'_>,
     insecure: bool,
-    timeout: Duration,
-    limit: usize,
     policy: &Policy,
-    tls_given: Option<&Arc<rustls::ClientConfig>>,
-) -> io::Result<(Vec<u8>, bool)> {
+    stop: Option<&'s AtomicBool>,
+) -> io::Result<Opened<'s>> {
+    exchange(ask, insecure, policy, stop, &mut |_| Ok(()))
+}
+
+/// [`once`], `sent` told of its body as it goes ([`open`]).
+fn exchange<'s>(
+    ask: &Ask<'_>,
+    insecure: bool,
+    policy: &Policy,
+    stop: Option<&'s AtomicBool>,
+    sent: &mut dyn FnMut(usize) -> io::Result<()>,
+) -> io::Result<Opened<'s>> {
+    let at = split_url(ask.url)?;
+    let head = request_head(ask, &at)?;
+    let mut link = dial(&at, ask, insecure, policy, stop)?;
+    wire::send(&mut link, &head, ask.body, &mut 0, sent)?;
+    wire::read_answer(link, ask.method.eq_ignore_ascii_case("HEAD"), None)
+}
+
+/// The request line and the headers, with the blank line that ends them.
+fn request_head(ask: &Ask<'_>, at: &At) -> io::Result<String> {
     // The method starts the request line: a token (RFC 9110), never a space or a line
     // break that would add lines of the caller's choosing, as a header's are refused (the
     // address's path is checked by `split_url`).
     let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
-    if method.is_empty() || !method.bytes().all(tchar) {
+    if ask.method.is_empty() || !ask.method.bytes().all(tchar) {
         return Err(bad("the method isn't a single word"));
     }
-    let (tls, host, port, path, hostport) = split_url(url)?;
-    let addrs = addresses_for(&host, port, policy.allow.as_ref())?;
-    let tcp = connect_any(&addrs, timeout, None)?;
-    tcp.set_read_timeout(Some(timeout))?;
-    tcp.set_write_timeout(Some(timeout))?;
+    let mut head = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\n",
+        ask.method, at.path, at.hostport
+    );
     // The caller's own `User-Agent` in place of ours (two would be malformed: a DDNS
     // provider can answer `badagent`).
-    let agent = if headers
-        .iter()
-        .any(|(k, _)| k.trim().eq_ignore_ascii_case("user-agent"))
-    {
-        ""
-    } else {
-        "User-Agent: idn-open-protocol\r\n"
-    };
-    let mut req =
-        format!("{method} {path} HTTP/1.1\r\nHost: {hostport}\r\n{agent}Connection: close\r\n");
-    for (k, v) in headers {
+    let named = |(k, _): &(String, String)| k.trim().eq_ignore_ascii_case("user-agent");
+    if !ask.headers.iter().any(named) {
+        head.push_str("User-Agent: idn-open-protocol\r\n");
+    }
+    if ask.kept.is_none() {
+        head.push_str("Connection: close\r\n");
+    }
+    for (k, v) in ask.headers {
         if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
             return Err(bad("a header can't hold a line break"));
         }
-        req.push_str(&format!("{k}: {v}\r\n"));
+        head.push_str(&format!("{k}: {v}\r\n"));
     }
-    if let Some(b) = body {
-        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    if let Some(b) = ask.body {
+        head.push_str(&format!("Content-Length: {}\r\n", b.len()));
     }
-    req.push_str("\r\n");
-    let mut raw = Vec::new();
-    let cut = if tls {
-        let cfg = match tls_given {
+    head.push_str("\r\n");
+    Ok(head)
+}
+
+/// A new connection to `at`, to an address `policy` lets, under TLS for `https`
+/// (`insecure`: any certificate, when `ask` brings no TLS settings of its own).
+fn dial<'s>(
+    at: &At,
+    ask: &Ask<'_>,
+    insecure: bool,
+    policy: &Policy,
+    stop: Option<&'s AtomicBool>,
+) -> io::Result<wire::Link<'s>> {
+    let timeout = ask.timeout;
+    let addrs = addresses_for(&at.host, at.port, policy.allow.as_ref())?;
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        return Err(io::Error::other(STOPPED));
+    }
+    // Stoppable, each of the lookup's addresses in turn.
+    let tcp = connect_any(&addrs, timeout, stop)?;
+    // Stoppable: reads of a second at a time, the stop looked at between them
+    // ([`wire::Patient`]), the timeout counted across them.
+    tcp.set_read_timeout(Some(if stop.is_some() {
+        Duration::from_secs(1).min(timeout)
+    } else {
+        timeout
+    }))?;
+    tcp.set_write_timeout(Some(timeout))?;
+    // (The head and a short body are two writes: the second doesn't wait for the first's
+    // receipt.)
+    let _ = tcp.set_nodelay(true);
+    let tcp = wire::Patient {
+        inner: tcp,
+        stop,
+        timeout,
+        heard: Instant::now(),
+    };
+    let conn = if at.tls {
+        let config = match ask.tls {
             Some(c) => c.clone(),
             None => Arc::new(client_config(insecure)?),
         };
-        let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(bad)?;
-        let conn = rustls::ClientConnection::new(cfg, name).map_err(bad)?;
-        let mut s = rustls::StreamOwned::new(conn, tcp);
-        s.write_all(req.as_bytes())?;
-        if let Some(b) = body {
-            s.write_all(b)?;
-        }
-        read_all(&mut s, &mut raw, limit)?
+        let name = rustls::pki_types::ServerName::try_from(at.host.clone()).map_err(bad)?;
+        let conn = rustls::ClientConnection::new(config, name).map_err(bad)?;
+        wire::Conn::Tls(Box::new(rustls::StreamOwned::new(conn, tcp)))
     } else {
-        let mut s = tcp;
-        s.write_all(req.as_bytes())?;
-        if let Some(b) = body {
-            s.write_all(b)?;
-        }
-        read_all(&mut s, &mut raw, limit)?
+        wire::Conn::Plain(tcp)
     };
-    Ok((raw, cut))
+    Ok(wire::Link::with_capacity(STEP, conn))
+}
+
+/// An answer cut short, told as one that can't be read ([`request`], [`get`]).
+fn cut_off(e: io::Error) -> io::Error {
+    if e.kind() == io::ErrorKind::UnexpectedEof {
+        bad("the answer was cut off")
+    } else {
+        e
+    }
 }
 
 /// An answer over `limit` bytes.
@@ -855,99 +840,6 @@ fn too_long(limit: usize) -> io::Error {
     } else {
         format!("the answer is over the limit of {limit} bytes")
     })
-}
-
-/// Reads to the end: whether it ended without TLS's closing notice (then only an answer
-/// whose length or chunks say it is whole is taken).
-fn read_all(s: &mut impl Read, out: &mut Vec<u8>, limit: usize) -> io::Result<bool> {
-    let mut buf = [0u8; 16384];
-    loop {
-        match s.read(&mut buf) {
-            Ok(0) => return Ok(false),
-            Ok(n) => {
-                out.extend_from_slice(&buf[..n]);
-                // (Headers and chunk lines on top of the body: the body itself is checked
-                // exactly once read.)
-                if out.len() > limit.saturating_add(65536) {
-                    return Err(too_long(limit));
-                }
-            }
-            // A server closing TLS without its notice: the bytes so far are the answer, if
-            // they say they are all of it.
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(true),
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-#[cfg(test)]
-fn parse(raw: &[u8]) -> io::Result<(u16, Vec<u8>)> {
-    parse_full(raw, false).map(|(s, _, b)| (s, b))
-}
-
-/// `cut`: the connection ended without TLS's closing notice.
-fn parse_full(raw: &[u8], cut: bool) -> io::Result<(u16, Option<String>, Vec<u8>)> {
-    let end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| bad("no answer"))?;
-    let head = std::str::from_utf8(&raw[..end]).map_err(|_| bad("the headers aren't text"))?;
-    let mut lines = head.split("\r\n");
-    let status: u16 = lines
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse().ok())
-        .ok_or_else(|| bad("no status"))?;
-    let mut chunked = false;
-    let mut length = None;
-    let mut location = None;
-    for l in lines {
-        let Some((k, v)) = l.split_once(':') else {
-            continue;
-        };
-        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
-        if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
-            chunked = true;
-        } else if k == "content-length" {
-            length = v.parse::<usize>().ok();
-        } else if k == "location" {
-            location = Some(v.to_owned());
-        }
-    }
-    let rest = &raw[end + 4..];
-    let body = if chunked {
-        let mut out = Vec::new();
-        let mut p = rest;
-        loop {
-            let nl = p
-                .windows(2)
-                .position(|w| w == b"\r\n")
-                .ok_or_else(|| bad("bad chunk"))?;
-            let size_s = std::str::from_utf8(&p[..nl]).map_err(|_| bad("bad chunk"))?;
-            let size = usize::from_str_radix(size_s.split(';').next().unwrap_or("").trim(), 16)
-                .map_err(|_| bad("bad chunk size"))?;
-            p = &p[nl + 2..];
-            if size == 0 {
-                break;
-            }
-            if p.len() < size {
-                return Err(bad("the answer was cut off"));
-            }
-            out.extend_from_slice(&p[..size]);
-            p = p.get(size + 2..).unwrap_or(&[]);
-        }
-        out
-    } else {
-        match length {
-            Some(n) if n <= rest.len() => rest[..n].to_vec(),
-            Some(_) => return Err(bad("the answer was cut off")),
-            // No body by definition.
-            None if status == 204 || status == 304 => Vec::new(),
-            None if cut => return Err(bad("the answer was cut off (no length given)")),
-            None => rest.to_vec(),
-        }
-    };
-    Ok((status, location, body))
 }
 
 /// A TLS client's settings: the system's roots, or (`insecure`) any certificate (a

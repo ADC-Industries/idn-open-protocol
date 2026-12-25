@@ -526,6 +526,72 @@ fn the_copy_waits_for_the_restore() {
     assert_eq!(read(&copy, "a.txt").as_deref(), Some("one"));
 }
 
+/// What a restore still owes can't be read: the job fails, nothing in the copy is moved, and
+/// no restore begins; both go on once it can.
+#[test]
+fn nothing_is_copied_or_restored_while_what_is_owed_cant_be_read() {
+    let h = Here::new("idn-cloud-runner-owed-unread");
+    h.a_copy();
+    put(&h.d.join("rec"), "songs/b.txt", b"two!!", JAN2 + 2 * 86_400);
+    let owed = engine::owed_file(&h.d.join("state"), "recordings-desk");
+    std::fs::create_dir(&owed).unwrap();
+    let e = h.restore(merge(), "").unwrap_err();
+    assert!(e.contains("still owes"), "{e}");
+    assert!(!h.runner.restoring());
+    h.want(h.plan(""));
+    h.runner.follow();
+    wait_for("the try's end", WAIT, || {
+        h.job()["failed_at"] != 0 || h.job()["last_ok"] != 0
+    });
+    let j = h.job();
+    assert_eq!(j["last_ok"], 0, "{j}");
+    assert_eq!(j["location_failed"], false, "{j}");
+    assert!(
+        j["last_error"].as_str().unwrap().contains("still owes"),
+        "{j}"
+    );
+    let copy = h.d.join("dest/IDN/recordings-desk/box/current");
+    assert_eq!(read(&copy, "a.txt").as_deref(), Some("one"));
+    // It can be read again: the run leaves what is owed as it is in the copy.
+    std::fs::remove_dir(&owed).unwrap();
+    std::fs::write(&owed, r#"["a.txt"]"#).unwrap();
+    h.runner.wake();
+    wait_for("the copy", WAIT, || h.job()["last_ok"] != 0);
+    assert_eq!(read(&copy, "a.txt").as_deref(), Some("one"));
+    h.restore(merge(), "").unwrap();
+    assert_eq!(h.restored()["error"], "");
+    assert_eq!(read(&h.d.join("rec"), "a.txt").as_deref(), Some("one"));
+}
+
+/// The list of what a restore still owes is damaged: the job isn't copied until it is
+/// restored again, which goes ahead and makes the list anew.
+#[test]
+fn a_damaged_list_of_what_is_owed_holds_the_copy_until_the_next_restore() {
+    let h = Here::new("idn-cloud-runner-owed-damaged");
+    h.a_copy();
+    put(&h.d.join("rec"), "songs/b.txt", b"two!!", JAN2 + 2 * 86_400);
+    let owed = engine::owed_file(&h.d.join("state"), "recordings-desk");
+    std::fs::write(&owed, r#"["a.txt", "#).unwrap();
+    h.want(h.plan(""));
+    h.runner.follow();
+    wait_for("the try's end", WAIT, || {
+        h.job()["failed_at"] != 0 || h.job()["last_ok"] != 0
+    });
+    let j = h.job();
+    assert_eq!(j["last_ok"], 0, "{j}");
+    assert!(j["last_error"].as_str().unwrap().contains("damaged"), "{j}");
+    let copy = h.d.join("dest/IDN/recordings-desk/box/current");
+    assert_eq!(read(&copy, "a.txt").as_deref(), Some("one"));
+    h.restore(merge(), "").unwrap();
+    assert_eq!(h.restored()["error"], "");
+    assert_eq!(read(&h.d.join("rec"), "a.txt").as_deref(), Some("one"));
+    assert!(!owed.exists());
+    assert_eq!(idn_common::fsutil::set_aside_copies(&owed).len(), 1);
+    h.runner.wake();
+    wait_for("the copy", WAIT, || h.job()["last_ok"] != 0);
+    assert_eq!(read(&copy, "a.txt").as_deref(), Some("one"));
+}
+
 /// The folders whose kind isn't wanted are not copied; those with nothing are said.
 #[test]
 fn only_the_kinds_wanted_are_copied() {

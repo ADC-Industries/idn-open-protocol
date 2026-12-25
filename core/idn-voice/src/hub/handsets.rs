@@ -103,6 +103,7 @@ impl Hub {
         key: &str,
         f: impl FnOnce(&mut Handset) -> Result<(), String>,
     ) -> Result<Handset, String> {
+        let _records = self.records.lock_ok();
         let mut hs = self.hs.lock_ok();
         let id = handset_id(&hs, key).ok_or_else(|| format!("no handset {}", key.trim()))?;
         let mut h = hs[&id].clone();
@@ -130,6 +131,7 @@ impl Hub {
         if !valid_name(name) {
             return Err("a handset's name: 1 to 64 characters".into());
         }
+        let _records = self.records.lock_ok();
         let mut hs = self.hs.lock_ok();
         if hs.values().any(|h| h.name.eq_ignore_ascii_case(name)) {
             return Err("there is a handset of that name".into());
@@ -326,7 +328,8 @@ impl Hub {
     }
 
     /// Handsets past their expiry: revoked (their sessions end) or removed, as each says;
-    /// audited `voice.handset.expired`. From the tick.
+    /// audited `voice.handset.expired`. From the clean-up. The store is written with `hs` let
+    /// go: signing in never waits for it.
     pub(super) fn handset_expire(&self) {
         let now = now_ms();
         let due: Vec<String> = self
@@ -338,15 +341,16 @@ impl Hub {
             .collect();
         for id in due {
             let done = {
-                let mut hs = self.hs.lock_ok();
-                // (Checked again under the lock: its expiry may have been moved meanwhile.)
-                let Some(mut h) = hs.get(&id).filter(|h| expired(h, now)).cloned() else {
+                let _records = self.records.lock_ok();
+                // (Looked at again: its expiry may have been moved meanwhile.)
+                let still = self.hs.lock_ok().get(&id).cloned();
+                let Some(mut h) = still.filter(|h| expired(h, now)) else {
                     continue;
                 };
                 let at = h.at_expiry;
                 match at {
                     AtExpiry::Delete => self.store.remove_handset(&id).map(|()| {
-                        hs.remove(&id);
+                        self.hs.lock_ok().remove(&id);
                         h
                     }),
                     AtExpiry::Revoke if h.revoked => continue,
@@ -355,7 +359,7 @@ impl Hub {
                         h.code_sha256.clear();
                         h.code_until_ms = 0;
                         self.store.put_handset(&h).map(|()| {
-                            hs.insert(id.clone(), h.clone());
+                            self.hs.lock_ok().insert(id.clone(), h.clone());
                             h
                         })
                     }
@@ -400,6 +404,7 @@ impl Hub {
     pub fn handset_remove(&self, key: &str) -> Result<Handset, String> {
         let h = self.handset_find(key).ok_or("no such handset")?;
         {
+            let _records = self.records.lock_ok();
             let mut hs = self.hs.lock_ok();
             self.store
                 .remove_handset(&h.id)

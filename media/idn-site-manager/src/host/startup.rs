@@ -293,6 +293,7 @@ pub(super) fn start_with(
         link_rt: link.as_ref().map(|l| l.rt.handle().clone()),
         dir: cfg.dir.clone(),
         store: store.clone(),
+        topics: parts.topics.clone(),
         log_name: log_name.clone(),
     }
     .spawn()?;
@@ -318,9 +319,9 @@ pub(super) fn start_with(
 }
 
 /// The parts the API and the link share: the site's one event log, on its one store
-/// (§SM.6.2), and its one update manager (§SM.9; its audit the site's until the link
-/// takes it over), with the settings store; their log lines after `log_name` when there
-/// is one.
+/// (§SM.6.2), and its one update manager (§SM.9; its audit the site's until the link takes
+/// it over), with the settings store and the machines' topics; their log lines after
+/// `log_name` when there is one.
 pub(super) fn wire_parts(
     dir: &std::path::Path,
     a: &Authority,
@@ -348,6 +349,7 @@ pub(super) fn wire_parts(
         journal,
         updates,
         settings: settings.clone(),
+        topics: crate::topics::Topics::open(store)?,
         log_name,
     })
 }
@@ -445,21 +447,22 @@ impl CommandLineFollow {
                 "the site password reset from the command line: {e}"
             ));
         }
-        let now = std::fs::read(dir.join(crate::PASSWORD_FILE)).ok();
-        if self.password.as_ref() != Some(&now) {
-            match crate::users::follow_site_password(a, dir, store, name.as_deref()) {
-                Ok(changed) => {
-                    if changed {
-                        say("the site password was changed: the administrator's tokens \
-                             withdrawn"
-                            .into());
-                    }
-                    self.password = Some(now);
+        // (While the file can't be read, nothing is followed: not "no password".)
+        let followed = crate::read_password_file(dir).and_then(|now| {
+            if self.password.as_ref() != Some(&now) {
+                if crate::users::follow_site_password(a, dir, store, name.as_deref())? {
+                    say("the site password was changed: the administrator's tokens \
+                         withdrawn"
+                        .into());
                 }
-                Err(e) => wrong.push(format!(
-                    "the site password not checked for a change (tried again): {e}"
-                )),
+                self.password = Some(now);
             }
+            Ok(())
+        });
+        if let Err(e) = followed {
+            wrong.push(format!(
+                "the site password not checked for a change (tried again): {e}"
+            ));
         }
         match crate::tokens::apply_pending_revokes(a, dir) {
             Ok(0) => {}
@@ -517,10 +520,10 @@ pub(super) fn start_settings(
     // A password refused (too short) is said, not a reason to stop: a service would only
     // start again and again (a bug run; the program said so and kept serving). Set the
     // one way: a changed password withdraws the administrator's tokens, the same one given
-    // again nothing (§SM.3.5).
+    // again nothing (§SM.3.5). One stored that can't be read is replaced.
     if let Some(p) = &cfg.password {
         let replaced = crate::users::replaces_another(&cfg.dir, p);
-        match crate::users::set_site_password(a, &cfg.dir, store, p, cfg.log_name().as_deref()) {
+        match crate::users::reset_site_password(a, &cfg.dir, store, p, cfg.log_name().as_deref()) {
             Ok(()) => say(crate::users::env_password_set_line(replaced).into()),
             Err(e) => say(format!("site password not taken: {e}")),
         }

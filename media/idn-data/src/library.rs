@@ -13,6 +13,7 @@
 //! are made and removed here (they aren't items).
 
 use crate::downloads::{Downloads, JobState, folder_in};
+use idn_common::fsutil::{Saved, read_saved};
 use idn_common::sync::LockOk as _;
 use idn_library::index::Index;
 use idn_library::proxy::make::{
@@ -183,29 +184,28 @@ impl Library {
     /// Changes the metadata with `f` (on the items' map), written atomically.
     fn edit(&self, f: impl FnOnce(&mut Map<String, Value>)) -> Result<(), String> {
         let _one = self.writing.lock_ok();
-        // A file that can't be read is set aside (and said), not read as empty and saved
-        // over with every title and tag gone; written to the disk before it takes the
-        // old one's place (a power cut left it empty).
-        let mut items: Map<String, Value> =
-            match idn_common::fsutil::load_saved(&self.meta_path(), |b| {
-                serde_json::from_slice::<Value>(b).ok()?["items"]
-                    .as_object()
-                    .cloned()
-            }) {
-                Ok(m) => m.unwrap_or_default(),
-                Err(e) => {
-                    idn_open_protocol::log::log(&format!("library: {e}"));
-                    Map::new()
-                }
-            };
+        // A damaged file is set aside (and said), and one that can't be read now left as it
+        // is and the change refused: not read as empty and saved over with every title and
+        // tag gone. Written to the disk before it takes the old one's place (a power cut
+        // left it empty).
+        let path = self.meta_path();
+        let mut items: Map<String, Value> = match read_saved(&path, |b| {
+            serde_json::from_slice::<Value>(b).ok()?["items"]
+                .as_object()
+                .cloned()
+        }) {
+            Saved::Read(m) => m.unwrap_or_default(),
+            Saved::Unread(e) => return Err(e),
+            Saved::Damaged(e) => {
+                idn_open_protocol::log::log(&format!("library: {e}"));
+                Map::new()
+            }
+        };
         f(&mut items);
         let d = self.dir.join(META_DIR);
         std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-        idn_common::fsutil::write_atomic(
-            &self.meta_path(),
-            json!({"items": items}).to_string().as_bytes(),
-        )
-        .map_err(|e| e.to_string())
+        idn_common::fsutil::write_atomic(&path, json!({"items": items}).to_string().as_bytes())
+            .map_err(|e| e.to_string())
     }
 
     /// What is found of each item made new where its file changed: `ffprobe`, a

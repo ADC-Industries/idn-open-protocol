@@ -66,7 +66,7 @@ pub(super) fn p016_to_p216(d: &[u16], w: usize, h: usize) -> Vec<u16> {
 /// The 16-bit picture `data` (P016 when `is_420`, else P216) as the frame to send, in the
 /// layout wanted.
 fn sixteen_bit(
-    data: Vec<u16>,
+    data: &[u16],
     is_420: bool,
     (w, h): (usize, usize),
     want_420: bool,
@@ -75,8 +75,8 @@ fn sixteen_bit(
     match (is_420, want_420) {
         (true, true) => V::p016(w, h, Arc::from(data)),
         (false, false) => V::p216(w, h, Arc::from(data)),
-        (false, true) => V::p016(w, h, Arc::from(p216_to_p016(&data, w, h))),
-        (true, false) => V::p216(w, h, Arc::from(p016_to_p216(&data, w, h))),
+        (false, true) => V::p016(w, h, Arc::from(p216_to_p016(data, w, h))),
+        (true, false) => V::p216(w, h, Arc::from(p016_to_p216(data, w, h))),
     }
 }
 
@@ -118,7 +118,7 @@ impl HdrSender {
                             stamps: (tc, ts),
                             want_420,
                         } => {
-                            let mut v = sixteen_bit(data, is_420, size, want_420);
+                            let mut v = sixteen_bit(&data, is_420, size, want_420);
                             (v.timecode, v.timestamp) = (tc, ts);
                             let _ = out.send(v);
                             continue;
@@ -133,7 +133,14 @@ impl HdrSender {
                         continue;
                     }
                     let data = conv.picture(y, cb, cr, w, h, threads);
-                    let mut v = sixteen_bit(data, false, (w, h), want_420);
+                    let mut v = sixteen_bit(&data, false, (w, h), want_420);
+                    // Its memory for the next picture's.
+                    idn_open_protocol::shq::Plane16 {
+                        width: w,
+                        height: 2 * h,
+                        data,
+                    }
+                    .recycle();
                     (v.timecode, v.timestamp) = (f.timecode, f.timestamp);
                     let _ = out.send(v);
                 }

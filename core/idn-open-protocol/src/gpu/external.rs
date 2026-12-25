@@ -86,8 +86,6 @@ pub fn exportable_buffer(
     hand: &GpuHandIn,
     size: u64,
 ) -> std::io::Result<(wgpu::Buffer, std::os::fd::OwnedFd, u64)> {
-    use ash::vk;
-    use std::os::fd::FromRawFd;
     use wgpu::hal::api::Vulkan;
     let e = |m: &str| std::io::Error::other(format!("an exportable buffer: {m}"));
     // The device must have the export's extension enabled: without it its calls aren't
@@ -98,79 +96,34 @@ pub fn exportable_buffer(
              (not Vulkan, or VK_KHR_external_memory_fd not enabled)",
         ));
     }
-    // SAFETY: a buffer and its memory made, bound and exported on this device; the wgpu
-    // buffer made from it frees both when it goes (the callback), and nothing else holds
-    // them.
-    unsafe {
-        let hal = hand
-            .device
-            .as_hal::<Vulkan>()
-            .ok_or_else(|| e("not a Vulkan device"))?;
-        let dev = hal.raw_device().clone();
-        let instance = hal.shared_instance().raw_instance();
-        let pd = hal.raw_physical_device();
-        let mut ext = vk::ExternalMemoryBufferCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-        let info = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST,
-            )
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .push_next(&mut ext);
-        let buf = dev
-            .create_buffer(&info, None)
-            .map_err(|r| e(&r.to_string()))?;
-        let req = dev.get_buffer_memory_requirements(buf);
-        let props = instance.get_physical_device_memory_properties(pd);
-        let Some(kind) = (0..props.memory_type_count).find(|&i| {
-            req.memory_type_bits & (1 << i) != 0
-                && props.memory_types[i as usize]
-                    .property_flags
-                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        }) else {
-            dev.destroy_buffer(buf, None);
-            return Err(e("no device memory for it"));
-        };
-        let mut export = vk::ExportMemoryAllocateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-        let alloc = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(kind)
-            .push_next(&mut export);
-        let mem = match dev.allocate_memory(&alloc, None) {
-            Ok(m) => m,
-            Err(r) => {
-                dev.destroy_buffer(buf, None);
-                return Err(e(&r.to_string()));
-            }
-        };
-        let free = {
-            let dev = dev.clone();
-            move || {
-                dev.destroy_buffer(buf, None);
-                dev.free_memory(mem, None);
-            }
-        };
-        if let Err(r) = dev.bind_buffer_memory(buf, mem, 0) {
-            free();
-            return Err(e(&r.to_string()));
+    let made = vk_share::with_vk(&hand.device, |instance, phys, dev| -> std::io::Result<_> {
+        // SAFETY: a buffer and its memory made, bound and exported on this device, whose
+        // export extension is on (checked above); on a failure `made` destroys them.
+        unsafe {
+            let made = vk_share::on_memory(
+                dev,
+                (size, vk_share::USAGE, vk_share::HANDLE),
+                |what, r| e(&format!("{what} ({r})")),
+                |req| Ok(vk_share::to_export(instance, phys, req)),
+                |_, alloc| vk_share::allocate(dev, alloc, None),
+            )?
+            .ok_or_else(|| e("no device memory for it"))?;
+            let fd = vk_share::export_fd(instance, dev, made.mem)?;
+            Ok((made.keep(), fd, dev.clone()))
         }
-        let fdf = ash::khr::external_memory_fd::Device::new(instance, &dev);
-        let fd = match fdf.get_memory_fd(
-            &vk::MemoryGetFdInfoKHR::default()
-                .memory(mem)
-                .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD),
-        ) {
-            Ok(fd) => std::os::fd::OwnedFd::from_raw_fd(fd),
-            Err(r) => {
-                free();
-                return Err(e(&format!("exporting it ({r})")));
-            }
-        };
-        drop(hal);
+    });
+    let ((buf, mem, alloc), fd, dev) = made.ok_or_else(|| e("not a Vulkan device"))??;
+    let free = move || {
+        // SAFETY: the buffer and memory made above, this closure's alone, destroyed once:
+        // when the wgpu buffer goes.
+        unsafe {
+            dev.destroy_buffer(buf, None);
+            dev.free_memory(mem, None);
+        }
+    };
+    // SAFETY: a buffer of this device, bound to its memory; the wgpu buffer made from it
+    // frees both when it goes (the callback), and nothing else holds them.
+    unsafe {
         let raw = wgpu::hal::vulkan::Buffer::from_raw_externally_owned(buf, Box::new(free));
         let b = hand.device.create_buffer_from_hal::<Vulkan>(
             raw,
@@ -183,6 +136,6 @@ pub fn exportable_buffer(
                 mapped_at_creation: false,
             },
         );
-        Ok((b, fd, req.size))
+        Ok((b, fd, alloc))
     }
 }

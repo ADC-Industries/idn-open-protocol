@@ -11,7 +11,7 @@ publish = false
 
 [dependencies]
 # What every IDN program shares below this library (saving files, the state folder).
-idn-common = { path = "../idn-common" }
+idn-common = { path = "../idn-common", features = ["tokio"] }
 # The TLS provider, signature checks and accept-any verifier, shared with the phone libraries.
 idn-pin = { path = "../idn-pin" }
 # Release files (`release`): below this library, re-exported as it was.

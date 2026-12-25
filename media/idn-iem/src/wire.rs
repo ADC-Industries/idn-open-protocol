@@ -96,7 +96,7 @@ pub const WANT_UNICAST: u8 = 1;
 pub const WANT_MULTICAST: u8 = 2;
 
 /// A phone's session request (and its renewal with a fresh token).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Subscribe {
     pub flow: u32,
     /// The phone's own random id for the session (not 0), kept until it ends.
@@ -105,6 +105,25 @@ pub struct Subscribe {
     pub flags: u8,
     /// A site token (`idn1.…`); empty only from the desk's own machine.
     pub token: String,
+}
+
+impl std::fmt::Debug for Subscribe {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            flow,
+            client,
+            flags,
+            token: _,
+        } = self;
+        f.debug_struct("Subscribe")
+            .field("flow", flow)
+            .field("client", client)
+            .field("flags", flags)
+            .field("token", &format_args!("…"))
+            .finish()
+    }
 }
 
 /// What a REPLY says.
@@ -517,5 +536,22 @@ mod tests {
         assert_eq!(ids, (1..=40).collect::<Vec<u16>>());
         // No channels: one empty packet (the phones still see the frame go by).
         assert_eq!(pack_frame(5, 2, 11, 0, 0, 240, Vec::new()).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn a_debug_line_has_no_secret() {
+        let subscribe = Subscribe {
+            flow: 1,
+            client: 2,
+            flags: WANT_UNICAST,
+            token: "hunter2".into(),
+        };
+        let line = format!("{:?}", subscribe);
+        assert!(!line.contains("hunter2"), "{line}");
     }
 }

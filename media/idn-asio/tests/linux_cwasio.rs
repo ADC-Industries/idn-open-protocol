@@ -17,6 +17,7 @@ fn the_driver_lists_itself_and_comes_off_again() {
         if cfg!(target_env = "gnu") {
             panic!("dladdr found no file");
         }
+        idn_common::testing::skip("host", "a static program's loader names no file");
         return;
     };
     let dir = idn_common::testing::TempDir::new("idn-asio-cwasio");

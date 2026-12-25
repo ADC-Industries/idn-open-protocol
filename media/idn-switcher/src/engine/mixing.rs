@@ -5,7 +5,8 @@ use super::*;
 
 /// A mix's frame (§S.15): its program (with its transition) at its own size — a scene drawn
 /// at that size, any other input fitted to it. On the GPU (one pass) for its program and
-/// a mix or fade; a wipe's pictures fitted there and its transition made here.
+/// a mix or fade; a wipe's pictures fitted there and its transition made here. (A mix that
+/// follows the program: [`compose_following`].)
 pub(super) fn compose_mix(
     m: &MixState,
     inputs: &BTreeMap<u32, Arc<Slot>>,
@@ -21,9 +22,6 @@ pub(super) fn compose_mix(
         Err(f) => Composed::Shared(f),
     };
     let (w, h) = (m.width, m.height);
-    if m.follow {
-        return compose_following(m, inputs, scenes, drawer, views, (at, prog));
-    }
     let mut drawn = BTreeMap::new();
     // What `id` shows: a scene drawn at the mix's size, or the input's newest picture.
     let mut source = |id: Option<u32>, drawer: &mut SceneDrawer| -> Option<Arc<Frame>> {
@@ -132,48 +130,71 @@ fn shot_layer(
     })
 }
 
+/// A frame of a mix following the program, from [`compose_following`].
+pub(super) enum Following {
+    /// Drawn on the GPU.
+    Made(Composed),
+    /// Its pictures, to be made into the frame on the mix's own thread.
+    ToMake(FollowingFrame),
+}
+
+/// What a frame of a mix following the program is made from: the buses' pictures as they
+/// were at the frame's moment, and the program's transition. Made on the mix's own thread
+/// ([`make`](Self::make)). (Scaled on the frame clock, a picture kept on the GPU read back
+/// there too, each following mix took its time from the program's frame.)
+pub(super) struct FollowingFrame {
+    /// The mix's size.
+    size: (usize, usize),
+    /// The program's.
+    prog: (usize, usize),
+    program: BusPicture,
+    /// While a transition is under way.
+    preview: Option<BusPicture>,
+    /// A luma wipe's pattern, while it has a picture.
+    pattern: Option<Arc<Frame>>,
+    kind: Kind,
+    position: f32,
+}
+
+/// A bus's picture for a mix following the program.
+enum BusPicture {
+    /// As it came (`None`: black), the mix's part still to be cut from it.
+    Whole(Option<Arc<Frame>>),
+    /// A virtual shot's, cut at the mix's size on the GPU (and there still, or read back).
+    Cut(Arc<Frame>),
+}
+
 /// A mix following the program (`follow`): each bus's picture at the program's size (a
 /// scene in use is drawn there already; a pass-through input as it came), the centre of
 /// the program's frame its shape takes cropped out and scaled to it, then the program's
 /// transition between them. On the GPU a virtual shot is cropped there from its camera's
 /// own picture, as on the program: its worker's picture is then only a small one, made now
-/// and then. A frame without such a shot is made on the CPU.
-fn compose_following(
+/// and then. A frame without such a shot is made on the CPU, on the mix's own thread.
+pub(super) fn compose_following(
     m: &MixState,
     inputs: &BTreeMap<u32, Arc<Slot>>,
     scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
     drawer: &mut SceneDrawer,
     views: &BTreeMap<u32, ViewRun>,
     (at, prog): (Instant, (usize, usize)),
-) -> Composed {
+) -> Following {
     let (w, h) = (m.width, m.height);
     let mut drawn = BTreeMap::new();
-    let mut at_program_size = |id: Option<u32>, drawer: &mut SceneDrawer| -> Option<Arc<Frame>> {
+    // What `id` shows: the input's newest picture (a scene's, drawn at the program's size;
+    // one not drawn yet is drawn here).
+    let mut newest = |id: Option<u32>, drawer: &mut SceneDrawer| -> Option<Arc<Frame>> {
         let id = id?;
-        if let Some(p) = inputs
+        let latest = inputs
             .get(&id)
-            .and_then(|sl| sl.pics.latest.lock_ok().clone())
-            && (p.width, p.height) == prog
-        {
-            return Some(p);
-        }
-        if scenes.contains_key(&id) {
+            .and_then(|sl| sl.pics.latest.lock_ok().clone());
+        if scenes.contains_key(&id) && latest.as_ref().is_none_or(|p| (p.width, p.height) != prog) {
             draw_scene(id, scenes, inputs, prog.0, prog.1, 0, &mut drawn, drawer);
             return drawn.get(&id).cloned();
         }
-        inputs
-            .get(&id)
-            .and_then(|sl| sl.pics.latest.lock_ok().clone())
-            .map(|p| Arc::new(p.fitted(prog.0, prog.1)))
+        latest
     };
     // The centre of the program's frame in the mix's shape.
-    let crop = centre_crop(prog, (w, h));
-    let cut = |p: Option<Arc<Frame>>| -> Arc<Frame> {
-        match p {
-            Some(p) => Arc::new(p.scaled(crop, w, h)),
-            None => Arc::new(Frame::black(w, h)),
-        }
-    };
+    let crop = as_f32(centre_crop(prog, (w, h)));
     let moving = m.position > 0.0 && m.kind != Kind::Cut;
     // The virtual shots on the buses, on the GPU: the same part of each cut out of what the
     // shot shows of its camera, filling the mix.
@@ -182,73 +203,141 @@ fn compose_following(
         let mut l = shot_layer(id.filter(|_| gpu)?, inputs, views, (at, prog))?;
         l.crop = l.crop.map(|((x0, y0, x1, y1), _)| {
             let (cw, ch) = (x1 - x0, y1 - y0);
-            let (kx0, ky0, kx1, ky1) = as_f32(crop);
+            let (kx0, ky0, kx1, ky1) = crop;
             let part = (x0 + cw * kx0, y0 + ch * ky0, x0 + cw * kx1, y0 + ch * ky1);
             (part, (w, h))
         });
         Some(l)
     };
     let (pshot, vshot) = (shot(m.program), if moving { shot(m.preview) } else { None });
+    // The other buses' pictures.
+    let program = match pshot {
+        None => newest(m.program, drawer),
+        Some(_) => None,
+    };
+    let preview = match vshot {
+        None if moving => newest(m.preview, drawer),
+        _ => None,
+    };
     if pshot.is_some() || vshot.is_some() {
         // In one pass there: at rest, a mix (a stinger too) or a fade; the other bus's
-        // picture cut there as well.
-        let mut lay = |s: &Option<MixLayer>, id, opacity, drawer: &mut SceneDrawer| match s {
+        // picture cut there as well (one of another size than the program's is scaled to
+        // it first: on the mix's thread, below).
+        let lay = |s: &Option<MixLayer>, p: &Option<Arc<Frame>>, opacity| match s {
             Some(l) => MixLayer {
                 opacity,
                 ..l.clone()
             },
             None => MixLayer {
-                pic: at_program_size(id, drawer),
+                pic: p.clone(),
                 opacity,
-                crop: Some((as_f32(crop), (w, h))),
+                crop: Some((crop, (w, h))),
             },
         };
+        let fits = |p: &Option<Arc<Frame>>| p.as_ref().is_none_or(|p| (p.width, p.height) == prog);
         let t = m.position.clamp(0.0, 1.0);
         let layers = match m.kind {
-            _ if !moving => Some(vec![lay(&pshot, m.program, 1.0, drawer)]),
-            Kind::Mix | Kind::Stinger(_) => Some(vec![
-                lay(&pshot, m.program, 1.0, drawer),
-                lay(&vshot, m.preview, t, drawer),
-            ]),
-            Kind::Fade if t < 0.5 => Some(vec![lay(&pshot, m.program, 1.0 - 2.0 * t, drawer)]),
-            Kind::Fade => Some(vec![lay(&vshot, m.preview, 2.0 * t - 1.0, drawer)]),
+            _ if !moving => Some(vec![lay(&pshot, &program, 1.0)]),
+            Kind::Mix | Kind::Stinger(_) if fits(&program) && fits(&preview) => {
+                Some(vec![lay(&pshot, &program, 1.0), lay(&vshot, &preview, t)])
+            }
+            Kind::Fade if t < 0.5 && fits(&program) => {
+                Some(vec![lay(&pshot, &program, 1.0 - 2.0 * t)])
+            }
+            Kind::Fade if t >= 0.5 && fits(&preview) => {
+                Some(vec![lay(&vshot, &preview, 2.0 * t - 1.0)])
+            }
             _ => None,
         };
         if let Some(f) = layers.and_then(|l| drawer.layers(w, h, &l)) {
-            return match Arc::try_unwrap(f) {
+            return Following::Made(match Arc::try_unwrap(f) {
                 Ok(f) => Composed::Owned(f),
                 Err(f) => Composed::Shared(f),
-            };
+            });
         }
     }
-    // Any other transition is made here: a shot's picture cut on the GPU and read back.
-    drawer.keep_mix = false;
-    let mut bus = |s: Option<MixLayer>, id, drawer: &mut SceneDrawer| {
-        s.and_then(|l| drawer.layers(w, h, &[l]))
-            .unwrap_or_else(|| cut(at_program_size(id, drawer)))
+    // Anything else is made on the mix's thread: a shot's picture cut on the GPU, and left
+    // there for that thread to read back where mixes are kept there.
+    let keep = drawer.keep_mix;
+    let mut bus = |s: Option<MixLayer>, p: Option<Arc<Frame>>, id, drawer: &mut SceneDrawer| {
+        drawer.keep_mix = keep;
+        match s.and_then(|l| drawer.layers(w, h, &[l])) {
+            Some(f) => BusPicture::Cut(f),
+            // (The GPU given up meanwhile: a shot as its worker made it.)
+            None => BusPicture::Whole(p.or_else(|| newest(id, drawer))),
+        }
     };
-    let program = bus(pshot, m.program, drawer);
-    if !moving {
-        return match Arc::try_unwrap(program) {
-            Ok(f) => Composed::Owned(f),
-            Err(f) => Composed::Shared(f),
-        };
-    }
-    let preview = bus(vshot, m.preview, drawer);
-    Composed::Owned(match m.kind {
-        // (A mix while its pattern has no picture.)
-        Kind::Luma {
-            pattern,
-            soft,
-            invert,
-        } => match at_program_size(Some(pattern), drawer) {
-            Some(p) => compose::luma(&program, &preview, &cut(Some(p)), soft, invert, m.position),
-            None => compose::transition(&program, &preview, Kind::Mix, m.position),
-        },
-        // (A stinger's clip plays on the program; the follower mixes as a dissolve.)
-        Kind::Stinger(_) => compose::transition(&program, &preview, Kind::Mix, m.position),
-        kind => compose::transition(&program, &preview, kind, m.position),
+    let program = bus(pshot, program, m.program, drawer);
+    let preview = moving.then(|| bus(vshot, preview, m.preview, drawer));
+    drawer.keep_mix = false;
+    let pattern = match m.kind {
+        Kind::Luma { pattern, .. } if moving => newest(Some(pattern), drawer),
+        _ => None,
+    };
+    Following::ToMake(FollowingFrame {
+        size: (w, h),
+        prog,
+        program,
+        preview,
+        pattern,
+        kind: m.kind,
+        position: m.position,
     })
+}
+
+impl FollowingFrame {
+    /// The mix's size.
+    pub(super) fn size(&self) -> (usize, usize) {
+        self.size
+    }
+
+    /// The frame, on the CPU: each picture fitted to the program's size, the mix's part cut
+    /// out and scaled to the mix, then the transition between them. A shot's picture still
+    /// on the GPU is read back through `reads` (the mix's).
+    pub(super) fn make(self, reads: &MixReads) -> Frame {
+        let FollowingFrame {
+            size: (w, h),
+            prog,
+            program,
+            preview,
+            pattern,
+            kind,
+            position,
+        } = self;
+        #[cfg(not(feature = "gpu"))]
+        let _ = reads;
+        let crop = centre_crop(prog, (w, h));
+        let cut = |p: &Frame| -> Frame {
+            if (p.width, p.height) == prog {
+                p.scaled(crop, w, h)
+            } else {
+                p.fitted(prog.0, prog.1).scaled(crop, w, h)
+            }
+        };
+        let bus = |b: BusPicture| -> Frame {
+            match b {
+                BusPicture::Whole(Some(p)) => cut(&p),
+                BusPicture::Whole(None) => Frame::black(w, h),
+                #[cfg(feature = "gpu")]
+                BusPicture::Cut(f) if f.gpu.is_some() => read_kept(&f, reads),
+                BusPicture::Cut(f) => Arc::unwrap_or_clone(f),
+            }
+        };
+        let program = bus(program);
+        let Some(preview) = preview.map(bus) else {
+            return program;
+        };
+        match kind {
+            // (A mix while its pattern has no picture.)
+            Kind::Luma { soft, invert, .. } => match pattern {
+                Some(p) => compose::luma(&program, &preview, &cut(&p), soft, invert, position),
+                None => compose::transition(&program, &preview, Kind::Mix, position),
+            },
+            // (A stinger's clip plays on the program; the follower mixes as a dissolve.)
+            Kind::Stinger(_) => compose::transition(&program, &preview, Kind::Mix, position),
+            kind => compose::transition(&program, &preview, kind, position),
+        }
+    }
 }
 
 /// A crop as the GPU's layers take it.
@@ -538,6 +627,7 @@ impl SceneDrawer {
         #[cfg(feature = "gpu")]
         if self.gpu.is_some() {
             use crate::scene::{Item, ItemSource};
+            use idn_open_protocol::scale::Letterbox;
             let mut items = vec![Item::default()];
             let mut pics: Vec<Arc<Frame>> = Vec::new();
             for l in layers {
@@ -545,7 +635,7 @@ impl SceneDrawer {
                 let (crop, (pw, ph)) = l
                     .crop
                     .unwrap_or(((0.0, 0.0, 1.0, 1.0), (p.width, p.height)));
-                let (ox, oy, sw, sh) = crate::frame::fit_rect(pw, ph, w, h);
+                let (ox, oy, sw, sh) = Letterbox::fit(pw, ph, w, h, 1).rect();
                 items.push(Item {
                     source: ItemSource::Input(pics.len() as u32),
                     rect: (
@@ -582,7 +672,8 @@ impl SceneDrawer {
         #[cfg(feature = "gpu")]
         if self.gpu.is_some() {
             use crate::scene::{Item, ItemSource};
-            let (ox, oy, sw, sh) = crate::frame::fit_rect(p.width, p.height, w, h);
+            use idn_open_protocol::scale::Letterbox;
+            let (ox, oy, sw, sh) = Letterbox::fit(p.width, p.height, w, h, 1).rect();
             let items = [
                 Item::default(),
                 Item {
@@ -613,6 +704,126 @@ impl SceneDrawer {
 
 #[cfg(test)]
 mod following_tests {
+    use super::*;
+
+    /// A following mix's frame made on the CPU: the buses' pictures handed over as they came
+    /// (nothing is scaled where the frame clock composes), then each fitted to the program,
+    /// the mix's part cut and scaled, and the program's transition between them, at rest and
+    /// in every kind of transition; a bus with nothing on it is black.
+    #[test]
+    fn a_following_frame_is_made_after_the_clock_let_it_go() {
+        use crate::Direction;
+        let prog = (320, 180);
+        let (w, h) = (90, 160);
+        let sw = Switcher::start(SwitcherConfig {
+            name: "FollowingFrame".into(),
+            width: prog.0,
+            height: prog.1,
+            fps: (30, 1),
+            mdns: Some(false),
+            gpu: false,
+            ..Default::default()
+        })
+        .unwrap();
+        // One picture of the program's size, one of another size and shape, and a pattern.
+        let pictures = [(320, 180), (200, 180), (320, 180)];
+        let made: Vec<(u32, Arc<Frame>)> = pictures
+            .into_iter()
+            .enumerate()
+            .map(|(k, (pw, ph))| {
+                let id = sw.add_input(&format!("P{k}"), Source::Feed).unwrap();
+                let f = Arc::new(crate::frame::varied(pw, ph, k + 1, false));
+                store(&sw.slot(id).unwrap(), f.clone(), None);
+                (id, f)
+            })
+            .collect();
+        let [(a, pa), (b, pb), (pattern, pp)] = &made[..] else {
+            unreachable!("three pictures")
+        };
+        let inputs = sw.shared.inputs.lock_ok().clone();
+        let crop = centre_crop(prog, (w, h));
+        let cut = |p: &Frame| p.fitted(prog.0, prog.1).scaled(crop, w, h);
+        let luma = Kind::Luma {
+            pattern: *pattern,
+            soft: 0.1,
+            invert: true,
+        };
+        let kinds = [
+            (Kind::Mix, 0.0),
+            (Kind::Cut, 0.5),
+            (Kind::Mix, 0.25),
+            (Kind::Fade, 0.25),
+            (Kind::Fade, 0.75),
+            (Kind::Zoom, 0.5),
+            (Kind::Wipe(Direction::Right, 0.05), 0.5),
+            (Kind::Stinger(1), 0.5),
+            (luma, 0.5),
+        ];
+        let buses = [
+            (Some((*a, pa)), Some((*b, pb))),
+            (Some((*b, pb)), Some((*a, pa))),
+            (Some((*a, pa)), None),
+            (None, Some((*b, pb))),
+        ];
+        for (program, preview) in buses {
+            for (kind, position) in kinds {
+                let what = format!(
+                    "{:?} to {:?}, {kind:?} at {position}",
+                    program.map(|p| p.0),
+                    preview.map(|p| p.0)
+                );
+                let m = MixState {
+                    name: "Vertical".into(),
+                    slot: 0,
+                    width: w,
+                    height: h,
+                    program: program.map(|p| p.0),
+                    preview: preview.map(|p| p.0),
+                    kind,
+                    duration: 1.0,
+                    position,
+                    running: true,
+                    follow: true,
+                };
+                let mut drawer = SceneDrawer::default();
+                let at = (Instant::now(), prog);
+                let (scenes, views) = (BTreeMap::new(), BTreeMap::new());
+                let f = match compose_following(&m, &inputs, &scenes, &mut drawer, &views, at) {
+                    Following::ToMake(f) => f,
+                    Following::Made(_) => panic!("{what}: made on the frame clock"),
+                };
+                assert_eq!(f.size(), (w, h));
+                // The very pictures that came.
+                let came = |b: &BusPicture, p: Option<(u32, &Arc<Frame>)>| match (b, p) {
+                    (BusPicture::Whole(Some(f)), Some((_, p))) => Arc::ptr_eq(f, p),
+                    (BusPicture::Whole(None), None) => true,
+                    _ => false,
+                };
+                assert!(came(&f.program, program), "{what}: the program's picture");
+                let moving = position > 0.0 && kind != Kind::Cut;
+                assert_eq!(f.preview.is_some(), moving, "{what}");
+                assert!(
+                    f.preview.as_ref().is_none_or(|b| came(b, preview)),
+                    "{what}: the preview's picture"
+                );
+                let shown = |p: Option<(u32, &Arc<Frame>)>| {
+                    p.map_or_else(|| Frame::black(w, h), |(_, p)| cut(p))
+                };
+                let (from, to) = (shown(program), shown(preview));
+                let want = match kind {
+                    _ if !moving => from,
+                    Kind::Luma { soft, invert, .. } => {
+                        compose::luma(&from, &to, &cut(pp), soft, invert, position)
+                    }
+                    Kind::Stinger(_) => compose::transition(&from, &to, Kind::Mix, position),
+                    kind => compose::transition(&from, &to, kind, position),
+                };
+                let made = f.make(&MixReads::default());
+                assert!(made == want, "{what}: another picture");
+            }
+        }
+    }
+
     #[test]
     fn the_centre_in_another_shape() {
         let c = super::centre_crop((1920, 1080), (1080, 1920));

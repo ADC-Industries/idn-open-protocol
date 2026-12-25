@@ -390,16 +390,25 @@ impl Recorder {
         }
         self.owed.store(0, Ordering::Relaxed);
         let rate = f64::from(self.rate.max(1));
-        self.error.lock_ok().get_or_insert_with(|| {
-            format!(
-                "ended at {:.1} s: {:.1} s of sound was lost in one go (the machine slept, or \
-                 the desk or its disk hung), more than the {} s of silence written for a gap \
-                 (record_gap_max_s)",
-                self.position() as f64 / rate,
-                gap as f64 / rate,
-                self.gap_max / u64::from(self.rate.max(1)),
-            )
-        });
+        let why = format!(
+            "ended at {:.1} s: {:.1} s of sound was lost in one go (the machine slept, or \
+             the desk or its disk hung), more than the {} s of silence written for a gap \
+             (record_gap_max_s)",
+            self.position() as f64 / rate,
+            gap as f64 / rate,
+            self.gap_max / u64::from(self.rate.max(1)),
+        );
+        {
+            // An error the writer went on after is said with it; the one that ended the
+            // writer stays.
+            let mut error = self.error.lock_ok();
+            if !self.ended.load(Ordering::Acquire) {
+                *error = Some(match error.take() {
+                    Some(before) => format!("{why}; before that: {before}"),
+                    None => why,
+                });
+            }
+        }
         self.over.store(true, Ordering::Release);
     }
 
@@ -420,10 +429,17 @@ impl Recorder {
         (ns != NO_TIME).then_some(ns)
     }
 
-    /// What ended it before its stop, if anything did (a file that couldn't be written, a
-    /// gap too long: [`lost`](Self::lost)).
+    /// What went wrong with it, if anything did: what ended it before its stop (a file
+    /// that couldn't be written, a gap too long: [`lost`](Self::lost)), or, while
+    /// [`writing`](Self::writing), an error it goes on after (part of it may not be on the
+    /// disk).
     pub fn error(&self) -> Option<String> {
         self.error.lock_ok().clone()
+    }
+
+    /// Whether it still takes sound: not ended at an error, nor at a gap too long.
+    pub fn writing(&self) -> bool {
+        !self.ended.load(Ordering::Acquire) && !self.over.load(Ordering::Acquire)
     }
 
     /// Where it is: its folder, length, size, blocks dropped and any error.
@@ -580,12 +596,7 @@ impl Files<'_> {
                     fail(e);
                 }
                 *part += 1;
-                let stem = path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let next = path.with_file_name(format!("{stem} part {part}.wav"));
-                match wav_out(&next, rate, format) {
+                match wav_out(&part_path(path, *part), rate, format) {
                     Ok(n) => *w = n,
                     Err(e) => {
                         fail(e);

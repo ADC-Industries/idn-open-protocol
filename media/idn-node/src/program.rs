@@ -101,6 +101,8 @@ usage: idn-node run [--user] [--state DIR] [--endpoint PATH] [--panel-port N] [-
              single use, 10 minutes), where the site takes codes; waits for the answer.
              join --token IDNJ1-…: with an enrolment token, for a machine that reaches
              its Site Manager over the link (QUIC or a WebSocket, outbound only).
+             --token -: read from standard input, @FILE: from a file (neither shows in
+             process listings); join alone takes env IDN_JOIN_TOKEN.
   secret     secret set NAME --stdin: a secret the modules' settings name
              (${secret:NAME}), its value read from standard input (one line).
   module     module set NAME FILE: a module settings file (TOML; checked before it is
@@ -271,7 +273,13 @@ pub fn main_at(before: usize) -> ExitCode {
                 .collect::<Vec<_>>()
                 .as_slice()
             {
-                ["--token", token] => setup::join_token(&t, token),
+                // (`-`: from standard input; `@FILE`: from a file.)
+                ["--token", token] => idn_common::secret::from_argument(token)
+                    .and_then(|token| setup::join_token(&t, &token)),
+                [] | ["--token"] => match idn_common::switches::value("IDN_JOIN_TOKEN") {
+                    Some(token) => setup::join_token(&t, &token),
+                    None => args.fail("join CODE | join --token IDNJ1-…|-|@FILE"),
+                },
                 // "482 913" as two words, or one.
                 [first, ..] if !rest.iter().any(|w| w.starts_with("--")) => {
                     let _ = first;
@@ -442,10 +450,7 @@ fn run(mut args: idn_open_protocol::cli::Args) -> std::io::Result<()> {
     // The library's lines (the link, the local MQTT endpoint, the modules) into the
     // Node's log.
     idn_open_protocol::log::set_logger(crate::host::library_line);
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
+    let rt = idn_common::runtime::Builder::workers(2).build()?;
     rt.block_on(serve(place, panel_port, lan_port, None, api))
 }
 

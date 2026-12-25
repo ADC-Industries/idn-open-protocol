@@ -74,10 +74,17 @@ Use these; don't write another. Below the library, in `idn_common`:
 - **Saved files**: `fsutil::write` (whole or not at all, on disk), `write_private`,
   `write_quick`; read back with `fsutil::load_json` (serde) or `fsutil::load_saved` (any
   parser): a damaged file is set aside as `NAME.bad-SECS-PID-N` (the newest 5 kept) and
-  the `Err` logged, never read as "none" and then saved over. A file only people write and
+  the `Err` logged; one that can't be read stays where it is and is set aside only by the
+  next save, which fails if it can't be. A caller that refuses its request instead reads
+  with `fsutil::load_saved_in_place` and asks `fsutil::still_there` whether the file is
+  still there (refuse, never save) or was set aside. A file only people write and
   the program never saves (`asio.json`): `fsutil::load_json_readonly`, never moved, the
   `Err` (file, line, column) logged and the defaults used. A secret's file cleared:
   `fsutil::remove_set_asides` too.
+- **Speech models**: `speech::MODELS` (name, size, what each is for, its file's pin),
+  `speech::model(name)`, `speech::names()` for a refusal, `speech::models_dir(state)` for
+  their folder. Transcripts: `idn_voice_audio::transcribe` (feature `transcribe`) has the
+  types a transcriber and its askers share, and the askers' job queue (`queue::Queue`).
 - **Tests**: one that can't run here (no GPU, no database, no ffmpeg) says so with
   `testing::skip(need, why)` and returns (`testing::need_value` for a variable that names
   what it needs), never a silent `return` or an `eprintln!`; `testing::wait_until` /
@@ -95,7 +102,12 @@ Use these; don't write another. Below the library, in `idn_common`:
   that someone else chose: `fsutil::read_capped` (a size cap; never a device or FIFO).
 - **Text**: `text::percent_decode(s, plus_space)` (a URL's query or path);
   `text::url_host_only(s)` for an address in an error, a log or a status (its scheme and
-  host: a key may be in the rest).
+  host: a key may be in the rest); `text::url_masked` keeps the rest and hides the login,
+  the secret query values and an RTMP key, `text::url_parts` takes an address apart.
+- **Secrets**: `secret::Secret` for a password, token or key held in a field (hidden in
+  `Debug`, wiped when dropped, the plain string to serde); a public `String` field instead
+  gets a `Debug` of its own with `secret::Hidden` / `secret::hidden`, naming every field. A
+  secret given on a command line: `secret::from_argument` (`-`, `@FILE`).
 - **Windows services**: `service::run_service(name, state_dir, stop, body)` and
   `service::program_data(name)` (the service's ProgramData folder).
 - **Versions of peers**: `compat::Range { min, newest_series }.status(v)` (ok, too old,
@@ -115,7 +127,10 @@ Use these; don't write another. Below the library, in `idn_common`:
   `paths::set_programs_dir`), `paths::exe_name`; `paths::state_dir_or_temp()` for any
   state (Windows included), never a copy of the `LOCALAPPDATA` fallback.
 - **Tokio runtimes**: `runtime::build(name, workers)` (feature `tokio`) returning an
-  `OwnedRuntime` (shut down safely wherever it is dropped).
+  `OwnedRuntime` (shut down safely wherever it is dropped); `runtime::Builder` for one on the
+  calling thread, with a limit on its blocking threads, or kept for the whole program.
+- **A thread kept in a `Mutex<Option<JoinHandle>>`**: `worker::join_taken` waits for it with
+  the lock free.
 - **Logging**: `log::set_logger` / `log::log` is the one logger (the library's
   `idn_open_protocol::log` is it); `log::log_or_stderr` only for lines that must not
   vanish in a program that installs none. Library code never prints. A program that
@@ -147,7 +162,8 @@ In `idn_open_protocol`:
   `came_by_https` (a trusted proxy's word; whose word: `TrustedProxies`, `from_env()` for
   `IDN_TRUST_PROXY`, `trusts` as the check) and `same_origin` / `same_origin_by` (a
   change's Origin is this server), `Logins` (failed logins per address and name: every
-  login through `check` / `check_as`, never attempt, verify and succeeded by hand),
+  login through `check_in_turn` / `check_in_turn_async`, or `check` / `check_as` in a turn already
+  held, never attempt, verify and succeeded by hand),
   `check_password_rules` (a new password; checked when set, never when verifying), `PinLock` (a PIN's wrong tries: `check(|| …)`), `PasswordChecks` (the cap on
   Argon2 checks at once: `run(..).await`, `run_blocking`, `shared()`). These take any
   `web::Headers` (the library's `Request`, an axum `HeaderMap`).

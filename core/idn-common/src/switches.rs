@@ -311,11 +311,6 @@ pub const ALL: &[Switch] = &[
         "the napi package's tests (tests/helpers.mjs): the idn-fake-machine program to run",
     ),
     s(
-        "IDN_FFMPEG_LIB",
-        Test,
-        "profile rounds (scripts/dev/profile): the FFmpeg libraries' folder",
-    ),
-    s(
         "IDN_FILES_MAX_GB",
         Value,
         "Site Manager: all the large files it keeps, GiB (default 100); a new one beyond it refused",
@@ -426,6 +421,11 @@ pub const ALL: &[Switch] = &[
         "IDN_INPUT_RECORD",
         Test,
         "remote input recorded, not sent to the screen (tests)",
+    ),
+    s(
+        "IDN_JOIN_TOKEN",
+        Secret,
+        "idn-node join: the enrolment token when join is given none",
     ),
     s(
         "IDN_KEY_PASSPHRASE",
@@ -915,6 +915,11 @@ pub const ALL: &[Switch] = &[
         "IDN_STORE",
         Secret,
         "Site Manager: the store: unset or `redb` (site.redb), a postgres:// URL or a key=value connection string (idn-store.md §ST.10)",
+    ),
+    s(
+        "IDN_STORE_ANSWER_TIMEOUT",
+        Value,
+        "Site Manager: seconds a call to the Postgres store waits before the server is asked whether it is still there; one that doesn't answer that in about 3 s is taken as gone and every call fails at once until it does, a slow statement is waited for (default 5; 0: never asked)",
     ),
     s(
         "IDN_STORE_CA",

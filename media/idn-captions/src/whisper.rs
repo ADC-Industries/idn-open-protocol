@@ -47,7 +47,7 @@ pub(crate) struct Segment {
 }
 
 /// The language whisper finds for itself, asked for as a pass's language.
-pub(crate) const AUTO: &str = "auto";
+pub(crate) use idn_voice_audio::transcribe::AUTO;
 
 /// Asked during a pass whether to stop it.
 pub(crate) type Abort = Arc<dyn Fn() -> bool + Send + Sync>;

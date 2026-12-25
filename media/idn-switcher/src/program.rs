@@ -292,9 +292,7 @@ fn run(args: Vec<String>) {
             }
             "--cpu" => cfg.gpu = false,
             "--local-feeds" => cfg.data_access.local = true,
-            "--local-cue-web" => {
-                crate::show::LOCAL_CUE_WEB.store(true, std::sync::atomic::Ordering::Relaxed)
-            }
+            "--local-cue-web" => cfg.local_cue_web = true,
             "--recordings" => recordings = Some(it.value::<String>(&a).into()),
             "--lan-port" => lan_port = it.value(&a),
             "--no-lan" => no_lan = true,
@@ -385,7 +383,7 @@ fn run(args: Vec<String>) {
         std::process::exit(1)
     });
     // Its settings copied once a day, 14 days kept (idn-node.md §N.42).
-    idn_common::fsutil::keep_daily_settings_copies(svc.folder());
+    idn_common::fsutil::keep_daily_settings_copies(svc.dir());
     // The network's front: the password's logins, and the site's tokens (with a Node).
     let tokens = ((with_node || look_for_node) && !no_lan).then(|| svc.token_check_to_come());
     // A password under the minimum is refused, but the program runs on (a service that

@@ -50,6 +50,11 @@ impl SiteManager {
         let (events, _) = broadcast::channel(1024);
         let (broker, hooks, journal, broker_db) =
             broker_at_start(&cfg, parts.journal, &store, &backend)?;
+        let topics = match parts.topics {
+            Some(t) => t,
+            None => crate::topics::Topics::open(&store)?,
+        };
+        topics.take_published(&broker)?;
         // The databases opened here, watched by `closed_probe` (a store given is the
         // host's, closed by it).
         let site_db = opened_here.then(|| store.probe());
@@ -87,9 +92,11 @@ impl SiteManager {
             tunnel: Arc::new(Mutex::new(None)),
             tunnel_url: Mutex::new(None),
             rt: tokio::runtime::Handle::current(),
+            topics,
             new_records: Mutex::new(()),
             keys_noted: Default::default(),
             enrolling: Mutex::new(std::collections::HashSet::new()),
+            unlinked: Mutex::new(None),
             online: Mutex::new(HashMap::new()),
             settings_owed: Mutex::new(HashMap::new()),
             settings_one: Mutex::new(HashMap::new()),

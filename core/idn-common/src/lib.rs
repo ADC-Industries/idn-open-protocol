@@ -1,11 +1,13 @@
 //! Small pieces every IDN program shares, below the protocol library (which uses them
 //! too): saving files safely ([`fsutil`]), where a program keeps its state ([`paths`]),
 //! real-time threads for sound ([`rt`]), JPEG pictures ([`jpeg`]), sizes, on/off and
-//! base64 ([`text`]), hex ([`hex`]), `io::Error`s by kind ([`err`]), why something was
+//! base64 ([`text`]), secrets that never show in a debug line ([`secret`]), hex ([`hex`]),
+//! `io::Error`s by kind ([`err`]), why something was
 //! refused as a fixed word, and the error that carries it ([`code`]), retry waits
 //! ([`backoff`]), the one logger ([`log`]), whether a peer's version works with this
 //! program's ([`compat`]), running helper programs, started again when they stop
-//! ([`supervisor`]), where IDN's programs are ([`paths`]), and owned tokio runtimes
+//! ([`supervisor`]), where IDN's programs are ([`paths`]), the speech-to-text models offered
+//! ([`speech`]), and owned tokio runtimes
 //! (`runtime`, feature `tokio`), and the guard that keeps a panic of ours from ending the
 //! program that called us ([`entry`]). Only the standard library, the system's own interfaces
 //! and serde_json (saved files): nothing here is worth a heavy dependency. `STYLE.md`
@@ -40,8 +42,10 @@ pub mod rt;
 #[cfg(feature = "tokio")]
 pub mod runtime;
 pub mod screens;
+pub mod secret;
 pub mod service;
 pub mod shm;
+pub mod speech;
 pub mod supervisor;
 pub mod switches;
 pub mod sync;

@@ -49,7 +49,7 @@ impl DeviceRole {
 }
 
 /// Settings for [`Enrollment::start`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EnrollmentConfig {
     /// The IDN Discovery Server that hosts the site authority (`host` or `host:port`).
     pub discovery_server: String,
@@ -62,6 +62,27 @@ pub struct EnrollmentConfig {
     /// The site passphrase: if set, the device joins without anyone approving it (and can
     /// still be revoked on its own). Also enables `secure/1` with devices outside the site.
     pub passphrase: Option<String>,
+}
+
+impl std::fmt::Debug for EnrollmentConfig {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            discovery_server,
+            state_dir,
+            name,
+            role,
+            passphrase: _,
+        } = self;
+        f.debug_struct("EnrollmentConfig")
+            .field("discovery_server", discovery_server)
+            .field("state_dir", state_dir)
+            .field("name", name)
+            .field("role", role)
+            .field("passphrase", &idn_common::secret::hidden(&self.passphrase))
+            .finish()
+    }
 }
 
 /// A site audio transmitter as its authority lists it (§E.12.12).

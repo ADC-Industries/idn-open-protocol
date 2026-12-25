@@ -205,6 +205,17 @@ impl Show {
                "cues": self.cues.iter().map(Cue::to_json).collect::<Vec<_>>()})
     }
 
+    /// The show's version: a hash of its content (what `show_set`'s and the cue edits'
+    /// `if_version` is checked against), at most 2^53 (exact in JavaScript).
+    pub fn version(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in self.to_json().to_string().bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h & ((1 << 53) - 1)
+    }
+
     /// A saved show read back: an action this build can't read (an older build's file
     /// with a newer action, a check added since) is left out of its cue and named in the
     /// notes, rather than the whole show lost.
@@ -274,11 +285,15 @@ impl Show {
 /// Where a show is: the cue last fired and the one Go fires next (standby).
 #[derive(Debug, Clone, Default)]
 pub struct Runner {
+    /// The show: replaced, rearranged and renamed by the calls here, which keep
+    /// [`version`](Self::version) right.
     pub show: Show,
     /// The cue last fired, and when.
     pub current: Option<(usize, Instant)>,
     /// The cue Go fires (`None`: the end).
     pub next: Option<usize>,
+    /// The show's version, once asked for.
+    version: Option<u64>,
 }
 
 impl Runner {
@@ -289,7 +304,20 @@ impl Runner {
             show,
             current: None,
             next,
+            version: None,
         }
+    }
+
+    /// [`Show::version`] of the show here, worked out once for each edit (every look at the
+    /// state asks for it).
+    pub fn version(&mut self) -> u64 {
+        *self.version.get_or_insert_with(|| self.show.version())
+    }
+
+    /// The show called `name` from now on.
+    pub fn rename(&mut self, name: String) {
+        self.show.name = name;
+        self.version = None;
     }
 
     fn playable_from(show: &Show, k: usize) -> Option<usize> {
@@ -331,6 +359,7 @@ impl Runner {
     pub fn replace(&mut self, show: Show) {
         let n = show.cues.len();
         self.show = show;
+        self.version = None;
         self.current = self.current.filter(|(k, _)| *k < n);
         self.next = match self.next {
             Some(k) if k < n => Self::playable_from(&self.show, k),
@@ -365,6 +394,7 @@ impl Runner {
             }
         };
         self.show = show;
+        self.version = None;
     }
 
     /// The current cue's follow time has passed: Go now.
@@ -398,24 +428,14 @@ pub(crate) const ADDRESS_WHOLE: &str = "address_whole";
 /// The commands that change where the switcher connects, and the credentials it keeps:
 /// saved stream destinations (their stream keys); the Planning Center token; and the one
 /// that answers a masked address whole.
-pub const ADMIN_COMMANDS: &[&str] = &[
-    ADDRESS_WHOLE,
-    "destination_save",
-    "destination_remove",
-    "pco_login",
-    "pco_logout",
-];
+pub const ADMIN_COMMANDS: &[&str] = &crate::service::ADMIN_NAMES;
 
 /// Whether a cue's switcher action may run `command`: not the show's own (`cue_*`,
 /// `show_*`), Planning Center's, nor an administrator's ([`ADMIN_COMMANDS`]: a show is
 /// saved data, and loading one must not change where the switcher connects, nor firing one
-/// bring out a stream key).
+/// bring out a stream key). The command table says which.
 pub fn cue_may_run(command: &str) -> Result<(), String> {
-    if command.starts_with("cue_")
-        || command.starts_with("show_")
-        || command.starts_with("pco_")
-        || ADMIN_COMMANDS.contains(&command)
-    {
+    if crate::service::barred_from_cues(command) {
         return Err(format!(
             "a cue can't run {command} (the show's own or an administrator's command)"
         ));
@@ -424,8 +444,9 @@ pub fn cue_may_run(command: &str) -> Result<(), String> {
 }
 
 /// Runs a mixer (by `url`), web or OSC action (the switcher's own, and a desk's by name,
-/// are the caller's: [`crate::Switcher::desk_snapshot`]).
-pub fn run_external(a: &Action) -> Result<(), String> {
+/// are the caller's: [`crate::Switcher::desk_snapshot`]). `local`: a web or OSC action may
+/// go to this machine ([`crate::SwitcherConfig::local_cue_web`]).
+pub fn run_external(a: &Action, local: bool) -> Result<(), String> {
     match a {
         Action::Switcher { .. } => Err("a switcher action runs in the switcher".into()),
         Action::Mixer { desk, .. } if !desk.is_empty() => {
@@ -447,18 +468,8 @@ pub fn run_external(a: &Action) -> Result<(), String> {
                 }
             }
         }
-        Action::Http { method, url, body } => http_action(
-            method,
-            url,
-            body,
-            LOCAL_CUE_WEB.load(std::sync::atomic::Ordering::Relaxed),
-        ),
-        Action::Osc { to, path, args } => osc_action(
-            to,
-            path,
-            args,
-            LOCAL_CUE_WEB.load(std::sync::atomic::Ordering::Relaxed),
-        ),
+        Action::Http { method, url, body } => http_action(method, url, body, local),
+        Action::Osc { to, path, args } => osc_action(to, path, args, local),
     }
 }
 
@@ -477,12 +488,6 @@ fn desk_address(url: &str) -> Result<(), String> {
     }
     Ok(())
 }
-
-/// Whether a cue's web request or OSC message may go to this machine (`idn-switcher
-/// --local-cue-web`: a presentation program on the same PC). Off by default: any API
-/// client that may change the show could otherwise send requests to this machine's own
-/// services (OSC too).
-pub static LOCAL_CUE_WEB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A cue's web request: its address never this machine's unless `local`.
 fn http_action(method: &str, url: &str, body: &str, local: bool) -> Result<(), String> {

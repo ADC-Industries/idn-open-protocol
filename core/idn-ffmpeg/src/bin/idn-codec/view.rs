@@ -12,7 +12,13 @@ pub(super) fn view(mut args: idn_open_protocol::cli::Args) {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--port" => port = args.value("--port"),
-            "--password" => cfg.password = Some(args.value("--password")),
+            "--password" => {
+                let v: String = args.value("--password");
+                cfg.password = Some(
+                    idn_common::secret::from_argument(&v)
+                        .unwrap_or_else(|e| args.fail(&format!("--password: {e}"))),
+                );
+            }
             "--mbps" => cfg.mbps_1080p = Some(args.value("--mbps")),
             "--discovery-server" => cfg.discovery_server = Some(args.value("--discovery-server")),
             "--seconds" => secs = args.value("--seconds"),

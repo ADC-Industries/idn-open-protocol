@@ -128,7 +128,7 @@ pub(super) async fn list(
     headers: HeaderMap,
     Query(q): Query<MarkersQuery>,
 ) -> Response {
-    if let Err(e) = admin(&v, &headers) {
+    if let Err(e) = admin(&v, &headers).await {
         return e;
     }
     let r = tokio::task::spawn_blocking(move || {
@@ -152,7 +152,7 @@ pub(super) async fn list(
             for r in v.hub.store.sos_records(since, until).map_err(fail)? {
                 if handset
                     .as_ref()
-                    .is_none_or(|(id, _, _)| r.raised.handset_id() == Some(id.as_str()))
+                    .is_none_or(|h| r.raised.handset_id() == Some(h.id.as_str()))
                     && conversation
                         .as_ref()
                         .is_none_or(|c| r.from_id.as_ref() == Some(c))
@@ -168,12 +168,12 @@ pub(super) async fn list(
                 .messages_between(since, until, channel)
                 .map_err(fail)?
             {
-                let from_it = handset.as_ref().is_none_or(|(id, name, key)| {
-                    m.handset_id.as_deref() == Some(id.as_str())
-                        || m.handset
-                            .as_deref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                        || m.from_id.as_deref() == Some(key.as_str())
+                let from_it = handset.as_ref().is_none_or(|h| {
+                    h.sent(
+                        m.handset_id.as_deref(),
+                        m.handset.as_deref(),
+                        m.from_id.as_deref(),
+                    )
                 });
                 if from_it && (conversation.is_none() || m.conversation == conversation) {
                     out.push((m.time_ms, format!("msg:{:020}", m.seq), message_marker(&m)));
@@ -234,7 +234,7 @@ pub(super) async fn add(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
+    let who = match admin(&v, &headers).await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -306,7 +306,7 @@ pub(super) async fn remove(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
+    let who = match admin(&v, &headers).await {
         Ok(u) => u,
         Err(e) => return e,
     };

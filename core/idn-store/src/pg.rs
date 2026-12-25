@@ -18,9 +18,12 @@
 //!   key's index in order (bytea compares as bytes, the order redb sorts in), and a new
 //!   logical table needs no migration.
 //! - TLS as the URL's `sslmode` asks ([`super::pgtls`]), or none over a Unix socket.
+//! - A server that is gone without a word is noticed in seconds ([`super::reach`]): every
+//!   call then fails at once until it answers again.
 
 use super::files::FileSeen;
 use super::pgtls;
+use super::reach::{self, Reach};
 use idn_common::backoff::Backoff;
 use idn_common::sync::{CondvarOk as _, LockOk as _};
 use postgres::config::SslMode;
@@ -30,9 +33,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 /// Reader connections a store keeps. Most reads are short (a few rows by key), but a long
@@ -74,17 +77,30 @@ const LOCK_WAIT_AGAIN: Duration = Duration::from_secs(180);
 const LOCK_RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// TCP keepalives on the store's connections when the URL doesn't set them: a connection
-/// whose other end is gone (a NAT that dropped it) is noticed in about a minute, not the
+/// whose other end is gone (a NAT that dropped it) is noticed in about ten seconds, not the
 /// system's two hours. Idle time before the first probe, the time between probes, and
-/// the probes unanswered before the connection is given up.
-const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// the probes unanswered before the connection is given up. (A server busy with a slow
+/// statement answers them: its system does.)
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(5);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
 const KEEPALIVE_RETRIES: u32 = 3;
 
 /// How long data sent may go unacknowledged before the connection is given up (Linux's
 /// TCP_USER_TIMEOUT), when the URL doesn't say: a statement sent on a dead connection
 /// fails instead of waiting for the system's retransmissions (about 15 minutes).
-const USER_TIMEOUT: Duration = Duration::from_secs(60);
+const USER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a call waits before the server is asked whether it is still there, when
+/// `IDN_STORE_ANSWER_TIMEOUT` doesn't say ([`answer_timeout`]).
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a call waits before the server is asked whether it is still there
+/// ([`super::reach`]): `IDN_STORE_ANSWER_TIMEOUT` in seconds (0: never asked), else
+/// [`ANSWER_TIMEOUT`].
+fn answer_timeout(log_name: Option<&str>) -> Option<Duration> {
+    let given = idn_common::switches::value("IDN_STORE_ANSWER_TIMEOUT");
+    seconds("IDN_STORE_ANSWER_TIMEOUT", given, ANSWER_TIMEOUT, log_name)
+}
 
 /// The longest one statement of the writer may run when `IDN_STORE_STATEMENT_TIMEOUT`
 /// doesn't say ([`statement_timeout`]): the store's statements are short, so one this
@@ -94,8 +110,25 @@ const STATEMENT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The writer's statement timeout: `IDN_STORE_STATEMENT_TIMEOUT` in seconds (0: none),
 /// else [`STATEMENT_TIMEOUT`].
 fn statement_timeout(log_name: Option<&str>) -> Option<Duration> {
-    let Some(v) = idn_common::switches::value("IDN_STORE_STATEMENT_TIMEOUT") else {
-        return Some(STATEMENT_TIMEOUT);
+    let given = idn_common::switches::value("IDN_STORE_STATEMENT_TIMEOUT");
+    seconds(
+        "IDN_STORE_STATEMENT_TIMEOUT",
+        given,
+        STATEMENT_TIMEOUT,
+        log_name,
+    )
+}
+
+/// The switch `name`'s value `given`, a number of seconds (0: `None`); `default` when it
+/// isn't set, or isn't a number (said in the log).
+fn seconds(
+    name: &str,
+    given: Option<String>,
+    default: Duration,
+    log_name: Option<&str>,
+) -> Option<Duration> {
+    let Some(v) = given else {
+        return Some(default);
     };
     match v.trim().parse::<u64>() {
         Ok(0) => None,
@@ -104,11 +137,11 @@ fn statement_timeout(log_name: Option<&str>) -> Option<Duration> {
             idn_common::log::log_as(
                 log_name,
                 &format!(
-                    "store: IDN_STORE_STATEMENT_TIMEOUT {v:?} is not a number of seconds: using {}",
-                    STATEMENT_TIMEOUT.as_secs()
+                    "store: {name} {v:?} is not a number of seconds: using {}",
+                    default.as_secs()
                 ),
             );
-            Some(STATEMENT_TIMEOUT)
+            Some(default)
         }
     }
 }
@@ -153,7 +186,7 @@ static UNCHECKED_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// Where the store is, in Postgres.
 #[derive(Clone)]
 pub struct PgConfig {
-    url: String,
+    pub(super) url: String,
     schema: String,
     migrate: bool,
     program: String,
@@ -401,59 +434,73 @@ fn unanswered() -> io::Error {
     )
 }
 
+/// `f`, which may wait: on a worker thread of a tokio runtime the runtime is told first
+/// (`block_in_place`), so its other tasks go on meanwhile on another thread. (With every
+/// worker waiting for a database that was gone, not even a page that needs no database was
+/// answered.) Not to be called while a `LocalSet` is polled on a runtime of several
+/// threads; no part of IDN uses one.
+fn off_runtime<R>(f: impl FnOnce() -> R) -> R {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
 /// A connection: its thread takes jobs in order.
 #[derive(Clone)]
 pub(super) struct Conn {
-    jobs: mpsc::Sender<Job>,
+    cfg: Arc<PgConfig>,
+    writer: bool,
+    n: usize,
+    /// Its thread now, the same for every clone.
+    seat: Arc<Mutex<Seat>>,
     closing: Closing,
+    /// Whether the server is there: the store's.
+    reach: Arc<Reach>,
     /// A call was given up as the store closes: its thread may be held by the database
     /// still, so no other is made.
     silent: Arc<AtomicBool>,
 }
 
+/// The thread a connection is on: another one takes its place when the server went while it
+/// waited for an answer ([`Conn::leave`]).
+struct Seat {
+    jobs: mpsc::Sender<Job>,
+    /// Goes up with each thread.
+    turn: u64,
+    /// The thread's own [`Worker::backend`].
+    backend: Arc<AtomicI32>,
+}
+
 impl Conn {
-    fn spawn(cfg: Arc<PgConfig>, writer: bool, n: usize, closing: &Closing) -> io::Result<Conn> {
-        let (tx, rx) = mpsc::channel::<Job>();
-        let mut w = Worker {
+    fn spawn(
+        cfg: Arc<PgConfig>,
+        writer: bool,
+        n: usize,
+        closing: &Closing,
+        reach: &Arc<Reach>,
+    ) -> io::Result<Conn> {
+        let backend = Arc::new(AtomicI32::new(0));
+        let w = Worker::new(&cfg, writer, closing, reach, backend.clone());
+        let jobs = w.start(n)?;
+        Ok(Conn {
             cfg,
             writer,
+            n,
+            seat: Arc::new(Mutex::new(Seat {
+                jobs,
+                turn: 0,
+                backend,
+            })),
             closing: closing.clone(),
-            down: None,
-            down_waits: Backoff::new(DOWN_FIRST, DOWN_MOST).jitter(0.25),
-            client: None,
-            backend: None,
-            stmts: HashMap::new(),
-            in_tx: false,
-            failed: false,
-        };
-        std::thread::Builder::new()
-            .name(if writer {
-                "idn-store-pg-w".to_owned()
-            } else {
-                format!("idn-store-pg-r{n}")
-            })
-            .spawn(move || {
-                // Ends when every sender is gone (the store dropped); the client closes
-                // with it.
-                for job in rx {
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut w)));
-                    if r.is_err() {
-                        // A state half changed: the connection starts again.
-                        w.client = None;
-                        w.stmts.clear();
-                        w.in_tx = false;
-                    }
-                }
-            })?;
-        Ok(Conn {
-            jobs: tx,
-            closing: closing.clone(),
+            reach: reach.clone(),
             silent: Arc::default(),
         })
     }
 
-    /// Runs `f` on the connection's thread and waits for it: as long as it takes, or while
-    /// the store closes as long as [`Limits`] say.
+    /// Runs `f` on the connection's thread and waits for it: as long as it takes while the
+    /// server is there ([`Reach`]), or while the store closes as long as [`Limits`] say.
     fn call<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Worker) -> io::Result<R> + Send + 'static,
@@ -470,28 +517,86 @@ impl Conn {
     ) -> io::Result<R> {
         let began = Instant::now();
         let limits = || *self.closing.lock_ok();
-        if self.silent.load(Ordering::SeqCst) || limits().is_some_and(|l| began >= l.until) {
+        let closing = limits();
+        if self.silent.load(Ordering::SeqCst) || closing.is_some_and(|l| began >= l.until) {
             return Err(unanswered());
         }
+        // While the store closes, each connection asks for itself (nothing comes after it).
+        let changes = match self.reach.begin() {
+            Ok(n) => n,
+            Err(_) if closing.is_some() => self.reach.changes(),
+            Err(e) => return Err(e),
+        };
         let (tx, rx) = mpsc::sync_channel(1);
-        self.jobs
-            .send(Box::new(move |w: &mut Worker| {
-                let _ = tx.send(f(w));
-            }))
-            .map_err(|_| lost())?;
+        let turn = {
+            let seat = self.seat.lock_ok();
+            seat.jobs
+                .send(Box::new(move |w: &mut Worker| {
+                    let _ = tx.send(f(w));
+                }))
+                .map_err(|_| lost())?;
+            seat.turn
+        };
+        // Most answers are here at once: only a longer wait is told to the runtime.
+        match rx.recv_timeout(CLOSING_LOOK) {
+            Ok(r) => return r,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(lost()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
         let more = CLOSING_PER_MB.mul_f64(bytes as f64 / (1 << 20) as f64);
-        loop {
-            match rx.recv_timeout(CLOSING_LOOK) {
-                Ok(r) => return r,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(lost()),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+        off_runtime(|| {
+            loop {
+                if let Some(l) = limits() {
+                    if Instant::now() >= l.until.min(began.max(l.from) + l.call + more) {
+                        self.silent.store(true, Ordering::SeqCst);
+                        return Err(unanswered());
+                    }
+                } else if self.reach.changes() != changes {
+                    // (Answered just before the server went.)
+                    if let Ok(r) = rx.try_recv() {
+                        return r;
+                    }
+                    self.leave(turn);
+                    return Err(self.reach.error());
+                } else {
+                    self.reach.wonder(began.elapsed());
+                }
+                match rx.recv_timeout(CLOSING_LOOK) {
+                    Ok(r) => return r,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Err(lost()),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
             }
-            if let Some(l) = limits()
-                && Instant::now() >= l.until.min(began.max(l.from) + l.call + more)
-            {
-                self.silent.store(true, Ordering::SeqCst);
-                return Err(unanswered());
-            }
+        })
+    }
+
+    /// The thread of `turn` is held by a server that is gone: a new one takes its place, and
+    /// the old one ends by itself when its connection does, or when the server answers after
+    /// all. A transaction that was open is lost with it.
+    fn leave(&self, turn: u64) {
+        let mut seat = self.seat.lock_ok();
+        if seat.turn != turn {
+            return;
+        }
+        // (The old session may hold the schema's lock still.)
+        let backend = Arc::new(AtomicI32::new(seat.backend.load(Ordering::SeqCst)));
+        let mut w = Worker::new(
+            &self.cfg,
+            self.writer,
+            &self.closing,
+            &self.reach,
+            backend.clone(),
+        );
+        // What is asked of that transaction now, its commit too, fails.
+        w.in_tx = true;
+        w.failed = true;
+        // (No thread to be had: the old one stays, and what is asked of it waits its turn.)
+        if let Ok(jobs) = w.start(self.n) {
+            *seat = Seat {
+                jobs,
+                turn: turn + 1,
+                backend,
+            };
         }
     }
 }
@@ -504,13 +609,20 @@ pub(super) struct Worker {
     /// ended (nothing comes after it).
     closing: Closing,
     /// The last connection couldn't be opened: until when calls fail at once, and why.
-    down: Option<(Instant, io::ErrorKind, String)>,
+    /// ([`Reach::changes`] then: a server that went or came back since is tried at once.)
+    down: Option<(Instant, io::ErrorKind, String, u64)>,
     /// How long they do, growing while the database stays away.
     down_waits: Backoff,
     client: Option<Client>,
-    /// The writer's last session on the server (its process id), once it has had one:
-    /// connecting again, that session may still hold the schema's lock.
-    backend: Option<i32>,
+    /// Whether the server is there (held weakly: a thread the server holds doesn't keep it
+    /// asked).
+    reach: Weak<Reach>,
+    /// [`Reach::changes`] when the client connected: one from before the server went is not
+    /// used again.
+    changes: u64,
+    /// The writer's last session on the server (its process id), once it has had one (0:
+    /// none): connecting again, that session may still hold the schema's lock.
+    backend: Arc<AtomicI32>,
     /// Statements prepared on this connection, by their text.
     stmts: HashMap<String, Statement>,
     in_tx: bool,
@@ -524,18 +636,93 @@ fn quote_ident(s: &str) -> String {
 }
 
 impl Worker {
+    fn new(
+        cfg: &Arc<PgConfig>,
+        writer: bool,
+        closing: &Closing,
+        reach: &Arc<Reach>,
+        backend: Arc<AtomicI32>,
+    ) -> Worker {
+        Worker {
+            cfg: cfg.clone(),
+            writer,
+            closing: closing.clone(),
+            down: None,
+            down_waits: Backoff::new(DOWN_FIRST, DOWN_MOST).jitter(0.25),
+            client: None,
+            reach: Arc::downgrade(reach),
+            changes: reach.changes(),
+            backend,
+            stmts: HashMap::new(),
+            in_tx: false,
+            failed: false,
+        }
+    }
+
+    /// Its thread, which takes the jobs sent (`n`: a reader's number, for its name).
+    fn start(mut self, n: usize) -> io::Result<mpsc::Sender<Job>> {
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name(if self.writer {
+                "idn-store-pg-w".to_owned()
+            } else {
+                format!("idn-store-pg-r{n}")
+            })
+            .spawn(move || {
+                let w = &mut self;
+                // Ends when every sender is gone (the store dropped); the client closes
+                // with it.
+                for job in rx {
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(w)));
+                    if r.is_err() {
+                        // A state half changed: the connection starts again.
+                        w.client = None;
+                        w.stmts.clear();
+                        w.in_tx = false;
+                    }
+                }
+            })?;
+        Ok(tx)
+    }
+
+    /// [`Reach::changes`] now.
+    fn changes_now(&self) -> u64 {
+        self.reach.upgrade().map_or(self.changes, |r| r.changes())
+    }
+
+    /// The connection was lost, or couldn't be made: is the server there at all?
+    fn doubt(&self) {
+        if let Some(r) = self.reach.upgrade() {
+            r.doubt();
+        }
+    }
+
+    /// Lets go of a connection from before the server went: its other end may be gone, and
+    /// a statement on it would wait to find that out.
+    fn let_go_if_old(&mut self) {
+        if self.client.is_some() && self.changes != self.changes_now() {
+            self.client = None;
+            self.stmts.clear();
+            self.in_tx = false;
+            self.failed = false;
+        }
+    }
+
     /// A new connection, unless the last try failed a moment ago ([`DOWN_FIRST`]): then
     /// that failure again, at once.
     fn connect(&mut self) -> io::Result<()> {
         self.client = None;
         self.stmts.clear();
         self.in_tx = false;
-        if let Some((until, kind, why)) = &self.down
+        let changes = self.changes_now();
+        if let Some((until, kind, why, then)) = &self.down
             && Instant::now() < *until
+            && *then == changes
             && self.closing.lock_ok().is_none()
         {
             return Err(io::Error::new(*kind, why.clone()));
         }
+        self.changes = changes;
         let r = self.open();
         match &r {
             Ok(()) => {
@@ -544,7 +731,8 @@ impl Worker {
             }
             Err(e) => {
                 let until = Instant::now() + self.down_waits.next();
-                self.down = Some((until, e.kind(), e.to_string()));
+                self.down = Some((until, e.kind(), e.to_string(), changes));
+                self.doubt();
             }
         }
         r
@@ -560,6 +748,9 @@ impl Worker {
             c.application_name(&self.cfg.program);
         }
         tune_tcp(&mut c);
+        if let Some(r) = self.reach.upgrade() {
+            r.at(reach::places(&c));
+        }
         // A statement timeout the URL sets (`options=-c statement_timeout=…`) is kept.
         let own_timeout = c
             .get_options()
@@ -608,7 +799,7 @@ impl Worker {
 
     /// The writer's session settings once it holds the lock: the server's own keepalives
     /// on this session (so that a session whose client is gone ends, and its lock with
-    /// it, in about a minute rather than the server's system default), the statement
+    /// it, in about ten seconds rather than the server's system default), the statement
     /// timeout, and the session's process id kept for connecting again.
     fn writer_session(&mut self, c: &mut Client, own_timeout: bool) -> io::Result<()> {
         // Settable per session; a server (or pooler) that refuses them keeps its own.
@@ -623,10 +814,10 @@ impl Worker {
             c.batch_execute(&format!("SET statement_timeout = {}", t.as_millis()))
                 .map_err(pg_err)?;
         }
-        self.backend = c
+        let pid = c
             .query_one("SELECT pg_backend_pid()", &[])
-            .and_then(|r| r.try_get(0))
-            .ok();
+            .and_then(|r| r.try_get(0));
+        self.backend.store(pid.unwrap_or(0), Ordering::SeqCst);
         Ok(())
     }
 
@@ -637,7 +828,7 @@ impl Worker {
         // lost connection, the lock is most likely this writer's own old session's, which
         // the server ends only when it notices the connection gone: then the writer asks
         // the server to end that session, and keeps trying for longer.
-        let again = self.backend;
+        let again = Some(self.backend.load(Ordering::SeqCst)).filter(|pid| *pid != 0);
         let start = std::time::Instant::now();
         let until = start
             + if again.is_some() {
@@ -779,6 +970,7 @@ impl Worker {
 
     /// A transaction begun, connecting (again) first if needed.
     fn begin(&mut self, write: bool) -> io::Result<()> {
+        self.let_go_if_old();
         if self.in_tx {
             // Left open by a caller that went away: never carried into the next.
             let _ = self.end(false);
@@ -842,6 +1034,12 @@ impl Worker {
 
     /// Connected, for statements outside a transaction (each its own).
     fn ensure(&mut self) -> io::Result<()> {
+        self.let_go_if_old();
+        if self.in_tx {
+            // Left open by one that couldn't end it (the server was away): a statement of
+            // its own is never part of it.
+            let _ = self.end(false);
+        }
         if self.client.as_ref().is_none_or(|c| c.is_closed()) {
             self.connect()?;
         }
@@ -866,6 +1064,7 @@ impl Worker {
                 if closed {
                     self.client = None;
                     self.stmts.clear();
+                    self.doubt();
                 }
                 Err(pg_err(e))
             }
@@ -1186,23 +1385,26 @@ pub(crate) struct Pg {
     files_keys: Box<(Option<crate::files::Sealer>, Option<crate::files::Sealer>)>,
     /// How long calls may take, once the store is being closed.
     closing: Closing,
+    /// Whether the server is there.
+    reach: Arc<Reach>,
 }
 
 impl Pg {
     pub(crate) fn open(cfg: &PgConfig) -> io::Result<Pg> {
         let cfg = Arc::new(cfg.clone());
         let closing = Closing::default();
+        let reach = Reach::new(cfg.clone(), answer_timeout(cfg.log_name.as_deref()));
         // The writer first: its lock and the schema's check fail the start before any
         // reader connects.
-        let writer = Conn::spawn(cfg.clone(), true, 0, &closing)?;
+        let writer = Conn::spawn(cfg.clone(), true, 0, &closing, &reach)?;
         writer.call(|w| w.ensure())?;
         let mut readers = Vec::with_capacity(READERS);
         for n in 0..READERS {
-            let r = Conn::spawn(cfg.clone(), false, n, &closing)?;
+            let r = Conn::spawn(cfg.clone(), false, n, &closing, &reach)?;
             r.call(|w| w.ensure())?;
             readers.push(r);
         }
-        let in_write = Conn::spawn(cfg.clone(), false, READERS, &closing)?;
+        let in_write = Conn::spawn(cfg.clone(), false, READERS, &closing, &reach)?;
         let files_keys = Box::new((
             cfg.files_key.as_ref().map(crate::files::Sealer::new),
             cfg.files_key_old.as_ref().map(crate::files::Sealer::new),
@@ -1225,6 +1427,7 @@ impl Pg {
             files_over: false.into(),
             files_keys,
             closing,
+            reach,
         })
     }
 
@@ -1237,7 +1440,8 @@ impl Pg {
     pub(crate) fn open_beside(cfg: &PgConfig) -> io::Result<Pg> {
         let cfg = Arc::new(cfg.clone());
         let closing = Closing::default();
-        let notes = Conn::spawn(cfg.clone(), false, 0, &closing)?;
+        let reach = Reach::new(cfg.clone(), answer_timeout(cfg.log_name.as_deref()));
+        let notes = Conn::spawn(cfg.clone(), false, 0, &closing, &reach)?;
         let schema = cfg.schema.clone();
         let have: Option<i64> = notes.call(move |w| {
             w.ensure()?;
@@ -1276,9 +1480,9 @@ impl Pg {
                 cfg.schema, cfg.program
             )));
         }
-        let reader = Conn::spawn(cfg.clone(), false, 1, &closing)?;
+        let reader = Conn::spawn(cfg.clone(), false, 1, &closing, &reach)?;
         reader.call(|w| w.ensure())?;
-        let in_write = Conn::spawn(cfg.clone(), false, READERS, &closing)?;
+        let in_write = Conn::spawn(cfg.clone(), false, READERS, &closing, &reach)?;
         let files_keys = Box::new((
             cfg.files_key.as_ref().map(crate::files::Sealer::new),
             cfg.files_key_old.as_ref().map(crate::files::Sealer::new),
@@ -1301,6 +1505,7 @@ impl Pg {
             files_over: false.into(),
             files_keys,
             closing,
+            reach,
         })
     }
 
@@ -1321,6 +1526,21 @@ impl Pg {
         self.writer
             .try_lock()
             .is_ok_and(|c| c.silent.load(Ordering::SeqCst))
+    }
+
+    /// Since when the server gives no answer (ms since 1970); `None` while it does, as far
+    /// as is known. Never waits.
+    pub(super) fn away_since_ms(&self) -> Option<i64> {
+        self.reach.away_since_ms()
+    }
+
+    /// The writer, waited for (off the runtime, [`off_runtime`]).
+    fn writer(&self) -> MutexGuard<'_, Conn> {
+        match self.writer.try_lock() {
+            Ok(c) => c,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => off_runtime(|| self.writer.lock_ok()),
+        }
     }
 
     /// The key the files are sealed under and the one before it (files.rs).
@@ -1377,7 +1597,7 @@ impl Pg {
                     if let Some(c) = free.pop() {
                         break c;
                     }
-                    free = self.reader_free.wait_ok(free);
+                    free = off_runtime(|| self.reader_free.wait_ok(free));
                 }
             };
             (conn.clone(), Some(Lease(self, Some(conn))))
@@ -1404,7 +1624,7 @@ impl Pg {
         if self.beside {
             return Err(refused_beside());
         }
-        let conn = self.writer.lock_ok();
+        let conn = self.writer();
         conn.call(|w| w.begin(true))?;
         WRITING.with(|w| w.borrow_mut().push(self.id));
         let _mark = WritingMark(self.id);
@@ -1446,7 +1666,7 @@ impl Pg {
         bytes: usize,
         f: impl FnOnce(&mut Client) -> Result<R, postgres::Error> + Send + 'static,
     ) -> io::Result<R> {
-        let conn = self.writer.lock_ok();
+        let conn = self.writer();
         conn.call_sending(bytes, move |w| {
             w.ensure()?;
             w.run(|c, _| f(c))
@@ -1471,7 +1691,7 @@ impl Pg {
         &self,
         f: impl Fn(&mut Client) -> Result<R, postgres::Error> + Send + 'static,
     ) -> io::Result<R> {
-        let conn = self.writer.lock_ok();
+        let conn = self.writer();
         conn.call(move |w| {
             w.ensure()?;
             match w.run(|c, _| f(c)) {
@@ -1590,6 +1810,7 @@ impl Pg {
 
 #[cfg(test)]
 mod tests {
+    use super::super::reach::tests::{Fake, until};
     use super::*;
 
     #[test]
@@ -1708,7 +1929,8 @@ mod tests {
         let url = format!("postgres://u@127.0.0.1:{port}/x");
         let cfg = Arc::new(PgConfig::new(&url, "idn").unwrap());
         let closing = Closing::default();
-        let conn = Conn::spawn(cfg.clone(), true, 0, &closing).unwrap();
+        let reach = Reach::new(cfg.clone(), None);
+        let conn = Conn::spawn(cfg.clone(), true, 0, &closing, &reach).unwrap();
         let waiting = conn.clone();
         let t = std::thread::spawn(move || waiting.call(|w| w.ensure()));
         std::thread::sleep(CLOSING_LOOK * 3);
@@ -1726,7 +1948,7 @@ mod tests {
         // (Its thread is held still: nothing more is handed to it.)
         assert!(conn.call(|_| Ok(())).is_err());
         // One that answers is asked as ever, until the end.
-        let other = Conn::spawn(cfg, false, 0, &closing).unwrap();
+        let other = Conn::spawn(cfg, false, 0, &closing, &reach).unwrap();
         assert!(other.call(|_| Ok(())).is_ok());
         closing.lock_ok().as_mut().unwrap().until = began;
         assert!(other.call(|_| Ok(())).is_err());
@@ -1745,7 +1967,9 @@ mod tests {
         let url = format!("postgres://u@127.0.0.1:{port}/x");
         let cfg = Arc::new(PgConfig::new(&url, "idn").unwrap());
         let closing = Closing::default();
-        let conn = Conn::spawn(cfg, true, 0, &closing).unwrap();
+        // (Not asked after: this is the connection's own wait.)
+        let reach = Reach::new(cfg.clone(), None);
+        let conn = Conn::spawn(cfg, true, 0, &closing, &reach).unwrap();
         let until = |c: &Conn| c.call(|w| Ok(w.down.as_ref().map(|d| d.0))).unwrap();
         let first = conn.call(|w| w.ensure()).unwrap_err();
         // (Held for longer than the test takes.)
@@ -1778,6 +2002,134 @@ mod tests {
         });
         let _ = conn.call(|w| w.ensure()).unwrap_err();
         assert_ne!(until(&conn), tried);
+    }
+
+    #[test]
+    fn a_switch_in_seconds() {
+        let five = Duration::from_secs(5);
+        let of =
+            |v: Option<&str>| seconds("IDN_STORE_ANSWER_TIMEOUT", v.map(Into::into), five, None);
+        assert_eq!(of(None), Some(five));
+        assert_eq!(of(Some(" 12 ")), Some(Duration::from_secs(12)));
+        assert_eq!(of(Some("0")), None);
+        assert_eq!(of(Some("soon")), Some(five));
+    }
+
+    const SHORT: Duration = Duration::from_millis(200);
+
+    /// Two connections of a store, a call on each waiting until `held` is dropped.
+    struct Waiting {
+        reach: Arc<Reach>,
+        conns: [Conn; 2],
+        calls: [std::thread::JoinHandle<io::Result<u8>>; 2],
+        held: Vec<mpsc::Sender<()>>,
+    }
+
+    /// [`Waiting`] on `s`, which has `wait` for its answer.
+    fn two_waiting(s: &Fake, wait: Duration) -> Waiting {
+        let cfg = s.config();
+        let closing = Closing::default();
+        let reach = Reach::waiting(cfg.clone(), Some(SHORT), wait);
+        reach.at(vec![s.place()]);
+        let conns =
+            [true, false].map(|w| Conn::spawn(cfg.clone(), w, 0, &closing, &reach).unwrap());
+        let mut held = Vec::new();
+        let calls = conns.clone().map(|c| {
+            let (tx, rx) = mpsc::channel::<()>();
+            held.push(tx);
+            std::thread::spawn(move || {
+                c.call(move |w| {
+                    w.in_tx = true;
+                    let _ = rx.recv();
+                    Ok(7)
+                })
+            })
+        });
+        Waiting {
+            reach,
+            conns,
+            calls,
+            held,
+        }
+    }
+
+    /// A server that is gone without a word: every call waiting fails with the same error in
+    /// a moment, the ones after it at once, and when it answers again the connections work
+    /// though their old threads are held still. The transactions that were open can't be
+    /// committed any more.
+    #[test]
+    fn a_server_gone_without_a_word_fails_every_call() {
+        let s = Fake::start(false);
+        let Waiting {
+            reach,
+            conns,
+            calls,
+            held,
+        } = two_waiting(&s, SHORT);
+        let said: Vec<String> = calls
+            .into_iter()
+            .map(|t| {
+                let e = t.join().unwrap().unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+                e.to_string()
+            })
+            .collect();
+        assert_eq!(said[0], said[1]);
+        for c in &conns {
+            let e = c.call(|_| Ok(())).unwrap_err();
+            assert_eq!(e.to_string(), said[0], "the next one");
+        }
+        s.answers.store(true, Ordering::SeqCst);
+        until("back", || reach.away_since_ms().is_none());
+        for c in &conns {
+            let e = c.call(|w| w.end(true)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+            assert_eq!(c.call(|_| Ok(1)).unwrap(), 1);
+        }
+        drop(held);
+    }
+
+    /// A slow statement on a server that answers is waited for.
+    #[test]
+    fn a_slow_statement_is_not_cut_off() {
+        let s = Fake::start(true);
+        let Waiting {
+            reach, calls, held, ..
+        } = two_waiting(&s, Duration::from_secs(10));
+        std::thread::sleep(SHORT * 6);
+        assert!(calls.iter().all(|t| !t.is_finished()));
+        assert_eq!(reach.away_since_ms(), None);
+        drop(held);
+        for t in calls {
+            assert_eq!(t.join().unwrap().unwrap(), 7);
+        }
+    }
+
+    /// A call that waits on a runtime's worker leaves the runtime's other tasks running.
+    #[test]
+    fn a_waiting_call_doesnt_hold_the_runtime() {
+        let s = Fake::start(true);
+        let cfg = s.config();
+        let reach = Reach::new(cfg.clone(), None);
+        let conn = Conn::spawn(cfg, false, 0, &Closing::default(), &reach).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (tx, rx) = mpsc::channel::<()>();
+        let (began, waits) = mpsc::channel::<()>();
+        let call = rt.spawn(async move {
+            conn.call(move |_| {
+                let _ = began.send(());
+                Ok(rx.recv_timeout(Duration::from_secs(20)).is_ok())
+            })
+        });
+        waits.recv().unwrap();
+        // The one worker waits for the call, which waits for this task.
+        rt.spawn(async move {
+            let _ = tx.send(());
+        });
+        assert!(rt.block_on(call).unwrap().unwrap(), "the other task ran");
     }
 
     #[test]

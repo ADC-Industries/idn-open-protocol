@@ -15,6 +15,11 @@ pub fn sha256_hex(b: &[u8]) -> String {
     idn_common::hex::hex(&sha256(b))
 }
 
+/// Whether `s` is a SHA-256 written as hex: 64 digits.
+pub fn valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// The SHA-256 of everything `r` gives up to its end, as lower-case hex (64 characters):
 /// read in 1 MiB pieces, blocking. A read error (an interruption too) is returned as is.
 pub fn sha256_read_hex(mut r: impl Read) -> io::Result<String> {
@@ -44,6 +49,10 @@ mod tests {
     #[test]
     fn abc() {
         assert_eq!(super::sha256_hex(b"abc"), ABC);
+        assert!(super::valid_sha256(ABC));
+        for no in ["", &ABC[1..], &ABC.replace('b', "g")] {
+            assert!(!super::valid_sha256(no), "{no}");
+        }
     }
 
     #[test]

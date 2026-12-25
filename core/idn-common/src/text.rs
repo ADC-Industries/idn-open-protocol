@@ -32,20 +32,163 @@ pub fn parse_size(s: &str) -> Option<(usize, usize)> {
     ((1..=16384).contains(&w) && (1..=16384).contains(&h)).then_some((w, h))
 }
 
+/// An address with a scheme (`scheme://[login@]host[:port]…`), taken apart for showing it:
+/// the parts in order, `login`'s `@` aside, are the address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UrlParts<'a> {
+    pub scheme: &'a str,
+    /// `user[:password]`: a secret.
+    pub login: Option<&'a str>,
+    /// `host[:port]`.
+    pub host: &'a str,
+    /// The path, query and fragment, from their `/`, `?` or `#`: any may hold a key.
+    pub tail: &'a str,
+}
+
+/// `s` taken apart; `None` for a text that isn't an address (no `://`). A password typed
+/// with a `/`, `?` or `#` in it (not percent-encoded) is still read as part of the login.
+pub fn url_parts(s: &str) -> Option<UrlParts<'_>> {
+    let (scheme, rest) = s.split_once("://")?;
+    let (authority, tail) = rest.split_at(authority_end(rest));
+    let (login, host) = match authority.rsplit_once('@') {
+        Some((login, host)) => (Some(login), host),
+        None => (None, authority),
+    };
+    Some(UrlParts {
+        scheme,
+        login,
+        host,
+        tail,
+    })
+}
+
+/// Where the `[login@]host[:port]` of `rest` (what follows `://`) ends.
+fn authority_end(rest: &str) -> usize {
+    // Whether what stands after any login is `host` or `host:port`, and not the start of
+    // `user:password`.
+    let is_host = |h: &str| {
+        let h = h.rsplit_once('@').map_or(h, |(_, host)| host);
+        h.starts_with('[')
+            || h.matches(':').count() != 1
+            || h.rsplit_once(':')
+                .is_some_and(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let after_host = |at: usize| {
+        rest[at..]
+            .find(['/', '?', '#'])
+            .map_or(rest.len(), |end| at + end)
+    };
+    let plain = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let slash = rest.find('/').unwrap_or(rest.len());
+    match rest[..slash].rfind('@') {
+        Some(at) if at < plain => after_host(at),
+        // A `?` or `#` before the `@`: a query or fragment straight after the host when the
+        // `@` stands in a value (`?passphrase=a@b`), else part of the password.
+        Some(at) if is_host(&rest[..plain]) && rest[plain..at].contains('=') => plain,
+        Some(at) => after_host(at),
+        None if is_host(&rest[..plain]) => plain,
+        // `user:pa/ss@host`: the login runs to the `@`.
+        None => {
+            let query = rest.find('?').unwrap_or(rest.len());
+            rest[..query].rfind('@').map_or(plain, after_host)
+        }
+    }
+}
+
 /// `scheme://host[:port]/…` of an address, for a log, an error or a status others see: no
 /// user, password, path or query (a key is in any of them: `rtmp://…/live2/KEY`,
 /// `https://…?key=KEY`). The one way to name an address there. A text that isn't an address
 /// (no `://`) is given back as it is.
 pub fn url_host_only(s: &str) -> String {
-    let Some((scheme, rest)) = s.split_once("://") else {
+    let Some(p) = url_parts(s) else {
         return s.to_owned();
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let more = rest.len() > authority.len() || authority.contains('@');
-    let scheme: String = scheme.chars().take(16).collect();
-    let host: String = host.chars().take(200).collect();
+    let more = p.login.is_some() || !p.tail.is_empty();
+    let scheme: String = p.scheme.chars().take(16).collect();
+    let host: String = p.host.chars().take(200).collect();
     format!("{scheme}://{host}{}", if more { "/…" } else { "" })
+}
+
+/// What [`url_masked`] hides, and how.
+#[derive(Debug, Clone, Copy)]
+pub struct UrlMask<'a> {
+    /// Written in place of a secret.
+    pub mark: &'a str,
+    /// The login's user name stays (`user:MARK@`); else the whole login goes (`MARK@`). A
+    /// login with no `:` goes whole either way: it may be a token.
+    pub keep_user: bool,
+    /// The query keys whose values are hidden, in any case; `None`: the whole query is.
+    pub query_keys: Option<&'a [&'a str]>,
+    /// An RTMP address's stream key is the last part of its path, when the path has at
+    /// least this many parts.
+    pub key_parts: usize,
+}
+
+/// An address without its login, its secrets in the query and, for RTMP (any scheme that
+/// begins `rtmp`), its stream key, the rest as it was: for showing which camera or ingest
+/// it is. A text that isn't an address has its query treated the same way.
+pub fn url_masked(url: &str, mask: &UrlMask<'_>) -> String {
+    let mark = mask.mark;
+    let mut out = String::with_capacity(url.len());
+    let mut rest = url;
+    let mut rtmp = false;
+    if let Some(p) = url_parts(url) {
+        out.push_str(p.scheme);
+        out.push_str("://");
+        if let Some(login) = p.login {
+            if mask.keep_user
+                && let Some((user, _)) = login.split_once(':')
+            {
+                out.push_str(user);
+                out.push(':');
+            }
+            out.push_str(mark);
+            out.push('@');
+        }
+        out.push_str(p.host);
+        rest = p.tail;
+        rtmp = p
+            .scheme
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("rtmp"));
+    }
+    let (path, query) = match rest.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (rest, None),
+    };
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(slash)
+            if rtmp && trimmed.starts_with('/') && trimmed.split('/').count() > mask.key_parts =>
+        {
+            out.push_str(&path[..=slash]);
+            out.push_str(mark);
+            out.push_str(&path[trimmed.len()..]);
+        }
+        _ => out.push_str(path),
+    }
+    let Some(query) = query else {
+        return out;
+    };
+    out.push('?');
+    let Some(keys) = mask.query_keys else {
+        out.push_str(mark);
+        return out;
+    };
+    for (i, pair) in query.split('&').enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        match pair.split_once('=') {
+            Some((k, _)) if keys.iter().any(|s| k.eq_ignore_ascii_case(s)) => {
+                out.push_str(k);
+                out.push('=');
+                out.push_str(mark);
+            }
+            _ => out.push_str(pair),
+        }
+    }
+    out
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -174,6 +317,89 @@ mod tests {
             assert_eq!(url_host_only(from), to);
         }
         assert_eq!(url_host_only("/srv/scores.csv"), "/srv/scores.csv");
+    }
+
+    /// The login, the query's secrets and an RTMP key, hidden as each mask says.
+    #[test]
+    fn an_address_masked() {
+        use super::{UrlMask, url_masked};
+        let all = UrlMask {
+            mark: "•••",
+            keep_user: false,
+            query_keys: None,
+            key_parts: 2,
+        };
+        let named = UrlMask {
+            mark: "***",
+            keep_user: true,
+            query_keys: Some(&["passphrase", "password", "token"]),
+            key_parts: 1,
+        };
+        for (from, a, n) in [
+            (
+                "rtmp://h/live2/abcd",
+                "rtmp://h/live2/•••",
+                "rtmp://h/live2/***",
+            ),
+            (
+                "RTMPS://h:443/rtmp/FB-1/?s=1",
+                "RTMPS://h:443/rtmp/•••/?•••",
+                "RTMPS://h:443/rtmp/***/?s=1",
+            ),
+            ("rtmp://h/KEY", "rtmp://h/KEY", "rtmp://h/***"),
+            ("rtmp://h/", "rtmp://h/", "rtmp://h/"),
+            (
+                "rtmp://user:pw@h/app/key",
+                "rtmp://•••@h/app/•••",
+                "rtmp://user:***@h/app/***",
+            ),
+            (
+                "rtsp://admin:p?w#@cam:554/s1",
+                "rtsp://•••@cam:554/s1",
+                "rtsp://admin:***@cam:554/s1",
+            ),
+            (
+                "srt://h:9000?passphrase=ab@cd&mode=caller",
+                "srt://h:9000?•••",
+                "srt://h:9000?passphrase=***&mode=caller",
+            ),
+            (
+                "srt://user:pw@h:9000?streamid=a",
+                "srt://•••@h:9000?•••",
+                "srt://user:***@h:9000?streamid=a",
+            ),
+            (
+                "udp://@239.0.0.1:1234",
+                "udp://•••@239.0.0.1:1234",
+                "udp://***@239.0.0.1:1234",
+            ),
+            (
+                "https://TOKEN@h/live",
+                "https://•••@h/live",
+                "https://***@h/live",
+            ),
+            (
+                "rtsp://[::1]:554/a?Token=t",
+                "rtsp://[::1]:554/a?•••",
+                "rtsp://[::1]:554/a?Token=***",
+            ),
+            ("/tmp/service.mp4", "/tmp/service.mp4", "/tmp/service.mp4"),
+        ] {
+            assert_eq!(url_masked(from, &all), a, "{from}");
+            assert_eq!(url_masked(from, &named), n, "{from}");
+        }
+    }
+
+    #[test]
+    fn a_password_with_marks_stays_out_of_the_host_form() {
+        use super::url_host_only;
+        for from in [
+            "rtsp://admin:pa?ss@cam/s",
+            "rtsp://admin:pa/ss@cam/s",
+            "rtsp://admin:pa#ss@cam/s",
+        ] {
+            assert_eq!(url_host_only(from), "rtsp://cam/…", "{from}");
+        }
     }
 
     #[test]

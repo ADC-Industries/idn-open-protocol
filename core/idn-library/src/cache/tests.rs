@@ -37,6 +37,7 @@ fn copy(dir: &Path, file: &str, size: u64, used: u64) -> Copy {
         size,
         sha256: None,
         used,
+        unchecked: false,
     }
 }
 
@@ -257,4 +258,99 @@ fn room_is_made_from_unpinned_copies_only() {
     assert_eq!(st.copies.keys().collect::<Vec<_>>(), ["p"]);
     assert!(dir.join("p.bin").is_file());
     assert_eq!(st.space(Some("nobody"), 10).pinned, 0);
+}
+
+/// A list that can't be read, or is gone: the copies there are taken up in a new one, and
+/// known at the open after that too. Partial copies go, and of two copies of one item the
+/// older. With a list, a copy it doesn't have goes.
+#[test]
+fn copies_outlive_their_list() {
+    let dir = idn_common::testing::TempDir::new("lib-cache-list-lost");
+    let (a, b) = ("000000000000000a", "000000000000000b");
+    let at = |file: &str, t: u64| {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(file))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(t))
+            .unwrap();
+    };
+    std::fs::write(dir.join(format!("{a}.mp4")), b"one").unwrap();
+    std::fs::write(dir.join(format!("{b}.mp4")), b"old").unwrap();
+    std::fs::write(dir.join(format!("{b}-new.mp4")), b"newer").unwrap();
+    std::fs::write(dir.join(format!("{b}.mp4.part")), b"p").unwrap();
+    std::fs::write(dir.join("notes.txt"), b"not a copy").unwrap();
+    at(&format!("{a}.mp4"), 1_000);
+    at(&format!("{b}.mp4"), 2_000);
+    at(&format!("{b}-new.mp4"), 3_000);
+    let here = |st: &State| -> Vec<(String, u64, u64)> {
+        let c = st.copies.iter();
+        c.map(|(id, c)| (id.clone(), c.size, c.used)).collect()
+    };
+    let want = vec![(a.to_owned(), 3, 1_000), (b.to_owned(), 5, 3_000)];
+    std::fs::write(dir.join(CACHE_FILE), b"{\"copies\": [").unwrap();
+    for _ in 0..2 {
+        assert_eq!(here(&State::open(&dir).unwrap()), want);
+    }
+    std::fs::remove_file(dir.join(CACHE_FILE)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(here(&State::open(&dir).unwrap()), want);
+    }
+    assert!(!dir.join(format!("{b}.mp4")).exists());
+    assert!(!dir.join(format!("{b}.mp4.part")).exists());
+    assert!(dir.join("notes.txt").is_file());
+    let extra = dir.join("000000000000000c.mp4");
+    std::fs::write(&extra, b"x").unwrap();
+    assert_eq!(here(&State::open(&dir).unwrap()), want);
+    assert!(!extra.exists());
+}
+
+/// A copy taken up without its list isn't used once its item's SHA-256 is known until it
+/// has been read against it: kept when it matches, removed when not (another file of the
+/// same size). One that can't be read stays unchecked.
+#[test]
+fn a_copy_taken_up_is_checked_before_it_is_used() {
+    let dir = idn_common::testing::TempDir::new("lib-cache-check");
+    let (a, b) = ("000000000000000a", "000000000000000b");
+    std::fs::write(dir.join(format!("{a}.mp4")), b"one").unwrap();
+    std::fs::write(dir.join(format!("{b}.mp4")), b"old").unwrap();
+    State::open(&dir).unwrap();
+    // (Still to be checked after the next open.)
+    let mut st = State::open(&dir).unwrap();
+    let local = |st: &State, id: &str| matches!(state_of(&dir, st, id), ItemState::Local(_));
+    // No catalog: the hashes aren't known, the copies serve.
+    assert!(local(&st, a) && local(&st, b) && st.next_check().is_none());
+    let of = |id: &str, bytes: &[u8]| {
+        let mut it = item(id, "video", 3);
+        it.sha256 = Some(idn_open_protocol::hash::sha256_hex(bytes));
+        it
+    };
+    st.catalog = Some(catalog(vec![of(a, b"one"), of(b, b"new")]));
+    st.catalog_changed(&dir);
+    assert_eq!(state_of(&dir, &st, a), ItemState::Waiting);
+    assert_eq!(state_of(&dir, &st, b), ItemState::Waiting);
+    // One that can't be read is left, and not tried again at once.
+    let (id, file, want) = st.next_check().unwrap();
+    assert_eq!(id, a);
+    st.checked(&dir, &id, &file, &want, Err(io::Error::other("busy")));
+    assert!(st.copies[a].unchecked && st.next_check().unwrap().0 == b);
+    st.failed.clear();
+    while let Some((id, file, want)) = st.next_check() {
+        let read = crate::index::sha256_of(&dir.join(&file), 0);
+        st.checked(&dir, &id, &file, &want, read);
+    }
+    assert!(local(&st, a) && !st.copies[a].unchecked);
+    assert!(!st.copies.contains_key(b) && !dir.join(format!("{b}.mp4")).exists());
+    assert!(!State::from_json(&st.to_json(), &dir).copies[a].unchecked);
+}
+
+/// A folder entry that can't be looked at is passed over: the others are taken up.
+#[test]
+fn a_bad_folder_entry_does_not_stop_the_copies_being_taken_up() {
+    let dir = idn_common::testing::TempDir::new("lib-cache-bad-entry");
+    let a = "000000000000000a";
+    std::fs::write(dir.join(format!("{a}.mp4")), b"one").unwrap();
+    let bad = std::iter::once(Err(io::Error::other("unreadable")));
+    let got = take_up(&dir, bad.chain(std::fs::read_dir(&*dir).unwrap()));
+    assert_eq!(got.keys().collect::<Vec<_>>(), [a]);
 }

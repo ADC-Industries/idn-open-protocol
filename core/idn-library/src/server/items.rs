@@ -245,6 +245,41 @@ impl LibraryServer {
         p.is_file().then_some(p)
     }
 
+    /// Where item `id`'s file is on this machine, for a program here that plays it from
+    /// there: `{"id", "path", "file"}` (its own id, its library path, the full path with
+    /// links followed). Refused with [`NO_SUCH_ITEM`], with [`crate::ARCHIVED`] while its
+    /// bytes are in the bucket, with [`COMING`] while a restore still owes them, and when
+    /// its file is away, a recording's folder or, through a link, outside the library's
+    /// folder and its indexed one.
+    pub(super) fn file_answer(&self, id: &str) -> Result<Value, String> {
+        let found = {
+            let ix = self.index.lock_ok();
+            ix.get(id).map(|e| {
+                let root = e.path.strip_prefix('@').and_then(|p| p.split_once('/'));
+                let inside = match root {
+                    Some((name, _)) => ix.roots().get(name).map(|r| r.path.clone()),
+                    None => Some(self.dir.clone()),
+                };
+                let file = ix.full(&e.path).zip(inside);
+                (e.id.clone(), e.path.clone(), file, e.archived.is_some())
+            })
+        };
+        let Some((own, path, file, archived)) = found else {
+            return Err(self.not_here(id));
+        };
+        if archived {
+            return Err(crate::archive::archived_refusal());
+        }
+        // (Looked for with the index let go: an indexed share may be slow to answer.)
+        let file =
+            file.and_then(|(f, inside)| idn_common::fsutil::file_inside(&[inside], &f, None));
+        match file {
+            Some(f) => Ok(json!({"id": own, "path": path, "file": f.to_string_lossy()})),
+            None if self.coming_state(&own).is_some() => Err(COMING.to_owned()),
+            None => Err("its file isn't in the library's folder now".to_owned()),
+        }
+    }
+
     /// The SHA-256 the index has for the file behind a channel file id (`lib:<id>`).
     pub(crate) fn version_of(&self, id: &str) -> Option<String> {
         let ix = self.index.lock_ok();

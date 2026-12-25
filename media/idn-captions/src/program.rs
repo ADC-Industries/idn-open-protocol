@@ -9,9 +9,10 @@
 //!   idn captions --list-gpus
 
 use crate::{
-    Engine, EngineConfig, GpuDevice, MODEL_LIST, auto_choose_stop, choose_gpu, ensure_model_stop,
-    gpus_here, model_speaks,
+    Engine, EngineConfig, GpuDevice, auto_choose_stop, choose_gpu, ensure_model_stop, gpus_here,
+    model_speaks,
 };
+use idn_common::speech;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{Publisher, PublisherConfig};
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
@@ -130,10 +131,6 @@ fn print_gpus(cfg: &EngineConfig) {
     }
 }
 
-fn default_models_dir() -> PathBuf {
-    idn_common::paths::state_dir_or_temp().join("models")
-}
-
 pub fn main() {
     idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
     idn_open_protocol::diag::init("idn-captions");
@@ -239,7 +236,7 @@ pub fn main() {
         keep_music,
         ..Default::default()
     };
-    let dir = dir.unwrap_or_else(default_models_dir);
+    let dir = dir.unwrap_or_else(|| speech::models_dir(&idn_common::paths::state_dir_or_temp()));
     if model == "auto" {
         model = or_end(
             auto_choose_stop(
@@ -252,10 +249,10 @@ pub fn main() {
             &stop,
         );
     }
-    if !MODEL_LIST.iter().any(|(m, _, _)| *m == model) {
+    if speech::model(&model).is_none() {
         fail(&format!(
             "--model {model:?}: auto or one of {}",
-            MODEL_LIST.map(|m| m.0).join(", ")
+            speech::names()
         ));
     }
     if !model_speaks(&model, &lang) {

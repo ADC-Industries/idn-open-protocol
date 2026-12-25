@@ -11,15 +11,61 @@ type Apply = fn(&Switcher, u32, &Value) -> Result<(), String>;
 /// How long after a saved setting couldn't be given back it is tried again.
 const TRY_AGAIN: Duration = Duration::from_secs(4);
 
-/// File `file` of a setup that has none of it: an object for those kept by the inputs'
-/// uids and the multiview, a list for the rest. (A list in one read as an object was set
-/// aside as damaged at each load.)
-fn absent(file: &str) -> Value {
-    if file == MULTIVIEW_FILE || SETTING_FILES.contains(&file) {
-        json!({})
-    } else {
-        json!([])
+/// How long a setup's save waits for the threads that keep the inputs' settings.
+const FLUSH_WITHIN: Duration = Duration::from_secs(2);
+
+/// How long a setup's load waits for its inputs' settings to be given, to answer which
+/// couldn't be. (One found out later is a problem in the state, as at the start.)
+const GIVEN_WITHIN: Duration = Duration::from_millis(500);
+
+/// How often those are looked at meanwhile.
+const LOOK_AGAIN: Duration = Duration::from_millis(10);
+
+/// What of a setup isn't here as it was saved ([`Service::setup_load`]'s answer): each
+/// `{part, name, error, waiting}`.
+#[derive(Debug, Default)]
+pub(super) struct Missing(Vec<Value>);
+
+impl Missing {
+    fn add(&mut self, part: &str, name: &str, error: &str, waiting: bool) {
+        self.0
+            .push(json!({"part": part, "name": name, "error": error, "waiting": waiting}));
     }
+
+    /// `part`'s `name` isn't here, for `error`, and won't be by itself.
+    pub(super) fn gone(&mut self, part: &str, name: &str, error: &str) {
+        self.add(part, name, error, false);
+    }
+
+    /// As [`gone`](Self::gone), but it is kept as saved, and comes once it can.
+    pub(super) fn waits(&mut self, part: &str, name: &str, error: &str) {
+        self.add(part, name, error, true);
+    }
+}
+
+/// A setting kept for each input in a file of its own ([`Service::keep_by_input`]).
+pub(super) struct KeptSetting {
+    file: &'static str,
+    /// Its field in the state.
+    field: &'static str,
+    /// The field as it is kept.
+    pick: fn(&Value) -> Value,
+    apply: Apply,
+    /// (Taken before the store's lock, never while that is held.)
+    now: Mutex<KeptNow>,
+}
+
+/// A [`KeptSetting`] as it is.
+#[derive(Default)]
+struct KeptNow {
+    /// The file, by the inputs' uids.
+    saved: serde_json::Map<String, Value>,
+    /// The last save failed: tried again at the next look.
+    unsaved: bool,
+    /// The inputs looked at already: any other is new.
+    seen: std::collections::BTreeSet<u32>,
+    /// The count of setups loaded ([`Service::setup_gen`]) these are of.
+    loaded: u64,
 }
 
 /// An input as the state to keep has it.
@@ -57,8 +103,18 @@ fn without(field: &str) -> Value {
     }
 }
 
+/// Whether an input has the setting `field`, `v` in its state (kept as `pick` has it):
+/// not null, an empty list, a zero delay or false.
+fn has_setting(field: &str, pick: fn(&Value) -> Value, v: &Value) -> bool {
+    !v.is_null()
+        && !(field == "delay" && pick(v).is_null())
+        && v.as_array().is_none_or(|a| !a.is_empty())
+        && v.as_u64() != Some(0)
+        && v.as_bool() != Some(false)
+}
+
 /// A setting kept for each input, by its field in the state, in words.
-fn setting_name(field: &str) -> &str {
+pub(super) fn setting_name(field: &str) -> &str {
     match field {
         "camera" => "camera control",
         "keep_active" => "keep-active setting",
@@ -72,10 +128,16 @@ impl Service {
     /// they are (cameras keep their connection); the rest go, its own come; its scenes,
     /// mixes, timers, filters, cameras' control, sound offsets and show replace these, then
     /// its program's transition and stingers (a setup without these: left as they are).
-    /// Undo starts again.
-    pub(super) fn setup_load(&self, name: &str) -> Result<(), String> {
+    /// Undo starts again. Answers what isn't here as the setup has it ([`Missing`]'s).
+    pub(super) fn setup_load(&self, name: &str) -> Result<Vec<Value>, String> {
+        let mut missing = Missing::default();
         // (A damaged one is set aside, and the answer says so.)
-        let doc: Value = idn_common::fsutil::load_json(&Self::setup_path(name)?)
+        let read = idn_common::fsutil::load_json(&self.store.path(&Self::setup_file(name)?));
+        if !matches!(read, Ok(Some(_))) {
+            // (Set aside, or removed by hand: no longer among the setups.)
+            self.store.forget(SETUPS_DIR);
+        }
+        let doc: Value = read
             .map_err(|e| format!("setup {name:?}: {e}"))?
             .ok_or(format!("no setup {name:?}"))?;
         let files = &doc["files"];
@@ -95,25 +157,40 @@ impl Service {
         }
         // The inputs: those the setup has as they are stay, the others go.
         let left = self.keep_inputs_alike(target);
-        // Its files, then what is made from them.
-        for f in SETUP_FILES {
-            let v = match files.get(*f) {
-                _ if *f == AUDIO_OFFSETS_FILE => Value::Object(offsets.clone()),
-                Some(v) => v.clone(),
-                None => absent(f),
-            };
-            if *f != SHOW_FILE || !v.is_array() {
-                let _ = Self::write_state_file(f, &v);
-            }
-        }
-        // The last setup's leftovers go (shots waiting for their camera, scenes' layers whose
-        // input wasn't here): this one's own take their place, as at the start. (Its inputs
-        // still to be made went with the others; one this setup has too waits on.)
-        self.unplaced_items.lock_ok().clear();
-        // What is kept for each input read again now, before they come (each new one then
-        // takes its own as at start). (The count moves with the shots' list held: the
-        // shots' thread puts back what it took only if it hasn't.)
+        let shots: Vec<Value> = left
+            .iter()
+            .filter(|x| x["ptz"].is_object() || x["virtual"].is_object())
+            .cloned()
+            .collect();
         {
+            // (One save, up to the count: a setting's thread writes none of these over with
+            // what it had of the last setup.)
+            let saving = self.store.saving();
+            // Its files, then what is made from them.
+            for f in SETUP_FILES {
+                let v = match files.get(*f) {
+                    _ if *f == AUDIO_OFFSETS_FILE => Value::Object(offsets.clone()),
+                    // (By name in it: one that isn't is none. A list written here for a
+                    // setup without one was set aside as damaged.)
+                    v if *f == MULTIVIEW_FILE || SETTING_FILES.contains(f) => v
+                        .filter(|v| v.is_object())
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                    Some(v) => v.clone(),
+                    None => json!([]),
+                };
+                if *f != SHOW_FILE || !v.is_array() {
+                    saving.keep(f, &v);
+                }
+            }
+            // The last setup's leftovers go (shots waiting for their camera, scenes' layers
+            // whose input wasn't here): this one's own take their place, as at the start.
+            // (Its inputs still to be made went with the others; one this setup has too
+            // waits on.)
+            self.unplaced_items.lock_ok().clear();
+            // What is kept for each input read again now, before they come (each new one
+            // then takes its own as at start). (The count moves with the shots' list held:
+            // the shots' thread puts back what it took only if it hasn't.)
             let mut shots = self.pending_shots.lock_ok();
             shots.clear();
             self.setup_gen
@@ -122,21 +199,25 @@ impl Service {
         for n in self.sw.timer_names() {
             let _ = self.sw.timer(&n, TimerAction::Remove);
         }
-        self.restore_timers();
-        self.restore_inputs("setup's", left);
+        self.restore_timers(list(TIMERS_FILE), &mut missing);
+        self.restore_inputs("setup's", left, &mut missing);
         // (From the setup, not from its files just written: a command that saves the scenes
         // as they are meanwhile, or the mixes' thread, may have written over those.)
-        self.restore_globals(list(GLOBALS_FILE));
-        self.restore_scenes(list(SCENES_FILE));
-        self.restore_mixes(list(MIXES_FILE));
-        self.restore_multiview(false);
+        self.restore_globals(list(GLOBALS_FILE), &mut missing);
+        self.restore_scenes(list(SCENES_FILE), &mut missing);
+        self.restore_mixes(list(MIXES_FILE), &mut missing);
+        self.restore_multiview(&files[MULTIVIEW_FILE], false, &mut missing);
         // The offsets at once (not a moment after, by the thread that keeps them), then the
         // program's transition and the stingers it keeps (a setup without them: left as
         // they are).
         self.apply_audio_offsets(&offsets);
         let notes = self.apply_live(&doc);
         if !notes.is_empty() {
-            idn_open_protocol::log::log(&format!("switcher: setup {name}: {}", notes.join("; ")));
+            let said: Vec<&str> = notes.iter().map(|(why, _)| why.as_str()).collect();
+            idn_open_protocol::log::log(&format!("switcher: setup {name}: {}", said.join("; ")));
+        }
+        for (why, waiting) in &notes {
+            missing.add("program", "", why, *waiting);
         }
         let (show, notes) = crate::show::Show::from_saved(&files[SHOW_FILE]);
         if !notes.is_empty() {
@@ -145,14 +226,19 @@ impl Service {
                 notes.join("; ")
             ));
         }
+        if files[SHOW_FILE].is_object() {
+            for why in &notes {
+                missing.gone("show", &show.name, why);
+            }
+        }
         // (Its file written again, with the show held: a cue fired meanwhile wrote the old
         // show over it. As the setup has it, with what this build can't read; a setup
         // without one: the empty show.)
         {
             let mut r = self.show.lock_ok();
-            let _ = match files.get(SHOW_FILE).filter(|v| v.is_object()) {
-                Some(v) => Self::write_state_file(SHOW_FILE, v),
-                None => Self::write_state_file(SHOW_FILE, &show.to_json()),
+            match files.get(SHOW_FILE).filter(|v| v.is_object()) {
+                Some(v) => self.store.keep(SHOW_FILE, v),
+                None => self.store.keep(SHOW_FILE, &show.to_json()),
             };
             *r = crate::show::Runner::new(show);
         }
@@ -163,8 +249,48 @@ impl Service {
         self.save_globals();
         self.save_scenes();
         self.show_changed();
-        let _ = idn_common::fsutil::write(state_dir().join(SETUP_CURRENT), name.trim());
-        Ok(())
+        self.store
+            .saving()
+            .keep_bytes(SETUP_CURRENT, name.trim().as_bytes());
+        self.wait_settings_given();
+        self.still_missing(&shots, &mut missing);
+        Ok(missing.0)
+    }
+
+    /// What of the setup just loaded waits still, or never came: its inputs in their places,
+    /// its `shots` (preset inputs, virtual shots), and its inputs' settings.
+    fn still_missing(&self, shots: &[Value], missing: &mut Missing) {
+        let waiting = self.unrestored.lock_ok().clone();
+        for u in waiting {
+            let label = hide_in_text(&self.label_of(u.id), &u.saved);
+            missing.waits("input", &label, &u.error);
+        }
+        // (The list first: one leaves it only once it is made.)
+        let pending = self.pending_shots.lock_ok().clone();
+        let here = |uid: &Value| uid.as_str().and_then(|u| self.sw.input_by_uid(u));
+        for x in shots {
+            // (One without a uid got a new one: not to be told.)
+            if !x["uid"].is_string() || here(&x["uid"]).is_some() {
+                continue;
+            }
+            let of = [&x["ptz"]["camera"], &x["virtual"]["input"]];
+            let label = x["label"].as_str().unwrap_or("Shot");
+            if of.iter().all(|uid| here(uid).is_none()) {
+                missing.waits("input", label, "its camera isn't here");
+            } else if !pending.contains(x) {
+                missing.gone("input", label, "it couldn't be made (the log says why)");
+            }
+        }
+        let settings: Vec<(&str, u32, String)> = self
+            .unapplied
+            .lock_ok()
+            .iter()
+            .map(|((field, id), u)| (*field, *id, u.error.clone()))
+            .collect();
+        for (field, id, error) in settings {
+            let why = format!("its saved {} can't be given: {error}", setting_name(field));
+            missing.waits("setting", &self.label_of(id), &why);
+        }
     }
 
     /// The inputs here that `target` (a setup's saved inputs) has just alike stay (a
@@ -308,88 +434,26 @@ impl Service {
         field: &'static str,
         pick: fn(&Value) -> Value,
         apply: Apply,
-    ) {
-        let weak = Arc::downgrade(self);
-        // (One that can't be read or parsed: set aside and said, not saved over with
-        // nothing.)
-        let load = move || -> serde_json::Map<String, Value> {
-            super::saved::load_state(&state_dir().join(file)).unwrap_or_default()
-        };
-        let mut saved = load();
+    ) -> Arc<KeptSetting> {
+        let kept = Arc::new(KeptSetting {
+            file,
+            field,
+            pick,
+            apply,
+            now: Mutex::new(KeptNow {
+                // (One that can't be read or parsed: set aside and said, not saved over
+                // with nothing.)
+                saved: self.store.load(file).unwrap_or_default(),
+                ..Default::default()
+            }),
+        });
+        let (weak, k) = (Arc::downgrade(self), kept.clone());
         std::thread::Builder::new()
             .name(format!("{field}-save"))
             .spawn(move || {
-                let mut seen = std::collections::BTreeSet::new();
                 let mut version = 0;
-                let mut loaded = 0;
                 while let Some(api) = weak.upgrade() {
-                    // A setup loaded (§S.28): its file read again, and given to every input
-                    // (filters cleared where it has none).
-                    let now_gen = api.setup_gen.load(std::sync::atomic::Ordering::Relaxed);
-                    if now_gen != loaded {
-                        loaded = now_gen;
-                        saved = load();
-                        seen.clear();
-                        api.unapplied.lock_ok().retain(|(f, _), _| *f != field);
-                        for i in kept_inputs(&api.sw.state_to_keep()) {
-                            seen.insert(i.id);
-                            let x = match saved.get(&i.uid) {
-                                Some(x) => x.clone(),
-                                None if ["filters", "delay", "keep_active"].contains(&field) => {
-                                    without(field)
-                                }
-                                None => continue,
-                            };
-                            if !api.give_back(field, &i, &x, apply, false) {
-                                // (What it had from before isn't this setup's.)
-                                let _ = apply(&api.sw, i.id, &without(field));
-                            }
-                        }
-                    }
-                    let before = saved.clone();
-                    let here = kept_inputs(&api.sw.state_to_keep());
-                    api.unapplied
-                        .lock_ok()
-                        .retain(|(f, id), _| *f != field || here.iter().any(|i| i.id == *id));
-                    for i in here {
-                        let v = &i.state[field];
-                        // (None: null, an empty list, a zero offset, or false.)
-                        let has = !v.is_null()
-                            && !(field == "delay" && pick(v).is_null())
-                            && v.as_array().is_none_or(|a| !a.is_empty())
-                            && v.as_u64() != Some(0)
-                            && v.as_bool() != Some(false);
-                        let new = seen.insert(i.id);
-                        let key = (field, i.id);
-                        let tried = api.unapplied.lock_ok().get(&key).map(|u| u.tried);
-                        if has {
-                            saved.insert(i.uid.clone(), pick(v));
-                            // (Set since: the saved one is no longer waited for.)
-                            if tried.is_some() && api.unapplied.lock_ok().remove(&key).is_some() {
-                                api.show_changed();
-                            }
-                        } else if new {
-                            // New here: what it had.
-                            if let Some(x) = saved.get(&i.uid) {
-                                api.give_back(field, &i, x, apply, false);
-                            }
-                        } else if let Some(at) = tried {
-                            // Not given back yet: kept as saved, tried again now and then.
-                            if at.elapsed() >= TRY_AGAIN
-                                && let Some(x) = saved.get(&i.uid)
-                            {
-                                api.give_back(field, &i, x, apply, true);
-                            }
-                        } else {
-                            saved.remove(&i.uid);
-                        }
-                    }
-                    // Not over a setup loaded meanwhile.
-                    if saved != before
-                        && api.setup_gen.load(std::sync::atomic::Ordering::Relaxed) == loaded
-                    {
-                        let _ = Self::write_state_file(file, &Value::Object(saved.clone()));
-                    }
+                    api.settle(&k, &mut k.now.lock_ok(), true);
                     // (Waited without the service held: dropped by its host, it goes then,
                     // not up to 5 s later on this thread.)
                     drop(api);
@@ -400,6 +464,140 @@ impl Service {
                 }
             })
             .expect("a thread");
+        kept
+    }
+
+    /// Brings `k`'s file and the inputs together: what an input has is kept, and one new here
+    /// gets what it had. Without `give` nothing is given back (that may wait for a file at an
+    /// address): only what the inputs have now is saved.
+    fn settle(&self, k: &KeptSetting, now: &mut KeptNow, give: bool) {
+        let KeptSetting {
+            file,
+            field,
+            pick,
+            apply,
+            ..
+        } = *k;
+        let count = || self.setup_gen.load(std::sync::atomic::Ordering::Relaxed);
+        // A setup loaded (§S.28): its file read again, and given to every input; what an
+        // input has and the setup doesn't is cleared. (A camera's control stayed on an input
+        // both setups have, and was then kept as the new one's.)
+        let gen_now = count();
+        if gen_now != now.loaded {
+            if !give {
+                return;
+            }
+            now.loaded = gen_now;
+            now.saved = self.store.load(file).unwrap_or_default();
+            now.unsaved = false;
+            now.seen.clear();
+            self.unapplied.lock_ok().retain(|(f, _), _| *f != field);
+            for i in kept_inputs(&self.sw.state_to_keep()) {
+                now.seen.insert(i.id);
+                let x = match now.saved.get(&i.uid) {
+                    Some(x) => x.clone(),
+                    // (Only then: a desk snapshot can't be cleared but on a scene.)
+                    None if has_setting(field, pick, &i.state[field]) => without(field),
+                    None => continue,
+                };
+                if !self.give_back(field, &i, &x, apply, false) {
+                    // (What it had from before isn't this setup's.)
+                    let _ = apply(&self.sw, i.id, &without(field));
+                }
+            }
+        }
+        let before = now.saved.clone();
+        let here = kept_inputs(&self.sw.state_to_keep());
+        self.unapplied
+            .lock_ok()
+            .retain(|(f, id), _| *f != field || here.iter().any(|i| i.id == *id));
+        for i in here {
+            let v = &i.state[field];
+            let has = has_setting(field, pick, v);
+            if !give && !has && !now.seen.contains(&i.id) {
+                // (New here: the thread gives it what it had.)
+                continue;
+            }
+            let new = now.seen.insert(i.id);
+            let key = (field, i.id);
+            let tried = self.unapplied.lock_ok().get(&key).map(|u| u.tried);
+            if has {
+                now.saved.insert(i.uid.clone(), pick(v));
+                // (Set since: the saved one is no longer waited for.)
+                if tried.is_some() && self.unapplied.lock_ok().remove(&key).is_some() {
+                    self.show_changed();
+                }
+            } else if new {
+                // New here: what it had.
+                if let Some(x) = now.saved.get(&i.uid) {
+                    self.give_back(field, &i, x, apply, false);
+                }
+            } else if let Some(at) = tried {
+                // Not given back yet: kept as saved, tried again now and then.
+                if give
+                    && at.elapsed() >= TRY_AGAIN
+                    && let Some(x) = now.saved.get(&i.uid)
+                {
+                    self.give_back(field, &i, x, apply, true);
+                }
+            } else {
+                now.saved.remove(&i.uid);
+            }
+        }
+        now.unsaved |= now.saved != before;
+        if now.unsaved {
+            let saving = self.store.saving();
+            // Not over a setup loaded meanwhile (its files are written with this held).
+            if count() == now.loaded {
+                now.unsaved = !saving.keep(file, &Value::Object(now.saved.clone()));
+            }
+        }
+    }
+
+    /// What the inputs' settings are now is in their files, not a moment later. (One whose
+    /// thread is busy for long, a file at an address being opened, is left to it.)
+    pub(super) fn flush_settings(&self) {
+        let until = Instant::now() + FLUSH_WITHIN;
+        for k in self.kept_settings.get().into_iter().flatten() {
+            loop {
+                if let Some(mut now) = k.now.try_lock_ok() {
+                    self.settle(k, &mut now, false);
+                    break;
+                }
+                if Instant::now() >= until {
+                    idn_open_protocol::log::log(&format!(
+                        "switcher: the inputs' {}: saved as they last were, not as they are now",
+                        setting_name(k.field)
+                    ));
+                    break;
+                }
+                std::thread::sleep(LOOK_AGAIN);
+            }
+        }
+    }
+
+    /// Waits until every input here was given its settings of the setup just loaded,
+    /// [`GIVEN_WITHIN`] at most.
+    fn wait_settings_given(&self) {
+        let until = Instant::now() + GIVEN_WITHIN;
+        let loaded = self.setup_gen.load(std::sync::atomic::Ordering::Relaxed);
+        for k in self.kept_settings.get().into_iter().flatten() {
+            loop {
+                let given = k.now.try_lock_ok().is_some_and(|now| {
+                    now.loaded == loaded
+                        && kept_inputs(&self.sw.state_to_keep())
+                            .iter()
+                            .all(|i| now.seen.contains(&i.id))
+                });
+                if given {
+                    break;
+                }
+                if Instant::now() >= until {
+                    return;
+                }
+                std::thread::sleep(LOOK_AGAIN);
+            }
+        }
     }
 
     /// Gives input `i` its saved `field`, `x` (`again`: one that couldn't be given before):
@@ -452,32 +650,6 @@ impl Service {
                 false
             }
         }
-    }
-
-    /// The inputs' saved settings that couldn't be given back, as problems (§S.37) of the
-    /// state `s`.
-    pub(super) fn unapplied_problems(&self, s: &Value) -> Vec<Value> {
-        self.unapplied
-            .lock_ok()
-            .iter()
-            .filter_map(|((field, id), u)| {
-                let label = s["inputs"]
-                    .as_array()?
-                    .iter()
-                    .find(|i| i["id"].as_u64() == Some(u64::from(*id)))?["label"]
-                    .as_str()?;
-                Some(idn_web::problems::problem(
-                    "setting_not_restored",
-                    "warning",
-                    &format!(
-                        "{label}: its saved {} can't be given back: {}",
-                        setting_name(field),
-                        u.error
-                    ),
-                    json!({"input": id, "label": label, "setting": field, "error": u.error}),
-                ))
-            })
-            .collect()
     }
 
     /// The way back from `cmd` with `v`, as things are now (§S.28).
@@ -632,8 +804,9 @@ impl Service {
         }
     }
 
-    /// A setup's file name from its name (letters, digits, spaces and `-_.()`; 60 at most).
-    pub(super) fn setup_path(name: &str) -> Result<std::path::PathBuf, String> {
+    /// A setup's file from its name (letters, digits, spaces and `-_.()`; 60 at most), as
+    /// the store names it.
+    pub(super) fn setup_file(name: &str) -> Result<String, String> {
         let n = name.trim();
         if n.is_empty()
             || n.chars().count() > 60
@@ -644,7 +817,7 @@ impl Service {
         {
             return Err("a setup's name: letters, digits, spaces and - _ . ( ), 60 at most".into());
         }
-        Ok(state_dir().join(SETUPS_DIR).join(format!("{n}.json")))
+        Ok(format!("{SETUPS_DIR}/{n}.json"))
     }
 
     /// Adds starter `name` (§S.32): its inputs (an input of the same label here is kept),
@@ -695,27 +868,39 @@ impl Service {
         Ok(json!({"added": added, "kept": kept, "show": if empty { "set" } else { "kept" }}))
     }
 
-    /// The setups saved, by name.
-    pub(super) fn setups(&self) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(state_dir().join(SETUPS_DIR))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                e.file_name()
-                    .to_str()?
-                    .strip_suffix(".json")
-                    .map(str::to_owned)
-            })
-            .collect();
-        v.sort();
-        v
+    /// The setups saved, by name (a list), for the state.
+    pub(super) fn setups(&self) -> Arc<Value> {
+        self.store.shown(SETUPS_DIR, |store| {
+            let mut v: Vec<String> = std::fs::read_dir(store.path(SETUPS_DIR))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    e.file_name()
+                        .to_str()?
+                        .strip_suffix(".json")
+                        .map(str::to_owned)
+                })
+                .collect();
+            v.sort();
+            json!(v)
+        })
+    }
+
+    /// The name of the setup saved or loaded last (null: none), for the state.
+    pub(super) fn setup_current(&self) -> Arc<Value> {
+        self.store.shown(SETUP_CURRENT, |store| {
+            let name = std::fs::read_to_string(store.path(SETUP_CURRENT)).ok();
+            json!(name.map(|n| n.trim().to_owned()))
+        })
     }
 
     /// Saves the setup as it is now under `name` (§S.28): its files, and the program's
-    /// transition and stingers ([`saved_live`](Self::saved_live)).
+    /// transition and stingers ([`saved_live`](Self::saved_live)). One of the files there but
+    /// not readable: an error, and no setup written. (It was left out, and loading the setup
+    /// emptied that part.)
     pub(super) fn setup_save(&self, name: &str) -> Result<(), String> {
-        let path = Self::setup_path(name)?;
+        let file = Self::setup_file(name)?;
         // (Not of a setup half loaded.)
         let _restoring = self.restoring.lock_ok();
         self.save_sources();
@@ -724,17 +909,21 @@ impl Service {
         self.save_mixes();
         self.save_multiview();
         self.save_timers();
-        Self::write_state_file(SHOW_FILE, &self.show.lock_ok().show.to_json())?;
-        // What the inputs' settings' threads keep is written as it changes (a moment after).
-        std::thread::sleep(Duration::from_millis(300));
+        {
+            let r = self.show.lock_ok();
+            self.store.write(SHOW_FILE, &r.show.to_json())?;
+        }
+        // (Their threads write them a moment after a change.)
+        self.flush_settings();
         let mut files = serde_json::Map::new();
         for f in SETUP_FILES {
-            if let Some(v) = std::fs::read(state_dir().join(f))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            {
-                files.insert((*f).to_owned(), v);
-            }
+            let read = match std::fs::read(self.store.path(f)) {
+                Ok(b) => serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => Err(e.to_string()),
+            };
+            let v = read.map_err(|e| format!("saving the setup: reading {f}: {e}"))?;
+            files.insert((*f).to_owned(), v);
         }
         // The offsets as they are now (always, none too: loading it sets them).
         files.insert(
@@ -746,15 +935,19 @@ impl Service {
             doc[k] = v;
         }
         // (This account's only, as the files it is made of: its inputs' addresses whole.)
-        idn_common::fsutil::write_private(&path, doc.to_string().as_bytes())
-            .and_then(|()| idn_common::fsutil::write(state_dir().join(SETUP_CURRENT), name.trim()))
+        let saving = self.store.saving();
+        saving
+            .write_bytes(&file, doc.to_string().as_bytes())
+            .and_then(|()| saving.write_bytes(SETUP_CURRENT, name.trim().as_bytes()))
             .map_err(|e| format!("saving the setup: {e}"))
     }
 
     /// The inputs' delays by uid (`audio-offsets.json`) as they are now: the file's
     /// (inputs not here keep theirs), with every input here as it is (none: left out).
     pub(super) fn audio_offsets_now(&self) -> serde_json::Map<String, Value> {
-        let mut m = super::saved::load_saved_value(AUDIO_OFFSETS_FILE)
+        let mut m = self
+            .store
+            .value(AUDIO_OFFSETS_FILE)
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
         for i in kept_inputs(&self.sw.state_to_keep()) {
@@ -810,8 +1003,8 @@ impl Service {
 
     /// Applies what [`live_of`] kept, each part only if `doc` (a setup, `program.json`) has
     /// it: what couldn't be (an input not here: that stinger empty, a luma wipe a mix, kept
-    /// as saved until it can be).
-    pub(super) fn apply_live(&self, doc: &Value) -> Vec<String> {
+    /// as saved until it can be: `true` with why).
+    pub(super) fn apply_live(&self, doc: &Value) -> Vec<(String, bool)> {
         let mut notes = Vec::new();
         for (k, s) in doc["stingers"].as_array().into_iter().flatten().enumerate() {
             let n = k + 1;
@@ -826,7 +1019,7 @@ impl Service {
             };
             if let Err(e) = &given {
                 let _ = self.sw.stinger(n, None);
-                notes.push(format!("stinger {n}: {e}"));
+                notes.push((format!("stinger {n}: {e}"), true));
             }
             self.part_placed(Part::Stinger(n), s, given.is_ok() || !s.is_object());
         }
@@ -836,9 +1029,10 @@ impl Service {
             match &given {
                 Ok(true) => {}
                 Ok(false) => {
-                    notes.push("the transition: its luma pattern isn't here, a mix".to_owned());
+                    let why = "the transition: its luma pattern isn't here, a mix";
+                    notes.push((why.to_owned(), true));
                 }
-                Err(e) => notes.push(format!("the transition: {e}")),
+                Err(e) => notes.push((format!("the transition: {e}"), false)),
             }
             self.part_placed(Part::Transition, t, given != Ok(false));
         }
@@ -1109,23 +1303,5 @@ pub(super) fn saved_delay(v: &Value) -> Value {
     match delays_from(v) {
         (0, 0) => Value::Null,
         (picture_ms, sound_ms) => json!({"picture_ms": picture_ms, "sound_ms": sound_ms}),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A setup without one of its files leaves that one empty in the shape it is read in.
-    #[test]
-    fn a_file_a_setup_lacks_is_empty_in_its_own_shape() {
-        for f in SETTING_FILES {
-            assert!(absent(f).is_object(), "{f}");
-        }
-        assert!(absent(SCENE_SNAPSHOTS_FILE).is_object());
-        assert!(absent(MULTIVIEW_FILE).is_object());
-        for f in [SOURCES_FILE, SCENES_FILE, MIXES_FILE, TIMERS_FILE] {
-            assert!(absent(f).is_array(), "{f}");
-        }
     }
 }

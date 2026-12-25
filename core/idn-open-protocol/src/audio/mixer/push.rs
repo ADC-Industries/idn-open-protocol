@@ -19,6 +19,7 @@ pub(crate) struct PushCfg {
     pub(crate) keep_start_level: bool,
     pub(crate) extra_ms: u32,
     pub(crate) rise_after: u32,
+    pub(crate) fall_after_s: u32,
     pub(crate) slew_ppm: f64,
 }
 
@@ -32,6 +33,7 @@ impl PushCfg {
             keep_start_level: c.keep_start_level,
             extra_ms: c.extra_ms,
             rise_after: c.rise_after,
+            fall_after_s: c.fall_after_s,
             slew_ppm: c.slew_ppm,
         }
     }
@@ -510,6 +512,7 @@ pub(super) fn adapt_target(
         raised_ms,
         kept_at,
         dry,
+        needed,
         spike_at,
         underran_n,
         resumed_at,
@@ -719,7 +722,14 @@ pub(super) fn adapt_target(
                 *starting = true;
             }
         } else if let Some(long) = jitter.need_ms(now, ADAPT_WINDOW_S) {
-            let want = hold(long, card);
+            // (No lower than the most the path needed in a long time: a block later
+            // than any of the last half minute comes every few minutes on many paths.)
+            let want = needed.note(
+                now,
+                hold(long, card),
+                Duration::from_secs(u64::from(cfg.fall_after_s)),
+                ADAPT_STALL_MS,
+            );
             let calm =
                 |t: &Option<Instant>, d: Duration| t.is_none_or(|t| now.duration_since(t) >= d);
             // (Not below where the last underrun raised it to, for a while. Held at half a

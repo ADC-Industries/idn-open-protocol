@@ -2,6 +2,7 @@
 //! switcher shows (its state, its errors, its log) has them hidden; what it keeps in its
 //! folder has them whole, and an administrator may ask for one (`address_whole`).
 
+use idn_common::text::{UrlMask, url_masked};
 use serde_json::Value;
 
 /// The query keys whose values [`hide_password`] hides, in any case.
@@ -33,41 +34,15 @@ const ADDRESS_FIELDS: [&str; 11] = [
 /// query ([`SECRET_KEYS`]: SRT's `passphrase=`, `password=`, `token=`…), and the last part
 /// of an RTMP address's path: its stream key (`rtmp://host/app/***`).
 pub(crate) fn hide_password(url: &str) -> String {
-    let mut out = match url.split_once("://") {
-        Some((scheme, rest)) => {
-            let (auth, tail) = match rest.find('/') {
-                Some(i) => rest.split_at(i),
-                None => (rest, ""),
-            };
-            match auth.rsplit_once('@') {
-                Some((cred, host)) => {
-                    let user = cred.split_once(':').map_or(cred, |(u, _)| u);
-                    format!("{scheme}://{user}:***@{host}{tail}")
-                }
-                None => url.to_owned(),
-            }
-        }
-        None => url.to_owned(),
-    };
-    if let Some(key) = stream_key(&out) {
-        out.replace_range(key, "***");
-    }
-    // Every one, in any case, however often (only the first lowercase
-    // `passphrase=` and `password=` were hidden, and every client sees the state).
-    if let Some(q) = out.find('?') {
-        let query = out[q + 1..]
-            .split('&')
-            .map(|p| match p.split_once('=') {
-                Some((k, _)) if SECRET_KEYS.iter().any(|s| k.eq_ignore_ascii_case(s)) => {
-                    format!("{k}=***")
-                }
-                _ => p.to_owned(),
-            })
-            .collect::<Vec<_>>()
-            .join("&");
-        out.replace_range(q + 1.., &query);
-    }
-    out
+    url_masked(
+        url,
+        &UrlMask {
+            mark: "***",
+            keep_user: true,
+            query_keys: Some(&SECRET_KEYS),
+            key_parts: 1,
+        },
+    )
 }
 
 /// Whether an address is RTMP's, whose path ends with the stream's key.
@@ -75,18 +50,6 @@ pub(crate) fn is_rtmp(url: &str) -> bool {
     url.split_once("://").is_some_and(|(scheme, _)| {
         scheme.eq_ignore_ascii_case("rtmp") || scheme.eq_ignore_ascii_case("rtmps")
     })
-}
-
-/// Where in an RTMP address its stream key stands: the last part of its path.
-fn stream_key(url: &str) -> Option<std::ops::Range<usize>> {
-    if !is_rtmp(url) {
-        return None;
-    }
-    let start = url.find("://")? + 3;
-    let end = url[start..].find('?').map_or(url.len(), |q| start + q);
-    let path = url[start..end].trim_end_matches('/');
-    let key = path.rfind('/')? + 1;
-    Some(start + key..start + path.len())
 }
 
 /// The addresses in `v`'s [`ADDRESS_FIELDS`] that hold a secret, each with how it is shown,

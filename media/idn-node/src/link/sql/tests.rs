@@ -1,3 +1,4 @@
+use super::engine::Ran;
 use super::*;
 use serde_json::json;
 
@@ -285,7 +286,7 @@ fn a_snapshot_is_one_set_in_parts() {
     let d = tmp("snap");
     let e = engine(c.clone(), run.clone(), out.clone(), &d);
     let q = &c.query[0];
-    assert!(!e.run_once(q, &mut HashMap::new()));
+    assert_eq!(e.run_once(q, &mut HashMap::new()), Ran::Done);
     let sent = out.sent.lock_ok().clone();
     assert_eq!(sent.len(), 2);
     assert!(sent.iter().all(|(k, _)| k == "scada.silos"));
@@ -429,7 +430,7 @@ fn a_cursor_moves_only_once_stored_and_never_cuts_a_load() {
     let d = tmp("cursor");
     let e = engine(c.clone(), run.clone(), out.clone(), &d);
     // A full page (4 rows: loads 1 and 2): runs again at once.
-    assert!(e.run_once(q, &mut HashMap::new()));
+    assert_eq!(e.run_once(q, &mut HashMap::new()), Ran::More);
     {
         let jobs = run.jobs.lock_ok();
         assert_eq!(
@@ -465,7 +466,7 @@ fn a_cursor_moves_only_once_stored_and_never_cuts_a_load() {
     );
     // It takes again: loads 2 and 3 (one per message), then 4, then 5.
     *out.fail_after.lock_ok() = None;
-    while e.run_once(q, &mut HashMap::new()) {}
+    while e.run_once(q, &mut HashMap::new()) == Ran::More {}
     let all: Vec<i64> = out
         .sent
         .lock_ok()
@@ -479,6 +480,35 @@ fn a_cursor_moves_only_once_stored_and_never_cuts_a_load() {
     let e2 = engine(c.clone(), fake(loads), out2.clone(), &d);
     e2.run_once(q, &mut HashMap::new());
     assert!(out2.sent.lock_ok().is_empty());
+}
+
+/// A cursor whose last run (an engine's stopped meanwhile) still goes when it starts runs
+/// as soon as that one has ended, not a whole period later.
+#[test]
+fn a_cursor_still_being_read_is_tried_again_soon() {
+    let mut c = cursor_cfg();
+    c.query[0].every_s = Some(3600);
+    let d = tmp("busy");
+    let last = cursor::CursorRun::take(&d.join(cursor_file("loads"))).expect("nothing else runs");
+    assert!(cursor::CursorRun::take(&d.join(cursor_file("loads"))).is_none());
+    let out = Arc::new(List::default());
+    let e = engine(c.clone(), fake(loads), out.clone(), &d);
+    assert_eq!(e.run_once(&c.query[0], &mut HashMap::new()), Ran::Busy);
+    let stop = Arc::new(AtomicBool::new(false));
+    e.start(stop.clone());
+    // (Time for its first turn, which finds the other run.)
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(out.sent.lock_ok().is_empty());
+    drop(last);
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while out.sent.lock_ok().is_empty() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        !out.sent.lock_ok().is_empty(),
+        "its rows, long before the hour"
+    );
 }
 
 #[test]
@@ -561,7 +591,8 @@ fn requests_take_their_parameters_and_big_answers_go_as_messages() {
             &json!({"query": "customers", "params": {"from": "x"}})
         )
         .unwrap_err()
-        .text.contains("\"to\"")
+        .text
+        .contains("\"to\"")
     );
     assert!(e.request("r3", &json!({"query": "nope"})).is_err());
     // Over the size: the rows go as messages, the answer says how many.
@@ -593,7 +624,8 @@ fn a_scheduled_query_cant_be_run_on_request() {
     assert!(
         e.request("r", &json!({"query": "loads"}))
             .unwrap_err()
-            .text.contains("schedule")
+            .text
+            .contains("schedule")
     );
 }
 
@@ -720,7 +752,7 @@ fn a_full_page_holds_back_the_group_holding_its_last_row() {
     let out = Arc::new(List::default());
     let d = tmp("cut-group");
     let e = engine(c.clone(), run, out.clone(), &d);
-    while e.run_once(q, &mut HashMap::new()) {}
+    while e.run_once(q, &mut HashMap::new()) == Ran::More {}
     let items: Vec<Json> = out
         .sent
         .lock_ok()
@@ -857,7 +889,7 @@ fn queries_whose_names_differ_only_in_other_characters_keep_their_own_cursors() 
     let run = fake(loads);
     let d = tmp("names");
     let e = engine(c.clone(), run.clone(), Arc::new(List::default()), &d);
-    while e.run_once(&c.query[0], &mut HashMap::new()) {}
+    while e.run_once(&c.query[0], &mut HashMap::new()) == Ran::More {}
     run.jobs.lock_ok().clear();
     e.run_once(&c.query[1], &mut HashMap::new());
     assert_eq!(run.jobs.lock_ok()[0].1.params[2], json!(0));

@@ -26,8 +26,6 @@ pub const TEST_BUSY_KBPS_DEFAULT: u64 = 2000;
 pub const TESTS_AT_ONCE: usize = 2;
 /// Samples in a row over a limit before the link counts as slow for it.
 const SLOW_AFTER: u32 = 2;
-/// How long the Site Manager waits for its ping's answer.
-const PING_WAIT: Duration = Duration::from_secs(15);
 /// A test's states.
 const RUNNING: &str = "running";
 const DONE: &str = "done";
@@ -306,7 +304,7 @@ fn machine_packets(answer: &[u8]) -> Option<(u64, u64)> {
 
 /// The Site Manager's own ping on `link`: the machine's answer.
 async fn ping(link: &Link) -> io::Result<Vec<u8>> {
-    tokio::time::timeout(PING_WAIT, async {
+    tokio::time::timeout(wire::PING_WAIT, async {
         let (mut s, mut r) = link.open().await?;
         wire::write_item(&mut s, &Item::new(wire::OP_PING, "idn.ping", Vec::new())).await?;
         tokio::io::AsyncWriteExt::shutdown(&mut s).await?;

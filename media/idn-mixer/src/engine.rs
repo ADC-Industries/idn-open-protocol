@@ -106,6 +106,9 @@ pub struct ConsoleConfig {
     /// The plugin host program, run as it is; `None`: `IDN_PLUGIN_HOST`, else the helper
     /// `idn-plugin-host` (`idn_plugin_host::default_host_program`).
     pub plugin_host: Option<PathBuf>,
+    /// A plugin that couldn't be loaded is tried again after the first of these, then twice
+    /// as long each time up to the second. Default 5 s and 60 s.
+    pub plugin_retry: (Duration, Duration),
     /// A sound card's inputs on the desk's channels, and the desk's outputs on a card,
     /// directly (§M.6).
     pub card_in: Option<CardIn>,
@@ -169,6 +172,10 @@ impl Default for ConsoleConfig {
             machine_rate: None,
             state_dir: None,
             plugin_host: None,
+            plugin_retry: (
+                crate::plugins::faults::RETRY_FIRST,
+                crate::plugins::faults::RETRY_MOST,
+            ),
             card_in: None,
             card_out: None,
             network_audio: None,
@@ -270,6 +277,8 @@ struct Shared {
     switchers_turn: Mutex<()>,
     /// The snapshot last saved or recalled.
     snapshot: Mutex<Option<String>>,
+    /// The files of the desk's that couldn't be saved, and why ([`note_saved`]).
+    unsaved: Mutex<BTreeMap<&'static str, String>>,
     /// The panel and API refuse changes (§M.11); the control surface still works.
     locked: AtomicBool,
     /// Channel presets by name (§M.11), kept beside the snapshots.
@@ -379,6 +388,17 @@ fn parse_tally(xml: &str) -> Option<(String, Vec<String>, Vec<String>)> {
         list("on_air"),
         list("inputs"),
     ))
+}
+
+/// Tells the desk's threads to end, unless its start got to its end.
+struct StopOnDrop(Option<Arc<Shared>>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        if let Some(sh) = self.0.take() {
+            sh.stop.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The running desk; stops when dropped, saving the desk and finishing a recording.
@@ -792,6 +812,9 @@ impl Console {
         let router = startup::router(&shared, &input, inputs)?;
         // Its plugins, as saved.
         sync_plugins(&shared, false);
+        // (A thread that can't be started ends the ones started before it: left running,
+        // they kept the desk on the network with no `Console` to stop it.)
+        let mut started = StopOnDrop(Some(shared.clone()));
         let threads = startup::threads(&shared, &input)?;
         // An offline desk's mix moves played back (§M.35).
         moves::start(&shared);
@@ -814,6 +837,7 @@ impl Console {
         } else {
             iem_link::start(&shared, iem_ends)?
         };
+        started.0 = None;
         let console = Console {
             iem_threads,
             http_seq: Mutex::default(),

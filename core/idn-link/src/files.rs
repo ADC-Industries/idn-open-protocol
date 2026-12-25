@@ -1,8 +1,8 @@
 //! Large files over the link (idn-link.md §L.9.2), shared by the Node and the Site
 //! Manager: the folder files are kept in, an upload streamed to disk with its SHA-256,
 //! serving a file over HTTP with ranges, and the fetch exchange of idn-extensions.md
-//! §E.12.5 on an `OP_FETCH` stream (offset and version to resume; whole only once the
-//! fetcher has read to the end).
+//! §E.12.5 ([`idn_open_protocol::fetch`]) on an `OP_FETCH` stream (offset and version to
+//! resume; whole only once the fetcher has read to the end).
 //!
 //! On the link: the fetcher opens a stream and sends an `OP_FETCH` item whose payload is
 //! `<idn_fetch id=… offset=… version=…/>`. The holder answers a status, a length and
@@ -22,6 +22,7 @@ use crate::wire::{self, Item};
 use idn_common::code::{Code, Refusal};
 use idn_common::fsutil::sync_dir;
 use idn_common::sync::LockOk as _;
+use idn_open_protocol::fetch::{self as exchange, Answer, Ask, Body, Described};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -49,7 +50,7 @@ pub const PRIORITY: i32 = idn_open_protocol::mux::priority::FILES;
 pub const CHANGED: &str = "changed";
 /// A fetch's status (§E.12.5): the file changed since the version asked for; the answer
 /// describes the new one and its bytes start at 0.
-pub const FETCH_CHANGED: u8 = 4;
+pub const FETCH_CHANGED: u8 = exchange::ST_CHANGED;
 /// The largest file by default, bytes (16 GiB).
 pub const MAX_DEFAULT: u64 = 16 << 30;
 /// Fetches at once per link each way, by default.
@@ -137,11 +138,6 @@ pub fn clean_name(name: &str) -> String {
     } else {
         s.to_owned()
     }
-}
-
-/// A SHA-256 as 64 hex digits.
-pub fn valid_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Bytes under `dir`, all of it (files being written too); links not followed.
@@ -669,22 +665,20 @@ where
     Ok(info)
 }
 
-/// The SHA-256 of the file at `path`, 64 hex digits (blocking).
-pub use idn_open_protocol::hash::sha256_file;
+/// The SHA-256 of the file at `path`, 64 hex digits (blocking), and whether a text is one.
+pub use idn_open_protocol::hash::{sha256_file, valid_sha256};
 
-/// Adds the first `n` bytes of `path` (all of it, if shorter) to `ctx`.
-fn hash_prefix(path: &Path, n: u64, ctx: &mut ring::digest::Context) -> io::Result<u64> {
+/// Passes the first `n` bytes of `path` (all of it, if shorter) through `body`.
+fn pass_held(path: &Path, n: u64, body: &mut Body) -> io::Result<()> {
     use std::io::Read;
     let mut f = std::fs::File::open(path)?.take(n);
     let mut buf = vec![0u8; 1 << 20];
-    let mut done = 0;
     loop {
         let k = f.read(&mut buf)?;
         if k == 0 {
-            return Ok(done);
+            return Ok(());
         }
-        ctx.update(&buf[..k]);
-        done += k as u64;
+        body.take(&buf[..k])?;
     }
 }
 
@@ -886,55 +880,6 @@ impl Ack {
     }
 }
 
-fn fetch_xml(id: &str, offset: u64, version: Option<&str>) -> Vec<u8> {
-    let mut e = idn_open_protocol::xml::Element::new("idn_fetch")
-        .with_attr("id", id)
-        .with_attr("offset", &offset.to_string());
-    if let Some(v) = version {
-        e = e.with_attr("version", v);
-    }
-    e.to_xml().into_bytes()
-}
-
-/// A fetch asked: (id, offset, version).
-fn parse_fetch(payload: &[u8]) -> Option<(String, u64, Option<String>)> {
-    let e = idn_open_protocol::xml::parse_fragment(std::str::from_utf8(payload).ok()?)?
-        .into_iter()
-        .next()?;
-    if e.name != "idn_fetch" {
-        return None;
-    }
-    let offset = match e.attr("offset") {
-        Some(o) => o.parse().ok()?,
-        None => 0,
-    };
-    Some((
-        e.attr("id")?.to_owned(),
-        offset,
-        e.attr("version")
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned),
-    ))
-}
-
-fn parse_file(body: &[u8]) -> Option<Fetched> {
-    let e = idn_open_protocol::xml::parse_fragment(std::str::from_utf8(body).ok()?)?
-        .into_iter()
-        .next()?;
-    if e.name != "idn_file" {
-        return None;
-    }
-    let sha256 = e.attr("version")?.to_ascii_lowercase();
-    if !valid_sha256(&sha256) {
-        return None;
-    }
-    Some(Fetched {
-        name: clean_name(e.attr("name").unwrap_or("")),
-        size: e.attr("size")?.parse().ok()?,
-        sha256,
-    })
-}
-
 /// Answers an `OP_FETCH` item `it` read from a stream the peer opened: the file
 /// `lookup` finds for its id (opened, with its description: [`Folder::open`]), from the
 /// offset asked, paced by `pace` (the link's cap this way). Whether the peer took it whole
@@ -951,7 +896,7 @@ pub async fn serve(
     pace: Option<&Pacer>,
 ) -> io::Result<bool> {
     send.set_priority(PRIORITY);
-    let Some((id, offset, version)) = parse_fetch(&it.payload) else {
+    let Some(ask) = Ask::parse(&it.payload) else {
         wire::write_refusal(&mut send, wire::ST_ERROR, Code::BadRequest.why("bad fetch")).await?;
         return Ok(false);
     };
@@ -959,15 +904,15 @@ pub async fn serve(
     // on a multi-threaded runtime the worker says so (`block_in_place`), so the link's other
     // tasks move to another thread meanwhile. On a single-threaded one
     // (the tests) it is simply called.
-    let found = if !valid_id(&id) {
+    let found = if !valid_id(&ask.id) {
         Ok(None)
     } else {
         use tokio::runtime::{Handle, RuntimeFlavor};
         match Handle::try_current() {
             Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| lookup(&id))
+                tokio::task::block_in_place(|| lookup(&ask.id))
             }
-            _ => lookup(&id),
+            _ => lookup(&ask.id),
         }
     };
     let (f, info) = match found {
@@ -988,22 +933,15 @@ pub async fn serve(
         wire::write_answer(&mut send, wire::ST_ERROR, CHANGED.as_bytes()).await?;
         return Ok(false);
     }
-    // Resuming a version that no longer exists, or more held than the file has: start
-    // over (§E.12.5's status 4, the new version, the bytes from 0; as the channel does).
-    let (status, offset) = if version
-        .as_deref()
-        .is_some_and(|v| !v.eq_ignore_ascii_case(&info.sha256))
-        || offset > info.size
-    {
-        (FETCH_CHANGED, 0)
-    } else {
-        (wire::ST_OK, offset)
-    };
-    let xml = idn_open_protocol::xml::Element::new("idn_file")
-        .with_attr("size", &info.size.to_string())
-        .with_attr("version", &info.sha256)
-        .with_attr("name", &info.name)
-        .to_xml();
+    let (status, offset) = ask.start(info.size, &info.sha256);
+    let xml = Described {
+        id: None,
+        name: info.name.clone(),
+        size: info.size,
+        version: info.sha256.clone(),
+    }
+    .to_element()
+    .to_xml();
     let mut head = Vec::with_capacity(5 + xml.len());
     head.push(status);
     head.extend_from_slice(&(xml.len() as u32).to_le_bytes());
@@ -1066,30 +1004,8 @@ fn held(part: &Path) -> (Option<String>, u64) {
     (version, have)
 }
 
-/// The holder's last word on a fetch (no such file, refused) or a file too large to take
-/// here, carried in the fetch's error: only these may drop an offer for good. A failure
-/// here (the disk, a folder's permissions) can have the same kind and is worth another
-/// try (it was taken for the holder's refusal).
-#[derive(Debug)]
-pub struct FinalAnswer(String);
-
-impl std::fmt::Display for FinalAnswer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for FinalAnswer {}
-
-/// A fetch's error of `kind` carrying a [`FinalAnswer`].
-pub fn final_answer(kind: io::ErrorKind, text: impl Into<String>) -> io::Error {
-    io::Error::new(kind, FinalAnswer(text.into()))
-}
-
-/// Whether a fetch's error is a [`FinalAnswer`], not a failure worth another try.
-pub fn is_final_answer(e: &io::Error) -> bool {
-    e.get_ref().is_some_and(|r| r.is::<FinalAnswer>())
-}
+/// The holder's last word, as a fetch's error: only it may drop an offer for good.
+pub use idn_open_protocol::fetch::{FinalAnswer, final_answer, is_final_answer};
 
 /// Fetches file `id` from the other side of `link` into `part`, resuming from what `part`
 /// holds of the version it was of. `expect`: the SHA-256 offered, asked for from the
@@ -1135,45 +1051,38 @@ async fn fetch_once(
     send.set_priority(PRIORITY);
     // What is held, and of which version (off the runtime: the disk may be slow).
     let p = part.to_path_buf();
-    let (mut held_version, mut have) = tokio::task::spawn_blocking(move || held(&p))
+    let (mut held_version, held) = tokio::task::spawn_blocking(move || held(&p))
         .await
         .map_err(io::Error::other)?;
-    let mut asked = held_version.clone().or(expect.map(str::to_owned));
-    let it = Item::new(wire::OP_FETCH, KIND, fetch_xml(id, have, asked.as_deref()));
+    let ask = Ask {
+        id: id.to_owned(),
+        offset: held,
+        version: held_version.clone().or(expect.map(str::to_owned)),
+    };
+    let it = Item::new(wire::OP_FETCH, KIND, ask.to_xml().into_bytes());
     wire::write_item(&mut send, &it).await?;
     let (status, body) = tokio::time::timeout(ANSWER_WAIT, wire::read_answer(&mut recv))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer to the fetch"))??;
-    match status {
-        wire::ST_OK => {}
-        // Changed since what was held: the new version, its bytes from 0 (§E.12.5).
-        FETCH_CHANGED => {
-            discard(part);
-            (held_version, have, asked) = (None, 0, None);
-        }
-        wire::ST_ERROR if body == CHANGED.as_bytes() => {
-            discard(part);
-            return Ok(Attempt::Again);
-        }
-        wire::ST_UNKNOWN => return Err(final_answer(io::ErrorKind::NotFound, "no such file")),
-        wire::ST_REFUSED => {
-            return Err(final_answer(
-                io::ErrorKind::PermissionDenied,
-                format!("refused: {}", Refusal::read(&body, Code::NotAllowed)),
-            ));
-        }
-        _ => {
-            let no = Refusal::read(&body, Code::MachineRefused);
-            return Err(no.code.io_as(io::ErrorKind::Other, no.text));
-        }
-    }
-    let file = parse_file(&body).ok_or_else(|| bad("bad file description"))?;
-    if asked
-        .as_deref()
-        .is_some_and(|v| !v.eq_ignore_ascii_case(&file.sha256))
-    {
+    if status == wire::ST_ERROR && body == CHANGED.as_bytes() {
         discard(part);
-        return Err(bad("the holder sent another version than asked"));
+        return Ok(Attempt::Again);
+    }
+    let not_now = |why: &[u8]| {
+        let no = Refusal::read(why, Code::MachineRefused);
+        no.code.io_as(io::ErrorKind::Other, no.text)
+    };
+    let (file, from) = match ask.read_answer(status, &body, not_now)? {
+        Answer::Bytes { file, from } => (file, from),
+        Answer::Unusable(why) => {
+            discard(part);
+            return Err(bad(why));
+        }
+    };
+    // Changed since what was held: that goes, the new version comes from its start.
+    if from != held {
+        discard(part);
+        held_version = None;
     }
     if file.size > limits.max_size {
         return Err(final_answer(
@@ -1184,12 +1093,8 @@ async fn fetch_once(
             ),
         ));
     }
-    if have > file.size {
-        discard(part);
-        return Ok(Attempt::Again);
-    }
     // (Off the runtime: a store's room may be a walk of its folder.)
-    let (b, n) = (budget.clone(), file.size - have);
+    let (b, n) = (budget.clone(), file.size - from);
     let hold = tokio::task::spawn_blocking(move || b.hold(n))
         .await
         .map_err(io::Error::other)?;
@@ -1199,8 +1104,8 @@ async fn fetch_once(
             "the file store is full (nothing is deleted for room)",
         ));
     };
-    if held_version.is_none() {
-        let (p, sha) = (part.to_path_buf(), file.sha256.clone());
+    if held_version.as_deref() != Some(file.version.as_str()) {
+        let (p, sha) = (part.to_path_buf(), file.version.clone());
         tokio::task::spawn_blocking(move || -> io::Result<()> {
             if let Some(d) = p.parent() {
                 std::fs::create_dir_all(d)?;
@@ -1210,19 +1115,20 @@ async fn fetch_once(
         .await
         .map_err(io::Error::other)??;
     }
-    // Hashed as it comes; what was held from before, read back first.
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-    if have > 0 {
+    // Checked as it comes; what was held from before, read back first.
+    let mut body = Body::new(&file);
+    if from > 0 {
         let p = part.to_path_buf();
-        let (c, n) = tokio::task::spawn_blocking(move || {
-            let mut c = ctx;
-            let r = hash_prefix(&p, have, &mut c);
-            (c, r)
+        let (b, read) = tokio::task::spawn_blocking(move || {
+            let mut b = body;
+            let r = pass_held(&p, from, &mut b);
+            (b, r)
         })
         .await
         .map_err(io::Error::other)?;
-        ctx = c;
-        if n? != have {
+        body = b;
+        read?;
+        if body.have() != from {
             discard(part);
             return Ok(Attempt::Again);
         }
@@ -1234,24 +1140,20 @@ async fn fetch_once(
         .await?;
     let step = piece(limits.pace);
     let mut buf = vec![0u8; step];
-    while have < file.size {
-        let want = ((file.size - have).min(step as u64)) as usize;
+    while body.left() > 0 {
+        let want = body.left().min(step as u64) as usize;
         let n = tokio::time::timeout(STALL, recv.read(&mut buf[..want]))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the transfer stalled"))??;
         if n == 0 {
             f.flush().await?;
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "the transfer was cut short",
-            ));
+            return Err(exchange::cut_short());
         }
         f.write_all(&buf[..n]).await?;
         // (Its write done before the disk is counted instead of the reservation.)
         f.flush().await?;
         hold.landed(n as u64);
-        ctx.update(&buf[..n]);
-        have += n as u64;
+        body.take(&buf[..n])?;
         if let Some(p) = limits.pace {
             p.take(n).await;
         }
@@ -1265,7 +1167,7 @@ async fn fetch_once(
         Ok(Ok(0)) => {}
         Ok(Ok(_)) => {
             discard(part);
-            return Err(bad("more data than announced"));
+            return Err(exchange::too_many());
         }
         Ok(Err(e)) => return Err(e),
         Err(_) => {
@@ -1275,12 +1177,17 @@ async fn fetch_once(
             ));
         }
     }
-    if idn_common::hex::hex(ctx.finish().as_ref()) != file.sha256 {
+    if let Err(e) = body.whole() {
         discard(part);
-        return Err(bad("SHA-256 mismatch"));
+        return Err(e);
     }
     // (`<id>.v.part` stays until the file is kept: a stop before that resumes at the end.)
-    Ok(Attempt::Done(file, Ack { send, _recv: recv }))
+    let got = Fetched {
+        name: clean_name(&file.name),
+        size: file.size,
+        sha256: file.version,
+    };
+    Ok(Attempt::Done(got, Ack { send, _recv: recv }))
 }
 
 /// Keeps `part`, fetched whole, in `folder` as `info.id` (moved into place, the folder

@@ -165,7 +165,7 @@ impl Gpu {
         let (pipeline, layout) = compute_pipeline(
             &device,
             "compose",
-            include_str!("../compose.wgsl"),
+            idn_open_protocol::scale::TAPS_WGSL.to_owned() + include_str!("../compose.wgsl"),
             &[Bind::Uniform, Bind::Uniform, Bind::Write, Bind::Read],
         );
         let uniform = |label, size| {

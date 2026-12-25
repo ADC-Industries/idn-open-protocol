@@ -1,5 +1,5 @@
-# Measuring one process for the profiling harness (sourced by the round scripts, after
-# ../common.sh).
+# Measuring one process for the profiling harness (sourced by a script of
+# measurements, after ../common.sh).
 # measure LABEL PID [WARM_S] [WINDOW_S]: CPU %, page faults/s, RSS start -> end and, of
 # the end's, the process's own memory (anonymous: the rest is mapped files, such as the
 # program's own pages, shared and given back under pressure; the one `idn` program

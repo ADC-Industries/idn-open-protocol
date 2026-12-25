@@ -9,8 +9,8 @@
 //! - `idn/site/machines` (retained): `[{"name", "topic", "fingerprint", "kind", "online"}]`;
 //! - `idn/<machine>/report` (retained): one machine as the machine list shows it (§SM.7:
 //!   how it is connected, its Node's report — programs, clock, links, video — its link
-//!   record, its health values and what needs attention), `<machine>` its topic (the
-//!   link's record's when it has one, §SM.4.5);
+//!   record, its health values and what needs attention), `<machine>` its topic
+//!   (`crate::topics`);
 //! - `idn/site/events`: the site's events in one schema (`{"event", "time_ms", "id",
 //!   "machine", "fingerprint", "name", …}`), from the site's journal (`crate::journal`),
 //!   which publishes every event it keeps here.
@@ -19,10 +19,11 @@
 //! open to logged-in clients (an outside system's own topics, by convention under a name
 //! of its choosing).
 
+use crate::topics::Topics;
 use idn_common::sync::LockOk as _;
-use idn_mqtt::{Broker, Msg, Role};
+use idn_mqtt::{Broker, Msg, Role, topic};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -68,40 +69,28 @@ pub struct SiteMqtt {
     /// (at the first publish): a machine removed or renamed while the Site Manager was
     /// down has its old report cleared too (it stayed for good).
     read_back: std::sync::atomic::AtomicBool,
-    /// The topic level each machine has, by fingerprint and the name it had: a machine
-    /// keeps its level while the Site Manager runs, so another one joining never takes
-    /// it (its retained topic would change hands without a word). Renamed, it takes the
-    /// level its new name gives.
-    levels: Mutex<BTreeMap<String, (String, String)>>,
-    /// The link component's view, when it runs: each machine's topic from its record.
-    link: Mutex<Option<LinkHooks>>,
+    /// The topic level each machine has, the site's one table of them.
+    topics: Topics,
+    /// Why the machines' levels couldn't be kept, as last said.
+    topics_said: Mutex<String>,
+    /// The link component runs beside it.
+    link: std::sync::atomic::AtomicBool,
     /// The name its log lines start with (the link server's `Config::log_name`), when it
     /// has one.
     log_name: Option<String>,
 }
 
-/// A machine's topic by fingerprint, from the link component's record.
-pub(crate) type TopicOf = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
-
-#[derive(Clone)]
-struct LinkHooks {
-    topic_of: TopicOf,
-}
-
 impl SiteMqtt {
-    /// Opens the broker's store; listens if the settings say so. Its log lines start with
-    /// `log_name` when there is one (the link server's `Config::log_name`).
-    pub fn new(dir: &Path, log_name: Option<String>) -> io::Result<SiteMqtt> {
-        Self::with_broker(dir, None, log_name)
-    }
-
-    /// [`new`](Self::new), on `broker` when given: the one the Site Manager's link
-    /// component opened in the same folder (`mqtt.redb`, or its schema on Postgres), so
-    /// the site has one broker (§SM.6). This listens on TCP as its settings say; the link
-    /// component serves the same broker at `/mqtt` on its HTTP port.
-    pub fn with_broker(
+    /// On `broker` when given: the one the Site Manager's link component opened in the
+    /// same folder (`mqtt.redb`, or its schema on Postgres), so the site has one broker
+    /// (§SM.6); else its store opened here. This listens on TCP as its settings say; the
+    /// link component serves the same broker at `/mqtt` on its HTTP port. The machines'
+    /// levels are kept in `topics`. Its log lines start with `log_name` when there is one
+    /// (the link server's `Config::log_name`).
+    pub(crate) fn with_broker(
         dir: &Path,
         broker: Option<Broker>,
+        topics: Topics,
         log_name: Option<String>,
     ) -> io::Result<SiteMqtt> {
         let rt = idn_common::runtime::build("idn-site-mqtt", Some(MQTT_WORKERS))?;
@@ -114,6 +103,7 @@ impl SiteMqtt {
                 Broker::open_as(&dir.join("mqtt.redb"), Role::Site)?.0
             }
         };
+        topics.take_published(&broker)?;
         let m = SiteMqtt {
             dir: dir.to_owned(),
             rt,
@@ -121,8 +111,9 @@ impl SiteMqtt {
             running: Mutex::new(None),
             said: Mutex::new(BTreeMap::new()),
             read_back: std::sync::atomic::AtomicBool::new(false),
-            levels: Mutex::new(BTreeMap::new()),
-            link: Mutex::new(None),
+            topics,
+            topics_said: Mutex::default(),
+            link: std::sync::atomic::AtomicBool::new(false),
             log_name,
         };
         let s = m.settings();
@@ -134,7 +125,7 @@ impl SiteMqtt {
         Ok(m)
     }
 
-    /// One line in the log, after its name when it has one ([`SiteMqtt::new`]).
+    /// One line in the log, after its name when it has one ([`SiteMqtt::with_broker`]).
     fn log(&self, msg: &str) {
         crate::link::server::log_as(self.log_name.as_deref(), msg);
     }
@@ -259,24 +250,23 @@ impl SiteMqtt {
     /// while the broker listens on TCP, or with the link component (whose clients and
     /// journal take them whatever the TCP port).
     pub(crate) fn publishes(&self) -> bool {
-        self.running() || self.link.lock_ok().is_some()
+        self.running() || self.link.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The link component runs beside it: machines' topics from its records (§SM.6.2).
-    pub(crate) fn set_link(&self, topic_of: TopicOf) {
-        *self.link.lock_ok() = Some(LinkHooks { topic_of });
+    /// The link component runs beside it (§SM.6.2).
+    pub(crate) fn set_link(&self) {
+        self.link.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The topic level the machine `fp` was last given here ([`publish_machines`](Self::publish_machines)).
+    /// The topic level the machine `fp` has.
     pub(crate) fn level_of(&self, fp: &str) -> Option<String> {
-        self.levels.lock_ok().get(fp).map(|(_, t)| t.clone())
+        self.topics.level_of(fp)
     }
 
     /// The site's machines from the API's status (its `machines`): each given its topic
     /// level, and published where they changed while [`publishes`](Self::publishes).
     pub fn publish_machines(&self, status: &Value) {
         let publishing = self.publishes();
-        let link = self.link.lock_ok().clone();
         let empty = Vec::new();
         let machines = status["machines"].as_array().unwrap_or(&empty);
         let mut list = Vec::new();
@@ -292,46 +282,28 @@ impl SiteMqtt {
             .collect();
         here.sort_by_key(|m| m["fingerprint"].as_str().unwrap_or(""));
         here.dedup_by_key(|m| m["fingerprint"].as_str().unwrap_or("").to_owned());
-        let mut levels = self.levels.lock_ok();
-        // A machine with a record at the link component has its topic there (one machine
-        // level for both, §SM.4.5); one that already has a level and the name it had keeps
-        // it, whoever has joined since; the rest are given one from what is left.
-        let kept: Vec<Option<String>> = here
-            .iter()
-            .map(|m| {
-                let (fp, name) = (fp_of(m), name_of(m));
-                link.as_ref()
-                    .and_then(|l| (l.topic_of)(fp))
-                    .filter(|t| !t.is_empty())
-                    .or_else(|| {
-                        levels
-                            .get(fp)
-                            .filter(|(had, _)| had == name)
-                            .map(|(_, t)| t.clone())
-                    })
-            })
-            .collect();
-        for t in kept.iter().flatten() {
-            now.insert(t.clone(), String::new());
-        }
-        for (m, keep) in here.into_iter().zip(kept) {
-            let (fp, name) = (fp_of(m), name_of(m));
-            let topic = keep.unwrap_or_else(|| {
-                idn_mqtt::topic::unique_machine_level(name, fp, |t| now.contains_key(t))
-            });
-            levels.insert(fp.to_owned(), (name.to_owned(), topic.clone()));
+        // Each its level from the site's one table: the one it has, whoever has joined
+        // since and whatever its name is now, else one given in the order above.
+        let ids: Vec<(&str, &str)> = here.iter().map(|m| (fp_of(m), name_of(m))).collect();
+        let on_site: BTreeSet<&str> = ids.iter().map(|(fp, _)| *fp).collect();
+        let given = self.topics.give(&ids, &|fp| on_site.contains(fp));
+        let why = given.as_ref().err().map(ToString::to_string);
+        let why = why.unwrap_or_default();
+        let before = std::mem::replace(&mut *self.topics_said.lock_ok(), why.clone());
+        let Ok(levels) = given else {
+            // (What is published stays as it is; tried again at the next round.)
+            if before != why {
+                self.log(&format!("site MQTT: a new machine's topic not kept: {why}"));
+            }
+            return;
+        };
+        for (m, level) in here.into_iter().zip(levels) {
             list.push(json!({
-                "name": m["name"], "topic": topic, "fingerprint": m["fingerprint"],
+                "name": m["name"], "topic": level, "fingerprint": m["fingerprint"],
                 "kind": m["kind"], "online": m["online"] == true,
             }));
-            now.insert(topic, m.to_string());
+            now.insert(level, m.to_string());
         }
-        let on_site: std::collections::BTreeSet<String> = list
-            .iter()
-            .map(|m| m["fingerprint"].as_str().unwrap_or("").to_owned())
-            .collect();
-        levels.retain(|fp, _| on_site.contains(fp));
-        drop(levels);
         // (Not published: `said` is left as it is, so all is published once it is.)
         if !publishing {
             return;
@@ -344,13 +316,8 @@ impl SiteMqtt {
             .read_back
             .swap(true, std::sync::atomic::Ordering::Relaxed)
         {
-            for m in self.broker.retained_matching("idn/+/report") {
-                let level = m
-                    .topic
-                    .strip_prefix("idn/")
-                    .and_then(|t| t.strip_suffix("/report"))
-                    .filter(|l| !l.is_empty() && *l != "site");
-                if let Some(level) = level
+            for m in self.broker.retained_matching(topic::REPORTS) {
+                if let Some(level) = topic::report_of(&m.topic)
                     && !m.payload.is_empty()
                 {
                     said.entry(level.to_owned())
@@ -360,32 +327,27 @@ impl SiteMqtt {
         }
         let list_text = serde_json::to_vec(&list).unwrap_or_default();
         if said.get("") != Some(&String::from_utf8_lossy(&list_text).into_owned()) {
-            publish("idn/site/machines", list_text.clone(), true);
+            publish(topic::SITE_MACHINES, list_text.clone(), true);
             said.insert(
                 String::new(),
                 String::from_utf8_lossy(&list_text).into_owned(),
             );
         }
-        for (topic, text) in &now {
-            if said.get(topic) != Some(text) {
-                publish(
-                    &format!("idn/{topic}/report"),
-                    text.clone().into_bytes(),
-                    true,
-                );
-                said.insert(topic.clone(), text.clone());
+        for (level, text) in &now {
+            if said.get(level) != Some(text) {
+                publish(&topic::report(level), text.clone().into_bytes(), true);
+                said.insert(level.clone(), text.clone());
             }
         }
-        // Machines gone from the site, or under another topic since: their retained topic
-        // cleared.
+        // Machines gone from the site: their retained topic cleared.
         let gone: Vec<String> = said
             .keys()
             .filter(|k| !k.is_empty() && !now.contains_key(*k))
             .cloned()
             .collect();
-        for topic in gone {
-            publish(&format!("idn/{topic}/report"), Vec::new(), true);
-            said.remove(&topic);
+        for level in gone {
+            publish(&topic::report(&level), Vec::new(), true);
+            said.remove(&level);
         }
     }
 

@@ -2,14 +2,43 @@
 
 use super::*;
 
+/// The input on its Discovery Server's monitoring channel (§E.5.1), when it is to be there.
+/// Monitoring only: no `connect` command, so the app keeps control of its input.
+pub(super) fn advertise(
+    cfg: &InputConfig,
+    full_name: &str,
+    queue: &Queue,
+) -> Option<crate::discovery::ds::Advertiser> {
+    match (&cfg.discovery_server, cfg.monitoring) {
+        (Some(sv), true) => match crate::discovery::ds::server_addr(sv) {
+            Ok(a) => Some(crate::discovery::ds::Advertiser::receiver(
+                a,
+                full_name,
+                "video",
+                crate::discovery::ds::IDN_RECEIVER_PROPERTIES,
+                false,
+            )),
+            Err(e) => {
+                queue.push(InputEvent::Log(format!(
+                    "monitoring off: discovery server {sv}: {e}"
+                )));
+                None
+            }
+        },
+        _ => None,
+    }
+}
+
 impl Worker {
     /// Updates the monitor properties (§E.5.1): NDI's receiver set plus IDN counters.
     pub(super) fn report_monitor(&mut self, now: Instant) {
-        let Some(m) = &self.monitor else { return };
+        let Some(m) = &self.report.monitor else {
+            return;
+        };
         let st = self.queue.stats_now();
-        let fps = (st.video.saturating_sub(self.monitor_video)) as f64
-            / now.duration_since(self.monitor_at).as_secs_f64();
-        (self.monitor_at, self.monitor_video) = (now, st.video);
+        let fps = (st.video.saturating_sub(self.report.monitor_video)) as f64
+            / now.duration_since(self.report.monitor_at).as_secs_f64();
+        (self.report.monitor_at, self.report.monitor_video) = (now, st.video);
         let connected = !self.conns.is_empty();
         let b = |v: bool| v.to_string();
         let mut p: Vec<(&str, String)> = vec![
@@ -33,7 +62,7 @@ impl Worker {
             ),
             (
                 "source-url",
-                match (connected, self.last_addr) {
+                match (connected, self.finding.last_addr) {
                     (true, Some(a)) => a.to_string(),
                     _ => String::new(),
                 },

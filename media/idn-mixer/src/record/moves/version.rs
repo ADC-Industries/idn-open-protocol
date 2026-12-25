@@ -3,52 +3,20 @@
 //! a control the version has set follows the version until a release names it, then the
 //! recorded moves again. The recorded moves are never written for a version.
 //!
-//! A version is kept in one of two places ([`Store`]): with the recording (in its folder,
-//! so in the media library's copy when the recording is the library's), or on this
-//! machine only, in the desk's own state folder ([`local_dir`]), never beside the
-//! recording.
+//! A version is kept in one of two places ([`Store`], [`NamedFiles::Mix`]): with the
+//! recording (in its folder, so in the media library's copy when the recording is the
+//! library's), or on this machine only, in the desk's own state folder ([`local_dir`]),
+//! never beside the recording.
 
 use super::*;
+use idn_library::recording::NamedFiles;
+pub use idn_library::recording::Store;
 
-/// A version's file: `mix.<name>.jsonl`.
-const PREFIX: &str = "mix.";
-const SUFFIX: &str = ".jsonl";
 /// The name a version gets when none is given.
 pub const DEFAULT_VERSION: &str = "follow";
 /// The folder in a desk's state folder that holds its local versions, one folder a
 /// recording.
 pub const LOCAL_FOLDER: &str = "versions";
-
-/// Where a mix version is kept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Store {
-    /// On this machine only, in the desk's state folder: never with the recording, so
-    /// never sent to the library's copy nor seen by another machine. A new version starts
-    /// here.
-    Local,
-    /// With the recording, in its folder (for a recording of the media library, or its
-    /// mirror on another machine, that is the library's copy).
-    Library,
-}
-
-impl Store {
-    /// As the API names it: `"local"` or `"library"`.
-    pub fn name(self) -> &'static str {
-        match self {
-            Store::Local => "local",
-            Store::Library => "library",
-        }
-    }
-
-    /// From the API's name.
-    pub fn parse(s: &str) -> Option<Store> {
-        match s {
-            "local" => Some(Store::Local),
-            "library" => Some(Store::Library),
-            _ => None,
-        }
-    }
-}
 
 /// The folder of the local versions of the recording in the folder `recording`, under the
 /// machine's folder of local versions `root`: named by the recording's id
@@ -60,96 +28,6 @@ pub fn local_dir(root: &Path, recording: impl AsRef<Path>) -> PathBuf {
         Some(id) => root.join(id),
         None => root.join(dir.file_name().unwrap_or_default()),
     }
-}
-
-/// A recording's versions as they are listed: `{"name", "store"}` each, those with the
-/// recording (in `dir`, its folder) and those in `local` (this desk's folder for it), by
-/// name.
-pub fn listing(dir: &Path, local: Option<&Path>) -> Vec<Value> {
-    let mut all: Vec<(String, Store)> = versions(dir)
-        .into_iter()
-        .map(|n| (n, Store::Library))
-        .collect();
-    if let Some(l) = local {
-        all.extend(versions(l).into_iter().map(|n| (n, Store::Local)));
-    }
-    all.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.name().cmp(b.1.name())));
-    all.into_iter()
-        .map(|(n, s)| json!({"name": n, "store": s.name()}))
-        .collect()
-}
-
-/// The version `name`'s file moved from folder `from` to folder `to`: written whole there
-/// (through a temporary file), then the one in `from` removed (its `.bak` too). Refused
-/// (`AlreadyExists`) when `to` has a version of that name, unless `replace`: then the
-/// one replaced is kept there as `.bak`. An error leaves the version where it was.
-pub fn move_version(name: &str, from: &Path, to: &Path, replace: bool) -> io::Result<()> {
-    let file = version_file(name)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a version's name"))?;
-    let bak = format!("{file}.bak");
-    let (src, dst) = (from.join(&file), to.join(&file));
-    let bytes = std::fs::read(&src)?;
-    let replaced = match std::fs::read(&dst) {
-        Ok(_) if !replace => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "a version of that name is there",
-            ));
-        }
-        Ok(old) => Some(old),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    // (The one before: the version replaced there, else this one's own.)
-    match &replaced {
-        Some(old) => idn_common::fsutil::write_atomic(&to.join(&bak), old)?,
-        None => {
-            if let Ok(b) = std::fs::read(from.join(&bak)) {
-                idn_common::fsutil::write_atomic(&to.join(&bak), &b)?;
-            }
-        }
-    }
-    idn_common::fsutil::write_atomic(&dst, &bytes)?;
-    if let Err(e) = std::fs::remove_file(&src) {
-        // (Not in two places: the new copy taken back, the one replaced put back.)
-        let _ = match &replaced {
-            Some(old) => idn_common::fsutil::write_atomic(&dst, old),
-            None => std::fs::remove_file(&dst),
-        };
-        return Err(e);
-    }
-    let _ = std::fs::remove_file(from.join(&bak));
-    Ok(())
-}
-
-/// Whether `name` names a version: 1–40 of `A–Z a–z 0–9 - _`.
-pub fn version_name_ok(name: &str) -> bool {
-    (1..=40).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-/// The file of the version `name` in the folder that keeps it (`None`: not a name).
-pub fn version_file(name: &str) -> Option<String> {
-    version_name_ok(name).then(|| format!("{PREFIX}{name}{SUFFIX}"))
-}
-
-/// The versions kept in folder `dir` (a recording's, or a desk's local folder for one),
-/// by name.
-pub fn versions(dir: &Path) -> Vec<String> {
-    let mut out: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            let name = n.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
-            version_name_ok(name).then(|| name.to_owned())
-        })
-        .collect();
-    out.sort();
-    out
 }
 
 /// A control's path by dots (`channels.2.fader`) as keys.
@@ -320,17 +198,8 @@ impl Version {
 
     /// The version `name` kept in folder `dir`: `None` when it has none of that name.
     pub fn load(dir: &Path, name: &str, rate: u32) -> io::Result<Option<Version>> {
-        let file = version_file(name)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a version's name"))?;
-        match idn_common::fsutil::read_capped(&dir.join(file), FILE_MAX) {
-            Ok(b) => Ok(Some(Version::parse(
-                name,
-                &String::from_utf8_lossy(&b),
-                rate,
-            ))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+        let b = NamedFiles::Mix.read(dir, name)?;
+        Ok(b.map(|b| Version::parse(name, &String::from_utf8_lossy(&b), rate)))
     }
 
     /// As the file holds it.
@@ -351,15 +220,7 @@ impl Version {
     /// Written whole into folder `dir` (made when it isn't there; through a temporary
     /// file), the file it replaces kept beside it as `.bak`.
     pub fn save(&self, dir: &Path) -> io::Result<()> {
-        let file = version_file(&self.name)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a version's name"))?;
-        let path = dir.join(&file);
-        match std::fs::read(&path) {
-            Ok(old) => idn_common::fsutil::write_atomic(&dir.join(format!("{file}.bak")), &old)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        idn_common::fsutil::write_atomic(&path, self.text().as_bytes())
+        NamedFiles::Mix.save(dir, &self.name, self.text().as_bytes())
     }
 
     /// Its samples brought to another rate.

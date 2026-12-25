@@ -31,6 +31,10 @@ const RATE_FLOOR: u64 = lf::RATE_FLOOR;
 const KEEP_GB: u64 = 50;
 /// How often offers still to fetch are looked at again (besides when one comes).
 const RETRY: Duration = Duration::from_secs(20);
+/// A file offered and not known to be taken is kept this long over the Node's restarts: the
+/// Site Manager took the offer (it is in the outbox no more) and may still be fetching the
+/// file, or waiting for the link to.
+const OFFERED_KEPT: Duration = Duration::from_secs(30 * 86_400);
 /// An offer waiting in `files/in/` to be fetched: `<id>.offer.json`.
 const OFFER_SUFFIX: &str = ".offer.json";
 
@@ -52,6 +56,8 @@ pub struct NodeFiles {
     serving: Arc<tokio::sync::Semaphore>,
     /// Ids being fetched now.
     fetching: Mutex<HashSet<String>>,
+    /// Ids of files being put in `files/out/` whose offers aren't queued yet.
+    offering: Mutex<HashSet<String>>,
     /// An offer came (or the link is up): look at the offers now.
     wake: tokio::sync::Notify,
     /// Each file received, once whole and checked.
@@ -63,6 +69,18 @@ impl std::fmt::Debug for NodeFiles {
         f.debug_struct("NodeFiles")
             .field("root", &self.root)
             .finish_non_exhaustive()
+    }
+}
+
+/// A file being offered, until its offer is queued or it failed ([`NodeFiles::offering`]).
+struct Offering<'a> {
+    files: &'a NodeFiles,
+    id: String,
+}
+
+impl Drop for Offering<'_> {
+    fn drop(&mut self) {
+        self.files.offering.lock_ok().remove(&self.id);
     }
 }
 
@@ -93,6 +111,7 @@ impl NodeFiles {
             fetches: Arc::new(tokio::sync::Semaphore::new(lf::FETCHES_DEFAULT)),
             serving: Arc::new(tokio::sync::Semaphore::new(lf::FETCHES_DEFAULT)),
             fetching: Mutex::new(HashSet::new()),
+            offering: Mutex::new(HashSet::new()),
             wake: tokio::sync::Notify::new(),
             events: tokio::sync::broadcast::channel(64).0,
         };
@@ -117,9 +136,14 @@ impl NodeFiles {
         }
     }
 
-    /// Removes the copies in `files/out/` no queued offer is for: `queued` gives the ids
-    /// the outbox's file offers name (asked only when `files/out/` holds anything). Run
-    /// at the start, before anything is offered.
+    /// Removes the copies in `files/out/` nothing can be fetching any more: with no queued
+    /// offer, and cut short (the Node stopped before one was whole) or offered
+    /// [`OFFERED_KEPT`] ago. A whole one is kept till then, counted in `keep_gb`: its offer
+    /// leaves the outbox once the Site Manager has it, and the file is fetched after that.
+    /// (Taken for left over, a file still being fetched when the Node restarted was
+    /// deleted, and the Site Manager, told there was none, dropped the offer.) `queued`
+    /// gives the ids the outbox's file offers name (asked only when `files/out/` holds
+    /// anything). Run at the start, before anything is offered.
     pub(crate) fn sweep_out(&self, queued: impl FnOnce() -> io::Result<HashSet<String>>) {
         let ids = out_ids(self.out.dir());
         if ids.is_empty() {
@@ -133,15 +157,82 @@ impl NodeFiles {
             }
         };
         let mut gone = 0usize;
+        let now = wire::now_ms();
         for id in ids.difference(&queued) {
-            if self.out.remove(id).is_ok() {
+            if !self.may_be_fetched(id, now) && self.out.remove(id).is_ok() {
                 gone += 1;
             }
         }
         if gone > 0 {
             idn_open_protocol::log::log(&format!(
-                "files: {gone} file(s) in files/out/ had no offer waiting: deleted"
+                "files: {gone} file(s) in files/out/ cut short, or offered long ago and never fetched: deleted"
             ));
+        }
+    }
+
+    /// The ids of the copies in `files/out/` now.
+    pub(crate) fn kept_out(&self) -> HashSet<String> {
+        out_ids(self.out.dir())
+    }
+
+    /// The machine's site changed, or it left it: of `copies` ([`Self::kept_out`] just
+    /// before its items were deleted from the outbox), those no offer in the outbox names
+    /// (`queued`) go, but for a file being offered this moment.
+    pub(crate) fn site_left(
+        &self,
+        copies: HashSet<String>,
+        queued: impl FnOnce() -> io::Result<HashSet<String>>,
+    ) {
+        if copies.is_empty() {
+            return;
+        }
+        // (Before the outbox is read: an offer is queued before its file leaves these.)
+        let offering = self.offering.lock_ok().clone();
+        let queued = match queued() {
+            Ok(q) => q,
+            Err(e) => {
+                idn_open_protocol::log::log(&format!("files: reading the outbox's offers: {e}"));
+                return;
+            }
+        };
+        let mut gone = 0usize;
+        for id in &copies {
+            let wanted = offering.contains(id) || queued.contains(id);
+            // (One deleted with its own offer just before is no longer there.)
+            if !wanted && self.out.remove(id).is_ok_and(|was| was) {
+                gone += 1;
+            }
+        }
+        if gone > 0 {
+            idn_open_protocol::log::log(&format!(
+                "files: {gone} file(s) in files/out/ were offered to a site no longer the active one: deleted"
+            ));
+        }
+    }
+
+    /// Notes that `id` is about to be put in `files/out/`, until what this gives is dropped.
+    fn offering(&self, id: &str) -> Offering<'_> {
+        self.offering.lock_ok().insert(id.to_owned());
+        Offering {
+            files: self,
+            id: id.to_owned(),
+        }
+    }
+
+    /// Whether the copy `id` in `files/out/` may still be fetched at `now` (Unix ms), its
+    /// offer sent: whole, and offered less than [`OFFERED_KEPT`] ago.
+    fn may_be_fetched(&self, id: &str, now: i64) -> bool {
+        match self.out.open(id) {
+            Ok(Some((_, info))) => {
+                now.saturating_sub(info.time_ms) < OFFERED_KEPT.as_millis() as i64
+            }
+            Ok(None) => false,
+            // With no description: cut short. Else the disk can't be read now: kept, and
+            // looked at again at the next start.
+            Err(_) => !matches!(
+                std::fs::symlink_metadata(self.out.dir().join(format!("{id}.json"))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound
+            ),
         }
     }
 
@@ -240,6 +331,7 @@ impl NodeFiles {
         E: std::fmt::Display,
     {
         let id = lf::new_id();
+        let _offering = self.offering(&id);
         let info = lf::receive(
             body,
             &self.out,
@@ -276,6 +368,7 @@ impl NodeFiles {
         };
         std::fs::create_dir_all(self.out.dir())?;
         let id = lf::new_id();
+        let _offering = self.offering(&id);
         let tmp = self.out.dir().join(format!("{id}.up.part"));
         let r = (|| {
             let n = std::fs::copy(path, &tmp)?;
@@ -329,6 +422,7 @@ impl NodeFiles {
         };
         std::fs::create_dir_all(self.out.dir())?;
         let id = lf::new_id();
+        let _offering = self.offering(&id);
         let tmp = self.out.dir().join(format!("{id}.up.part"));
         let info = FileInfo {
             id,
@@ -672,16 +766,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// At a start, a copy whose offer the Site Manager has already taken stays while it may
+    /// still be fetched; one cut short, or offered long ago, goes.
     #[test]
-    fn copies_with_no_offer_waiting_are_swept() {
+    fn copies_nothing_can_fetch_any_more_are_swept() {
         let d = std::env::temp_dir().join(format!("idn-node-files-{}", lf::new_id()));
         let f = NodeFiles::new(&d, None);
         let out = d.join("files").join("out");
         std::fs::create_dir_all(&out).unwrap();
-        let (kept, lost, half) = (lf::new_id(), lf::new_id(), lf::new_id());
-        for id in [&kept, &lost] {
+        let (kept, bad, half) = (lf::new_id(), lf::new_id(), lf::new_id());
+        for id in [&kept, &bad] {
             std::fs::write(out.join(id), b"x").unwrap();
             std::fs::write(out.join(format!("{id}.json")), b"{}").unwrap();
+        }
+        // Whole, their offers gone from the outbox: one a moment ago, one long ago.
+        let (offered, old) = (lf::new_id(), lf::new_id());
+        let long = OFFERED_KEPT.as_millis() as i64;
+        for (id, age) in [(&offered, 60_000), (&old, long + 60_000)] {
+            let info = FileInfo {
+                id: id.clone(),
+                name: "show.mp4".into(),
+                size: 1,
+                sha256: idn_open_protocol::hash::sha256_hex(b"x"),
+                from: None,
+                time_ms: wire::now_ms() - age,
+            };
+            std::fs::write(out.join(id), b"x").unwrap();
+            let info = serde_json::to_vec(&info).unwrap();
+            std::fs::write(out.join(format!("{id}.json")), info).unwrap();
         }
         // Bytes kept, the Node stopped before their description was written.
         std::fs::write(out.join(&half), b"x").unwrap();
@@ -698,7 +810,34 @@ mod tests {
             None
         );
         f.sweep_out(|| Ok([kept.clone()].into_iter().collect()));
-        assert_eq!(out_ids(&out), HashSet::from([kept]));
+        assert_eq!(out_ids(&out), HashSet::from([kept, offered]));
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// The site changed: a copy offered to the last one goes, but not one whose offer is
+    /// still queued, nor one just put there whose offer is about to be.
+    #[test]
+    fn a_site_left_takes_its_copies_with_it() {
+        let d = idn_common::testing::TempDir::new("link-files-site-left");
+        let f = NodeFiles::new(&d, None);
+        std::fs::create_dir_all(f.out.dir()).unwrap();
+        let (last, queued, coming) = (lf::new_id(), lf::new_id(), lf::new_id());
+        for id in [&last, &queued, &coming] {
+            std::fs::write(f.out.dir().join(id), b"x").unwrap();
+            std::fs::write(f.out.dir().join(format!("{id}.json")), b"{}").unwrap();
+        }
+        let hold = f.offering(&coming);
+        // The outbox can't be read: nothing deleted.
+        f.site_left(f.kept_out(), || Err(io::Error::other("a test")));
+        assert_eq!(f.kept_out().len(), 3);
+        let offers = || Ok(HashSet::from([queued.clone()]));
+        f.site_left(f.kept_out(), offers);
+        assert_eq!(
+            f.kept_out(),
+            HashSet::from([queued.clone(), coming.clone()])
+        );
+        drop(hold);
+        f.site_left(f.kept_out(), offers);
+        assert_eq!(f.kept_out(), HashSet::from([queued.clone()]));
     }
 }

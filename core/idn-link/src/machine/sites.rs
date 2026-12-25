@@ -132,12 +132,31 @@ pub type TokenJoin = std::sync::Arc<dyn Fn(&str) -> Option<io::Result<()>> + Sen
 /// (`LinkClient::take_settings`).
 pub type PushedSettings = std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
+/// Ends a token join that still waits to be admitted (`LinkClient::cancel_waiting`): this
+/// machine asks that site no more.
+pub type CancelJoin = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// Where the link's site comes from and goes to.
 pub trait SiteStore: Send + Sync {
     /// The machine's key (one for every site).
     fn key(&self) -> &KeyFile;
     /// The active site, when one is active and its slot holds a certificate.
     fn active(&self) -> Option<LinkSite>;
+    /// [`active`](Self::active), a site that couldn't be read now (out of file handles, a
+    /// disk error) told apart from none: the link then keeps the site it has, and the
+    /// items queued for it, and looks again. (Taken for none, one failed read emptied the
+    /// outbox.) A store whose sites are files gives its own; the default is for one that
+    /// can always tell.
+    fn active_checked(&self) -> io::Result<Option<LinkSite>> {
+        Ok(self.active())
+    }
+    /// Whether another site than the one in `slot` is the active one now (or none is), told
+    /// without that site's files: asked while [`active_checked`](Self::active_checked) can't
+    /// read the active site, so the link to the last one ends all the same. The default, no,
+    /// is for a store that holds one site.
+    fn switched_from(&self, _slot: &str) -> bool {
+        false
+    }
     /// A token join's result kept in a slot (the same site's slot if this machine has
     /// one, else a new one) and made the active site; returns the slot.
     fn join(&self, j: &Joined) -> io::Result<String>;
@@ -169,6 +188,9 @@ pub trait SiteStore: Send + Sync {
     /// How to join a site by token through the link, for the Node's own join (one join
     /// taking a code or a token, §N.46).
     fn set_token_join(&self, _f: TokenJoin) {}
+    /// How to end a token join still waiting to be admitted, for the Node's own join by
+    /// code, switch by hand and leave.
+    fn set_cancel_join(&self, _f: CancelJoin) {}
     /// How to take settings the Site Manager pushes over the LAN trust connection (one
     /// push, two ways: idn-site-manager.md §SM.5.3).
     fn set_pushed_settings(&self, _f: PushedSettings) {}
@@ -255,13 +277,41 @@ pub trait SiteStore: Send + Sync {
     }
 }
 
+/// `link.json` of slot folder `dir`; `None` when there is none. One that can't be read now
+/// is an error and stays where it is. One that reads but is damaged is set aside, logged,
+/// and there is none from then on. (Left in place, it read as "not now" for ever, and the
+/// link never got past it.)
+fn read_link_file(dir: &Path) -> io::Result<Option<LinkFile>> {
+    let path = dir.join(LINK_FILE);
+    match idn_common::fsutil::load_saved_in_place(&path, |b| serde_json::from_slice(b).ok()) {
+        Ok(f) => Ok(f),
+        Err(why) if idn_common::fsutil::still_there(&path) => Err(io::Error::other(why)),
+        Err(why) => {
+            idn_open_protocol::log::log(&format!(
+                "link: the site's link addresses were damaged: {why}; joining the site again by token brings them back"
+            ));
+            Ok(None)
+        }
+    }
+}
+
 /// Whether slot folder `dir` has link addresses of its own (`link.json` from a token
-/// join, with at least one address).
+/// join, with at least one address; one there that can't be read now counts).
 pub fn has_link_file(dir: &Path) -> bool {
-    idn_common::fsutil::load_json::<LinkFile>(&dir.join(LINK_FILE))
-        .ok()
-        .flatten()
-        .is_some_and(|f| !f.urls.is_empty())
+    match read_link_file(dir) {
+        Ok(f) => f.is_some_and(|f| !f.urls.is_empty()),
+        Err(_) => true,
+    }
+}
+
+/// The file at `path`; `None` only when there is none, any other failure an error that
+/// names it.
+fn read_there(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    }
 }
 
 /// The id of a CA (the first 16 hex digits of its fingerprint), if it reads.
@@ -271,16 +321,22 @@ pub fn ca_id(ca: &[u8]) -> Option<String> {
 }
 
 /// Reads the link's view of slot folder `dir` (named `slot`): `None` without a
-/// certificate. `fallback_urls`: the addresses when the slot has no `link.json` (a LAN
+/// certificate; an error when a file that is there can't be read now (never taken for no
+/// site). `fallback_urls`: the addresses when the slot has no `link.json` (a LAN
 /// membership the site gave link addresses by its pushed settings).
-pub fn read_slot(dir: &Path, slot: &str, fallback_urls: Vec<String>) -> Option<LinkSite> {
-    let ca = std::fs::read(dir.join("ca.crt")).ok()?;
-    let cert = std::fs::read(dir.join("device.crt")).ok()?;
-    let crl = std::fs::read(dir.join("crl.der")).unwrap_or_default();
-    let file = idn_common::fsutil::load_json::<LinkFile>(&dir.join(LINK_FILE))
-        .ok()
-        .flatten();
-    let (urls, name, tags) = match file {
+pub fn read_slot(
+    dir: &Path,
+    slot: &str,
+    fallback_urls: Vec<String>,
+) -> io::Result<Option<LinkSite>> {
+    let Some(ca) = read_there(&dir.join("ca.crt"))? else {
+        return Ok(None);
+    };
+    let Some(cert) = read_there(&dir.join("device.crt"))? else {
+        return Ok(None);
+    };
+    let crl = read_there(&dir.join("crl.der"))?.unwrap_or_default();
+    let (urls, name, tags) = match read_link_file(dir)? {
         Some(f) => (
             if f.urls.is_empty() {
                 fallback_urls
@@ -301,7 +357,7 @@ pub fn read_slot(dir: &Path, slot: &str, fallback_urls: Vec<String>) -> Option<L
     } else {
         name
     };
-    Some(LinkSite {
+    Ok(Some(LinkSite {
         slot: slot.to_owned(),
         urls,
         ca,
@@ -309,7 +365,7 @@ pub fn read_slot(dir: &Path, slot: &str, fallback_urls: Vec<String>) -> Option<L
         crl,
         name,
         tags,
-    })
+    }))
 }
 
 /// Writes a token join into slot folder `dir`: this machine's key put there first (the
@@ -344,8 +400,7 @@ pub fn write_slot(dir: &Path, key_file: &Path, j: &Joined) -> io::Result<()> {
 /// Puts `urls` in place of the addresses in slot folder `dir`'s `link.json`, when it has
 /// one with addresses and they differ; true when written.
 pub fn write_urls(dir: &Path, urls: &[String]) -> io::Result<bool> {
-    let path = dir.join(LINK_FILE);
-    let Some(mut f) = idn_common::fsutil::load_json::<LinkFile>(&path)? else {
+    let Some(mut f) = read_link_file(dir)? else {
         return Ok(false);
     };
     if f.urls.is_empty() || urls.is_empty() || f.urls == urls {
@@ -353,7 +408,7 @@ pub fn write_urls(dir: &Path, urls: &[String]) -> io::Result<bool> {
     }
     f.urls = urls.to_vec();
     idn_common::fsutil::write_atomic(
-        &path,
+        &dir.join(LINK_FILE),
         &serde_json::to_vec_pretty(&f).map_err(idn_common::err::other)?,
     )?;
     Ok(true)
@@ -422,6 +477,10 @@ impl SiteStore for Standalone {
     }
 
     fn active(&self) -> Option<LinkSite> {
+        self.active_checked().ok().flatten()
+    }
+
+    fn active_checked(&self) -> io::Result<Option<LinkSite>> {
         read_slot(&self.slot_dir(), STANDALONE_SLOT, Vec::new())
     }
 
@@ -450,8 +509,9 @@ impl SiteStore for Standalone {
 
     fn leave(&self) -> io::Result<()> {
         let f = idn_common::sync::LockOk::lock_ok(&self.on_leave).clone();
+        // (One that can't be read now is left all the same: told if its link is up.)
         if let Some(f) = f
-            && self.active().is_some()
+            && !matches!(self.active_checked(), Ok(None))
         {
             f();
         }
@@ -460,5 +520,54 @@ impl SiteStore for Standalone {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file of the slot that can't be read now is an error, never "no site" or "no link
+    /// addresses"; it stays where it is, and the slot reads as before once it can.
+    #[test]
+    fn a_slot_that_cant_be_read_is_not_no_site() {
+        let d = idn_common::testing::TempDir::new("link-slot-unread");
+        let read = || read_slot(&d, "site-1", vec!["wss://lan.example/l".into()]);
+        assert_eq!(read().unwrap(), None, "an empty slot");
+        let link = br#"{"urls": ["wss://sm.example/l"], "name": "Booth"}"#;
+        let files: [(&str, &[u8]); 4] = [
+            ("ca.crt", b"ca"),
+            ("device.crt", b"cert"),
+            ("crl.der", b"crl"),
+            (LINK_FILE, link),
+        ];
+        for (name, bytes) in files {
+            std::fs::write(d.join(name), bytes).unwrap();
+        }
+        let whole = read().unwrap().expect("a site");
+        assert_eq!(whole.urls, ["wss://sm.example/l"]);
+        for (name, bytes) in files {
+            // (A folder in its place: there, and not readable as a file.)
+            let p = d.join(name);
+            std::fs::remove_file(&p).unwrap();
+            std::fs::create_dir(&p).unwrap();
+            assert!(read().is_err(), "{name}");
+            assert!(p.is_dir(), "{name}: left in place");
+            std::fs::remove_dir(&p).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+            assert_eq!(read().unwrap().as_ref(), Some(&whole), "{name}");
+        }
+        // Damaged: set aside, and from then on as with none at all: a membership of the
+        // LAN's, at the addresses its site gave.
+        let p = d.join(LINK_FILE);
+        std::fs::write(&p, b"{\"urls\": [").unwrap();
+        for _ in 0..2 {
+            assert_eq!(read().unwrap().unwrap().urls, ["wss://lan.example/l"]);
+        }
+        let aside = idn_common::fsutil::set_aside_copies(&p);
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::read(&aside[0]).unwrap(), b"{\"urls\": [");
+        assert!(!p.exists() && !has_link_file(&d));
+        assert!(!write_urls(&d, &["wss://new.example/l".into()]).unwrap());
     }
 }

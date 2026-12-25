@@ -122,7 +122,7 @@ fn setting_aside_drops_all_and_moves_the_epoch() {
     p.set_aside(3);
     assert_ne!(p.epoch.load(Ordering::SeqCst), epoch);
     assert!(p.chains().is_empty());
-    assert!(p.failed.lock_ok().contains_key(&3));
+    assert!(p.failed.lock_ok().has(3));
 }
 
 /// A plugin's state is saved as the plain string it was, and a copy of the
@@ -200,7 +200,9 @@ fn a_crash_while_one_plugin_processed_sets_only_that_one_aside() {
         "the others run"
     );
     assert_eq!(notes.len(), 1);
-    assert!(notes[&3].contains("clap:/rev#r"), "{notes:?}");
+    let note = &notes[&(3, 1)];
+    assert!(note.why.contains("clap:/rev#r"), "{notes:?}");
+    assert_eq!(note.place.as_ref().map(|p| p.index), Some(1));
 }
 
 /// A crash that can't be tied to one plugin's sound blames none (it counts toward
@@ -295,7 +297,7 @@ fn a_blame_lasts_until_the_plugin_is_removed_or_bypassed_and_back() {
     let notes = blame.apply_to(&mut want);
     assert!(want[&3].1[2].bypass);
     assert!(!want[&3].1[0].bypass && !want[&3].1[1].bypass);
-    assert!(notes.contains_key(&3));
+    assert!(notes.contains_key(&(3, 2)), "its place now");
     // Bypassed by the strip itself: let go of; turned on again, it runs.
     let mut want = want_of(&built);
     want.get_mut(&3).unwrap().1[1].bypass = true;
@@ -338,7 +340,7 @@ fn a_set_aside_plugin_shows_with_the_errors_but_does_not_refuse_new_ones() {
     )));
     p.notes
         .lock_ok()
-        .insert(3, "clap:/b#y crashed the plugin host".into());
+        .insert((3, 0), "clap:/b#y crashed the plugin host".into());
     p.errors
         .lock_ok()
         .insert(5, "clap:/c#z: not a plugin".into());
@@ -373,23 +375,64 @@ fn a_plugin_that_cant_start_again_is_said_and_its_chain_goes_on() {
     assert!(p.stuck_since.lock_ok().is_empty());
     assert!(p.load_errors().is_empty());
     let all = p.errors();
-    assert_eq!(all.len(), 1);
-    assert_eq!(all[0]["strip"], strip_name(3));
-    let said = all[0]["error"].as_str().unwrap().to_owned();
-    assert!(said.contains("P0") && said.contains("P1"), "{said}");
+    // Each by its place.
+    assert_eq!(all.len(), 2);
+    for (i, e) in all.iter().enumerate() {
+        assert_eq!(e["strip"], strip_name(3));
+        assert_eq!(e["index"], i);
+        assert_eq!(e["error"], format!("P{i} couldn't be started again"));
+    }
     // One started again since: the other's stays, also when the strip answers again.
     heard.event(&json!({"event": "plugin_running", "chain": 3, "index": 0}));
     heard.event(&json!({"event": "running", "chain": 3}));
     assert_eq!(p.errors()[0]["error"], "P1 couldn't be started again");
-    p.built
-        .lock_ok()
-        .insert(3, chain(vec![insert("clap:/a#x", "s0", false)]));
+    let two = vec![
+        insert("clap:/a#x", "s0", false),
+        insert("clap:/b#y", "s0", false),
+    ];
+    p.built.lock_ok().insert(3, chain(two));
+    let e = p.errors().remove(0);
+    assert_eq!((&e["index"], &e["key"]), (&json!(1), &json!("clap:/b#y")));
     let _ = p.apply(&Settings::new(2), false);
     assert!(p.errors().is_empty());
     // A chain whose sound ended is stuck.
     heard.event(&json!({"event": "failed", "chain": 3, "error": "ended"}));
     assert!(p.stuck_since.lock_ok().contains_key(&3));
     assert_eq!(p.errors()[0]["error"], "ended");
+}
+
+/// A chain that failed before stays said so when the host can't be started (it was told as
+/// over), and one whose plugin's file isn't there isn't tried again meanwhile.
+#[test]
+fn a_failed_chain_stays_failed_while_the_host_is_down() {
+    let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+        "/nonexistent/idn-plugin-host",
+    )))
+    .with_retry(Duration::ZERO, Duration::ZERO);
+    let mut s = Settings::new(2);
+    let eq = insert("clap:/nonexistent/eq.clap#eq", "", false);
+    s.channels[0].inserts.push(eq.clone());
+    let id = channel_chain(0);
+    let fault = Fault {
+        why: "no such file".into(),
+        place: Some(Place::of(std::slice::from_ref(&eq), 0)),
+    };
+    let sig = chain_signature(1, &[eq]);
+    p.failed
+        .lock_ok()
+        .failed(id, sig, Kind::Refused, fault, Instant::now());
+    let _ = p.apply(&s, false);
+    let all = p.errors();
+    let e = all
+        .iter()
+        .find(|e| e["strip"] == strip_name(id))
+        .expect("still failed");
+    assert_eq!(
+        (&e["index"], &e["error"]),
+        (&json!(0), &json!("no such file"))
+    );
+    assert!(all.iter().any(|e| e["strip"] == "host"), "{all:?}");
+    assert!(!p.retry_due(), "its file isn't there");
 }
 
 /// A host that stops with no plugin in use is let go of by the next look at the settings,
@@ -403,7 +446,9 @@ fn an_idle_host_that_stopped_is_let_go_of() {
     assert!(!any_wanted(&s));
     let _ = p.apply(&s, false);
     assert!(p.as_applied(&s));
-    *p.host.lock_ok() = Some(Arc::new(Host::spawn(&p.program).unwrap()));
+    let host = Arc::new(Host::spawn(&p.program).unwrap());
+    *p.current.lock_ok() = Arc::downgrade(&host);
+    *p.host.lock_ok() = Some(host);
     idn_common::testing::wait_for("the host's end", Duration::from_secs(10), || p.stopped());
     assert!(!p.as_applied(&s), "the stopped host is still held");
     let _ = p.apply(&s, false);
@@ -427,4 +472,20 @@ fn an_idle_host_that_stopped_is_let_go_of() {
     *p.host.lock_ok() = Some(dead);
     assert!(p.reap().is_ok());
     assert_eq!(*p.restarts.lock_ok(), 1);
+}
+
+/// The state and the desk's watch don't wait for a host being started (`host` is held
+/// while it does), which neither runs nor has stopped.
+#[test]
+fn looks_at_the_host_dont_wait_for_a_start() {
+    let p = Arc::new(Plugins::new(idn_plugin_host::host_program_at(
+        PathBuf::from("/nonexistent/idn-plugin-host"),
+    )));
+    let starting = p.host.lock_ok();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let looker = p.clone();
+    std::thread::spawn(move || tx.send((looker.running(), looker.stopped())));
+    let got = rx.recv_timeout(Duration::from_secs(5));
+    drop(starting);
+    assert_eq!(got, Ok((false, false)));
 }

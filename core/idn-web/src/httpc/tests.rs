@@ -1,27 +1,3 @@
-#[test]
-fn answers_plain_and_chunked() {
-    assert_eq!(
-        super::parse(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").unwrap(),
-        (200, b"hello".to_vec())
-    );
-    assert_eq!(
-            super::parse(b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n").unwrap(),
-            (201, b"abcde".to_vec())
-        );
-    assert!(super::parse(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort").is_err());
-    // No length, and TLS ended without its notice: not taken as whole.
-    let open = b"HTTP/1.1 200 OK\r\n\r\nabc";
-    assert_eq!(super::parse_full(open, false).unwrap().2, b"abc");
-    assert!(super::parse_full(open, true).is_err());
-    assert!(super::parse_full(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", true).is_ok());
-    let (s, loc, _) = super::parse_full(
-        b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /b?x=1\r\nContent-Length: 0\r\n\r\n",
-        false,
-    )
-    .unwrap();
-    assert_eq!((s, loc.as_deref()), (307, Some("/b?x=1")));
-}
-
 /// A download checked against its pin: the right file kept, a changed one refused and
 /// nothing left behind.
 #[test]
@@ -117,7 +93,7 @@ fn a_stopped_download_ends_soon_and_leaves_nothing() {
 }
 
 /// A policy's address check covers the first connection and every redirect's, and
-/// `redirects(0)` doesn't follow one (an integrator's feed request, 2026-12-02).
+/// `redirects(0)` doesn't follow one; a download's too.
 #[test]
 fn a_policy_checks_every_connection_and_redirect() {
     use std::io::{Read, Write};
@@ -160,6 +136,58 @@ fn a_policy_checks_every_connection_and_redirect() {
     let e = super::get_with(&url, t, &super::Policy::default().redirects(0)).unwrap_err();
     assert!(e.to_string().contains("redirects not followed"), "{e}");
     assert!(e.to_string().contains("127.0.0.2"), "{e}");
+    // A download the same.
+    let dir = idn_common::testing::TempDir::new("httpc-policy");
+    let to = dir.join("f.bin");
+    let download = |p: super::Policy| {
+        super::download_with(&url, &to, t, None, &mut |_, _| {}, None, &p).unwrap_err()
+    };
+    let e = download(super::Policy::default().allowing(move |a| a == first));
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+    let e = download(super::Policy::default().redirects(0));
+    assert!(e.to_string().contains("redirects not followed"), "{e}");
+    assert!(!to.exists());
+}
+
+/// Five redirects are followed and a sixth isn't, for an answer read and for a download.
+#[test]
+fn five_redirects_are_followed_and_no_more() {
+    use std::io::{Read, Write};
+    // `/N` sends on to `/N-1`; `/0` answers.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { break };
+            let mut b = [0u8; 1024];
+            let _ = c.read(&mut b);
+            let n = b[5] - b'0';
+            let _ = if n == 0 {
+                write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            } else {
+                write!(
+                    c,
+                    "HTTP/1.1 302 Found\r\nLocation: /{}\r\nContent-Length: 0\r\n\r\n",
+                    n - 1
+                )
+            };
+        }
+    });
+    let t = std::time::Duration::from_secs(5);
+    let at = |n: u8| format!("http://127.0.0.1:{port}/{n}");
+    let dir = idn_common::testing::TempDir::new("httpc-redirects");
+    let to = dir.join("f.bin");
+    assert_eq!(super::get(&at(5), t).unwrap(), b"ok");
+    assert_eq!(
+        super::download(&at(5), &to, t, None, &mut |_, _| {}).unwrap(),
+        2
+    );
+    for e in [
+        super::get(&at(6), t).unwrap_err(),
+        super::download(&at(6), &to, t, None, &mut |_, _| {}).unwrap_err(),
+    ] {
+        assert!(e.to_string().contains("too many redirects"), "{e}");
+    }
 }
 
 /// An error names the address by its host only, the first one's and a redirect's: a key in
@@ -395,14 +423,16 @@ fn address_checks() {
         .filter(|a| !a.is_unspecified())
     {
         assert!(!not_this_machine(own), "{own}");
+    } else {
+        idn_common::testing::skip("network", "no route out, so no address of an interface");
     }
 }
 
 #[test]
 fn addresses_split() {
     let s = |u: &str| {
-        let (tls, host, port, path, _) = super::split_url(u).unwrap();
-        (tls, host, port, path)
+        let at = super::split_url(u).unwrap();
+        (at.tls, at.host, at.port, at.path)
     };
     assert_eq!(
         s("https://[::1]:8443/a b"),
@@ -456,4 +486,207 @@ fn a_connection_tries_the_next_address_when_one_fails() {
     let t = super::connect_any(&[dead, to], std::time::Duration::from_secs(2), None).unwrap();
     assert_eq!(t.peer_addr().unwrap(), to);
     assert!(super::connect_any(&[dead], std::time::Duration::from_secs(2), None).is_err());
+}
+
+/// What a [`script`] says to one request: this answer, or nothing, the connection ended.
+type Said = Option<&'static str>;
+
+/// Reads one request off `c`: its head and its body's length; `None` when the connection
+/// ended first.
+fn read_request(c: &mut impl std::io::BufRead) -> Option<(String, usize)> {
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        if c.read_line(&mut head).ok()? == 0 {
+            return None;
+        }
+    }
+    let length = head
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Length: "))
+        .map_or(0, |n| n.parse().unwrap());
+    let mut body = vec![0u8; length];
+    c.read_exact(&mut body).ok()?;
+    Some((head, length))
+}
+
+/// A server on this machine that says to the requests of its first connection what
+/// `script`'s first list has, and so on, each connection open until its list is done and
+/// its client has ended it (or a request was to get nothing). Each request it got: the
+/// connection's number, its head, its body's length.
+fn script(script: Vec<Vec<Said>>) -> (String, std::sync::mpsc::Receiver<(usize, String, usize)>) {
+    use std::io::Write;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/x", l.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (n, says) in script.into_iter().enumerate() {
+            let Ok((c, _)) = l.accept() else { return };
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut c = std::io::BufReader::new(c);
+                for said in says {
+                    let Some((head, length)) = read_request(&mut c) else {
+                        return;
+                    };
+                    let _ = tx.send((n, head, length));
+                    let Some(said) = said else { return };
+                    let _ = c.get_mut().write_all(said.as_bytes());
+                }
+                let _ = read_request(&mut c);
+            });
+        }
+    });
+    (url, rx)
+}
+
+const OK: Said = Some("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One request over `kept`, its answer read whole; what `sent` was told of its body.
+fn ask(
+    kept: &super::Kept,
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+) -> std::io::Result<(Vec<u8>, Vec<usize>)> {
+    let mut told = Vec::new();
+    let one = super::Ask {
+        method,
+        body,
+        kept: Some(kept),
+        ..super::Ask::get(url, WAIT)
+    };
+    let answer = super::open(&one, &mut |n| {
+        told.push(n);
+        Ok(())
+    })?;
+    Ok((answer.whole(1 << 20)?.body, told))
+}
+
+#[test]
+fn a_connection_is_kept_for_the_next_request() {
+    let chunks =
+        Some("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\no\r\n1\r\nk\r\n0\r\n\r\n");
+    let last = Some("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok");
+    let (url, got) = script(vec![vec![OK, chunks, OK, last], vec![OK], vec![OK]]);
+    let kept = super::Kept::default();
+    for method in ["GET", "GET", "PUT", "DELETE", "GET"] {
+        assert_eq!(ask(&kept, method, &url, None).unwrap().0, b"ok");
+    }
+    // A request that must not be made twice has a connection of its own.
+    assert_eq!(ask(&kept, "POST", &url, Some(b"x")).unwrap().0, b"ok");
+    let got: Vec<_> = got.iter().take(6).collect();
+    let on: Vec<usize> = got.iter().map(|(n, ..)| *n).collect();
+    assert_eq!(on, [0, 0, 0, 0, 1, 2]);
+    assert!(got.iter().all(|(_, head, _)| !head.contains("Connection")));
+}
+
+/// A kept connection that ends as the next request goes: it is sent again, once, over a new
+/// one, and its caller is told of each byte once.
+#[test]
+fn a_request_a_kept_connection_lost_is_sent_again_once() {
+    let (url, got) = script(vec![vec![OK, None], vec![OK, None], vec![None], vec![OK]]);
+    let kept = super::Kept::default();
+    let body = vec![7u8; super::STEP + 9];
+    ask(&kept, "GET", &url, None).unwrap();
+    let (answer, told) = ask(&kept, "PUT", &url, Some(&body)).unwrap();
+    assert_eq!(answer, b"ok");
+    assert_eq!(told.iter().sum::<usize>(), body.len());
+    // The new one gives no answer either: that is the error.
+    let e = ask(&kept, "GET", &url, None).unwrap_err();
+    assert_ne!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+    let got: Vec<_> = got.iter().take(5).map(|(n, _, len)| (n, len)).collect();
+    assert_eq!(
+        got,
+        [(0, 0), (0, body.len()), (1, body.len()), (1, 0), (2, 0)]
+    );
+}
+
+/// An answer that began and was cut short is an error, its request not sent again; and so
+/// is a request its caller ended.
+#[test]
+fn a_request_is_not_sent_again_once_its_answer_began() {
+    let half = Some("HTTP/1.1 200 OK\r\nContent-Length: 50\r\nConnection: close\r\n\r\nok");
+    // (Then the server ends the connection: its client's next request gets nothing.)
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/x", l.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        use std::io::Write;
+        let mut c = std::io::BufReader::new(l.accept().unwrap().0);
+        for said in [OK, half] {
+            read_request(&mut c).unwrap();
+            c.get_mut().write_all(said.unwrap().as_bytes()).unwrap();
+        }
+        drop(c);
+        l.set_nonblocking(true).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        l.accept().is_err()
+    });
+    let kept = super::Kept::default();
+    ask(&kept, "GET", &url, None).unwrap();
+    let e = ask(&kept, "GET", &url, None).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof, "{e}");
+    assert!(server.join().unwrap(), "no second connection");
+
+    let (url, got) = script(vec![vec![OK, OK]]);
+    let kept = super::Kept::default();
+    ask(&kept, "GET", &url, None).unwrap();
+    let one = super::Ask {
+        method: "PUT",
+        body: Some(b"x"),
+        kept: Some(&kept),
+        ..super::Ask::get(&url, WAIT)
+    };
+    let stop = std::io::Error::other("enough");
+    let mut stop = Some(stop);
+    let e = super::open(&one, &mut |_| Err(stop.take().unwrap())).unwrap_err();
+    assert_eq!(e.to_string(), "enough");
+    drop(kept);
+    assert!(got.iter().all(|(n, ..)| n == 0));
+}
+
+/// Under TLS too, several requests go over one connection.
+#[test]
+fn a_connection_under_tls_is_kept() {
+    use std::io::Write;
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+    let provider = idn_open_protocol::secure::crypto_provider();
+    let server = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key)
+        .unwrap();
+    let server = std::sync::Arc::new(server);
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}/x", l.local_addr().unwrap());
+    let connections = std::thread::spawn(move || {
+        // (Each connection answers three requests; four are made.)
+        for _ in 0..2 {
+            let tcp = l.accept().unwrap().0;
+            let conn = rustls::ServerConnection::new(server.clone()).unwrap();
+            let mut c = std::io::BufReader::new(rustls::StreamOwned::new(conn, tcp));
+            for _ in 0..3 {
+                if read_request(&mut c).is_none() {
+                    return;
+                }
+                c.get_mut().write_all(OK.unwrap().as_bytes()).unwrap();
+                c.get_mut().flush().unwrap();
+            }
+        }
+    });
+    let tls = std::sync::Arc::new(super::client_config(true).unwrap());
+    let kept = super::Kept::default();
+    for _ in 0..4 {
+        let one = super::Ask {
+            tls: Some(&tls),
+            kept: Some(&kept),
+            ..super::Ask::get(&url, WAIT)
+        };
+        let answer = super::open(&one, &mut |_| Ok(())).unwrap();
+        assert_eq!(answer.whole(99).unwrap().body, b"ok");
+    }
+    drop(kept);
+    connections.join().unwrap();
 }

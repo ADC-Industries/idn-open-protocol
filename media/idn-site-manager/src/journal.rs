@@ -26,7 +26,7 @@
 use idn_common::compat;
 use idn_common::sync::LockOk as _;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -62,6 +62,19 @@ pub const BACK_WITHIN_DEFAULT_S: u64 = 60;
 /// How long a machine that goes on asking to join while it is denied stays one entry, seconds
 /// ([`Journal::refused`]): after it, its next refusal is told again.
 pub(crate) const REFUSED_AGAIN_S: u64 = 24 * 3600;
+
+/// The most entries kept in memory while the store doesn't take them ([`Journal::keep`]):
+/// past it the oldest are lost (said in the log).
+const LATE_MOST: usize = 10_000;
+
+/// The most of them written in one transaction.
+const LATE_BATCH: usize = 200;
+
+/// How long the store is left alone before what it didn't take is tried again.
+const LATE_RETRY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2000 });
+
+/// The longest [`Journal::wait`] pauses after a read that failed, before it answers.
+const READ_PAUSE: Duration = Duration::from_millis(250);
 
 /// The events of a machine that the Site Manager tells itself: the machine's own word of
 /// the same thing stays on the machine.
@@ -148,6 +161,30 @@ struct Known {
     range: Option<compat::Range>,
 }
 
+/// A change of the journal's own values ([`STREAM_META`]): a key with its new value, or
+/// `None` to remove it.
+type Change = (String, Option<String>);
+
+/// One write of the journal: an event made whole ([`complete`]), and the journal's own values
+/// that change with it. Without an event: the values alone.
+#[derive(Clone)]
+struct Entry {
+    ev: Option<Value>,
+    also: Vec<Change>,
+}
+
+/// The entries the store didn't take, oldest first, until it does.
+#[derive(Default)]
+struct Late {
+    waiting: VecDeque<Entry>,
+    /// A thread tries them again ([`Journal::retry_late`]).
+    retrying: bool,
+}
+
+/// A read of the events after a place ([`Journal::since`]): the events with their numbers,
+/// the place to ask from next, and whether some were missed.
+pub type Page = (Vec<(u64, Value)>, u64, bool);
+
 /// The journal. Cheap to clone; every clone is the same journal.
 #[derive(Clone)]
 pub struct Journal(Arc<Inner>);
@@ -167,6 +204,17 @@ struct Inner {
     /// the order of what happened. Locked before `known` where both are.
     here: Mutex<BTreeMap<String, Connected>>,
     known: Mutex<Known>,
+    /// What the store didn't take ([`Journal::keep`]). Locked for a moment only, never
+    /// while the store is asked.
+    late: Mutex<Late>,
+    /// Held by the one who writes what is in `late`.
+    late_writing: Mutex<()>,
+    /// The store's next answers to a test, one for each write or read: whether it fails.
+    #[cfg(test)]
+    failing: Mutex<VecDeque<bool>>,
+    /// The name of an event the store refuses each time, for a test.
+    #[cfg(test)]
+    refusing: Mutex<Option<&'static str>>,
     kept: u64,
     page: usize,
     /// When it was opened, and how long from then the machines connected before have to
@@ -259,6 +307,12 @@ impl Journal {
             broker: Mutex::new(None),
             here: Mutex::new(here),
             known: Mutex::new(known),
+            late: Mutex::default(),
+            late_writing: Mutex::new(()),
+            #[cfg(test)]
+            failing: Mutex::default(),
+            #[cfg(test)]
+            refusing: Mutex::default(),
             kept,
             page: page.max(1),
             opened: Instant::now(),
@@ -270,6 +324,12 @@ impl Journal {
     /// The broker each event is published on (`idn/site/events`) from now on.
     pub fn set_broker(&self, b: idn_mqtt::Broker) {
         *self.0.broker.lock_ok() = Some(b);
+    }
+
+    /// The broker let go of: the one who set it doesn't run after all. (Held here, its store
+    /// stayed open, and no other broker could open it.)
+    pub(crate) fn clear_broker(&self) {
+        *self.0.broker.lock_ok() = None;
     }
 
     /// A handle that doesn't keep the journal (nor its store) open.
@@ -340,22 +400,17 @@ impl Journal {
         let kept_as = here_key(fp);
         if !on_site() {
             if here.remove(fp).is_some() {
-                self.forget(&[kept_as]);
+                self.forget(vec![kept_as]);
             }
             return false;
         }
         if is {
             here.insert(fp.to_owned(), c);
             let at = idn_common::epoch::secs().to_string();
-            self.add_with(ev(), |w| {
-                w.insert(STREAM_META, kept_as.as_str(), at.as_str())
-            });
+            self.add_with(ev(), vec![(kept_as, Some(at))]);
         } else {
             here.remove(fp);
-            self.add_with(ev(), |w| {
-                w.remove(STREAM_META, kept_as.as_str())?;
-                Ok(())
-            });
+            self.add_with(ev(), vec![(kept_as, None)]);
         }
         true
     }
@@ -386,29 +441,24 @@ impl Journal {
             here.remove(fp);
             let kept_as = here_key(fp);
             if !on_site(fp) {
-                self.forget(&[kept_as]);
+                self.forget(vec![kept_as]);
                 return false;
             }
-            self.add_with(ev(fp), |w| {
-                w.remove(STREAM_META, kept_as.as_str())?;
-                Ok(())
-            });
+            self.add_with(ev(fp), vec![(kept_as, None)]);
             true
         });
         away
     }
 
     /// The journal's own values `keys` removed.
-    fn forget(&self, keys: &[String]) {
+    fn forget(&self, keys: Vec<String>) {
         if keys.is_empty() {
             return;
         }
-        self.logged(self.0.store.write(|w| {
-            for k in keys {
-                w.remove(STREAM_META, k.as_str())?;
-            }
-            Ok(())
-        }));
+        self.keep(Entry {
+            ev: None,
+            also: keys.into_iter().map(|k| (k, None)).collect(),
+        });
     }
 
     /// The trust connections of the machines `member` doesn't know (gone from the site) let
@@ -425,7 +475,7 @@ impl Journal {
             }
             c.told()
         });
-        self.forget(&let_go);
+        self.forget(let_go);
     }
 
     /// The machine `fp` is gone from the site (revoked, left): its connections, outages and
@@ -449,7 +499,7 @@ impl Journal {
         }
         known.outages.retain(|k, _| !k.ends_with(&of_it));
         known.versions.remove(fp);
-        self.forget(&keys);
+        self.forget(keys);
     }
 
     /// The start of an outage, or its end (`over: true`), that more than one side tells
@@ -469,14 +519,7 @@ impl Journal {
         }
         let now = idn_common::epoch::secs();
         let kept_as = format!("outage/{key}");
-        self.add_with(ev, |w| {
-            if over {
-                w.remove(STREAM_META, kept_as.as_str())?;
-                Ok(())
-            } else {
-                w.insert(STREAM_META, kept_as.as_str(), now.to_string().as_str())
-            }
-        });
+        self.add_with(ev, vec![(kept_as, (!over).then(|| now.to_string()))]);
         if over {
             known.outages.remove(&key);
         } else {
@@ -501,9 +544,7 @@ impl Journal {
             return false;
         }
         let kept_as = format!("outage/{key}");
-        self.add_with(ev, |w| {
-            w.insert(STREAM_META, kept_as.as_str(), now.to_string().as_str())
-        });
+        self.add_with(ev, vec![(kept_as, Some(now.to_string()))]);
         known.outages.insert(key, now);
         true
     }
@@ -523,7 +564,7 @@ impl Journal {
             }
             keep
         });
-        self.forget(&over);
+        self.forget(over);
     }
 
     /// The machines (fingerprints) whose outage `event` was told at least `secs` ago and
@@ -631,36 +672,17 @@ impl Journal {
     }
 
     /// Adds an event (`event` names it) and publishes it on `idn/site/events` as it was
-    /// kept: its number, id, times and typed fields completed ([`complete`]). Failures
-    /// are logged (the event still published): an event is never worth stopping for.
+    /// kept: its number, id, times and typed fields completed ([`complete`]). One the store
+    /// doesn't take now is logged, published without a number, and written once the store
+    /// takes it ([`keep`](Self::keep)): an event is never worth stopping for.
     pub fn add(&self, ev: Value) -> Value {
-        self.add_with(ev, |_| Ok(()))
+        self.add_with(ev, Vec::new())
     }
 
-    /// [`add`](Self::add), with what `also` writes in the same write.
-    fn add_with(
-        &self,
-        ev: Value,
-        also: impl FnOnce(&idn_store::Write<'_>) -> io::Result<()>,
-    ) -> Value {
-        let mut ev = complete(ev);
-        let kept = self.0.kept;
-        let r = self.0.store.write(|w| {
-            also(w)?;
-            let n = w.get(COUNTS, EVENTS_COUNT)?.unwrap_or(0) + 1;
-            w.insert(COUNTS, EVENTS_COUNT, &n)?;
-            ev["n"] = n.into();
-            let bytes = serde_json::to_vec(&ev).map_err(idn_common::err::other)?;
-            w.insert(STREAM_EVENTS, &n, bytes.as_slice())?;
-            if n % 1000 == 0 && n > kept {
-                // Only the newest `kept` stay.
-                w.remove_range(STREAM_EVENTS, ..=(n - kept))?;
-            }
-            Ok(n)
-        });
-        if let Some(n) = self.logged(r) {
-            self.told(n);
-        }
+    /// [`add`](Self::add), with the journal's own values that change in the same write.
+    fn add_with(&self, ev: Value, also: Vec<Change>) -> Value {
+        let ev = Some(complete(ev));
+        let ev = self.keep(Entry { ev, also }).ev.unwrap_or_default();
         if let Some(b) = self.0.broker.lock_ok().as_ref() {
             let _ = b.publish(&idn_mqtt::Msg::new(
                 EVENTS_TOPIC,
@@ -672,15 +694,246 @@ impl Journal {
         ev
     }
 
+    /// Writes `e`, after what the store didn't take before it: as it was kept, its event with
+    /// its number. One the store doesn't take is held in memory ([`LATE_MOST`] at most) and
+    /// tried again, before the next one and by itself: whoever tells it goes by its having
+    /// been told, and never tells it again. (A machine that went offline while the database
+    /// was away stayed online for the application.) It keeps its `id`: one written by a try
+    /// whose answer was lost is told apart by it.
+    fn keep(&self, mut e: Entry) -> Entry {
+        let behind = {
+            let mut late = self.0.late.lock_ok();
+            let behind = !late.waiting.is_empty();
+            if behind {
+                late.waiting.push_back(e.clone());
+            }
+            behind
+        };
+        if behind {
+            self.logged(self.write_late(Some(&mut e)));
+        } else {
+            let r = self.write(std::slice::from_mut(&mut e));
+            if self.logged(r).is_none() {
+                self.0.late.lock_ok().waiting.push_back(e.clone());
+            }
+        }
+        self.retry_late();
+        e
+    }
+
+    /// Writes `list` in one transaction, each event given its number. Failed: none is
+    /// written, and none has a number.
+    fn write(&self, list: &mut [Entry]) -> io::Result<()> {
+        let kept = self.0.kept;
+        let r = self.store_answers().and_then(|()| {
+            self.0.store.write(|w| {
+                let before = w.get(COUNTS, EVENTS_COUNT)?.unwrap_or(0);
+                let mut n = before;
+                for e in list.iter_mut() {
+                    for (k, v) in &e.also {
+                        match v {
+                            Some(v) => w.insert(STREAM_META, k.as_str(), v.as_str())?,
+                            None => drop(w.remove(STREAM_META, k.as_str())?),
+                        }
+                    }
+                    let Some(ev) = &mut e.ev else {
+                        continue;
+                    };
+                    self.takes(ev)?;
+                    n += 1;
+                    ev["n"] = n.into();
+                    let bytes = serde_json::to_vec(ev).map_err(idn_common::err::other)?;
+                    w.insert(STREAM_EVENTS, &n, bytes.as_slice())?;
+                    if n % 1000 == 0 && n > kept {
+                        // Only the newest `kept` stay.
+                        w.remove_range(STREAM_EVENTS, ..=(n - kept))?;
+                    }
+                }
+                if n > before {
+                    w.insert(COUNTS, EVENTS_COUNT, &n)?;
+                }
+                Ok((n > before).then_some(n))
+            })
+        });
+        match r {
+            Ok(newest) => {
+                if let Some(n) = newest {
+                    self.told(n);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                for one in list {
+                    if let Some(o) = one.ev.as_mut().and_then(Value::as_object_mut) {
+                        o.remove("n");
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Whether the store takes a write at all now: the count written as it is.
+    fn takes_writes(&self) -> io::Result<()> {
+        self.store_answers()?;
+        self.0.store.write(|w| {
+            let n = w.get(COUNTS, EVENTS_COUNT)?.unwrap_or(0);
+            w.insert(COUNTS, EVENTS_COUNT, &n)
+        })
+    }
+
+    /// Writes `batch`, the first of what waits, one by one, after it failed whole with `why`:
+    /// those written. One the store refuses twice while it takes other writes is dropped, and
+    /// said. (It held back every event after it, until the oldest were lost.) `Err`: the store
+    /// takes nothing now; what isn't written waits on. For the one who holds `late_writing`.
+    fn write_each(&self, batch: Vec<Entry>, why: io::Error) -> io::Result<Vec<Entry>> {
+        if self.takes_writes().is_err() {
+            return Err(why);
+        }
+        let mut written = Vec::with_capacity(batch.len());
+        for mut e in batch {
+            let mut r = self.write(std::slice::from_mut(&mut e));
+            if r.is_err() {
+                // (Once more, the store seen to answer: it may have been away for a moment.)
+                self.takes_writes()?;
+                r = self.write(std::slice::from_mut(&mut e));
+            }
+            if let Err(why) = r {
+                self.takes_writes()?;
+                let ev = e.ev.as_ref();
+                let what = |k: &str| ev.and_then(|v| v[k].as_str()).unwrap_or("-");
+                self.say(&format!(
+                    "an event the store refuses is left out ({}, id {}): {why}",
+                    what("event"),
+                    what("id")
+                ));
+            } else {
+                written.push(e);
+            }
+            self.0.late.lock_ok().waiting.pop_front();
+        }
+        Ok(written)
+    }
+
+    /// Writes what the store didn't take before, oldest first, as far as it takes it now
+    /// (one it refuses by itself left out, [`write_each`](Self::write_each)); `mine`, when it is among them, as it was kept. Nothing while another thread does so.
+    fn write_late(&self, mut mine: Option<&mut Entry>) -> io::Result<()> {
+        let Some(_one) = self.0.late_writing.try_lock_ok() else {
+            return Ok(());
+        };
+        loop {
+            let (mut batch, lost) = {
+                let mut late = self.0.late.lock_ok();
+                let lost = late.waiting.len().saturating_sub(LATE_MOST);
+                late.waiting.drain(..lost);
+                let batch: Vec<Entry> = late.waiting.iter().take(LATE_BATCH).cloned().collect();
+                (batch, lost)
+            };
+            if lost > 0 {
+                self.say(&format!(
+                    "{lost} events lost: the store has taken none for too long"
+                ));
+            }
+            if batch.is_empty() {
+                return Ok(());
+            }
+            // (Only added to meanwhile, at the end: this thread alone takes away.)
+            match self.write(&mut batch) {
+                Ok(()) => drop(self.0.late.lock_ok().waiting.drain(..batch.len())),
+                Err(why) => batch = self.write_each(batch, why)?,
+            }
+            if !batch.is_empty() {
+                self.say(&format!(
+                    "the store takes events again: {} written late",
+                    batch.len()
+                ));
+            }
+            if let Some(mine) = mine.as_deref_mut()
+                && let Some(ev) = &mut mine.ev
+                && let Some(kept) = batch
+                    .into_iter()
+                    .filter_map(|e| e.ev)
+                    .find(|k| k["id"] == ev["id"])
+            {
+                *ev = kept;
+            }
+        }
+    }
+
+    /// A thread that tries what the store didn't take again every [`LATE_RETRY`] until it is
+    /// written: a quiet site has no next event to bring it along. Nothing when there is
+    /// none, or one does so already. It doesn't keep the journal open.
+    fn retry_late(&self) {
+        {
+            let mut late = self.0.late.lock_ok();
+            if late.retrying || late.waiting.is_empty() {
+                return;
+            }
+            late.retrying = true;
+        }
+        let weak = self.downgrade();
+        let started = std::thread::Builder::new()
+            .name("idn-sm-journal".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(LATE_RETRY);
+                    let Some(j) = weak.upgrade() else {
+                        return;
+                    };
+                    // (Its failure was said as the event came.)
+                    let _ = j.write_late(None);
+                    let mut late = j.0.late.lock_ok();
+                    if late.waiting.is_empty() {
+                        late.retrying = false;
+                        return;
+                    }
+                }
+            });
+        if started.is_err() {
+            // (The next event tries again.)
+            self.0.late.lock_ok().retrying = false;
+        }
+    }
+
+    /// Whether the store is asked at all: a test has it fail.
+    #[cfg(test)]
+    fn store_answers(&self) -> io::Result<()> {
+        match self.0.failing.lock_ok().pop_front() {
+            Some(true) => Err(io::Error::other("the database is away")),
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(not(test))]
+    fn store_answers(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Whether the store takes the event `ev`: a test has it refuse one.
+    #[cfg(test)]
+    fn takes(&self, ev: &Value) -> io::Result<()> {
+        match *self.0.refusing.lock_ok() {
+            Some(name) if ev["event"] == name => Err(io::Error::other("the event is refused")),
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(not(test))]
+    fn takes(&self, _ev: &Value) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// One line of the journal's in the log.
+    fn say(&self, what: &str) {
+        crate::link::server::log_as(
+            self.0.log_name.as_deref(),
+            &format!("site manager: event journal: {what}"),
+        );
+    }
+
     /// What a write gave; one that failed is said in the log.
     fn logged<T>(&self, r: io::Result<T>) -> Option<T> {
-        r.map_err(|e| {
-            crate::link::server::log_as(
-                self.0.log_name.as_deref(),
-                &format!("site manager: event journal: {e}"),
-            )
-        })
-        .ok()
+        r.map_err(|e| self.say(&e.to_string())).ok()
     }
 
     /// Number `n` is the newest now: the readers waiting told.
@@ -729,8 +982,15 @@ impl Journal {
     /// For a reader that follows the newest (a push channel, a host): the events after
     /// place `seq`, oldest first, each with its number; the place to ask from next; and
     /// whether some after `seq` were skipped (more than a page behind, or `seq` past the
-    /// newest: a store put back): the reader then reads the whole state again.
-    pub fn since(&self, seq: u64) -> (Vec<(u64, Value)>, u64, bool) {
+    /// newest: a store put back): the reader then reads the whole state again. While the
+    /// store can't be read: none, and `seq` to ask from again. (The place moved on to the
+    /// newest, past events the reader never got.)
+    pub fn since(&self, seq: u64) -> Page {
+        self.read_since(seq).unwrap_or((Vec::new(), seq, false))
+    }
+
+    /// [`since`](Self::since); `Err`: the store can't be read now.
+    fn read_since(&self, seq: u64) -> io::Result<Page> {
         let last = self.last();
         let page = self.0.page as u64;
         let (from, missed) = if seq > last || last - seq > page {
@@ -738,11 +998,11 @@ impl Journal {
         } else {
             (seq, false)
         };
+        self.store_answers()?;
         let rows = self
             .0
             .store
-            .read(|r| r.range(STREAM_EVENTS, from.saturating_add(1)..=last, self.0.page))
-            .unwrap_or_default();
+            .read(|r| r.range(STREAM_EVENTS, from.saturating_add(1)..=last, self.0.page))?;
         // The oldest kept may be past `seq + 1` (pruned): missed too.
         let gap = rows.first().is_some_and(|(n, _)| *n > from + 1) && from < last;
         let list: Vec<(u64, Value)> = rows
@@ -750,7 +1010,7 @@ impl Journal {
             .filter_map(|(n, v)| Some((n, serde_json::from_slice(&v).ok()?)))
             .collect();
         let next = list.last().map_or(last.max(from), |(n, _)| *n);
-        (list, next, missed || gap)
+        Ok((list, next, missed || gap))
     }
 
     /// [`since`](Self::since), waiting up to `timeout` for one when there is none after
@@ -772,7 +1032,12 @@ impl Journal {
                 .unwrap_or_else(|e| e.into_inner().0);
         }
         drop(g);
-        self.since(seq)
+        self.read_since(seq).unwrap_or_else(|_| {
+            // (A moment's pause: a reader that asks again at once doesn't spin.)
+            let left = end.saturating_duration_since(Instant::now());
+            std::thread::sleep(left.min(READ_PAUSE));
+            (Vec::new(), seq, false)
+        })
     }
 
     /// A push channel's new events since `seen` (each a message), `seen` moved on; for a
@@ -980,6 +1245,127 @@ mod tests {
         t.join().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(next, 1);
+    }
+
+    /// The next answers of the store: whether each write or read fails.
+    fn fails(j: &Journal, next: &[bool]) {
+        *j.0.failing.lock_ok() = next.iter().copied().collect();
+    }
+
+    /// An event the store doesn't take is written before the next one, in order and with the
+    /// `id` it had; what the journal knows of the machine goes with it.
+    #[test]
+    fn an_event_the_store_didnt_take_is_written_before_the_next() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-journal-late");
+        let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+        let open =
+            || Journal::open_with(&store, KEPT_DEFAULT, PAGE_DEFAULT, BACK_WITHIN, None).unwrap();
+        let j = open();
+        let set = |on: bool| {
+            let what = if on { "online" } else { "offline" };
+            let ev = || machine_event(what, "ab", "Lobby", None);
+            j.connected("ab", Way::Link, on, || true, ev)
+        };
+        // (Its own tries kept out of the way: only the next event brings it along.)
+        j.0.late.lock_ok().retrying = true;
+        assert!(set(true));
+        // (Not for the offline, nor for the next event, nor asked whether it takes anything.)
+        fails(&j, &[true, true, true]);
+        assert!(set(false));
+        let lost = j.add(json!({"event": "a"}));
+        assert!(lost.get("n").is_none(), "not kept yet: no number");
+        assert_eq!(names(&j), ["online"]);
+        assert_eq!(j.add(json!({"event": "b"}))["n"], 4);
+        assert_eq!(names(&j), ["online", "offline", "a", "b"]);
+        let all = j.after(0, 10).unwrap();
+        assert_eq!(all[2]["id"], lost["id"]);
+        assert_eq!(all[2]["n"], 3);
+        assert_eq!(j.last(), 4);
+        assert!(j.0.late.lock_ok().waiting.is_empty());
+        // Known as offline in the store too.
+        assert!(open().0.here.lock_ok().is_empty());
+    }
+
+    /// An event the store refuses each time holds back none after it: it is left out, the
+    /// others written in order; a store that is away for a moment loses none.
+    #[test]
+    fn an_event_the_store_refuses_holds_back_no_other() {
+        let (_d, j) = journal(KEPT_DEFAULT, PAGE_DEFAULT);
+        // (Its own tries kept out of the way: only the next event brings it along.)
+        j.0.late.lock_ok().retrying = true;
+        *j.0.refusing.lock_ok() = Some("bad");
+        assert!(j.add(json!({"event": "bad"})).get("n").is_none());
+        assert_eq!(j.add(json!({"event": "a"}))["n"], 1);
+        assert!(j.0.late.lock_ok().waiting.is_empty());
+        // Between two others, and the last one: it has no number.
+        fails(&j, &[true]);
+        j.add(json!({"event": "b"}));
+        assert!(j.add(json!({"event": "bad"})).get("n").is_none());
+        assert_eq!(j.add(json!({"event": "c"}))["n"], 3);
+        assert_eq!(names(&j), ["a", "b", "c"]);
+        // Away: the write, the batch; there again; away once for the entry alone.
+        fails(&j, &[true, true, false, true]);
+        j.add(json!({"event": "d"}));
+        assert_eq!(j.add(json!({"event": "e"}))["n"], 5);
+        assert_eq!(names(&j), ["a", "b", "c", "d", "e"]);
+        assert!(j.0.late.lock_ok().waiting.is_empty());
+    }
+
+    /// With no next event, what the store didn't take is written all the same.
+    #[test]
+    fn a_quiet_site_writes_what_the_store_didnt_take() {
+        let (_d, j) = journal(KEPT_DEFAULT, PAGE_DEFAULT);
+        fails(&j, &[true, true]);
+        let ev = json!({"event": CLOCK_UNLOCKED, "fingerprint": "ab"});
+        assert!(j.outage(ev.clone()));
+        assert!(!j.outage(ev), "told");
+        let written = || j.last() == 1;
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(20),
+            written
+        ));
+        assert_eq!(names(&j), [CLOCK_UNLOCKED]);
+    }
+
+    /// While the store takes nothing the entries held are bounded, the oldest let go.
+    #[test]
+    fn what_waits_for_the_store_is_bounded() {
+        let (_d, j) = journal(KEPT_DEFAULT, PAGE_DEFAULT);
+        {
+            let mut late = j.0.late.lock_ok();
+            late.retrying = true;
+            late.waiting = (0..LATE_MOST + 3)
+                .map(|i| Entry {
+                    ev: Some(complete(json!({"event": "x", "i": i}))),
+                    also: Vec::new(),
+                })
+                .collect();
+        }
+        fails(&j, &[true, true]);
+        assert!(j.write_late(None).is_err());
+        let late = j.0.late.lock_ok();
+        assert_eq!(late.waiting.len(), LATE_MOST);
+        assert_eq!(late.waiting[0].ev.as_ref().unwrap()["i"], 3);
+    }
+
+    /// A read that fails leaves the reader where it is: it gets the events at its next ask.
+    #[test]
+    fn a_failed_read_skips_no_events() {
+        let (_d, j) = journal(KEPT_DEFAULT, PAGE_DEFAULT);
+        for i in 0..3 {
+            j.put(json!({"event": "x", "i": i}));
+        }
+        fails(&j, &[true]);
+        assert_eq!(j.since(1), (Vec::new(), 1, false));
+        assert_eq!(j.since(1).0.len(), 2);
+        fails(&j, &[true]);
+        assert_eq!(j.wait(1, Duration::from_millis(20)), (Vec::new(), 1, false));
+        let mut seen = 1;
+        fails(&j, &[true]);
+        assert!(j.pushed(&mut seen, true).is_empty());
+        assert_eq!(seen, 1);
+        assert_eq!(j.pushed(&mut seen, true).len(), 2);
+        assert_eq!(seen, 3);
     }
 
     /// The number goes on across a reopen (the events are on the store).

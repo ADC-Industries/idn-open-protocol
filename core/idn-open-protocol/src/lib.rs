@@ -153,6 +153,7 @@ pub mod color;
 pub mod diag;
 pub mod discovery;
 pub mod ext;
+pub mod fetch;
 pub mod hash;
 pub mod input;
 pub mod link;

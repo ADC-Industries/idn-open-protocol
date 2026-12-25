@@ -162,7 +162,7 @@ impl Console {
     fn marker_target(&self, recording: &str) -> Result<(PathBuf, Option<BeingMade>), String> {
         // (In either place, §M.34.)
         let dir = self.recording_dir(recording)?;
-        self.not_moving(&dir)?;
+        self.not_in_use(&dir, super::recording::To::Use)?;
         let live = self
             .shared
             .recorder

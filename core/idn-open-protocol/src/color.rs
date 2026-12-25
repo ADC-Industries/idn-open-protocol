@@ -126,7 +126,47 @@ pub struct ColorConfig {
     pub sdr_white_nits: f32,
 }
 
+/// [`ColorConfig::rgb_terms`]: R' = (Y' − `black`) · `y` + `cr_r` · (Cr − 128), and so on.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RgbTerms {
+    /// Y' to each of R', G' and B'.
+    pub y: f64,
+    /// Black's Y', a level.
+    pub black: f64,
+    /// Cr to R'.
+    pub cr_r: f64,
+    /// Cb to G'.
+    pub cb_g: f64,
+    /// Cr to G'.
+    pub cr_g: f64,
+    /// Cb to B'.
+    pub cb_b: f64,
+}
+
 impl ColorConfig {
+    /// Its matrix and range as the factors from Y'CbCr samples (in 8-bit levels, 0 to 255)
+    /// to R'G'B' with white at `white`: every conversion's, on the CPU and in the shaders,
+    /// each in its own precision.
+    #[doc(hidden)]
+    pub fn rgb_terms(&self, white: f64) -> RgbTerms {
+        let (kr, kb) = self.matrix.kr_kb();
+        let kg = 1.0 - kr - kb;
+        let (ys, cs, black) = if self.limited {
+            (white / 219.0, white / 224.0, 16.0)
+        } else {
+            (white / 255.0, white / 255.0, 0.0)
+        };
+        RgbTerms {
+            y: ys,
+            black,
+            cr_r: 2.0 * (1.0 - kr) * cs,
+            cb_g: -2.0 * (1.0 - kb) * kb / kg * cs,
+            cr_g: -2.0 * (1.0 - kr) * kr / kg * cs,
+            cb_b: 2.0 * (1.0 - kb) * cs,
+        }
+    }
+
     /// One sample's 8-bit Y'CbCr (in this configuration's range) as non-linear R'G'B',
     /// 0 to 1 and not clamped, by its matrix: for code that converts a sample at a time
     /// (a colour, a look-up table, a preview). Pictures go through [`planes_to_rgba`].
@@ -801,11 +841,12 @@ fn to_planes(
     } else {
         (0, 255, 0, 255)
     };
-    let mut y = vec![0u8; width * height];
-    let mut cb = vec![0u8; cw * ch];
-    let mut cr = vec![0u8; cw * ch];
+    // (Every sample is written below.)
+    let mut y = Plane::buffer(width * height);
+    let mut cb = Plane::buffer(cw * ch);
+    let mut cr = Plane::buffer(cw * ch);
     let mut a = if with_alpha {
-        vec![0u8; width * height]
+        Plane::buffer(width * height)
     } else {
         Vec::new()
     };
@@ -959,21 +1000,38 @@ pub fn planes_to_rgba_into(
         planes_to_rgba_hdr(planes, width, height, out_alpha, cfg, out);
         return;
     }
-    let (kr, kb) = cfg.matrix.kr_kb();
-    let kg = 1.0 - kr - kb;
-    let (ys, cs, yo) = if cfg.limited {
-        (255.0 / 219.0, 255.0 / 224.0, 16.0)
-    } else {
-        (1.0, 1.0, 0.0)
+    let k = ToRgb::new(cfg, 255.0, 16);
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = std::arch::is_x86_feature_detected!("avx2");
+    let colour = |yrow: &[u8], cbrow: &[u8], crrow: &[u8], sx: usize, row: &mut [u8]| {
+        // Eight pixels at a time with AVX2 (same results) where each has its own
+        // chroma sample position (`x / sx` inside the chroma row), the rest one by one.
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        let mut done = 0;
+        #[cfg(target_arch = "x86_64")]
+        if avx2 && (sx == 1 || sx == 2) {
+            let groups = yrow.len().min(sx * cbrow.len()) / 8;
+            // SAFETY: the CPU has AVX2; the rows hold `8 · groups` pixels (and their
+            // chroma samples, `x / sx` inside the chroma row).
+            unsafe { to_rgba_avx2::colour(yrow, cbrow, crrow, sx, groups, &k, row) };
+            done = 8 * groups;
+        }
+        colour_row(yrow, cbrow, crrow, sx, done, &k, row);
     };
-    let f = |v: f64| (v * 65536.0).round() as i32;
-    let (ky, kcr_r, kcb_g, kcr_g, kcb_b) = (
-        f(ys),
-        f(2.0 * (1.0 - kr) * cs),
-        f(-2.0 * (1.0 - kb) * kb / kg * cs),
-        f(-2.0 * (1.0 - kr) * kr / kg * cs),
-        f(2.0 * (1.0 - kb) * cs),
-    );
+    rgba_rows(planes, (width, height), out_alpha, cfg, out, colour);
+}
+
+/// The rows of [`planes_to_rgba_into`], SDR and HDR, on the pool: `colour` writes a row's
+/// pixels, alpha 255, from its Y′ row and its Cb and Cr rows (each sample for so many
+/// pixels across); then the picture's alpha goes in, as `out_alpha` asks for it.
+fn rgba_rows(
+    planes: &[Plane],
+    (width, height): (usize, usize),
+    out_alpha: AlphaMode,
+    cfg: &ColorConfig,
+    out: &mut Vec<u8>,
+    colour: impl Fn(&[u8], &[u8], &[u8], usize, &mut [u8]) + Sync,
+) {
     let wire_premultiplied = cfg.wire_alpha == AlphaMode::Premultiplied;
     let (yp, cbp, crp) = (&planes[0], &planes[1], &planes[2]);
     let (sx, sy) = (
@@ -992,14 +1050,6 @@ pub fn planes_to_rgba_into(
         (true, AlphaMode::Straight) => (false, true),
         _ => (false, false),
     };
-    let k = ToRgb {
-        ky,
-        kcr_r,
-        kcb_g,
-        kcr_g,
-        kcb_b,
-        yo: yo as i32,
-    };
     let cw = cbp.width.max(1);
     #[cfg(target_arch = "x86_64")]
     let avx2 = std::arch::is_x86_feature_detected!("avx2");
@@ -1009,26 +1059,15 @@ pub fn planes_to_rgba_into(
             let yrow = &yp.data[y * yp.width..][..width];
             let cy = (y / sy).min(cbp.height - 1);
             let (cbrow, crrow) = (&cbp.data[cy * cw..][..cw], &crp.data[cy * cw..][..cw]);
-            let arow = alpha.map(|ap| &ap.data[y * ap.width..][..width]);
-            // Eight pixels at a time with AVX2 (same results) where each has its own
-            // chroma sample position (`x / sx` inside the chroma row), the rest one by one.
-            #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-            let mut done = 0;
-            #[cfg(target_arch = "x86_64")]
-            if avx2 && (sx == 1 || sx == 2) {
-                let groups = width.min(sx * cw) / 8;
-                // SAFETY: the CPU has AVX2; the rows hold `8 · groups` pixels (and their
-                // chroma samples, `x / sx` < `cw`).
-                unsafe { to_rgba_avx2::colour(yrow, cbrow, crrow, sx, groups, &k, row) };
-                done = 8 * groups;
-            }
-            colour_row(yrow, cbrow, crrow, sx, done, &k, row);
-            if let Some(arow) = arow {
+            colour(yrow, cbrow, crrow, sx, row);
+            if let Some(ap) = alpha {
+                let arow = &ap.data[y * ap.width..][..width];
                 #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
                 let mut done = 0;
                 #[cfg(target_arch = "x86_64")]
                 if avx2 {
-                    // SAFETY: as above, `width / 8` groups of pixels and alpha samples.
+                    // SAFETY: the CPU has AVX2; both rows hold `width / 8` groups of eight
+                    // pixels and alpha samples.
                     unsafe {
                         to_rgba_avx2::alpha(arow, width / 8, premultiply, unpremultiply, row)
                     };
@@ -1045,7 +1084,7 @@ pub fn planes_to_rgba_into(
     });
 }
 
-/// Fixed-point (×65536) Y′CbCr to RGB terms of [`planes_to_rgba`].
+/// Fixed-point Y′CbCr to R′G′B′ terms ([`ColorConfig::rgb_terms`]), for 8-bit samples.
 struct ToRgb {
     ky: i32,
     kcr_r: i32,
@@ -1055,9 +1094,63 @@ struct ToRgb {
     yo: i32,
 }
 
-/// One row's colour from pixel `x_start` (a multiple of `sx`) on, alpha 255. Each chroma
-/// sample's terms once, for the `sx` pixels it covers (the last one also for any pixels
-/// past the chroma plane's width).
+impl ToRgb {
+    /// `cfg`'s terms with white at `white`, `bits` fraction bits.
+    fn new(cfg: &ColorConfig, white: f64, bits: u32) -> ToRgb {
+        let t = cfg.rgb_terms(white);
+        let f = |v: f64| (v * (1u32 << bits) as f64).round() as i32;
+        ToRgb {
+            ky: f(t.y),
+            kcr_r: f(t.cr_r),
+            kcb_g: f(t.cb_g),
+            kcr_g: f(t.cr_g),
+            kcb_b: f(t.cb_b),
+            yo: t.black as i32,
+        }
+    }
+
+    /// One row from pixel `x_start` (a multiple of `sx`) on: `pixel` makes each from its
+    /// R′G′B′ in fixed point, neither rounded nor clamped. Each chroma sample's terms once,
+    /// for the `sx` pixels it covers (the last one also for any pixels past the chroma
+    /// plane's width).
+    #[inline(always)]
+    fn row(
+        &self,
+        yrow: &[u8],
+        (cbrow, crrow): (&[u8], &[u8]),
+        sx: usize,
+        x_start: usize,
+        row: &mut [u8],
+        pixel: impl Fn([i32; 3]) -> [u8; 4],
+    ) {
+        let (width, cw) = (yrow.len(), cbrow.len());
+        let mut x0 = x_start;
+        for cx in x_start / sx..cw {
+            if x0 >= width {
+                break;
+            }
+            let x1 = if cx + 1 == cw {
+                width
+            } else {
+                (x0 + sx).min(width)
+            };
+            let (cb, cr) = (cbrow[cx] as i32 - 128, crrow[cx] as i32 - 128);
+            let (rc, gc, bc) = (
+                self.kcr_r * cr,
+                self.kcb_g * cb + self.kcr_g * cr,
+                self.kcb_b * cb,
+            );
+            let pixels = row[4 * x0..4 * x1].as_chunks_mut::<4>().0;
+            for (px, &yv) in pixels.iter_mut().zip(&yrow[x0..x1]) {
+                let yv = (yv as i32 - self.yo) * self.ky;
+                *px = pixel([yv + rc, yv + gc, yv + bc]);
+            }
+            x0 = x1;
+        }
+    }
+}
+
+/// One row's colour from pixel `x_start` (a multiple of `sx`) on, alpha 255.
 fn colour_row(
     yrow: &[u8],
     cbrow: &[u8],
@@ -1067,27 +1160,10 @@ fn colour_row(
     k: &ToRgb,
     row: &mut [u8],
 ) {
-    let (width, cw) = (yrow.len(), cbrow.len());
     let clamp = |v: i32| ((v + 32768) >> 16).clamp(0, 255) as u8;
-    let mut x0 = x_start;
-    for cx in x_start / sx..cw {
-        if x0 >= width {
-            break;
-        }
-        let x1 = if cx + 1 == cw {
-            width
-        } else {
-            (x0 + sx).min(width)
-        };
-        let (cb, cr) = (cbrow[cx] as i32 - 128, crrow[cx] as i32 - 128);
-        let (rc, gc, bc) = (k.kcr_r * cr, k.kcb_g * cb + k.kcr_g * cr, k.kcb_b * cb);
-        let pixels = row[4 * x0..4 * x1].as_chunks_mut::<4>().0;
-        for (px, &yv) in pixels.iter_mut().zip(&yrow[x0..x1]) {
-            let yv = (yv as i32 - k.yo) * k.ky;
-            *px = [clamp(yv + rc), clamp(yv + gc), clamp(yv + bc), 255];
-        }
-        x0 = x1;
-    }
+    k.row(yrow, (cbrow, crrow), sx, x_start, row, |[r, g, b]| {
+        [clamp(r), clamp(g), clamp(b), 255]
+    });
 }
 
 /// Puts the alpha samples into RGBA pixels, premultiplying or un-premultiplying colour.
@@ -1264,9 +1340,9 @@ fn tone_step_middle(i: usize) -> f64 {
 /// to it (L2), and a picture's neighbouring pixels look up neighbouring entries.
 struct ToneMap {
     /// R′ (in 8.24, shifted down 12: a 12-bit index) → linear light relative to SDR white,
-    /// 16.16 (1.0 = 65536), capped at 8.0 (anything brighter clips to white whatever the
-    /// primaries do, bar pixels far outside any display's gamut): PQ. For HLG: the inverse
-    /// OETF, scene-linear 0–1 in 16.16; the OOTF follows per pixel.
+    /// 16.16 (1.0 = 65536), capped at [`LIGHT_MOST`] (anything brighter clips to white
+    /// whatever the primaries do, bar pixels far outside any display's gamut): PQ. For HLG:
+    /// the inverse OETF, scene-linear 0–1 in 16.16; the OOTF follows per pixel.
     eotf: Box<[i32; TONE_STEPS + 1]>,
     /// HLG: Y_s (16.16, shifted down 4: a 12-bit index over 0–1) → OOTF gain
     /// Y_s^(γ−1) × L_w / white, 8.8.
@@ -1275,12 +1351,12 @@ struct ToneMap {
     oetf: Box<[u8; TONE_STEPS + 1]>,
 }
 
-use transfer::{hlg_inverse_oetf, pq_eotf};
+use transfer::{HLG_OOTF_POWER, HLG_PEAK, hlg_inverse_oetf, pq_eotf};
 
 impl ToneMap {
     fn new(transfer: Transfer, white_nits: f32) -> Self {
         let white = white_nits.max(1.0) as f64;
-        let fix = |x: f64| (x * 65536.0).round().min(8.0 * 65536.0) as i32;
+        let fix = |x: f64| (x * 65536.0).round().min(LIGHT_MOST as f64) as i32;
         let eotf = Box::new(std::array::from_fn(|i| {
             let v = tone_step_middle(i);
             match transfer {
@@ -1288,9 +1364,9 @@ impl ToneMap {
                 _ => fix(hlg_inverse_oetf(v)),
             }
         }));
-        // HLG OOTF for a 1000 nit display (BT.2100: γ = 1.2): L = L_w · Y_s^(γ−1) · E.
+        // HLG OOTF for its display (BT.2100: 1000 nits, γ = 1.2): L = L_w · Y_s^(γ−1) · E.
         let hlg_gain = Box::new(std::array::from_fn(|i| {
-            (1000.0 * tone_step_middle(i).powf(0.2) / white * 256.0).round() as i32
+            (HLG_PEAK * tone_step_middle(i).powf(HLG_OOTF_POWER) / white * 256.0).round() as i32
         }));
         let oetf = Box::new(std::array::from_fn(|i| {
             let l = tone_step_middle(i);
@@ -1351,9 +1427,12 @@ impl ToneMap {
     }
 }
 
+/// [`transfer::LIGHT_MOST`] in 16.16.
+const LIGHT_MOST: i64 = (transfer::LIGHT_MOST * 65536.0) as i64;
+
 /// BT.2020 → BT.709 primaries in linear light (rows: R, G, B out), 2.11 fixed point
-/// (inputs up to 8.0 in 16.16 keep the products within i32). The GPU's tone mapping
-/// (`gpu::GpuToneMap`) takes the same matrix.
+/// (inputs up to 8.0 in 16.16 keep the products within i32). The shaders take the same
+/// matrix ([`transfer::m2020_709`]).
 pub(crate) const BT2020_TO_709: [[i32; 3]; 3] =
     [[3401, -1204, -149], [-255, 2320, -17], [-37, -206, 2291]];
 
@@ -1369,109 +1448,37 @@ fn planes_to_rgba_hdr(
     out: &mut Vec<u8>,
 ) {
     let tm = ToneMap::get(cfg.transfer, cfg.sdr_white_nits);
-    let (kr, kb) = cfg.matrix.kr_kb();
-    let kg = 1.0 - kr - kb;
+    let tm = &*tm;
     // R′G′B′ in 8.24 with 1.0 = 2^24: its terms rounded to 16.16 put R′ up to 1/1000 off,
     // four of the tables' steps (the largest sum, ~3.7e7, well within i32).
-    let (ys, cs, yo) = if cfg.limited {
-        (1.0 / 219.0, 1.0 / 224.0, 16)
-    } else {
-        (1.0 / 255.0, 1.0 / 255.0, 0)
-    };
-    let f = |v: f64| (v * (1u32 << 24) as f64).round() as i32;
-    let (ky, kcr_r, kcb_g, kcr_g, kcb_b) = (
-        f(ys),
-        f(2.0 * (1.0 - kr) * cs),
-        f(-2.0 * (1.0 - kb) * kb / kg * cs),
-        f(-2.0 * (1.0 - kr) * kr / kg * cs),
-        f(2.0 * (1.0 - kb) * cs),
-    );
+    let k = ToRgb::new(cfg, 1.0, 24);
     let hlg = cfg.transfer == Transfer::Hlg;
     let wide = cfg.primaries == Primaries::Bt2020;
-    let wire_premultiplied = cfg.wire_alpha == AlphaMode::Premultiplied;
-    let (yp, cbp, crp) = (&planes[0], &planes[1], &planes[2]);
-    let (sx, sy) = (
-        width.div_ceil(cbp.width.max(1)),
-        height.div_ceil(cbp.height.max(1)),
-    );
-    // Every byte is written below (as in the SDR path): a buffer of the right size is
-    // used as it is.
-    if out.len() != width * height * 4 {
-        out.clear();
-        out.resize(width * height * 4, 0);
-    }
-    let alpha = planes.get(3).filter(|_| out_alpha != AlphaMode::Opaque);
-    let (premultiply, unpremultiply) = match (wire_premultiplied, out_alpha) {
-        (false, AlphaMode::Premultiplied) => (true, false),
-        (true, AlphaMode::Straight) => (false, true),
-        _ => (false, false),
-    };
-    let cw = cbp.width.max(1);
-    let tm = &*tm;
-    crate::pool::for_each(out.chunks_mut(width * 4 * 32).collect(), |ci, chunk| {
-        for (ry, row) in chunk.chunks_mut(width * 4).enumerate() {
-            let y = ci * 32 + ry;
-            let yrow = &yp.data[y * yp.width..][..width];
-            let cy = (y / sy).min(cbp.height - 1);
-            let (cbrow, crrow) = (&cbp.data[cy * cw..][..cw], &crp.data[cy * cw..][..cw]);
-            let mut x0 = 0;
-            for cx in 0..cw {
-                if x0 >= width {
-                    break;
-                }
-                let x1 = if cx + 1 == cw {
-                    width
-                } else {
-                    (x0 + sx).min(width)
-                };
-                let (cb, cr) = (cbrow[cx] as i32 - 128, crrow[cx] as i32 - 128);
-                let (rc, gc, bc) = (kcr_r * cr, kcb_g * cb + kcr_g * cr, kcb_b * cb);
-                let pixels = row[4 * x0..4 * x1].as_chunks_mut::<4>().0;
-                for (px, &yv) in pixels.iter_mut().zip(&yrow[x0..x1]) {
-                    let yv = (yv as i32 - yo) * ky;
-                    let (mut r, mut g, mut b) =
-                        (tm.linear(yv + rc), tm.linear(yv + gc), tm.linear(yv + bc));
-                    if hlg {
-                        // Scene-linear → display: the OOTF on the BT.2020 luminance
-                        // (0.2627, 0.6780, 0.0593 in 0.8), gain in 8.8; E ≤ 1.0 here.
-                        // (In i64: below an SDR white of 8 nits the gain passes 32767 and
-                        // the product overflowed i32.)
-                        let gain = tm.gain((67 * r + 174 * g + 15 * b) >> 8) as i64;
-                        let ootf = |v: i32| ((v as i64 * gain) >> 8).min(8 << 16) as i32;
-                        (r, g, b) = (ootf(r), ootf(g), ootf(b));
-                    }
-                    if wide {
-                        let m = &BT2020_TO_709;
-                        (r, g, b) = (
-                            (m[0][0] * r + m[0][1] * g + m[0][2] * b) >> 11,
-                            (m[1][0] * r + m[1][1] * g + m[1][2] * b) >> 11,
-                            (m[2][0] * r + m[2][1] * g + m[2][2] * b) >> 11,
-                        );
-                    }
-                    *px = [tm.encode(r), tm.encode(g), tm.encode(b), 255];
-                }
-                x0 = x1;
-            }
-            if let Some(ap) = alpha {
-                let arow = &ap.data[y * ap.width..][..width];
-                for (px, &a) in row.as_chunks_mut::<4>().0.iter_mut().zip(arow) {
-                    px[3] = a;
-                    let a = a as u32;
-                    if premultiply {
-                        for c in &mut px[..3] {
-                            *c = ((*c as u32 * a + 127) / 255) as u8;
-                        }
-                    } else if unpremultiply {
-                        for c in &mut px[..3] {
-                            *c = (*c as u32 * 255 + a / 2)
-                                .checked_div(a)
-                                .map_or(0, |v| v.min(255) as u8);
-                        }
-                    }
-                }
-            }
+    let pixel = |rgb: [i32; 3]| -> [u8; 4] {
+        let [mut r, mut g, mut b] = rgb.map(|v| tm.linear(v));
+        if hlg {
+            // Scene-linear → display: the OOTF on the BT.2020 luminance
+            // (0.2627, 0.6780, 0.0593 in 0.8), gain in 8.8; E ≤ 1.0 here.
+            // (In i64: below an SDR white of 8 nits the gain passes 32767 and
+            // the product overflowed i32.)
+            let gain = tm.gain((67 * r + 174 * g + 15 * b) >> 8) as i64;
+            let ootf = |v: i32| ((v as i64 * gain) >> 8).min(LIGHT_MOST) as i32;
+            (r, g, b) = (ootf(r), ootf(g), ootf(b));
         }
-    });
+        if wide {
+            let m = &BT2020_TO_709;
+            (r, g, b) = (
+                (m[0][0] * r + m[0][1] * g + m[0][2] * b) >> 11,
+                (m[1][0] * r + m[1][1] * g + m[1][2] * b) >> 11,
+                (m[2][0] * r + m[2][1] * g + m[2][2] * b) >> 11,
+            );
+        }
+        [tm.encode(r), tm.encode(g), tm.encode(b), 255]
+    };
+    let colour = |yrow: &[u8], cbrow: &[u8], crrow: &[u8], sx: usize, row: &mut [u8]| {
+        k.row(yrow, (cbrow, crrow), sx, 0, row, pixel);
+    };
+    rgba_rows(planes, (width, height), out_alpha, cfg, out, colour);
 }
 
 /// SDR pictures made HDR (BT.2408 mapping, PQ or HLG): an HDR switcher program (R.24).

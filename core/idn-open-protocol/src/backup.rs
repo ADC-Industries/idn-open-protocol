@@ -344,17 +344,31 @@ pub fn stage(files: &[(String, Vec<u8>)], dir: &Path) -> io::Result<()> {
 
 /// [`stage`] by an application that keeps the site's machine list elsewhere than
 /// `devices.tsv` in `dir` (the IDN Site Manager: in its store): `devices` is the list as
-/// it is now, for [`apply_staged_with`] to hold the list then against.
+/// it is now, for [`apply_staged_with`] to hold the list then against. One staged before
+/// gives way to it; on an error nothing is staged ([`unstage`]).
 pub fn stage_with(files: &[(String, Vec<u8>)], dir: &Path, devices: &[u8]) -> io::Result<()> {
-    let s = dir.join(STAGED);
-    let _ = std::fs::remove_dir_all(&s);
-    // (A new one is checked afresh: an old marker left behind skipped its checks.)
-    let _ = std::fs::remove_file(dir.join(STAGED_APPLYING));
-    let _ = std::fs::remove_file(dir.join(STAGED_NOTE));
+    unstage(dir)?;
     let _ = std::fs::remove_file(dir.join(STAGED_UNUSED));
-    restore(files, &s, false)?;
-    // The machines the site had when it was staged (none, as the panel allows it).
-    std::fs::write(dir.join(STAGED_GUARD), devices)
+    restore(files, &dir.join(STAGED), false)
+        // The machines the site had when it was staged (none, as the panel allows it).
+        .and_then(|()| std::fs::write(dir.join(STAGED_GUARD), devices))
+        .inspect_err(|_| {
+            let _ = unstage(dir);
+        })
+}
+
+/// The restore staged in `dir`, whole or in part, is gone, if there is one. Its markers go
+/// first: whatever this can't remove is not put in place at the next start. (Part of a
+/// second backup was, after its staging failed: the first one's marks were still there.)
+pub fn unstage(dir: &Path) -> io::Result<()> {
+    let gone = |r: io::Result<()>| match r {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    for marker in [STAGED_GUARD, STAGED_APPLYING, STAGED_NOTE] {
+        gone(std::fs::remove_file(dir.join(marker)))?;
+    }
+    gone(std::fs::remove_dir_all(dir.join(STAGED)))
 }
 
 /// Beside a staged restore: the site's machine list as it was then.
@@ -390,7 +404,7 @@ fn note_unused(dir: &Path, reason: &str, aside: &Path) {
         "reason": reason,
         "kept": aside.file_name().map(|n| n.to_string_lossy().into_owned()),
     });
-    if let Err(e) = idn_common::fsutil::write(&dir.join(STAGED_UNUSED), v.to_string()) {
+    if let Err(e) = idn_common::fsutil::write(dir.join(STAGED_UNUSED), v.to_string()) {
         crate::log::log(&format!(
             "restore: why it wasn't used couldn't be noted: {e}"
         ));
@@ -460,7 +474,9 @@ pub fn apply_staged_with(dir: &Path, devices: &dyn Fn() -> Vec<u8>) -> io::Resul
     let same = resuming || std::fs::read(&guard).is_ok_and(|g| g == devices());
     let fresh = std::fs::metadata(&guard)
         .and_then(|m| m.modified())
-        .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < STAGED_FOR));
+        // (Staged at a time still to come: the clock was set back since. It counted as too
+        // old.)
+        .is_ok_and(|t| !t.elapsed().is_ok_and(|e| e >= STAGED_FOR));
     if tries.is_some_and(|n| n >= APPLY_TRIES) {
         let aside = dir.join(format!("{STAGED}.failed-{}", idn_common::epoch::secs()));
         // Part of the backup may be in the folder (each try wrote its files in order):
@@ -629,6 +645,45 @@ mod tests {
         std::fs::remove_file(to.join("devices.tsv")).unwrap();
         stage(&files, &to).unwrap();
         assert!(staged_unused(&to).is_none());
+    }
+
+    /// A second staging that fails part-way leaves nothing staged: neither its part nor the
+    /// first one's marks, by which that part would be put in place at the next start.
+    #[test]
+    fn a_staging_that_fails_leaves_nothing_staged() {
+        let to = idn_common::testing::TempDir::new("backup-stage-fails");
+        std::fs::write(to.join("ca.key"), b"the site's own").unwrap();
+        let file = |rel: &str| (rel.to_owned(), b"from a backup".to_vec());
+        stage(&[file("ca.key")], &to).unwrap();
+        // (A file under a file can't be written.)
+        assert!(stage(&[file("ca.key"), file("x"), file("x/y")], &to).is_err());
+        assert!(!to.join(STAGED).exists() && !to.join(STAGED_GUARD).exists());
+        assert!(!apply_staged(&to).unwrap());
+        assert_eq!(std::fs::read(to.join("ca.key")).unwrap(), b"the site's own");
+        // Nothing to remove is no error, and the next one is staged as ever.
+        unstage(&to).unwrap();
+        stage(&[file("ca.key")], &to).unwrap();
+        assert!(apply_staged(&to).unwrap());
+    }
+
+    /// The clock set back after the staging: put in place all the same; one staged over a
+    /// week ago isn't.
+    #[test]
+    fn a_restore_staged_at_a_time_to_come_is_used() {
+        let to = idn_common::testing::TempDir::new("backup-clock-back");
+        let files = [("ca.key".to_owned(), b"from a backup".to_vec())];
+        let day = std::time::Duration::from_secs(24 * 3600);
+        let now = std::time::SystemTime::now();
+        for (at, used) in [(now + day, true), (now - 8 * day, false)] {
+            stage(&files, &to).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(to.join(STAGED_GUARD))
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+            assert_eq!(apply_staged(&to).unwrap(), used);
+        }
     }
 
     /// Files of all sizes (empty ones too) and a caller's extra come back whole and in

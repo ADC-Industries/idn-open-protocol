@@ -940,7 +940,7 @@ impl Drop for Advertiser {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         // Not stalled by a half-dead server.
         if let Some(t) = self.thread.take() {
-            crate::pool::join_within(t, Duration::from_millis(500));
+            idn_common::worker::join_within(t, Duration::from_millis(500));
         }
     }
 }
@@ -1018,7 +1018,7 @@ impl Drop for SourceRegistration {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         // Not stalled by a half-dead server.
         if let Some(t) = self.thread.take() {
-            crate::pool::join_within(t, Duration::from_millis(500));
+            idn_common::worker::join_within(t, Duration::from_millis(500));
         }
     }
 }

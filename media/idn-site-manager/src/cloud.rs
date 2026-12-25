@@ -66,6 +66,8 @@ pub(super) struct Cloud {
     runner: Runner,
     /// The settings' changes one at a time (an API call, the machines' folders given).
     edit: Mutex<()>,
+    /// The settings as read last.
+    last: settings::Last,
     running: Mutex<Running>,
     /// A lost Site Manager's place being taken here.
     taking: sources::Taking,
@@ -79,6 +81,7 @@ impl Cloud {
             runner: Runner::new(dir, here.clone()),
             here,
             edit: Mutex::default(),
+            last: Default::default(),
             running: Mutex::new(Running::new()),
             taking: Default::default(),
         }

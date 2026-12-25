@@ -7,6 +7,7 @@
 
 #[cfg(feature = "gpu")]
 use idn_common::sync::LockOk as _;
+use idn_open_protocol::scale::Letterbox;
 use idn_open_protocol::shq::{CoefPicture, Fourcc, Picture, Plane};
 use std::sync::Arc;
 
@@ -736,8 +737,9 @@ impl Frame {
         self.sampling.chroma_height(self.height)
     }
 
-    /// This picture (its planes in memory, limited range) as a JPEG at `quality` (1–100),
-    /// by `idn_common::jpeg`; empty for a picture whose planes aren't here.
+    /// This picture (its planes in memory; BT.709, limited range) as a JPEG at `quality`
+    /// (1–100), by `idn_common::jpeg`, which makes it JPEG's own Y'CbCr; empty for a
+    /// picture whose planes aren't here.
     pub fn jpeg(&self, quality: u8) -> Vec<u8> {
         idn_common::jpeg::encode(
             &idn_common::jpeg::Planes {
@@ -747,6 +749,7 @@ impl Frame {
                 cb: self.cb(),
                 cr: self.cr(),
                 limited: true,
+                matrix: idn_common::jpeg::Matrix::Bt709,
                 sampling: match self.sampling {
                     Sampling::S422 => idn_common::jpeg::Sampling::S422,
                     Sampling::S420 => idn_common::jpeg::Sampling::S420,
@@ -1098,7 +1101,8 @@ impl Frame {
         if (self.width, self.height) == (width, height) {
             return self.pixels().into_422();
         }
-        let (ox, oy, sw, sh) = fit_rect(self.width, self.height, width, height);
+        let fit = Letterbox::fit(self.width, self.height, width, height, 1);
+        let (ox, oy, sw, sh) = fit.rect();
         let scaled = self.scaled((0.0, 0.0, 1.0, 1.0), sw, sh);
         let mut out = Frame::black(width, height);
         if self.a.is_some() {
@@ -1121,7 +1125,8 @@ impl Frame {
     }
 
     /// The part `crop` (x0, y0, x1, y1 as fractions of the picture) scaled to exactly
-    /// `width` × `height`, bilinear (8-bit weights, rows in parallel), as 4:2:2.
+    /// `width` × `height`, bilinear, averaged below half size (8-bit weights, rows in
+    /// parallel), as 4:2:2.
     pub fn scaled(&self, crop: (f64, f64, f64, f64), width: usize, height: usize) -> Frame {
         #[cfg(feature = "gpu")]
         if let Some(g) = &self.gpu
@@ -1259,19 +1264,6 @@ pub(crate) fn rows_twice<T: Copy>(src: &[T], width: usize, out: &mut [T]) {
     for (r, row) in out.chunks_exact_mut(width).enumerate() {
         row.copy_from_slice(&src[(r / 2) * width..][..width]);
     }
-}
-
-/// Where a `pw` × `ph` picture goes fitted into `w` × `h` (its shape kept, centred): x
-/// (even, so chroma columns line up), y, width, height, each side at least 1. The one
-/// rule both compositors and the mixes fit by (written four times, they could drift a
-/// pixel apart).
-pub fn fit_rect(pw: usize, ph: usize, w: usize, h: usize) -> (usize, usize, usize, usize) {
-    let s = (w as f64 / pw.max(1) as f64).min(h as f64 / ph.max(1) as f64);
-    let (sw, sh) = (
-        ((pw as f64 * s).round() as usize).clamp(1, w),
-        ((ph as f64 * s).round() as usize).clamp(1, h),
-    );
-    (((w - sw) / 2) & !1, (h - sh) / 2, sw, sh)
 }
 
 fn sample(p: &Plane, x: usize, y: usize) -> u8 {

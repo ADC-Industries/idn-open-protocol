@@ -43,7 +43,7 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
 | `api_port` | `Option<u16>` | The HTTPS API (`idn_site_manager::PANEL_PORT`, 29202). `None`: no API. `Some(0)`: a free port. No other port is ever tried. |
 | `announce` | `bool` | Announce the site on mDNS. |
 | `open_new_site` | `Option<Duration>` | A site with no machines yet opens its window for machines this long at the start. |
-| `password` | `Option<String>` | The site password, set at the start. One that is refused (too short) is logged; the site keeps its own. |
+| `password` | `Option<String>` | The site password, set at the start. One that is refused (too short) is logged; the site keeps its own. It replaces a stored one that can't be read. |
 | `restored` | `bool` | A backup was put in the folder just before. This machine's certificate is made from the restored keys for its Node. |
 | `host` | `Option<(String, String)>` | This machine for that certificate: its device key's SPKI (hex) and its name. `None`: read from `IDN_SITE_HOST_SPKI` / `IDN_SITE_HOST_NAME`. |
 | `node` | `Option<String>` | The endpoint of this machine's Node, when it isn't where programs look by themselves (a Node in the same program): the `IDN_NODE` of the programs the Site Manager runs. `None`: as the environment says. |
@@ -155,6 +155,23 @@ id of the program's own in its payload, and is sent again until the app says it 
 A whole Site Manager (`Handle`) has `send_data`, `voice_sessions` and `answer_data` too; its
 requests come to a reader of its link component (`Handle::link()`, `event_pump`).
 
+**The store in the health.** `GET /api/health` is answered within about half a second
+whatever the database does, so a check with a limit of a few seconds tells a program that is
+dead from one whose database is away. `store.failing_since_ms` says since when the store's
+database gives no answer (ms; null while it does, and always on redb). Figures read from it
+that aren't there in time are the last ones read; those that can't be read are null
+(`inbox_waiting`, `inbox_oldest_age_ms`), and `machines` keeps counting those last known.
+`ok` is about the program alone: it stays true while only the database is away.
+
+A database that is gone without a word (its packets lost, its server frozen) is noticed in
+about 8 to 11 s: a call that has waited `IDN_STORE_ANSWER_TIMEOUT` (5 s) has the server asked, over
+a connection of its own and before any sign-in, whether it is there, and 3 s without an answer
+mean it isn't. Every call waiting then fails with the same database error, the ones after it at
+once, and the server is asked again every second at most until it answers. A server that does
+answer is only slow, and its statement is waited for (up to `IDN_STORE_STATEMENT_TIMEOUT` for a
+writer's). The connections themselves have TCP keepalives (idle 5 s, every 2 s, 3 tries) and a
+TCP user timeout of 10 s where the URL sets none.
+
 **Voice in the health.** `GET /api/health` has `voice` (null while Voice isn't running),
 whatever the recordings' store: `features` (`voice`, `messaging`, `data`: what is on for the site), `store` (`waiting`: messages, recordings' entries and SOS
 records not written yet; `failing_since_ms`: since when writing fails, null while it works;
@@ -172,6 +189,7 @@ take whole, and those a killed program left, listed at this start) and `problems
 | `voice_entries_lost` | `error` | `store.lost` isn't 0 |
 | `voice_settings_unread` | `warning` | `settings_unread` |
 | `voice_files_set_aside` | `warning` | `set_aside.files` isn't 0 |
+| `disk_low` | `warning`, `error` | the disk of `voice/rec/` is almost full: a warning under 5 GB or 5%, an error under 1 GB, until over 10 GB and 10% are free. Looked at from Voice's start, the disk asked about once a minute, while voice is on for the site; also with a storage location, as each recording is written there first. Has `path` (the folder), `free_gb` and `free_bytes` too |
 
 No error's text is in it (a store's may name its database): Voice's `GET /api/status` and
 the log have that.
@@ -529,6 +547,10 @@ pub fn stage_restore(&self, backup: &[u8], passphrase: &str,
   `restore/sources` (`RestoreSources`): `{at, reason, kept}`, `reason` one of
   `machines_joined`, `too_old`, `failed`, `kept` the folder it was set aside in; `null`
   otherwise, and again once another is staged.
+- While a Site Manager still runs on the folder, a start with a restore staged is refused
+  `in_use` and nothing is changed. A staging that fails part way leaves nothing staged, also
+  not one staged before it (a backup refused before that, such as for a wrong passphrase,
+  leaves an earlier one staged).
 - The storage locations entered in this Site Manager until that start are kept, also those
   added or changed after the backup was staged. They win over the backup's with the same
   id, whose sign-ins only the machine it was made on can open.
@@ -550,7 +572,9 @@ A restore staged by `stage_restore` doesn't need it: the start notices it.
 `Handle::remote_access()` gives the whole setting (`RemoteAccess`: `quic_public`, `stun`,
 `portmap`, `ddns`, `tunnel`, `site_media`), tokens left out. `set_remote_access(ra)`
 changes it as a whole. `reach()` says how the site is reached now. A setting saved through
-the API wins over the start settings.
+the API wins over the start settings. `tokens_error` is there only while the saved tokens
+can't be read: DDNS and the tunnel then keep running as they are, or start once the tokens
+can be read, and any change is refused `busy`.
 
 `quic_public` is a list of up to 8 `host:port` addresses (a forwarded port, a VPN
 address …). Machines on the WebSocket try them one after another, in this order, each for
@@ -655,7 +679,7 @@ The desk owns its clock thread and its other threads. Dropping the `Console` sto
 |---|---|
 | `command(cmd, &json)` | Runs `POST /api/v1/<cmd>`'s body. Does **not** check the lock or a scope; not audited. |
 | `run(Command)` | The same as typed: `idn_mixer::Command` serializes to `{"cmd", "body"}`. |
-| `command_as(&idn_web::Who, cmd, &json)` | Checks the caller's scope and the lock (a locked desk takes only `lock`, `iem_mix`, `identify_input`, `identify_receiver`, `latency_test`), and writes the audit. |
+| `command_as(&idn_web::Who, cmd, &json)` | Checks the caller's scope and the lock (a locked desk takes only `lock`; a musician's own IEM mix: `iem_mix`, `iem_playing`; `identify_input`, `identify_receiver` (without a tone), `latency_test`, `osc_clients`; the markers: `record_marker`, `marker_add`, `marker_set`, `marker_delete`; the track player: `player_load`, `player_play`, `player_pause`, `player_stop`, `player_next`, `player_jump`, `player_loop`, `player_count_in`, not `player_patch`; and `recording_desk`, `peaks_make`, `moves`, `edit_get`, `edit_history`), and writes the audit. |
 | `command_answer_as(…)` | As `command_as`, with the answer (`{"id"}` for `iem_mix_add` and `endpoint_add`, the measurement for `latency_test`). |
 
 `idn_web::Who::host(user)` is the hosting program's own caller (full control, audited as
@@ -747,6 +771,16 @@ desk.command("route", &json!({
   `index`, `param` and `value`; `plugin_window` takes it with `index` to open or close the
   plugin's own window (`open`, absent: the other way round; `parent`: `x11:ID` or
   `hwnd:ID`, the application's window to show it in).
+- A plugin that can't be loaded leaves its strip without its plugins (the sound passes dry)
+  and is in the state's `plugins.errors`, the `plugin_failed` event and problem:
+  `{strip, error, index, name, key}` (`index` from 0; the last three only where one plugin is
+  known; one entry a plugin). It is tried again by itself: whenever the plugin host is started
+  again, and after 5 s, then twice as long each time up to a minute
+  (`ConsoleConfig::plugin_retry`), so a file put back is loaded without an edit. Two are not
+  tried in a running host, as the other strips would lose their plugins: one whose loading
+  crashed the host or never ended is tried once more, with a later start of the host (at least a
+  minute on), and after a second time in a row not until the strip's plugins change (bypass and
+  back is a change); one that crashed the host or hung while it played waits for a change.
 - FX buses: `to_main` sends the return into the main bus after its fader (on for a new
   desk's FX and group buses). `aux_sends` are the return's sends into aux 1–16, after its
   fader (16 places of `{on, level}`): an effect in a monitor mix.
@@ -870,6 +904,10 @@ links, so the page's machine must reach the links' port (a host's: the one it ga
 `serve_links`), or a proxy in front of it passing `GET` and `HEAD` under `/lib/`.
 
 A Node stopped with `stop()` can be started again in the same process, with its link.
+`stop()` waits at most 5 s for programs' requests still being worked on (a large file being
+taken into the library, a share that no longer answers). One that takes longer is logged,
+goes on by itself and holds the media library until it ends: a Node started again on the
+same folder meanwhile waits up to 10 s for the library and may then run without it.
 
 An enrolment token is an approval: the machine that joins with it is a machine of the
 site at once and is sent what any machine is. For a machine you do not trust yet, mint
@@ -985,6 +1023,7 @@ them before you start the part that reads them. The ones a host most likely meet
 |---|---|
 | `IDN_STORE`, `IDN_STORE_SCHEMA` | The Site Manager's store: unset (`site.redb` in the folder) or Postgres. |
 | `IDN_STORE_MIGRATE` | On Postgres: `on` lets the Site Manager make its schema and tables at the start (needs `CREATE` on the database). Off (the default): run the SQL in `migrations/postgres/` yourself first. |
+| `IDN_STORE_ANSWER_TIMEOUT` | On Postgres: how long a call waits, in seconds, before the server is asked whether it is still there; one that isn't fails every call at once until it is back, a slow statement is waited for (default 5; 0: never asked). |
 | `IDN_STORE_CA` | On Postgres: a PEM file of the certificates to trust for the database's TLS, instead of the public authorities. |
 | `IDN_STORE_STATEMENT_TIMEOUT` | On Postgres: the longest one statement may run, in seconds (default 60; 0: no limit). |
 | `IDN_STORE_KEY`, `IDN_STORE_KEY_OLD` | On Postgres: a key (64 hex digits) the state folder's files are sealed under in the database, and the key before it when changing or removing one. |

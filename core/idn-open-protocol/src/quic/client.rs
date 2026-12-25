@@ -236,6 +236,33 @@ impl Drop for Client {
     }
 }
 
+/// Both ends of a QUIC connection over this machine's loopback, for tests of what runs on
+/// one: the end that connected (only it may open streams), then the one that accepted.
+#[cfg(test)]
+pub(crate) async fn conn_pair() -> (quinn::Connection, quinn::Connection) {
+    let endpoint = |ep, sc| {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        quinn::Endpoint::new(ep, sc, sock, Arc::new(quinn::TokioRuntime)).unwrap()
+    };
+    let sc = quinn::ServerConfig::with_crypto(Arc::new(ndi_crypto::ServerConfig));
+    let server = endpoint(quinn::EndpointConfig::default(), Some(sc));
+    let mut ep = quinn::EndpointConfig::default();
+    ep.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(0)));
+    ep.grease_quic_bit(false);
+    let client = endpoint(ep, None);
+    let mut cc = quinn::ClientConfig::new(Arc::new(ndi_crypto::ClientConfig));
+    cc.initial_dst_cid_provider(Arc::new(|| {
+        quinn_proto::ConnectionId::new(&crate::random::secure_random::<8>())
+    }));
+    cc.transport_config(transport());
+    let connecting = client
+        .connect_with(cc, server.local_addr().unwrap(), "127.0.0.1")
+        .unwrap();
+    let accepting = async { server.accept().await.unwrap().await.unwrap() };
+    let (a, b) = tokio::join!(connecting, accepting);
+    (a.unwrap(), b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

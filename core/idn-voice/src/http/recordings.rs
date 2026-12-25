@@ -30,19 +30,65 @@ const CHUNK: usize = 32 << 10;
 /// Chunks read ahead of the client at most.
 const AHEAD: usize = 4;
 
-/// `GET BASE/api/recordings`'s filters, all optional.
+/// The filters every call for recordings takes (the list, the search, the call for many
+/// transcripts, the export), all optional: flattened into each one's query or body, so one
+/// added here is there in all four. `C`: what a channel is given as (the export's body takes
+/// its number as a number too).
+///
+/// Text only: a flattened field of a query is handed over as text, whatever its type (the
+/// times and numbers are each call's own fields).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+pub(super) struct Filter<C = String> {
+    /// The channel's id or name.
+    pub(super) channel: Option<C>,
+    /// Who talked: a key (`driver:…`, `handset:…`, `person:…`) or a user's name.
+    pub(super) from_id: Option<String>,
+    /// The handset's id or name.
+    pub(super) handset: Option<String>,
+    /// One conversation of a dispatch line: its driver's key.
+    pub(super) conversation: Option<String>,
+}
+
+#[cfg(feature = "opus")]
+impl Filter<Value> {
+    /// Whether any filter is given (not empty).
+    fn any(&self) -> bool {
+        let given = |f: &Option<String>| f.as_deref().is_some_and(|f| !f.trim().is_empty());
+        let channel = match &self.channel {
+            None | Some(Value::Null) => false,
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            Some(_) => true,
+        };
+        channel || given(&self.from_id) || given(&self.handset) || given(&self.conversation)
+    }
+
+    /// The filters with the channel as text, none for an empty one; `Err`: why it is
+    /// refused.
+    fn in_text(&self) -> Result<Filter, String> {
+        let channel = match &self.channel {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => Some(n.to_string()),
+            Some(Value::String(s)) => Some(s.clone()).filter(|s| !s.trim().is_empty()),
+            Some(_) => return Err("channel: its id or name".into()),
+        };
+        Ok(Filter {
+            channel,
+            from_id: self.from_id.clone(),
+            handset: self.handset.clone(),
+            conversation: self.conversation.clone(),
+        })
+    }
+}
+
+/// `GET BASE/api/recordings`'s query, all optional.
 #[derive(Deserialize, Default)]
 pub(super) struct ListQuery {
     /// Started at or after (ms).
     pub(super) since_ms: Option<i64>,
     /// Started before (ms).
     pub(super) until_ms: Option<i64>,
-    /// The channel's id or name.
-    pub(super) channel: Option<String>,
-    /// Who talked: a key (`driver:…`, `handset:…`, `person:…`) or a user's name.
-    pub(super) from_id: Option<String>,
-    /// The handset's id or name.
-    pub(super) handset: Option<String>,
+    #[serde(flatten)]
+    pub(super) filter: Filter,
     /// At most this many ([`LIST_DEFAULT`], at most [`LIST_MAX`]).
     pub(super) limit: Option<usize>,
     /// Only ids below this (paging): newest first then.
@@ -53,8 +99,6 @@ pub(super) struct ListQuery {
     pub(super) peaks: Option<String>,
     /// `1`: the protected ones only.
     pub(super) protected: Option<String>,
-    /// One conversation of a dispatch line: its driver's key.
-    pub(super) conversation: Option<String>,
 }
 
 /// A query's yes or no (`1`, `true`; `0`, `false`, empty); `Err` for anything else.
@@ -84,10 +128,27 @@ pub(super) fn channel_id(v: &Voice, c: Option<&str>) -> Result<Option<u32>, Stri
     }
 }
 
-/// A handset asked by its id or its name: (its id, its name, its key `handset:<id>`).
-/// Recordings and messages name it and give its id, and without a driver give its key; one
-/// removed since is still found by what was asked.
-pub(super) fn handset_of(v: &Voice, h: Option<&str>) -> Option<(String, String, String)> {
+/// A handset asked for ([`handset_of`]).
+pub(super) struct AskedHandset {
+    pub(super) id: String,
+    name: String,
+    /// `handset:<id>`.
+    key: String,
+}
+
+impl AskedHandset {
+    /// Whether a recording or message naming handset `name` with `id`, from `from_id`, is
+    /// this one's.
+    pub(super) fn sent(&self, id: Option<&str>, name: Option<&str>, from_id: Option<&str>) -> bool {
+        id == Some(self.id.as_str())
+            || name.is_some_and(|n| n.eq_ignore_ascii_case(&self.name))
+            || from_id == Some(self.key.as_str())
+    }
+}
+
+/// A handset asked by its id or its name. Recordings and messages name it and give its id,
+/// and without a driver give its key; one removed since is still found by what was asked.
+pub(super) fn handset_of(v: &Voice, h: Option<&str>) -> Option<AskedHandset> {
     let h = h.map(str::trim).filter(|h| !h.is_empty())?;
     let known = v.hub.store.handsets().unwrap_or_default();
     let found = known
@@ -96,7 +157,7 @@ pub(super) fn handset_of(v: &Voice, h: Option<&str>) -> Option<(String, String, 
     let id = found.map_or(h, |x| x.id.as_str()).to_owned();
     let name = found.map_or(h.to_owned(), |x| x.name.clone());
     let key = format!("handset:{id}");
-    Some((id, name, key))
+    Some(AskedHandset { id, name, key })
 }
 
 /// A dispatch line's conversation asked by its driver's key; none for none asked.
@@ -104,6 +165,28 @@ pub(super) fn conversation_of(c: Option<&str>) -> Option<String> {
     c.map(str::trim)
         .filter(|c| !c.is_empty())
         .map(str::to_owned)
+}
+
+impl Filter {
+    /// Whether a recording is one of those asked for; `Err`: why the filters are refused.
+    fn takes(&self, v: &Voice) -> Result<impl Fn(&Transmission) -> bool + use<>, String> {
+        let channel = channel_id(v, self.channel.as_deref())?;
+        let handset = handset_of(v, self.handset.as_deref());
+        let from = self.from_id.clone().filter(|f| !f.is_empty());
+        let conversation = conversation_of(self.conversation.as_deref());
+        Ok(move |t: &Transmission| {
+            channel.is_none_or(|c| t.channel == Some(c))
+                && from.as_deref().is_none_or(|f| t.from_key() == f)
+                && (conversation.is_none() || t.conversation == conversation)
+                && handset.as_ref().is_none_or(|h| {
+                    h.sent(
+                        t.handset_id.as_deref(),
+                        t.handset.as_deref(),
+                        t.from_id.as_deref(),
+                    )
+                })
+        })
+    }
 }
 
 /// The query as the store picks it, and the filter asked in its scan; `Err`: why it is
@@ -125,24 +208,9 @@ pub(super) fn pick_of(
         limit: q.limit.unwrap_or(LIST_DEFAULT).clamp(1, LIST_MAX),
         newest_first,
     };
-    let channel = channel_id(v, q.channel.as_deref())?;
-    let handset = handset_of(v, q.handset.as_deref());
-    let from = q.from_id.clone().filter(|f| !f.is_empty());
-    let conversation = conversation_of(q.conversation.as_deref());
+    let takes = q.filter.takes(v)?;
     let protected = yes(q.protected.as_deref(), "protected")?;
-    let keep = move |t: &Transmission| {
-        channel.is_none_or(|c| t.channel == Some(c))
-            && from.as_deref().is_none_or(|f| t.from_key() == f)
-            && (!protected || t.protected)
-            && (conversation.is_none() || t.conversation == conversation)
-            && handset.as_ref().is_none_or(|(id, name, key)| {
-                t.handset_id.as_deref() == Some(id.as_str())
-                    || t.handset
-                        .as_deref()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                    || t.from_id.as_deref() == Some(key.as_str())
-            })
-    };
+    let keep = move |t: &Transmission| (!protected || t.protected) && takes(t);
     Ok((pick, keep))
 }
 
@@ -183,18 +251,20 @@ pub(super) async fn list(
     headers: HeaderMap,
     Query(q): Query<ListQuery>,
 ) -> Response {
-    if let Err(e) = admin(&v, &headers) {
+    if let Err(e) = admin(&v, &headers).await {
         return e;
     }
     // (The store's scan off the runtime that carries everyone's sound.)
     let r = tokio::task::spawn_blocking(move || {
         let peaks = yes(q.peaks.as_deref(), "peaks").map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         let (pick, keep) = pick_of(&v, &q).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        let list = v
-            .hub
-            .store
-            .transmissions(&pick, keep)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let store = &v.hub.store;
+        let list = if peaks {
+            store.transmissions_with_peaks(&pick, keep)
+        } else {
+            store.transmissions(&pick, keep)
+        };
+        let list = list.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         Ok::<_, (StatusCode, String)>(list.iter().map(|t| entry(&v, t, peaks)).collect::<Vec<_>>())
     })
     .await;
@@ -216,7 +286,7 @@ pub(super) async fn remove(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
+    let who = match admin(&v, &headers).await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -242,7 +312,7 @@ pub(super) async fn remove(
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
     // (Its transcripts went with its entry; one being made is of no use now.)
-    v.hub.transcripts.cancel_clip(id, None);
+    v.hub.transcripts.cancel(|c| *c == id, None);
     crate::record::remove(&v.hub.dir, id);
     v.hub
         .host
@@ -257,7 +327,7 @@ async fn set_protected(v: Voice, headers: HeaderMap, id: u64, on: bool) -> Respo
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
+    let who = match admin(&v, &headers).await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -323,7 +393,7 @@ pub(super) async fn listened_add(
     if !asked_here(&headers) {
         return not_here();
     }
-    if let Err(e) = admin(&v, &headers) {
+    if let Err(e) = admin(&v, &headers).await {
         return e;
     }
     let who: String = b.who.trim().chars().filter(|c| !c.is_control()).collect();
@@ -367,7 +437,7 @@ pub(super) async fn listened_list(
     headers: HeaderMap,
     Query(q): Query<ListenedQuery>,
 ) -> Response {
-    if let Err(e) = admin(&v, &headers) {
+    if let Err(e) = admin(&v, &headers).await {
         return e;
     }
     let pick = ListenedPick {
@@ -398,7 +468,7 @@ pub(super) async fn analyse(
     if !asked_here(&headers) {
         return not_here();
     }
-    if let Err(e) = admin(&v, &headers) {
+    if let Err(e) = admin(&v, &headers).await {
         return e;
     }
     analyse_now(v, id).await
@@ -463,7 +533,7 @@ pub(super) async fn sound(
     Path(id): Path<u64>,
     Query(q): Query<SoundQuery>,
 ) -> Response {
-    if let Err(e) = admin(&v, &headers) {
+    if let Err(e) = admin(&v, &headers).await {
         return e;
     }
     let format = match q.format.as_deref() {
@@ -590,7 +660,7 @@ fn send_sound(
         Some(Ok((_, p))) if crate::ogg::packet_stereo(p) => 2,
         _ => 1,
     };
-    let (mut w, head) = crate::ogg::Writer::new(id as u32, channels, crate::ogg::VENDOR);
+    let (mut w, head) = crate::ogg::writer(id as u32, channels, &[]);
     buf.extend(head);
     for f in frames {
         match f {
@@ -623,14 +693,9 @@ pub(super) struct ExportBody {
     /// The talks that started from `since_ms` until before `until_ms`.
     since_ms: Option<i64>,
     until_ms: Option<i64>,
-    /// One channel's (its id or name), else every channel's and every call's.
-    channel: Option<Value>,
-    /// One talker's: a key (`driver:…`, `handset:…`, `person:…`) or a user's name.
-    from_id: Option<String>,
-    /// One handset's: its id or name.
-    handset: Option<String>,
-    /// One conversation of a dispatch line: its driver's key.
-    conversation: Option<String>,
+    /// (No channel: every channel's and every call's.)
+    #[serde(flatten)]
+    filter: Filter<Value>,
     /// `wav` (the default) or `opus`.
     format: Option<String>,
     /// `real` (the default: the time between talks kept) or `packed`.
@@ -665,13 +730,7 @@ impl ExportBody {
         if self.since_ms.is_some() || self.until_ms.is_some() {
             return Err("ids or a time range (since_ms, until_ms), not both".into());
         }
-        let given = |f: &Option<String>| f.as_deref().is_some_and(|f| !f.trim().is_empty());
-        let channel = match &self.channel {
-            None | Some(Value::Null) => false,
-            Some(Value::String(s)) => !s.trim().is_empty(),
-            Some(_) => true,
-        };
-        if channel || given(&self.from_id) || given(&self.handset) || given(&self.conversation) {
+        if self.filter.any() {
             return Err(
                 "channel, from_id, handset and conversation go with a time range, not with ids"
                     .into(),
@@ -731,7 +790,7 @@ pub(super) async fn export(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
+    let who = match admin(&v, &headers).await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -832,12 +891,9 @@ async fn export_now(v: Voice, who: String, b: ExportBody) -> Response {
             ),
         );
     }
-    let channel = match &b.channel {
-        None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => Some(n.to_string()),
-        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
-        Some(Value::String(_)) => None,
-        Some(_) => return bad("channel: its id or name"),
+    let filter = match b.filter.in_text() {
+        Ok(f) => f,
+        Err(e) => return bad(e),
     };
     let Some(slot) = v.hub.export_slot() else {
         return refused(
@@ -854,7 +910,7 @@ async fn export_now(v: Voice, who: String, b: ExportBody) -> Response {
         ceiling_db: s.export_ceiling_db as f32,
     };
     // (Recordings named by their ids are all taken, two of one talk too.)
-    let one_copy = channel.is_none() && matches!(wanted, Wanted::Range(..));
+    let one_copy = filter.channel.is_none() && matches!(wanted, Wanted::Range(..));
     let audit_ids = match &wanted {
         Wanted::Ids(ids) => Some((
             ids[..ids.len().min(AUDIT_IDS_MAX)].to_vec(),
@@ -865,15 +921,8 @@ async fn export_now(v: Voice, who: String, b: ExportBody) -> Response {
     let q = ListQuery {
         since_ms: b.since_ms,
         until_ms: b.until_ms,
-        channel,
-        from_id: b.from_id.clone(),
-        handset: b.handset.clone(),
-        limit: None,
-        before_id: None,
-        order: None,
-        peaks: None,
-        protected: None,
-        conversation: b.conversation.clone(),
+        filter,
+        ..ListQuery::default()
     };
     let sound_most = v.cfg.export_max_sound;
     let most_samples = sound_most.as_millis() as u64 * u64::from(crate::analyse::RATE / 1000);
@@ -963,9 +1012,9 @@ async fn export_now(v: Voice, who: String, b: ExportBody) -> Response {
         Mode::Packed => "packed",
     };
     let mut detail = json!({
-        "since_ms": b.since_ms, "until_ms": b.until_ms, "channel": b.channel,
-        "from_id": b.from_id, "handset": b.handset, "conversation": b.conversation, "format": format.extension(),
-        "mode": mode_name,
+        "since_ms": b.since_ms, "until_ms": b.until_ms, "channel": b.filter.channel,
+        "from_id": b.filter.from_id, "handset": b.filter.handset,
+        "conversation": b.filter.conversation, "format": format.extension(), "mode": mode_name,
         "clips": done.clips, "missing": done.missing, "duration_ms": ms,
     });
     if let Some((ids, more)) = audit_ids {

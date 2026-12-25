@@ -7,6 +7,7 @@ use idn_common::testing::{wait_for, wait_until};
 use idn_open_protocol::channel::{
     Channel, ChannelConfig, FileInfo, FileSink, Handler, PathSink, Peer, Reply, Served,
 };
+use idn_open_protocol::fetch::is_final_answer;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -284,6 +285,19 @@ fn files_resume_after_an_interruption_and_restart_when_changed() {
         )
         .unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    assert!(is_final_answer(&e), "the holder's last word: {e}");
+
+    // One that can't be served now: worth another try.
+    std::fs::remove_file(&src).unwrap();
+    let e = a
+        .fetch(
+            &eb.fingerprint(),
+            "video-1",
+            &mut PathSink::new(site.dir.join("f-none").join("y")),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+    assert!(!is_final_answer(&e), "{e}");
 }
 
 #[test]
@@ -689,6 +703,164 @@ fn a_slow_answer_keeps_a_live_connection() {
         drop(a);
     }
     drop(b);
+}
+
+/// A sink whose end takes `takes`, then keeps the file or (its check failed, its disk is
+/// full) doesn't.
+struct Ending {
+    inner: PathSink,
+    takes: Duration,
+    keeps: bool,
+}
+
+impl FileSink for Ending {
+    fn held(&mut self) -> io::Result<Option<(u64, String)>> {
+        self.inner.held()
+    }
+    fn restart(&mut self) -> io::Result<()> {
+        self.inner.restart()
+    }
+    fn begin(&mut self, info: &FileInfo) -> io::Result<()> {
+        self.inner.begin(info)
+    }
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.inner.write(data)
+    }
+    fn finish(&mut self, info: &FileInfo) -> io::Result<()> {
+        std::thread::sleep(self.takes);
+        if !self.keeps {
+            self.inner.restart()?;
+            return Err(io::Error::other("not kept"));
+        }
+        self.inner.finish(info)
+    }
+}
+
+/// The holder hears that a file was taken only once the fetcher has checked and kept it,
+/// over QUIC and over TCP: not when every byte came and the file was then dropped, and still
+/// when the check takes longer than a stall.
+#[test]
+fn a_file_is_taken_only_once_it_is_kept() {
+    let site = site("chan-kept", Some("hall"));
+    let (ea, eb) = (site.member("ka (App)"), site.member("kb (App)"));
+    let ab = app(&site, "kb");
+    let stall = Duration::from_secs(2);
+    let _b = Channel::start(
+        ChannelConfig {
+            stall,
+            ..ChannelConfig::new(eb.clone())
+        },
+        ab.clone(),
+    )
+    .unwrap();
+    let fb = eb.fingerprint();
+    let src = site.dir.join("kept-src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("clip.mp4"), vec![7u8; 200_000]).unwrap();
+    ab.files
+        .lock_ok()
+        .push(("clip".into(), src.join("clip.mp4")));
+    let told = || -> Vec<String> {
+        let seen = ab.seen.lock_ok();
+        seen.iter()
+            .filter_map(|s| s.strip_prefix("served clip to ka (App) "))
+            .map(str::to_owned)
+            .collect()
+    };
+    for tcp_only in [false, true] {
+        ab.seen.lock_ok().clear();
+        let a = Channel::start(
+            ChannelConfig {
+                tcp_only,
+                ..ChannelConfig::new(ea.clone())
+            },
+            app(&site, "ka"),
+        )
+        .unwrap();
+        sees_tcp(&a, &fb);
+        let dest = site.dir.join(format!("kept-dest-{tcp_only}")).join("clip");
+        let mut sink = Ending {
+            inner: PathSink::new(&dest),
+            takes: Duration::ZERO,
+            keeps: false,
+        };
+        let e = a.fetch(&fb, "clip", &mut sink, &mut |_, _| {}).unwrap_err();
+        assert_eq!(e.to_string(), "not kept");
+        let over = if tcp_only { "tcp" } else { "quic" };
+        assert_eq!(a.transports(&fb), [over]);
+        wait_for("the holder hears of the file not kept", WAIT, || {
+            !told().is_empty()
+        });
+        assert_eq!(told(), ["failed ka (App) stopped the transfer"], "{over}");
+
+        let mut sink = Ending {
+            takes: stall + Duration::from_secs(1),
+            keeps: true,
+            ..sink
+        };
+        a.fetch(&fb, "clip", &mut sink, &mut |_, _| {}).unwrap();
+        // (The word isn't lost when the program closes its channel right after.)
+        if !tcp_only {
+            drop(a);
+        }
+        wait_for("the holder hears of the file kept", WAIT, || {
+            told().len() == 2
+        });
+        assert_eq!(told()[1], "done 200000", "{over}");
+        assert_eq!(std::fs::read(&dest).unwrap(), vec![7u8; 200_000]);
+    }
+}
+
+/// An empty file, fetched and pushed, over QUIC and over TCP: there, empty, and taken.
+#[test]
+fn an_empty_file_arrives_empty() {
+    let site = site("chan-empty", Some("hall"));
+    let (ea, eb) = (site.member("ea (App)"), site.member("eb (App)"));
+    let ab = app(&site, "eb");
+    let _b = Channel::start(ChannelConfig::new(eb.clone()), ab.clone()).unwrap();
+    let fb = eb.fingerprint();
+    let src = site.dir.join("empty-src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("none.txt"), b"").unwrap();
+    ab.files
+        .lock_ok()
+        .push(("none".into(), src.join("none.txt")));
+    for tcp_only in [false, true] {
+        let aa = app(&site, "ea");
+        let a = Channel::start(
+            ChannelConfig {
+                tcp_only,
+                ..ChannelConfig::new(ea.clone())
+            },
+            aa.clone(),
+        )
+        .unwrap();
+        sees_tcp(&a, &fb);
+        let dest = site.dir.join(format!("empty-dest-{tcp_only}")).join("none");
+        let info = a
+            .fetch(&fb, "none", &mut PathSink::new(&dest), &mut |_, _| {})
+            .unwrap();
+        assert_eq!(info.size, 0);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"", "tcp_only {tcp_only}");
+
+        let name = format!("empty-{tcp_only}.ok");
+        let pushed = src.join(&name);
+        std::fs::write(&pushed, b"").unwrap();
+        assert_eq!(
+            a.push(&fb, &name, &pushed, Duration::from_secs(5)).unwrap(),
+            Reply::Ok(Vec::new())
+        );
+        wait_for("the empty file received", WAIT, || {
+            ab.seen.lock_ok().contains(&format!("received {name} true"))
+        });
+        assert_eq!(std::fs::read(ab.inbox.join(&name)).unwrap(), b"");
+        wait_for("the empty file told as taken", WAIT, || {
+            aa.seen
+                .lock_ok()
+                .contains(&format!("served {name} to eb (App) done 0"))
+        });
+        drop(a);
+    }
 }
 
 /// Back to QUIC once it answers (§E.12.8): a TCP connection in use is checked over QUIC

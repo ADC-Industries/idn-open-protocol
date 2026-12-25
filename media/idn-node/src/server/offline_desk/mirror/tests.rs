@@ -1,4 +1,6 @@
+use super::puts::{PutFile, Sent, TheirCopy, aside_name, fitting};
 use super::*;
+use serde_json::Value;
 use std::sync::Mutex;
 
 /// What a test's put answers.
@@ -1163,4 +1165,39 @@ fn work_kept_without_the_sound_goes_with_the_next_mirror() {
     assert_eq!(send(&mut puts, &dir, &mut note).unwrap(), 1);
     assert_eq!(sent, [("mix.mine.jsonl".to_owned(), b"made here".to_vec())]);
     assert!(Puts::unsent(&dir).is_empty());
+}
+
+/// What a mirror reads of the start of every WAV it may meet: where its sound starts, a
+/// frame's bytes and its rate.
+#[test]
+fn the_layout_of_odd_wavs() {
+    let want = [
+        ("as written", Some((58, 4, 48_000))),
+        ("not brought up to date", Some((58, 4, 48_000))),
+        ("no size known", Some((58, 4, 48_000))),
+        ("cut short", Some((58, 4, 48_000))),
+        ("header behind its sound", Some((58, 4, 48_000))),
+        ("markers after its sound", Some((58, 4, 48_000))),
+        ("chunks before its sound", Some((68, 4, 44_100))),
+        ("an extensible format", Some((68, 3, 48_000))),
+        ("sixty-four chunks first", Some((556, 2, 48_000))),
+        ("its sound past 64 KB", None),
+        ("a long format", Some((2028, 2, 48_000))),
+        ("8-bit samples", Some((44, 1, 48_000))),
+        ("no channels", Some((44, 2, 48_000))),
+        ("no rate", None),
+        ("a short format", None),
+        ("sound before its format", None),
+        ("no sound", None),
+        ("cut in its format", None),
+        ("cut in its head", None),
+        ("an RF64", None),
+    ];
+    let files = idn_common::testing::odd_wavs();
+    assert_eq!(files.len(), want.len());
+    for ((name, bytes), (of, want)) in files.into_iter().zip(want) {
+        assert_eq!(name, of);
+        let got = wav_layout(&bytes[..bytes.len().min(HEAD as usize)]);
+        assert_eq!(got.map(|w| (w.data_at, w.frame, w.rate)), want, "{name}");
+    }
 }

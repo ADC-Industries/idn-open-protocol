@@ -7,19 +7,19 @@ use super::*;
 /// second's write lost the first's change.
 static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The list `key` of a saved file (none when there is no file yet); a file that can't be
-/// read said after `log_name` when there is one.
-fn read_list(path: &std::path::Path, key: &str, log_name: Option<&str>) -> Vec<serde_json::Value> {
-    idn_common::fsutil::load_saved(path, |b| {
-        serde_json::from_slice::<serde_json::Value>(b)
-            .ok()
-            .and_then(|v| v[key].as_array().cloned())
-    })
-    .unwrap_or_else(|e| {
-        crate::link::server::log_as(log_name, &format!("site manager: {e}"));
-        None
-    })
-    .unwrap_or_default()
+/// Whether the presets' file was said to be unreadable (once, until it reads again).
+static UNREAD_SAID: AtomicBool = AtomicBool::new(false);
+
+/// A file of the Site Manager's own that is read, changed and saved whole, and what there is
+/// of it: while it can't be read, nothing is saved in its place, nor is it taken as not set
+/// ([`unread`]).
+pub(crate) use idn_common::fsutil::{Saved as Kept, read_saved as read_kept};
+
+/// The refusal of a change while what it changes can't be read ([`Kept::Unread`]).
+pub(crate) fn unread(why: &str) -> SiteError {
+    Code::Busy.why(format!(
+        "what is saved can't be read now, so nothing is changed: {why}"
+    ))
 }
 
 use crate::settings::MACHINE_OWN;
@@ -30,15 +30,36 @@ fn no_preset(name: &str) -> SiteError {
 }
 
 impl State {
-    /// The routing presets (N3): `[{name, saved, receivers: [...]}]`, from their file.
-    /// (A file that can't be read is set aside and said, not taken as none and written
-    /// over by the next save.)
+    /// The routing presets ([`State::kept_presets`]) to look at: none while their file
+    /// can't be read (said once).
     pub(super) fn presets(&self) -> Vec<serde_json::Value> {
-        read_list(
-            &self.dir.join(presets::FILE),
-            "presets",
-            self.log_name.as_deref(),
-        )
+        self.kept_presets().unwrap_or_default()
+    }
+
+    /// The routing presets (N3): `[{name, saved, receivers: [...]}]`, from their file. A
+    /// damaged file is set aside and said; one that can't be read now is an error, not taken
+    /// as none (the next save wrote that over all of them).
+    pub(super) fn kept_presets(&self) -> Result<Vec<serde_json::Value>, SiteError> {
+        let say = |e: &str| self.log_named(&format!("site manager: {e}"));
+        let list = match read_kept(&self.dir.join(presets::FILE), |b| {
+            serde_json::from_slice::<serde_json::Value>(b)
+                .ok()
+                .and_then(|v| v["presets"].as_array().cloned())
+        }) {
+            Kept::Read(list) => list,
+            Kept::Damaged(e) => {
+                say(&e);
+                None
+            }
+            Kept::Unread(e) => {
+                if !UNREAD_SAID.swap(true, Ordering::Relaxed) {
+                    say(&e);
+                }
+                return Err(unread(&e));
+            }
+        };
+        UNREAD_SAID.store(false, Ordering::Relaxed);
+        Ok(list.unwrap_or_default())
     }
 
     pub(super) fn write_presets(&self, list: &[serde_json::Value]) -> Result<(), SiteError> {
@@ -59,7 +80,7 @@ impl State {
         if receivers.is_empty() {
             return Err(Code::Conflict.why("no receivers in the site to save"));
         }
-        let mut list = self.presets();
+        let mut list = self.kept_presets()?;
         if list.len() >= 100 && !list.iter().any(|p| p["name"] == name) {
             return Err(Code::TooMany.why("at most 100 presets"));
         }
@@ -77,7 +98,7 @@ impl State {
 
     pub(super) fn delete_preset(&self, name: &str) -> Result<(), SiteError> {
         let _turn = SAVING.lock_ok();
-        let mut list = self.presets();
+        let mut list = self.kept_presets()?;
         let before = list.len();
         list.retain(|p| p["name"].as_str() != Some(name));
         if list.len() == before {
@@ -92,7 +113,7 @@ impl State {
     /// a machine; each machine's result (`ok`, `unchanged`, `offline` or the error).
     pub(super) fn recall_preset(&self, name: &str) -> Result<serde_json::Value, SiteError> {
         let p = self
-            .presets()
+            .kept_presets()?
             .into_iter()
             .find(|p| p["name"].as_str() == Some(name))
             .ok_or_else(|| no_preset(name))?;
@@ -277,7 +298,10 @@ impl State {
             .authority
             .node_report_now(from, crate::settings::REPORT_OVER_LINK_WAIT)
             .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotConnected {
+                if e.kind() == std::io::ErrorKind::NotConnected && !self.ways().known(from) {
+                    // (Said to be offline, it was waited for.)
+                    Code::NotFound.why("the machine to copy from: no such machine")
+                } else if e.kind() == std::io::ErrorKind::NotConnected {
                     Code::MachineOffline.why(
                         "the machine to copy from isn't reporting now (offline, or no IDN Node)",
                     )
@@ -379,3 +403,6 @@ fn strings(v: &serde_json::Value) -> Vec<String> {
         })
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests;

@@ -228,6 +228,55 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::Unsupported);
     }
 
+    /// An exportable buffer holds what is written into it, and is made again and again as
+    /// the ones before go.
+    #[test]
+    fn an_exportable_buffer_holds_a_picture() {
+        let Some((a, _)) = two_devices() else {
+            idn_common::testing::skip("gpu", "no Vulkan GPU here");
+            return;
+        };
+        if !vk_share::can_share(&a.device) {
+            idn_common::testing::skip("gpu-feature", "this GPU can't share memory");
+            return;
+        }
+        let (planes, bytes) = slot_layout(&[(64, 16)]);
+        for k in 1..5u8 {
+            let (buffer, _fd, alloc) = exportable_buffer(&a, bytes).unwrap();
+            assert!(alloc >= bytes);
+            a.queue.write_buffer(&buffer, 0, &vec![k; bytes as usize]);
+            let p = GpuPicture {
+                buffer: std::sync::Arc::new(buffer),
+                planes: planes.clone(),
+            };
+            assert_eq!(p.read_planes(&a).unwrap(), [vec![k; 64 * 16]]);
+        }
+    }
+
+    /// Memory offered with a type or size that doesn't fit the buffer is refused, not bound;
+    /// offered right it is still there to import.
+    #[test]
+    fn memory_that_doesnt_fit_is_refused() {
+        let Some((a, b)) = two_devices() else {
+            idn_common::testing::skip("gpu", "no Vulkan GPU here");
+            return;
+        };
+        if !vk_share::can_share(&a.device) {
+            idn_common::testing::skip("gpu-feature", "this GPU can't share memory");
+            return;
+        }
+        let bytes = 1 << 16;
+        let (_slot, x) = share::export(&a.device, bytes).unwrap();
+        let import = |kind, size| share::import(&b.device, &x.name, bytes, kind, size);
+        for (kind, size) in [(40, x.alloc_size), (x.memory_type, 256)] {
+            let Err(e) = import(kind, size) else {
+                panic!("memory type {kind}, {size} bytes: imported");
+            };
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        }
+        import(x.memory_type, x.alloc_size).unwrap();
+    }
+
     /// Shared memory larger than the device binds as one storage buffer isn't imported (the
     /// CPU copies instead): bound whole, it was a validation error.
     #[test]

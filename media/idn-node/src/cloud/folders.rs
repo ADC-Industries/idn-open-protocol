@@ -256,7 +256,15 @@ impl Told {
                     name: o.name.clone(),
                     ..o.folder.clone()
                 };
-                refused(&o.folder, state).is_none() && refused(&named, state).is_none()
+                let why = refused(&o.folder, state).or_else(|| refused(&named, state));
+                if let Some(why) = why {
+                    idn_open_protocol::log::log(&format!(
+                        "cloud backup: the folder {} ({:?}) is no longer copied until its program tells it again: {why}",
+                        o.folder.path.display(),
+                        o.name
+                    ));
+                }
+                why.is_none()
             })
             .collect();
         Told {
@@ -317,7 +325,12 @@ impl Told {
             let mut name = f.name.clone();
             let mut n = 2;
             while taken(&name) {
-                name = format!("{}-{n}", f.name);
+                // (Within the length a name may have, or it is refused when it is read
+                // again at the next start.)
+                let end = format!("-{n}");
+                let room = NAME_MOST - end.len();
+                let base = f.name.get(..room).unwrap_or(&f.name);
+                name = format!("{}{end}", base.trim_end_matches('-'));
                 n += 1;
             }
             list.push(One {
@@ -402,6 +415,35 @@ mod tests {
         let rules = &again.folders()[0].job.exclude;
         assert!(rules.iter().any(|r| r == "edit.*.lock"), "{rules:?}");
         assert!(rules.iter().any(|r| r == "*.part"), "{rules:?}");
+    }
+
+    /// Folders told under one name as long as a name may be: each keeps the name it got over
+    /// a restart.
+    #[test]
+    fn a_long_name_told_twice_is_kept() {
+        let d = idn_common::testing::TempDir::new("idn-node-cloud-long");
+        let state = d.join("node");
+        std::fs::create_dir_all(&state).unwrap();
+        let t = Told::load(&state);
+        let long = format!("recordings-{}", "a".repeat(NAME_MOST - "recordings-".len()));
+        let told = |folder: &str| OwnFolder {
+            name: long.clone(),
+            path: d.join(folder),
+            leave_out: Vec::new(),
+        };
+        for folder in ["one", "two", "three"] {
+            assert_eq!(t.take(vec![told(folder)]), Ok(true));
+        }
+        let all = names(&t);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].0, long);
+        assert!(
+            all[1].0.ends_with("a-2") && all[2].0.ends_with("a-3"),
+            "{all:?}"
+        );
+        assert!(all.iter().all(|(n, _)| n.len() == NAME_MOST), "{all:?}");
+        assert_eq!(names(&Told::load(&state)), all);
+        assert_eq!(t.take(vec![told("two")]), Ok(false), "known by its path");
     }
 
     #[test]

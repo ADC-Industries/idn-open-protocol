@@ -1,5 +1,9 @@
 use super::*;
 
+#[path = "../../../idn-open-protocol/tests/common/fetch_cases.rs"]
+mod fetch_cases;
+use fetch_cases::{Case, End, ID, cases};
+
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("idn-link-files-{name}-{}", new_id()));
     std::fs::create_dir_all(&d).unwrap();
@@ -695,4 +699,186 @@ fn room_asked_before_the_lock_counts_what_landed_since() {
     assert_eq!(b.reserved(), 0);
     drop(h);
     assert_eq!(b.reserved(), 0);
+}
+
+/// One case of the table over the link's streams: what the fetch into `part` came to, and
+/// whether the holder saw the file taken.
+async fn fetched(c: &Case, part: &Path) -> (io::Result<Option<Fetched>>, bool) {
+    if let Some((bytes, version)) = &c.held {
+        std::fs::write(part, bytes).unwrap();
+        std::fs::write(version_path(part), version).unwrap();
+    }
+    let ((fs, fr), (mut hs, mut hr)) = pair();
+    let (status, body, bytes) = (c.status, c.body.clone(), c.bytes.clone());
+    let script = tokio::spawn(async move {
+        let it = wire::read_item(&mut hr).await.unwrap();
+        // The answer as it is on the wire: the status, the payload's length, the payload.
+        let mut answer = vec![status];
+        answer.extend((body.len() as u32).to_le_bytes());
+        answer.extend(body.as_bytes());
+        answer.extend(bytes);
+        // (A fetcher that has heard enough lets go of the stream.)
+        let _ = hs.write_all(&answer).await;
+        let _ = hs.shutdown().await;
+        let mut b = [0u8; 1];
+        let taken = matches!(hr.read(&mut b).await, Ok(1));
+        (
+            it.op,
+            it.kind,
+            String::from_utf8(it.payload).unwrap(),
+            taken,
+        )
+    });
+    let r = match fetch_once(fs, fr, ID, part, None, LIMITS, &unbounded()).await {
+        Ok(Attempt::Done(f, ack)) => {
+            ack.taken().await;
+            Ok(Some(f))
+        }
+        Ok(Attempt::Again) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let (op, kind, ask, taken) = script.await.unwrap();
+    assert_eq!((op, kind.as_str()), (15, "idn.file"), "{}", c.what);
+    assert_eq!(ask, c.ask, "{}", c.what);
+    (r, taken)
+}
+
+/// The link's own statuses are the exchange's.
+#[test]
+fn the_links_statuses_are_the_exchanges() {
+    assert_eq!(
+        [
+            wire::ST_OK,
+            wire::ST_ERROR,
+            wire::ST_UNKNOWN,
+            wire::ST_REFUSED,
+            FETCH_CHANGED,
+        ],
+        [0, 1, 2, 3, 4]
+    );
+}
+
+/// The table of fetches ([`fetch_cases`]) over the link; the site channel's tests run the
+/// same.
+#[tokio::test]
+async fn the_fetch_table_over_the_link() {
+    let d = tmp("table");
+    for (i, c) in cases(sha).iter().enumerate() {
+        let part = d.join(format!("{i}.part"));
+        let (r, taken) = fetched(c, &part).await;
+        match (&c.end, r) {
+            (End::Whole(bytes), Ok(Some(f))) => {
+                assert_eq!(f.size, bytes.len() as u64, "{}", c.what);
+                assert_eq!(f.name, "a.bin");
+                assert!(std::fs::read(&part).unwrap() == *bytes, "{}", c.what);
+                assert!(taken, "{}: the holder hears it", c.what);
+            }
+            (End::No { kind, last }, Err(e)) => {
+                assert_eq!(e.kind(), *kind, "{}: {e}", c.what);
+                assert_eq!(is_final_answer(&e), *last, "{}: {e}", c.what);
+                assert!(!taken, "{}", c.what);
+                if let Some(n) = c.kept {
+                    let held = std::fs::metadata(&part).map_or(0, |m| m.len());
+                    assert_eq!(held, n as u64, "{}", c.what);
+                }
+            }
+            (_, r) => panic!("{}: {r:?}", c.what),
+        }
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// What [`serve`] answers `ask` with, byte for byte, of the file at `path` as `info`.
+async fn served(path: &Path, info: &FileInfo, ask: &str) -> Vec<u8> {
+    let ((mut fs, mut fr), (hs, hr)) = pair();
+    // (The fetcher's side ended: nothing taken, no wait for its word.)
+    fs.shutdown().await.unwrap();
+    let it = Item::new(wire::OP_FETCH, KIND, ask.as_bytes().to_vec());
+    let (p, i) = (path.to_path_buf(), info.clone());
+    let holder = tokio::spawn(async move {
+        let lookup =
+            move |id: &str| Ok((id == i.id).then(|| (std::fs::File::open(&p).unwrap(), i)));
+        let _ = serve(hs, hr, &it, lookup, None).await;
+    });
+    let mut all = Vec::new();
+    fr.read_to_end(&mut all).await.unwrap();
+    holder.await.unwrap();
+    all
+}
+
+/// The holder's answers as they are on the link, byte for byte: machines of another
+/// version read them.
+#[tokio::test]
+async fn the_holders_answers_on_the_link_byte_for_byte() {
+    let d = tmp("bytes");
+    let (p, mut info) = file(&d, b"abcdef");
+    info.id = ID.into();
+    info.name = "a \"b\".pdf".into();
+    let v = info.sha256.clone();
+    let xml = format!(r#"<idn_file size="6" version="{v}" name="a &quot;b&quot;.pdf"/>"#);
+    let answer = |status: u8, rest: &[u8]| {
+        let mut a = vec![status];
+        a.extend((xml.len() as u32).to_le_bytes());
+        a.extend(xml.as_bytes());
+        a.extend(rest);
+        a
+    };
+    let other = "0f".repeat(32);
+    for (ask, want) in [
+        (
+            format!(r#"<idn_fetch id="{ID}" offset="0"/>"#),
+            answer(0, b"abcdef"),
+        ),
+        (
+            format!(r#"<idn_fetch id="{ID}" offset="4" version="{v}"/>"#),
+            answer(0, b"ef"),
+        ),
+        (
+            format!(r#"<idn_fetch id="{ID}" offset="6" version="{v}"/>"#),
+            answer(0, b""),
+        ),
+        (
+            format!(r#"<idn_fetch id="{ID}" offset="4" version="{other}"/>"#),
+            answer(4, b"abcdef"),
+        ),
+        (
+            format!(r#"<idn_fetch id="{ID}" offset="7" version="{v}"/>"#),
+            answer(4, b"abcdef"),
+        ),
+        (
+            r#"<idn_fetch id="another" offset="0"/>"#.to_owned(),
+            vec![2, 0, 0, 0, 0],
+        ),
+        (
+            r#"<idn_fetch id="../file-1" offset="0"/>"#.to_owned(),
+            vec![2, 0, 0, 0, 0],
+        ),
+    ] {
+        assert_eq!(served(&p, &info, &ask).await, want, "{ask}");
+    }
+    let bad = served(&p, &info, "<idn_other/>").await;
+    let why = Code::BadRequest.why("bad fetch").wire();
+    assert_eq!((bad[0], &bad[5..]), (1, why.as_slice()));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A name with a path in it is only ever its last part here.
+#[tokio::test]
+async fn a_name_with_a_path_keeps_its_last_part() {
+    let d = tmp("names");
+    for (i, (sent, kept)) in [
+        ("../../etc/passwd", "passwd"),
+        ("C:\\x\\y.pdf", "y.pdf"),
+        ("..", "file"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (p, mut info) = file(&d, b"abc");
+        info.name = sent.into();
+        let part = d.join(format!("{i}.part"));
+        let (r, _) = once(&p, &info, &part, None).await;
+        assert_eq!(r.unwrap().unwrap().name, kept, "{sent}");
+    }
+    let _ = std::fs::remove_dir_all(d);
 }

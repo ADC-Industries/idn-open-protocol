@@ -85,18 +85,29 @@
 //! one job at a time by default, in the same worker process (at the lowest priority by
 //! default). One [`Transcriber`] serves every caller of a process (Voice's recordings, the
 //! library's files, the desk's recordings); each hands it its sound as a
-//! [`transcribe::PcmSource`] and keeps the result it is given.
+//! [`transcribe::Pcm`] and keeps the result it is given. IDN Voice and the media library
+//! take it as it is (it is an [`idn_voice_audio::transcribe::Transcriber`]); a host that
+//! serves both gives each a clone:
+//!
+//! ```no_run
+//! # fn wire(
+//! #     lib: &idn_library::server::LibraryServer,
+//! #     models: std::path::PathBuf,
+//! # ) -> Result<(), String> {
+//! let t = idn_captions::Transcriber::start(idn_captions::TranscribeConfig::new(models))?;
+//! lib.set_transcriber(Some(std::sync::Arc::new(t.clone())));
+//! // voice.set_transcriber(Some(std::sync::Arc::new(t)));
+//! # Ok(())
+//! # }
+//! ```
 
 mod engine;
 mod filter;
 mod gpu;
-#[cfg(feature = "library")]
-pub mod library;
 mod models;
 pub mod program;
+mod sound;
 pub mod transcribe;
-#[cfg(feature = "voice")]
-pub mod voice;
 mod whisper;
 pub mod worker;
 

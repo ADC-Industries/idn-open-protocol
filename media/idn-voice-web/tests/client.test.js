@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
-import { VoiceClient } from '../src/client.js';
+import { REJOIN_TRIES, VoiceClient, rejoinDelayMs } from '../src/client.js';
 import { buildFrame } from '../src/protocol.js';
 import { fakeAudio, hello, makeServer, tick, until } from './fake.js';
 
@@ -252,6 +252,189 @@ test('a join refused is not remembered, and its promise rejects', async () => {
   voice.close();
 });
 
+test('a join refused changes nothing of the channels joined, their passwords included', async () => {
+  const server = makeServer();
+  const voice = client(server);
+  const ws1 = await online(voice, server);
+  const j3 = voice.join(3);
+  const j4 = voice.join(4, { password: 'pw' });
+  // A second join of 4, asked before the first is answered.
+  const bad4 = voice.join(4, { password: 'wrong' });
+  const refuse = (j, error) => {
+    const sent = ws1.sent.filter((m) => m.t === 'join').at(-1);
+    ws1.recv({ t: 'error', what: 'join', channel: sent.channel, error, ref: sent.ref });
+    return assert.rejects(j, new RegExp(error));
+  };
+  ws1.recv({ t: 'joined', channel: 3, may_talk: true });
+  ws1.recv({ t: 'joined', channel: 4, may_talk: false });
+  await Promise.all([j3, j4]);
+  await refuse(bad4, 'wrong password');
+  // A join again of a channel the session is in.
+  await refuse(voice.join(3), 'the channel is full');
+  assert.deepEqual([...voice.joined.entries()], [[3, { may_talk: true }], [4, { may_talk: false }]]);
+  ws1.drop();
+  const ws2 = await server.next();
+  ws2.open();
+  ws2.recv(hello());
+  await until(() => ws2.texts().length >= 2);
+  assert.deepEqual(ws2.texts(), [
+    { t: 'join', channel: 3 },
+    { t: 'join', channel: 4, password: 'pw' },
+  ]);
+  voice.close();
+});
+
+test('a channel refused when joined again is left out, the others stay', async () => {
+  const server = makeServer();
+  const voice = client(server);
+  const ws1 = await online(voice, server);
+  voice.join(3).catch(() => {});
+  voice.join(4, { password: 'pw' }).catch(() => {});
+  ws1.recv({ t: 'joined', channel: 3, may_talk: true });
+  ws1.recv({ t: 'joined', channel: 4, may_talk: true });
+  const errors = [];
+  voice.on('error', (e) => errors.push(e.channel));
+  ws1.drop();
+  const ws2 = await server.next();
+  ws2.open();
+  ws2.recv(hello());
+  await until(() => ws2.texts().length >= 2);
+  const [again3, again4] = ws2.sent.filter((m) => m.t === 'join');
+  ws2.recv({ t: 'joined', channel: 3, may_talk: true, ref: again3.ref });
+  ws2.recv({ t: 'error', what: 'join', channel: 4, error: 'wrong password', ref: again4.ref });
+  assert.deepEqual(errors, [4]);
+  assert.deepEqual([...voice.joined.keys()], [3]);
+  ws2.drop();
+  const ws3 = await server.next();
+  ws3.open();
+  ws3.recv(hello());
+  await until(() => ws3.texts().length >= 1);
+  await tick(10);
+  assert.deepEqual(ws3.texts(), [{ t: 'join', channel: 3 }]);
+  voice.close();
+});
+
+/** Online in channel 4 (with its password), then on a new session, its rejoin sent. */
+async function rejoining(voice, server) {
+  const ws1 = await online(voice, server);
+  const j = voice.join(4, { password: 'pw' });
+  ws1.recv({ t: 'joined', channel: 4, may_talk: true });
+  await j;
+  return again(ws1, server);
+}
+
+/** `ws` dropped: the next session's socket, after its hello. */
+async function again(ws, server) {
+  ws.drop();
+  const next = await server.next();
+  next.open();
+  next.recv(hello());
+  await tick(10);
+  return next;
+}
+
+const joinsOf = (ws) => ws.sent.filter((m) => m.t === 'join');
+
+/** The server refuses the last join sent. */
+function refuseJoin(ws, code) {
+  const { channel, ref } = joinsOf(ws).at(-1);
+  ws.recv({ t: 'error', what: 'join', channel, error: 'refused', code, ref });
+}
+
+test('a rejoin refused for now is tried again and gets in', async () => {
+  for (const code of ['busy', 'too_many']) {
+    const server = makeServer();
+    const voice = client(server);
+    voice._rejoinPause = (n, c) => rejoinDelayMs(n, c) && 5;
+    const ws = await rejoining(voice, server);
+    const errors = [];
+    voice.on('error', (e) => errors.push([e.channel, e.code]));
+    refuseJoin(ws, code);
+    assert.equal(joinsOf(ws).length, 1, 'not at once');
+    await until(() => joinsOf(ws).length === 2);
+    assert.deepEqual(ws.texts().at(-1), { t: 'join', channel: 4, password: 'pw' });
+    ws.recv({ t: 'joined', channel: 4, may_talk: true });
+    assert.deepEqual([...voice.joined.keys()], [4]);
+    assert.deepEqual(errors, [[4, code]]);
+    // Remembered as before.
+    const ws3 = await again(ws, server);
+    assert.deepEqual(ws3.texts(), [{ t: 'join', channel: 4, password: 'pw' }]);
+  }
+});
+
+test('a rejoin refused for now is given up after a few tries', async () => {
+  const server = makeServer();
+  const voice = client(server);
+  voice._rejoinPause = (n, c) => rejoinDelayMs(n, c) && 1;
+  const ws = await rejoining(voice, server);
+  for (let n = 1; n <= REJOIN_TRIES; n++) {
+    refuseJoin(ws, 'busy');
+    await until(() => joinsOf(ws).length === n + 1);
+  }
+  refuseJoin(ws, 'busy');
+  await tick(20);
+  assert.equal(joinsOf(ws).length, REJOIN_TRIES + 1);
+  const ws3 = await again(ws, server);
+  assert.deepEqual(ws3.texts(), []);
+});
+
+test("a rejoin that waits: joined at once on the next session, not once left; the application's own join isn't tried again", async () => {
+  const server = makeServer();
+  const voice = client(server);
+  voice._rejoinPause = () => 20;
+  const ws2 = await rejoining(voice, server);
+  refuseJoin(ws2, 'busy');
+  const ws3 = await again(ws2, server);
+  assert.deepEqual(ws3.texts(), [{ t: 'join', channel: 4, password: 'pw' }]);
+  refuseJoin(ws3, 'busy');
+  voice.leave(4).catch(() => {});
+  await tick(40);
+  assert.equal(joinsOf(ws3).length, 1);
+  const own = voice.join(3);
+  refuseJoin(ws3, 'busy');
+  await assert.rejects(own, (e) => e.code === 'busy');
+  await tick(40);
+  assert.equal(joinsOf(ws3).length, 2);
+});
+
+test('the waits before a rejoin grow, and only a refusal for now has one', () => {
+  for (const [code, first] of [['busy', 1000], ['too_many', 30_000]]) {
+    for (let n = 1; n <= REJOIN_TRIES; n++) {
+      assert.equal(rejoinDelayMs(n, code, () => 0), first * 2 ** (n - 1));
+      assert.equal(rejoinDelayMs(n, code, () => 1), first * 2 ** n);
+    }
+    assert.equal(rejoinDelayMs(REJOIN_TRIES + 1, code), null);
+  }
+  assert.equal(rejoinDelayMs(1, 'code_wrong'), null);
+  assert.equal(rejoinDelayMs(1, undefined), null);
+});
+
+test('a command the rejoin pushes out is refused as not sent', async () => {
+  const server = makeServer();
+  const voice = client(server, { holdCmds: 2 });
+  const ws1 = await online(voice, server);
+  const j = voice.join(3);
+  ws1.recv({ t: 'joined', channel: 3, may_talk: true });
+  await j;
+  const errors = [];
+  voice.on('error', (e) => errors.push(e.code));
+  ws1.drop();
+  const oldest = voice.sendMessage({ channel: 3 }, 'one');
+  const kept = voice.sendMessage({ channel: 3 }, 'two');
+  const refused = assert.rejects(oldest, (e) => e.code === 'not-sent');
+  const ws2 = await server.next();
+  ws2.open();
+  ws2.recv(hello());
+  await refused;
+  assert.deepEqual(errors, ['not-sent']);
+  assert.deepEqual(ws2.texts(), [
+    { t: 'join', channel: 3 },
+    { t: 'message', channel: 3, text: 'two' },
+  ]);
+  ws2.recv({ t: 'pong' });
+  await kept;
+});
+
 test('commands are kept until a pong confirms them, and sent again after a drop if not', async () => {
   const server = makeServer();
   const voice = client(server);
@@ -434,6 +617,45 @@ test('a talk: the start with its number, sound only after talking on, then off',
   voice.close();
 });
 
+test("a replaced talk start's refusal, coming late, leaves the newer talk", async () => {
+  for (const refusal of [
+    { t: 'error', what: 'talk', error: "you can't talk in this channel", code: 'not_allowed' },
+    { t: 'busy', channel: 3, by: 'user-b' },
+  ]) {
+    const server = makeServer();
+    const voice = client(server, { audio: fakeAudio() });
+    const sock = await online(voice, server);
+    const first = voice.startTalk({ channel: 3 });
+    first.catch(() => {});
+    await until(() => sock.texts().length === 1, 500, 'the first start');
+    const second = voice.startTalk({ channel: 3 });
+    second.catch(() => {});
+    await until(() => sock.texts().length === 2, 500, 'the second start');
+    await assert.rejects(first, (e) => e.code === 'replaced');
+    sock.recv(refusal); // the first start's
+    assert.equal(voice.talk?.n, 2);
+    sock.recv({ t: 'talking', on: true, n: 2, latency: 'standard', frame_ms: 20 });
+    assert.equal((await second).n, 2);
+    voice.close();
+  }
+});
+
+test("the newer talk's own refusal ends it, after the replaced one's answer", async () => {
+  const server = makeServer();
+  const voice = client(server, { audio: fakeAudio() });
+  const ws = await online(voice, server);
+  voice.startTalk({ channel: 3 }).catch(() => {});
+  await until(() => ws.texts().length === 1, 500, 'the first start');
+  const second = voice.startTalk({ channel: 4 });
+  second.catch(() => {});
+  await until(() => ws.texts().length === 2, 500, 'the second start');
+  ws.recv({ t: 'talking', on: true, n: 1, latency: 'standard', frame_ms: 20 });
+  ws.recv({ t: 'error', what: 'talk', error: "you can't talk in this channel", code: 'not_allowed' });
+  await assert.rejects(second, (e) => e.code === 'not_allowed');
+  assert.equal(voice.talk, null);
+  voice.close();
+});
+
 test('busy: the start is refused, the microphone stops', async () => {
   const server = makeServer();
   const audio = fakeAudio();
@@ -529,6 +751,33 @@ test('a refused microphone fails startTalk clearly and sends nothing', async () 
   await assert.rejects(voice.startTalk({ channel: 3 }), (e) => e.code === 'mic-refused' && /microphone was refused/.test(e.message));
   assert.deepEqual(ws.texts(), []);
   voice.close();
+});
+
+test('a talk replaced by one that never starts is ended at the server', async () => {
+  // The new talk's button let go before the microphone answers, or the microphone refused.
+  for (const refuse of [false, true]) {
+    const server = makeServer();
+    const audio = fakeAudio();
+    const voice = client(server, { audio });
+    const ws = await online(voice, server);
+    const first = voice.startTalk({ channel: 3 });
+    await until(() => ws.texts().length === 1);
+    ws.recv({ t: 'talking', on: true, n: 1, latency: 'standard', frame_ms: 20 });
+    await first;
+    let answer;
+    audio.startMic = () => new Promise((resolve, reject) => {
+      answer = () => (refuse ? reject(new Error('refused')) : resolve());
+    });
+    // (Replaced once more: still the first one's to end.)
+    voice.startTalk({ channel: 4 }).catch(() => {});
+    const last = voice.startTalk({ channel: 4 });
+    if (!refuse) voice.stopTalk();
+    assert.equal(ws.texts().length, 1, 'no off between two talks');
+    answer();
+    await assert.rejects(last);
+    assert.deepEqual(ws.texts().slice(1), [{ t: 'talk', on: false }]);
+    assert.equal(voice.talk, null);
+  }
 });
 
 test('without audio the control side works and a talk says it cannot', async () => {

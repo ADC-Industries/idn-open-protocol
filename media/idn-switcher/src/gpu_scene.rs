@@ -78,7 +78,7 @@ impl SceneGpu {
         let (pipeline, layout) = compute_pipeline(
             &device,
             "scene",
-            include_str!("scene.wgsl"),
+            idn_open_protocol::scale::TAPS_WGSL.to_owned() + include_str!("scene.wgsl"),
             &[Bind::Uniform, Bind::Read, Bind::Write, Bind::Read],
         );
         let buffer = |label, size: usize, usage| {
@@ -704,6 +704,9 @@ mod tests {
                 ..item(ItemSource::Colour(red), (0.3, 0.3, 0.1, 0.1))
             },
             item(ItemSource::Input(9), (0.0, 0.0, 0.5, 0.5)),
+            // Far below half size, and farther than every sample is taken.
+            item(ItemSource::Input(2), (0.75, 0.5, 0.1, 0.1)),
+            item(ItemSource::Input(1), (0.9, 0.5, 0.05, 0.05)),
         ];
         let turned = vec![
             item(ItemSource::Input(1), (0.0, 0.0, 1.0, 1.0)),

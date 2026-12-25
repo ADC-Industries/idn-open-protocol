@@ -661,10 +661,14 @@ fn blend_y(d: u8, s: u8, blend: Blend) -> u8 {
     }
 }
 
-/// The plane `pl` (`pw` × `ph`) at (`fx`, `fy`) in sample coordinates, bilinear with 8-bit
-/// weights (the compositor's taps, S.9).
+/// The plane `pl` (`pw` × `ph`) at (`fx`, `fy`) in sample coordinates, one sample covering
+/// `step` of its own (across, down): bilinear with 8-bit weights, averaged below half size
+/// (the compositor's taps, S.9).
 #[inline]
-fn bilinear(pl: &[u8], pw: usize, ph: usize, fx: f64, fy: f64) -> u8 {
+fn scaled_at(pl: &[u8], (pw, ph): (usize, usize), (fx, fy): (f64, f64), step: (f64, f64)) -> u8 {
+    if idn_open_protocol::scale::averaged(step) {
+        return idn_open_protocol::scale::sample_at(pl, (pw, ph), (fx, fy), step);
+    }
     let fx = fx.clamp(0.0, (pw - 1) as f64);
     let fy = fy.clamp(0.0, (ph - 1) as f64);
     let (xa, ya) = (fx as usize, fy as usize);
@@ -839,9 +843,14 @@ fn draw(
             crop64.1 + v * (crop64.3 - crop64.1),
         ))
     };
+    // The samples one pixel covers, along the picture's own sides; a chroma sample covers
+    // two pixels across.
+    let (across, down) = ((crop64.2 - crop64.0) / iw, (crop64.3 - crop64.1) / ih);
+    let step = (across * sw as f64, down * sh as f64);
+    let cstep = (2.0 * across * scw as f64, down * sch as f64);
     let alpha_at = |fx: f64, fy: f64| -> u32 {
         match src.a.as_ref() {
-            Some(a) if keyed => bilinear(a, sw, sh, fx, fy) as u32,
+            Some(a) if keyed => scaled_at(a, (sw, sh), (fx, fy), step) as u32,
             _ => 255,
         }
     };
@@ -874,7 +883,7 @@ fn draw(
                         if kw == 0 {
                             continue;
                         }
-                        let v = bilinear(src.y(), sw, sh, fx, fy);
+                        let v = scaled_at(src.y(), (sw, sh), (fx, fy), step);
                         yl[i] = lerp(yl[i], blend_y(yl[i], v, blend), kw);
                         al[i] = (al[i] as u32 + (((255 - al[i] as u32) * kw + 128) >> 8)) as u8;
                     }
@@ -906,8 +915,8 @@ fn draw(
                         if kw == 0 {
                             return d;
                         }
-                        let fyc = sy * sch as f64 - 0.5;
-                        lerp(d, bilinear(sp, scw, sch, sx * scw as f64 - 0.5, fyc), kw)
+                        let fc = (sx * scw as f64 - 0.5, sy * sch as f64 - 0.5);
+                        lerp(d, scaled_at(sp, (scw, sch), fc, cstep), kw)
                     };
                     for (r, line) in band.chunks_mut(cw).enumerate() {
                         let (k0, k1) = cs.rows_of(k * crows_per + r, h);

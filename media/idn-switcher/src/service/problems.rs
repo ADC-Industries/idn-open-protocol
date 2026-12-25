@@ -21,11 +21,18 @@
 //! - Saved inputs: `input_not_restored` (a problem only): one that couldn't be made (at the
 //!   start, or from a setup); kept in the saved inputs and tried again every 30 s, and
 //!   once a Node is there.
+//! - The switcher's own files: `state_not_saved` (a problem only): one couldn't be written
+//!   (a full disk), so a restart brings back what was saved before; until it is saved.
 //! - The engine: `overloaded` (`part` `compositor`: frames late; `encoder`: pictures
 //!   skipped), the same with `over`.
 //! - Streams and recordings (streams.rs): `stream_auth_expired`, `stream_failed`,
-//!   `dropped_frames`.
+//!   `dropped_frames`. Problems only: `stream_trouble` (what its health alert said, while it
+//!   lasts) and `disk_low` (a recording's disk almost full).
 
+use super::setups::setting_name;
+use super::{Service, hide_in_text};
+use idn_common::sync::LockOk as _;
+use idn_web::problems::problem;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -338,7 +345,6 @@ pub fn transitions(before: &Value, now: &Value) -> Vec<Ev> {
 /// What is wrong now in a state (the inputs, cameras and feeds; the service adds the
 /// streams', the engine's load and the sources gone).
 pub fn problems(st: &Value) -> Vec<Value> {
-    use idn_web::problems::problem;
     let mut out = Vec::new();
     for (id, i) in network_inputs(st) {
         let name = label(i);
@@ -388,11 +394,18 @@ pub fn problems(st: &Value) -> Vec<Value> {
             ));
         }
     }
-    // A file (or a list's item) that can't be read: its last picture stays, and a looped
-    // one is opened again until it can be. (It was in the log alone.)
+    // A file that can't be read: its last picture stays, and a looped one is opened again
+    // until it can be. (It was in the log alone.) A list's item: skipped, whatever the list
+    // does since (playing its others, ended, stopped with none left to play).
     for (id, m) in st["media"].as_object().into_iter().flatten() {
-        let error = s(m, "error");
-        if m["state"] != "failed" || error.is_empty() {
+        let skipped = &m["list"]["skipped"];
+        let failed = match skipped.is_object() {
+            true => skipped,
+            false if m["state"] == "failed" => m,
+            false => continue,
+        };
+        let error = s(failed, "error");
+        if error.is_empty() {
             continue;
         }
         let id: Value = id.parse::<u64>().map_or_else(|_| json!(id), |n| json!(n));
@@ -403,12 +416,12 @@ pub fn problems(st: &Value) -> Vec<Value> {
             .find(|i| i["id"] == id)
             .map(label)
             .filter(|l| !l.is_empty())
-            .unwrap_or_else(|| s(m, "path").to_owned());
+            .unwrap_or_else(|| s(failed, "path").to_owned());
         out.push(problem(
             "file_failed",
             "warning",
             &format!("{name}: {error}"),
-            json!({"input": id, "path": m["path"], "error": error}),
+            json!({"input": id, "path": failed["path"], "error": error}),
         ));
     }
     for f in st["feeds"].as_array().into_iter().flatten() {
@@ -422,6 +435,234 @@ pub fn problems(st: &Value) -> Vec<Value> {
         }
     }
     out
+}
+
+impl Service {
+    /// What is wrong now (§S.37): in the state `s` (the inputs, cameras, feeds, streams),
+    /// the saved settings and inputs not given back, the files not saved, the sources gone,
+    /// the load.
+    pub(super) fn problems_of(&self, s: &Value) -> Vec<Value> {
+        let mut out = problems(s);
+        out.extend(self.unapplied_problems(s));
+        out.extend(self.unrestored_problems());
+        out.extend(self.store.problems());
+        out.extend(self.watcher.lock_ok().problems());
+        out.extend(stream_problems(s));
+        out.extend(watched_problems(s, &self.streams.watch.lock_ok()));
+        out
+    }
+
+    /// The inputs' saved settings that couldn't be given back, as problems (§S.37) of the
+    /// state `s`.
+    fn unapplied_problems(&self, s: &Value) -> Vec<Value> {
+        self.unapplied
+            .lock_ok()
+            .iter()
+            .filter_map(|((field, id), u)| {
+                let label = s["inputs"]
+                    .as_array()?
+                    .iter()
+                    .find(|i| i["id"].as_u64() == Some(u64::from(*id)))?["label"]
+                    .as_str()?;
+                Some(problem(
+                    "setting_not_restored",
+                    "warning",
+                    &format!(
+                        "{label}: its saved {} can't be given back: {}",
+                        setting_name(field),
+                        u.error
+                    ),
+                    json!({"input": id, "label": label, "setting": field, "error": u.error}),
+                ))
+            })
+            .collect()
+    }
+
+    /// The saved inputs still to be made, as problems (§S.37).
+    pub(super) fn unrestored_problems(&self) -> Vec<Value> {
+        let waiting = self.unrestored.lock_ok().clone();
+        waiting
+            .iter()
+            .filter_map(|u| {
+                let label = hide_in_text(&self.sw.label_of(u.id)?, &u.saved);
+                Some(problem(
+                    "input_not_restored",
+                    "warning",
+                    &format!("the saved input {label} isn't here yet: {}", u.error),
+                    json!({"input": u.id, "label": label, "uid": self.sw.uid_of(u.id),
+                        "error": u.error}),
+                ))
+            })
+            .collect()
+    }
+}
+
+/// The streams and recordings of a state refused by their platform or stopped for good.
+fn stream_problems(st: &Value) -> Vec<Value> {
+    let streams = st["streams"].as_array().into_iter().flatten();
+    streams.filter_map(refused_or_stopped).collect()
+}
+
+/// The problem of the stream or recording `d` when its platform refused it or it stopped for
+/// good.
+fn refused_or_stopped(d: &Value) -> Option<Value> {
+    let name = s(d, "name");
+    match (d["reason"].as_str(), d["state"].as_str()) {
+        (Some("auth_expired"), _) => Some(problem(
+            "stream_auth_expired",
+            "error",
+            &format!("{name}: the platform refused the stream's key or login"),
+            json!({"destination": d["id"], "error": d["error"]}),
+        )),
+        (_, Some("failed")) => Some(problem(
+            "stream_failed",
+            "error",
+            &format!("{name}: {}", d["error"].as_str().unwrap_or("failed")),
+            json!({"destination": d["id"], "error": d["error"]}),
+        )),
+        _ => None,
+    }
+}
+
+/// What the health watch found of a state's streams and recordings (`watch`, by id) that
+/// lasts: a trouble, unless [`refused_or_stopped`] says it already, and a disk almost full.
+fn watched_problems(st: &Value, watch: &BTreeMap<u64, Watched>) -> Vec<Value> {
+    let mut out = Vec::new();
+    for d in st["streams"].as_array().into_iter().flatten() {
+        let Some(w) = d["id"].as_u64().and_then(|id| watch.get(&id)) else {
+            continue;
+        };
+        let name = s(d, "name");
+        if !w.alerted.is_empty() && refused_or_stopped(d).is_none() {
+            out.push(problem(
+                "stream_trouble",
+                w.alerted,
+                &format!("{name}: {}", w.why),
+                json!({"destination": d["id"], "health": w.alerted, "why": w.why}),
+            ));
+        }
+        if w.disk_is_low() {
+            // (The desk's fields, but for its recording's folder: this one is a file.)
+            out.push(problem(
+                "disk_low",
+                w.disk,
+                &disk_text(name, w.free),
+                json!({"destination": d["id"], "path": d["target"],
+                       "free_gb": (w.free as f64 / 1e8).round() / 10.0,
+                       "free_bytes": w.free}),
+            ));
+        }
+    }
+    out
+}
+
+/// What is said of the recording `name` with `free` bytes left on its disk.
+fn disk_text(name: &str, free: u64) -> String {
+    let gb = free as f64 / 1e9;
+    format!("{name}: the disk is almost full ({gb:.1} GB left)")
+}
+
+/// One of the switcher's own files (`file`) that couldn't be saved, and why.
+pub(super) fn state_not_saved(file: &str, error: &str) -> Value {
+    problem(
+        "state_not_saved",
+        "error",
+        &format!("{file} couldn't be saved: {error}"),
+        json!({"file": file, "error": error}),
+    )
+}
+
+/// How long a stream's or recording's trouble lasts before it is an alert (a reconnect of a
+/// second or two isn't).
+const ALERT_AFTER: Duration = Duration::from_secs(4);
+
+/// An alert (§S.30): its level and text.
+pub(super) type Alert = (&'static str, String);
+
+/// What the health watch knows of one destination (§S.30).
+#[derive(Debug, Clone)]
+pub(super) struct Watched {
+    /// `"ok"`, `"warning"` or `"error"`, and since when.
+    level: &'static str,
+    since: Option<Instant>,
+    /// The level last alerted (`""`: none, or back to normal).
+    alerted: &'static str,
+    /// Why, as last seen at the level alerted.
+    why: String,
+    /// A recording's disk: `"warning"` or `"error"` alerted, else `""`.
+    disk: &'static str,
+    /// The bytes free on it at the last look.
+    free: u64,
+}
+
+// (Without FFmpeg there are no streams to watch.)
+#[cfg_attr(not(feature = "ffmpeg"), allow(dead_code))]
+impl Watched {
+    /// One just started: well.
+    pub(super) fn new() -> Watched {
+        Watched {
+            level: "ok",
+            since: None,
+            alerted: "",
+            why: String::new(),
+            disk: "",
+            free: 0,
+        }
+    }
+
+    /// The health of the destination `name` at this look (`level`, and `why`): the alert due,
+    /// once a trouble has lasted [`ALERT_AFTER`] (`lowered`, its rate brought down: at once,
+    /// being the rate control's own verdict) and once it is over.
+    pub(super) fn health(
+        &mut self,
+        name: &str,
+        level: &'static str,
+        why: &str,
+        lowered: bool,
+        now: Instant,
+    ) -> Option<Alert> {
+        if self.level != level {
+            self.level = level;
+            self.since = Some(now);
+        }
+        let lasted = self.since.map_or(Duration::ZERO, |t| now - t);
+        let due = lasted >= ALERT_AFTER || lowered;
+        let alert = if level != "ok" && self.alerted != level && due {
+            self.alerted = level;
+            Some((level, format!("{name}: {why}")))
+        } else if level == "ok" && !self.alerted.is_empty() {
+            self.alerted = "";
+            Some(("ok", format!("{name}: back to normal")))
+        } else {
+            None
+        };
+        if self.alerted == level && self.why != why {
+            self.why = why.to_owned();
+        }
+        alert
+    }
+
+    /// The disk of the recording `name` at this look (bytes free, and in all): the alert due
+    /// as it fills.
+    pub(super) fn disk(&mut self, name: &str, free: u64, total: u64) -> Option<Alert> {
+        self.free = free;
+        let disk = idn_web::problems::disk_level(free, total, self.disk);
+        if disk == self.disk {
+            return None;
+        }
+        self.disk = disk;
+        (!disk.is_empty()).then(|| (disk, disk_text(name, free)))
+    }
+
+    /// The recording stopped for good: its disk is no longer looked at.
+    pub(super) fn disk_let_go(&mut self) {
+        self.disk = "";
+    }
+
+    /// Whether the recording's disk is almost full.
+    pub(super) fn disk_is_low(&self) -> bool {
+        !self.disk.is_empty()
+    }
 }
 
 /// What the watch keeps between rounds.
@@ -453,7 +694,6 @@ impl Watcher {
         listed: Option<&[(String, String)]>,
         now: Instant,
     ) -> Vec<Ev> {
-        use idn_web::problems::problem;
         let mut out = Vec::new();
         let Some(listed) = listed else {
             return out;
@@ -584,11 +824,233 @@ impl Watcher {
         }
         out
     }
+
+    /// What is wrong now of what it watches: the sources gone or renamed, the overload.
+    fn problems(&self) -> Vec<Value> {
+        let mut out: Vec<Value> = self.sources.values().cloned().collect();
+        if let Some((since, part)) = self.overloaded {
+            out.push(problem(
+                "overloaded",
+                "warning",
+                &format!("the {part} can't keep up"),
+                json!({"part": part, "for_s": since.elapsed().as_secs()}),
+            ));
+        }
+        out
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The names of the problems, and the first one's text.
+    fn told(p: &[Value]) -> (Vec<&str>, &str) {
+        (
+            p.iter().map(|x| s(x, "problem")).collect(),
+            p.first().map_or("", |x| s(x, "text")),
+        )
+    }
+
+    /// A stream refused, one stopped for good; one that runs or tries again is no problem.
+    #[test]
+    fn streams_refused_or_stopped_are_problems() {
+        let st = json!({"streams": [
+            {"id": 1, "name": "Web", "state": "live", "error": "", "reason": null},
+            {"id": 2, "name": "Away", "state": "retrying", "error": "timed out", "reason": null},
+            {"id": 3, "name": "Key", "state": "retrying", "error": "HTTP 403",
+             "reason": "auth_expired"},
+            {"id": 4, "name": "File", "state": "failed", "error": "disk full", "reason": null},
+        ]});
+        assert_eq!(
+            stream_problems(&st),
+            [
+                json!({"problem": "stream_auth_expired", "level": "error",
+                    "text": "Key: the platform refused the stream's key or login",
+                    "destination": 3, "error": "HTTP 403"}),
+                json!({"problem": "stream_failed", "level": "error", "text": "File: disk full",
+                    "destination": 4, "error": "disk full"}),
+            ]
+        );
+        assert!(stream_problems(&json!({})).is_empty());
+    }
+
+    /// The overload and a source gone, for as long as they last.
+    #[test]
+    fn what_the_watch_found_is_a_problem_while_it_lasts() {
+        let t0 = Instant::now();
+        let mut w = Watcher::default();
+        assert!(w.problems().is_empty());
+        let load = json!({"late_frames": 0, "frame_ms": 2.0});
+        w.load(&load, true, t0);
+        let p = w.problems();
+        assert_eq!(told(&p), (vec!["overloaded"], "the encoder can't keep up"));
+        assert_eq!(
+            (&p[0]["level"], &p[0]["part"]),
+            (&json!("warning"), &json!("encoder"))
+        );
+        assert!(p[0]["for_s"].is_u64());
+        w.load(&load, false, t0 + Duration::from_secs(1));
+        w.load(&load, false, t0 + Duration::from_secs(12));
+        assert!(w.problems().is_empty());
+        let st = state(None, 0, true, 1920, 60.0);
+        let other = [("X (Y)".to_owned(), "10.0.0.9:5961".to_owned())];
+        w.sources(&st, Some(&other), t0);
+        w.sources(&st, Some(&other), t0 + Duration::from_secs(11));
+        assert_eq!(
+            told(&w.problems()),
+            (vec!["gone"], "BOOTH (Cam 1) isn't on the network any more")
+        );
+    }
+
+    /// A file not saved, with its name and why.
+    #[test]
+    fn a_file_not_saved_says_which() {
+        assert_eq!(
+            state_not_saved("clock.json", "no space"),
+            json!({"problem": "state_not_saved", "level": "error",
+                "text": "clock.json couldn't be saved: no space",
+                "file": "clock.json", "error": "no space"})
+        );
+    }
+
+    /// A stream's trouble is an alert after four seconds, once, and once more when over; a
+    /// shorter one is none; a lowered rate is one at once.
+    #[test]
+    fn a_lasting_trouble_is_an_alert() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut w = Watched::new();
+        assert_eq!(w.health("Web", "ok", "", false, at(0)), None);
+        assert_eq!(w.health("Web", "error", "reconnecting", false, at(2)), None);
+        assert_eq!(w.health("Web", "ok", "", false, at(4)), None);
+        assert_eq!(w.health("Web", "error", "reconnecting", false, at(6)), None);
+        assert_eq!(w.health("Web", "error", "reconnecting", false, at(8)), None);
+        assert_eq!(
+            w.health("Web", "error", "reconnecting", false, at(10)),
+            Some(("error", "Web: reconnecting".to_owned()))
+        );
+        assert_eq!(
+            w.health("Web", "error", "reconnecting", false, at(12)),
+            None
+        );
+        assert_eq!(
+            w.health("Web", "ok", "", false, at(14)),
+            Some(("ok", "Web: back to normal".to_owned()))
+        );
+        assert_eq!(w.health("Web", "ok", "", false, at(16)), None);
+        assert_eq!(
+            w.health("Web", "warning", "slowed", true, at(18)),
+            Some(("warning", "Web: slowed".to_owned()))
+        );
+    }
+
+    /// A stream's trouble is a problem from its alert until it is well again, saying why as
+    /// it is now; one refused or stopped for good is told as that only.
+    #[test]
+    fn a_streams_trouble_is_a_problem_while_it_lasts() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let st = json!({"streams": [{"id": 7, "name": "Web", "state": "retrying"}]});
+        let mut watch = BTreeMap::from([(7, Watched::new())]);
+        let mut look = |st: &Value, level: &'static str, why: &str, lowered: bool, now| {
+            let w = watch.get_mut(&7).unwrap();
+            w.health("Web", level, why, lowered, now);
+            watched_problems(st, &watch)
+        };
+        let trouble = |level: &str, why: &str| {
+            json!({"problem": "stream_trouble", "level": level, "text": format!("Web: {why}"),
+                "destination": 7, "health": level, "why": why})
+        };
+        assert!(look(&st, "error", "reconnecting", false, at(0)).is_empty());
+        assert!(look(&st, "error", "reconnecting", false, at(2)).is_empty());
+        assert_eq!(
+            look(&st, "error", "reconnecting", false, at(4)),
+            [trouble("error", "reconnecting")]
+        );
+        assert_eq!(
+            look(&st, "error", "reconnecting (timed out)", false, at(6)),
+            [trouble("error", "reconnecting (timed out)")]
+        );
+        // Up again but behind: the error until that has lasted too.
+        assert_eq!(
+            look(&st, "warning", "2.0 s behind", false, at(8)),
+            [trouble("error", "reconnecting (timed out)")]
+        );
+        assert_eq!(
+            look(&st, "warning", "2.5 s behind", false, at(12)),
+            [trouble("warning", "2.5 s behind")]
+        );
+        assert!(look(&st, "ok", "", false, at(14)).is_empty());
+        // A lowered rate at once.
+        assert_eq!(
+            look(&st, "warning", "slowed", true, at(16)),
+            [trouble("warning", "slowed")]
+        );
+        // Told by its own problem.
+        for told in [
+            json!({"id": 7, "name": "Web", "state": "failed"}),
+            json!({"id": 7, "name": "Web", "state": "retrying", "reason": "auth_expired"}),
+        ] {
+            let st = json!({"streams": [told]});
+            assert_eq!(stream_problems(&st).len(), 1);
+            assert!(look(&st, "warning", "slowed", true, at(18)).is_empty());
+        }
+        // Taken away: nothing of it.
+        assert!(look(&json!({"streams": []}), "warning", "slowed", true, at(20)).is_empty());
+    }
+
+    /// A recording's disk almost full is a problem at the alert's level, with what is free
+    /// now, until there is room or the recording stops for good.
+    #[test]
+    fn a_low_disk_is_a_problem_while_it_lasts() {
+        const GB: u64 = 1_000_000_000;
+        let st = json!({"streams": [
+            {"id": 3, "name": "Rec", "state": "live", "target": "/rec/a.mp4"}]});
+        let mut watch = BTreeMap::from([(3, Watched::new())]);
+        let mut look = |free: u64| {
+            watch.get_mut(&3).unwrap().disk("Rec", free, 100 * GB);
+            watched_problems(&st, &watch)
+        };
+        let low = |level: &str, gb: f64, bytes: u64| {
+            json!({"problem": "disk_low", "level": level,
+                "text": format!("Rec: the disk is almost full ({gb:.1} GB left)"),
+                "destination": 3, "path": "/rec/a.mp4", "free_gb": gb, "free_bytes": bytes})
+        };
+        assert!(look(50 * GB).is_empty());
+        assert_eq!(look(4 * GB), [low("warning", 4.0, 4 * GB)]);
+        assert_eq!(look(3 * GB), [low("warning", 3.0, 3 * GB)]);
+        assert_eq!(look(GB / 2), [low("error", 0.5, GB / 2)]);
+        assert!(look(50 * GB).is_empty());
+        assert_eq!(look(4 * GB).len(), 1);
+        watch.get_mut(&3).unwrap().disk_let_go();
+        assert!(watched_problems(&st, &watch).is_empty());
+    }
+
+    /// A recording's disk filling: an alert at each level it comes to, none with room again.
+    #[test]
+    fn a_filling_disk_is_an_alert() {
+        const GB: u64 = 1_000_000_000;
+        let mut w = Watched::new();
+        assert_eq!(w.disk("Rec", 50 * GB, 100 * GB), None);
+        assert_eq!(
+            w.disk("Rec", 4 * GB, 100 * GB),
+            Some((
+                "warning",
+                "Rec: the disk is almost full (4.0 GB left)".to_owned()
+            ))
+        );
+        assert_eq!(w.disk("Rec", 3 * GB, 100 * GB), None);
+        assert_eq!(
+            w.disk("Rec", GB / 2, 100 * GB),
+            Some((
+                "error",
+                "Rec: the disk is almost full (0.5 GB left)".to_owned()
+            ))
+        );
+        assert_eq!(w.disk("Rec", 50 * GB, 100 * GB), None);
+        assert_eq!(w.disk, "");
+    }
 
     fn state(lost: Option<&str>, attempts: u64, connected: bool, w: u64, fps: f64) -> Value {
         json!({
@@ -738,6 +1200,21 @@ mod tests {
         );
         let text = p[0].to_string();
         assert!(text.contains("Loop: No such file"), "{text}");
+        // A list's item: whatever the list does since, with the item's own path.
+        let list = |state: &str, skipped: Value| {
+            json!({"inputs": [{"id": 6, "label": "Loop"}], "feeds": [],
+                "media": {"6": {"path": "/v/good.mp4", "state": state, "error": "",
+                    "list": {"skipped": skipped}}}})
+        };
+        for state in ["stopped", "playing", "ended"] {
+            let gone = json!({"id": 2, "path": "/v/gone.mp4", "error": "No such file"});
+            let p = problems(&list(state, gone));
+            assert_eq!(p.len(), 1, "{state}: {p:?}");
+            assert_eq!(p[0]["problem"], "file_failed");
+            assert_eq!(p[0]["path"], "/v/gone.mp4");
+            assert_eq!(p[0]["error"], "No such file");
+            assert!(problems(&list(state, Value::Null)).is_empty(), "{state}");
+        }
     }
 
     /// An input's picture delay cut short by the most held: a problem while it lasts, an

@@ -1,6 +1,7 @@
 //! The engine: speech to caption lines, with whisper in a worker process or in this
 //! one.
 
+use crate::sound::{heard, levels, rms};
 use crate::whisper::{Abort, Local, PassParams, Segment};
 use crate::{
     Gpu, GpuDevice, MADE_UP, Music, RATE, REPEAT_WITHIN, STOPPED, device, device_name, gpus,
@@ -169,14 +170,37 @@ impl Whisper {
 /// Said once a process: whisper in-process for want of a worker.
 static RUNS_HERE_SAID: AtomicBool = AtomicBool::new(false);
 
-/// whisper for the model at `path` with `cfg`: in a worker at `cfg.priority`, else (normal
-/// priority asked, or no worker program that starts and says hello: logged once a
-/// process, with why) in this process. With it, the device and the priority it runs at. A
-/// model a worker can't load is an error, never whisper in this process instead.
-fn open_whisper(path: &Path, cfg: &EngineConfig) -> Result<(Whisper, String, Priority), String> {
+/// whisper opened ([`open_whisper`]).
+pub(crate) struct Opened {
+    pub whisper: Whisper,
+    /// What it runs on, and the priority it got.
+    pub device: String,
+    pub priority: Priority,
+    /// Why it isn't on the GPU asked for, for the log ([`say_once`]): of whisper in this
+    /// process (a worker's is logged as it says it, at each start).
+    pub note: Option<String>,
+}
+
+/// What [`open_whisper`] does when no worker program starts and says hello.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoWorker {
+    /// whisper runs in this process: logged once a process, with why.
+    RunHere,
+    /// An error, saying why: background work never takes this process's CPU unasked.
+    Fail,
+}
+
+/// whisper for the model at `path` with `cfg`: in a worker at `cfg.priority`, or in this
+/// process with [`Priority::Normal`]; without a worker, as `otherwise` says. A model a
+/// worker can't load is an error, never whisper in this process instead.
+pub(crate) fn open_whisper(
+    path: &Path,
+    cfg: &EngineConfig,
+    otherwise: NoWorker,
+) -> Result<Opened, String> {
     let programs = (cfg.priority != Priority::Normal)
         .then(|| worker::find_programs_here(cfg.worker.as_deref()));
-    open_whisper_with(path, cfg, programs, &mut |p, c| {
+    open_whisper_with(path, cfg, otherwise, programs, &mut |p, c| {
         Local::load(p, c.gpu, &c.gpu_device)
     })
 }
@@ -186,9 +210,10 @@ fn open_whisper(path: &Path, cfg: &EngineConfig) -> Result<(Whisper, String, Pri
 fn open_whisper_with(
     path: &Path,
     cfg: &EngineConfig,
+    otherwise: NoWorker,
     programs: Option<Result<Vec<PathBuf>, String>>,
     local: &mut dyn FnMut(&Path, &EngineConfig) -> Result<Local, String>,
-) -> Result<(Whisper, String, Priority), String> {
+) -> Result<Opened, String> {
     let why = match programs {
         None => None,
         Some(Err(why)) => Some(why),
@@ -203,27 +228,37 @@ fn open_whisper_with(
             ) {
                 Ok(mut r) => {
                     r.hung_after = cfg.worker_hung_after;
-                    let (device, priority) = (r.device.clone(), r.priority);
-                    return Ok((Whisper::Worker(Box::new(r)), device, priority));
+                    return Ok(Opened {
+                        device: r.device.clone(),
+                        priority: r.priority,
+                        note: None,
+                        whisper: Whisper::Worker(Box::new(r)),
+                    });
                 }
                 Err(worker::OpenError::Model(e)) => return Err(e),
                 Err(worker::OpenError::NoWorker(why)) => Some(why),
             }
         }
     };
-    if let Some(why) = why
-        && !RUNS_HERE_SAID.swap(true, Ordering::Relaxed)
-    {
-        idn_open_protocol::log::log(&format!(
-            "captions: whisper runs in this process at normal priority: {why}"
-        ));
+    if let Some(why) = why {
+        if otherwise == NoWorker::Fail {
+            return Err(format!(
+                "no worker process to run whisper in at low priority: {why}"
+            ));
+        }
+        if !RUNS_HERE_SAID.swap(true, Ordering::Relaxed) {
+            idn_open_protocol::log::log(&format!(
+                "captions: whisper runs in this process at normal priority: {why}"
+            ));
+        }
     }
     let l = local(path, cfg)?;
-    if let Some(note) = &l.note {
-        say_once(note);
-    }
-    let device = l.device.clone();
-    Ok((Whisper::Local(Box::new(l)), device, Priority::Normal))
+    Ok(Opened {
+        device: l.device.clone(),
+        priority: Priority::Normal,
+        note: l.note.clone(),
+        whisper: Whisper::Local(Box::new(l)),
+    })
 }
 
 /// The device whisper would run on with `cfg` (the GPU, if one, and its name), asked of
@@ -312,7 +347,15 @@ impl Engine {
                 cfg.lang
             ));
         }
-        let (whisper, device, priority) = open_whisper(path, &cfg)?;
+        let Opened {
+            whisper,
+            device,
+            priority,
+            note,
+        } = open_whisper(path, &cfg, NoWorker::RunHere)?;
+        if let Some(note) = &note {
+            say_once(note);
+        }
         let device = shown_device(&device, &cfg);
         Ok(Engine {
             in_worker: matches!(whisper, Whisper::Worker(_)),
@@ -396,13 +439,6 @@ impl Engine {
         }
     }
 
-    fn rms(s: &[f32]) -> f32 {
-        if s.is_empty() {
-            return 0.0;
-        }
-        (s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32).sqrt()
-    }
-
     /// How long one pass takes on this machine: 5 s of faint noise (whisper's work is
     /// nearly all the same for any 30 s or less) read as up to 32 tokens, the second of
     /// two passes (the first prepares the GPU).
@@ -464,10 +500,8 @@ impl Engine {
             return Ok(Vec::new());
         }
         let pause = (self.cfg.pause.as_secs_f64() * rate as f64) as usize;
-        let tail_quiet = len >= pause && Self::rms(&self.audio[len - pause..]) < self.cfg.quiet;
-        let any_speech = self.audio[self.kept.min(len)..]
-            .chunks(rate / 10)
-            .any(|c| Self::rms(c) >= self.cfg.quiet);
+        let tail_quiet = len >= pause && rms(&self.audio[len - pause..]) < self.cfg.quiet;
+        let any_speech = heard(&self.audio[self.kept.min(len)..], self.cfg.quiet);
         if !any_speech {
             // Only quiet: nothing to say; keep the last second (a word may start in it).
             if len > rate {
@@ -492,17 +526,13 @@ impl Engine {
         self.audio = audio;
         let text = kept_text(r?, self.log_sent);
         let took = started.elapsed().as_secs_f64();
-        let heard = len as f64 / rate as f64;
+        let seconds = len as f64 / rate as f64;
         // How much of a second's work a second of sound costs, smoothed.
-        self.load = 0.8 * self.load + 0.2 * (took / heard.max(1.0));
+        self.load = 0.8 * self.load + 0.2 * (took / seconds.max(1.0));
         let at_ms = idn_common::epoch::millis() as i64;
         // Its loudest tenth of a second: faint noise only, and a stock phrase from it, is
         // left out.
-        let loudest = self
-            .audio
-            .chunks(rate / 10)
-            .map(Self::rms)
-            .fold(0.0f32, f32::max);
+        let loudest = levels(&self.audio).fold(0.0f32, f32::max);
         let made_up = loudest < 0.05 && MADE_UP.contains(&text.to_lowercase().trim());
         let at_end = tail_quiet || len >= (self.cfg.longest.as_secs_f64() * rate as f64) as usize;
         let repeat = !text.is_empty()
@@ -552,9 +582,7 @@ impl Engine {
         if !self.said.draft.is_empty() {
             let text = std::mem::take(&mut self.said.draft);
             let before = len.saturating_sub(Music::SLICE * Music::SPAN + rate);
-            let voiced = self.audio[self.kept.min(before)..before]
-                .chunks(rate / 10)
-                .any(|c| Self::rms(c) >= self.cfg.quiet);
+            let voiced = heard(&self.audio[self.kept.min(before)..before], self.cfg.quiet);
             let heard = voiced && self.heard - self.said.draft_at >= 2 * RATE as u64;
             out.push(CaptionLine {
                 line: self.said.line,
@@ -678,12 +706,31 @@ mod tests {
         );
         let n = programs.len();
         for program in programs {
-            let e = open_whisper_with(model, &cfg, program, &mut local)
+            let e = open_whisper_with(model, &cfg, NoWorker::RunHere, program, &mut local)
                 .err()
                 .unwrap();
             assert_eq!(e, "loaded here");
         }
         assert_eq!(tried, n);
+        // Where that isn't wanted (transcripts), it fails with why; normal priority asked
+        // is whisper here all the same.
+        let mut tried = 0;
+        let mut local = |_: &Path, _: &EngineConfig| -> Result<Local, String> {
+            tried += 1;
+            Err("loaded here".into())
+        };
+        let none = Some(Err("no worker program".to_owned()));
+        let e = open_whisper_with(model, &cfg, NoWorker::Fail, none, &mut local)
+            .err()
+            .unwrap();
+        assert_eq!(
+            e,
+            "no worker process to run whisper in at low priority: no worker program"
+        );
+        let e = open_whisper_with(model, &cfg, NoWorker::Fail, None, &mut local)
+            .err()
+            .unwrap();
+        assert_eq!((e.as_str(), tried), ("loaded here", 1));
     }
 
     /// A language typed in upper case or with spaces reaches whisper as its lower-case

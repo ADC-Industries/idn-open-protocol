@@ -133,6 +133,39 @@ fn fdct(b: &[f32; 64]) -> [f32; 64] {
     out
 }
 
+/// The matrix a picture's Y'CbCr was made with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Matrix {
+    /// ITU-R BT.601: SD video's, and the one JFIF means.
+    Bt601,
+    /// ITU-R BT.709: HD video's.
+    Bt709,
+    /// ITU-R BT.2020 (non-constant luminance).
+    Bt2020,
+}
+
+impl Matrix {
+    /// What brings its samples to JFIF's Y'CbCr (BT.601), full range and chroma around 0:
+    /// what its Cb and its Cr add to Y', and what they make of Cb and of Cr. `None`: they
+    /// are JFIF's.
+    fn to_jfif(self) -> Option<[[f32; 2]; 3]> {
+        let (kr, kb) = match self {
+            Matrix::Bt601 => return None,
+            Matrix::Bt709 => (0.2126f32, 0.0722f32),
+            Matrix::Bt2020 => (0.2627, 0.0593),
+        };
+        // A Cb and a Cr of its own as R'G'B' without its Y', and that as BT.601.
+        let of = |cb: f32, cr: f32| {
+            let (r, b) = (2.0 * (1.0 - kr) * cr, 2.0 * (1.0 - kb) * cb);
+            let g = -(kr * r + kb * b) / (1.0 - kr - kb);
+            let y = 0.299 * r + 0.587 * g + 0.114 * b;
+            [y, (b - y) / 1.772, (r - y) / 1.402]
+        };
+        let (cb, cr) = (of(1.0, 0.0), of(0.0, 1.0));
+        Some([[cb[0], cr[0]], [cb[1], cr[1]], [cb[2], cr[2]]])
+    }
+}
+
 /// How the chroma planes are sampled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sampling {
@@ -144,7 +177,7 @@ pub enum Sampling {
 }
 
 /// A picture's planes for [`encode`]: Y' (`width × height`) and Cb, Cr as `sampling`
-/// says, 8 bits.
+/// says, 8 bits, as `matrix` and `limited` say.
 pub struct Planes<'a> {
     pub width: usize,
     pub height: usize,
@@ -153,6 +186,8 @@ pub struct Planes<'a> {
     pub cr: &'a [u8],
     /// Limited range (Y' 16–235, C 16–240), as video is; else full range (JFIF's own).
     pub limited: bool,
+    /// The matrix they were made with: any but JFIF's is converted to it.
+    pub matrix: Matrix,
     pub sampling: Sampling,
 }
 
@@ -222,34 +257,48 @@ pub fn encode(f: &Planes<'_>, quality: u8) -> Vec<u8> {
     let mut pred = [0i32; 3];
     // To JPEG's full range, level-shifted, held to 8 bits: limited range's super-white
     // and sub-black would otherwise make coefficients baseline JPEG has no codes for (DC
-    // differences past size 11, AC past 10) at high qualities.
-    let limited = f.limited;
-    let luma = move |v: u8| {
-        if limited {
-            ((v as f32 - 16.0) * (255.0 / 219.0) - 128.0).clamp(-128.0, 127.0)
-        } else {
-            v as f32 - 128.0
-        }
+    // differences past size 11, AC past 10) at high qualities. A picture of another matrix
+    // than JFIF's is brought to it here, sample by sample as the blocks are read (no
+    // planes of its own): a viewer knows no other.
+    let (black, luma_scale, chroma_scale) = if f.limited {
+        (16.0, 255.0 / 219.0, 255.0 / 224.0)
+    } else {
+        (0.0, 1.0, 1.0)
     };
-    let chroma = move |v: u8| {
-        if limited {
-            ((v as f32 - 128.0) * (255.0 / 224.0)).clamp(-128.0, 127.0)
-        } else {
-            v as f32 - 128.0
-        }
+    let mix = f.matrix.to_jfif();
+    let chroma_at = |i: usize| {
+        let c = |plane: &[u8]| (plane[i] as f32 - 128.0) * chroma_scale;
+        (c(f.cb), c(f.cr))
     };
-    let block = |plane: &[u8],
-                 pw: usize,
-                 ph: usize,
-                 bx: usize,
-                 by: usize,
-                 conv: &dyn Fn(u8) -> f32|
-     -> [f32; 64] {
+    let luma_block = |bx: usize, by: usize| -> [f32; 64] {
         let mut b = [0f32; 64];
         for y in 0..8 {
-            let row = (by + y).min(ph - 1);
+            let row = (by + y).min(f.height - 1);
+            let chroma_row = cw * if s420 { row / 2 } else { row };
             for x in 0..8 {
-                b[y * 8 + x] = conv(plane[row * pw + (bx + x).min(pw - 1)]);
+                let col = (bx + x).min(f.width - 1);
+                let mut v = (f.y[row * f.width + col] as f32 - black) * luma_scale - 128.0;
+                if let Some([of_y, ..]) = &mix {
+                    let (cb, cr) = chroma_at(chroma_row + col / 2);
+                    v += of_y[0] * cb + of_y[1] * cr;
+                }
+                b[y * 8 + x] = v.clamp(-128.0, 127.0);
+            }
+        }
+        b
+    };
+    // (`which`: 0 Cb, 1 Cr.)
+    let chroma_block = |bx: usize, by: usize, which: usize| -> [f32; 64] {
+        let mut b = [0f32; 64];
+        for y in 0..8 {
+            let row = (by + y).min(ch - 1);
+            for x in 0..8 {
+                let (cb, cr) = chroma_at(row * cw + (bx + x).min(cw - 1));
+                let v = match &mix {
+                    None => [cb, cr][which],
+                    Some(m) => m[1 + which][0] * cb + m[1 + which][1] * cr,
+                };
+                b[y * 8 + x] = v.clamp(-128.0, 127.0);
             }
         }
         b
@@ -306,21 +355,14 @@ pub fn encode(f: &Planes<'_>, quality: u8) -> Vec<u8> {
             let [py, pcb, pcr] = &mut pred;
             for dy in (0..mcu_h).step_by(8) {
                 for dx in [0, 8] {
-                    emit(
-                        &mut bits,
-                        block(f.y, fw, fh, mx + dx, my + dy, &luma),
-                        &ql,
-                        py,
-                        &dcl,
-                        &acl,
-                    );
+                    emit(&mut bits, luma_block(mx + dx, my + dy), &ql, py, &dcl, &acl);
                 }
             }
             let cy = if s420 { my / 2 } else { my };
-            for (plane, p) in [(f.cb, &mut *pcb), (f.cr, &mut *pcr)] {
+            for (which, p) in [&mut *pcb, &mut *pcr].into_iter().enumerate() {
                 emit(
                     &mut bits,
-                    block(plane, cw, ch, mx / 2, cy, &chroma),
+                    chroma_block(mx / 2, cy, which),
                     &qc,
                     p,
                     &dcc,
@@ -384,6 +426,7 @@ pub fn encode_rgba(width: usize, height: usize, rgba: &[u8], quality: u8) -> Vec
             cb: &cb,
             cr: &cr,
             limited: false,
+            matrix: Matrix::Bt601,
             sampling: Sampling::S420,
         },
         quality,
@@ -417,6 +460,7 @@ mod tests {
                 cb: &cb,
                 cr: &cr,
                 limited: true,
+                matrix: Matrix::Bt709,
                 sampling: Sampling::S422,
             },
             80,
@@ -446,7 +490,10 @@ mod tests {
         let cr: Vec<u8> = (0..w / 2 * h)
             .map(|i| if i % 2 == 0 { 255 } else { 0 })
             .collect();
-        for limited in [true, false] {
+        for (limited, matrix) in [true, false]
+            .into_iter()
+            .flat_map(|l| [Matrix::Bt601, Matrix::Bt709, Matrix::Bt2020].map(|m| (l, m)))
+        {
             let j = encode(
                 &Planes {
                     width: w,
@@ -455,6 +502,7 @@ mod tests {
                     cb: &cb,
                     cr: &cr,
                     limited,
+                    matrix,
                     sampling: Sampling::S422,
                 },
                 100,
@@ -487,6 +535,7 @@ mod tests {
                     cb: &cb,
                     cr: &cr,
                     limited: true,
+                    matrix: Matrix::Bt601,
                     sampling,
                 },
                 90,
@@ -517,5 +566,59 @@ mod tests {
             px[0].abs_diff(40) < 8 && px[1].abs_diff(160) < 8 && px[2].abs_diff(220) < 8,
             "{px:?}"
         );
+    }
+
+    /// A picture's colours come out of a viewer (BT.601, full range: all it knows) as they
+    /// were, whatever matrix and range its planes have. (BT.709 planes were stored as they
+    /// are: 204, 34, 34 was shown as 188, 15, 36.)
+    #[test]
+    fn colours_are_kept_from_every_matrix_and_range() {
+        let (w, h) = (32usize, 32usize);
+        for (matrix, kr, kb) in [
+            (Matrix::Bt601, 0.299f32, 0.114f32),
+            (Matrix::Bt709, 0.2126, 0.0722),
+            (Matrix::Bt2020, 0.2627, 0.0593),
+        ] {
+            for (limited, sampling, rgb) in [true, false].into_iter().flat_map(|l| {
+                [Sampling::S422, Sampling::S420]
+                    .into_iter()
+                    .flat_map(move |s| {
+                        [[204u8, 34, 34], [34, 204, 34], [128, 128, 128]].map(|c| (l, s, c))
+                    })
+            }) {
+                let [r, g, b] = rgb.map(|v| f32::from(v) / 255.0);
+                let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+                let (cb, cr) = ((b - y) / (2.0 * (1.0 - kb)), (r - y) / (2.0 * (1.0 - kr)));
+                let (y, c) = if limited {
+                    (16.0 + 219.0 * y, 224.0)
+                } else {
+                    (255.0 * y, 255.0)
+                };
+                let [y, cb, cr] = [y, 128.0 + c * cb, 128.0 + c * cr].map(|v| v.round() as u8);
+                let j = encode(
+                    &Planes {
+                        width: w,
+                        height: h,
+                        y: &vec![y; w * h],
+                        cb: &vec![cb; w / 2 * h],
+                        cr: &vec![cr; w / 2 * h],
+                        limited,
+                        matrix,
+                        sampling,
+                    },
+                    95,
+                );
+                let mut d = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(&j));
+                let shown = d.decode().unwrap();
+                // (The others' colours are further from an 8-bit limited sample.)
+                let off = if matrix == Matrix::Bt709 { 2 } else { 3 };
+                let mid = (h / 2 * w + w / 2) * 3;
+                let px = &shown[mid..mid + 3];
+                assert!(
+                    px.iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= off),
+                    "{matrix:?} limited {limited} {sampling:?}: {rgb:?} shown as {px:?}"
+                );
+            }
+        }
     }
 }

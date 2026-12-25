@@ -6,6 +6,36 @@ use super::*;
 /// How often an idle decoder is polled for pictures: the run loop's longest wait.
 const IDLE_DECODER_POLL: Duration = Duration::from_millis(50);
 
+/// A control connection after its start ([`Worker::greet`]).
+struct Greeted {
+    /// The stream to go on with.
+    sock: TcpStream,
+    /// The session is encrypted, with these credentials unless on a link in mode `open`.
+    secure: bool,
+    creds: Option<crate::secure::Creds>,
+    /// Frames read while the encryption was settled.
+    pre: Vec<Frame>,
+    /// The fingerprint of the source's key, if encrypted.
+    peer_fp: Option<String>,
+    /// [`Session::link_peer_key`].
+    link_peer_key: Option<String>,
+}
+
+/// A control connection's options: no delay, and a source that is gone noticed.
+fn prepare_control(sock: &TcpStream) -> io::Result<()> {
+    sock.set_nodelay(true)?;
+    // Notice a source that vanishes without closing (power loss, cable pull, PoE
+    // switch reboot) within about 6 s: nothing else is sent on this connection for
+    // long periods, so it would otherwise stay open forever and the input would never
+    // reconnect. A source that stops reading can't block this input either.
+    crate::transport::keepalive(sock, Duration::from_secs(3));
+    // The same while this input's own reports and pings wait for their ACKs (keepalive
+    // is silent then): Linux only; elsewhere the write timeout, once the send buffer
+    // fills.
+    crate::transport::user_timeout(sock, CONTROL_USER_TIMEOUT);
+    sock.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))
+}
+
 impl Worker {
     /// Hands over the held frames whose presentation time has come.
     pub(super) fn release_due(&mut self) {
@@ -74,7 +104,7 @@ impl Worker {
         let ended = Arc::new(AtomicBool::new(false));
         let (tx, epoch, flag) = (
             Mutex::new(self.tx.clone()),
-            self.media_epoch.clone(),
+            self.intake.media_epoch.clone(),
             ended.clone(),
         );
         let sink: Sink = Arc::new(move |k, via, f| {
@@ -91,7 +121,9 @@ impl Worker {
     /// background (§E.11.3), at most every [`UPGRADE_INTERVAL`] and not towards a sender
     /// whose UDP looks blocked.
     pub(super) fn try_upgrade(&mut self) {
-        let Some(addr) = self.last_addr else { return };
+        let Some(addr) = self.finding.last_addr else {
+            return;
+        };
         // A remembered link failure doesn't stop this: it only spares reconnects the
         // QUIC head start. The background try every UPGRADE_INTERVAL is how a source
         // wrongly taken as blocked (a reconnect racing a cable plugged back in) comes
@@ -99,15 +131,16 @@ impl Worker {
         if self.session.link.is_some()
             || self.routing.is_some()
             || self
+                .linking
                 .last_upgrade
                 .is_some_and(|t| t.elapsed() < UPGRADE_INTERVAL)
         {
             return;
         }
-        let Some(lc) = self.link_cfg.clone() else {
+        let Some(lc) = self.linking.cfg.clone() else {
             return;
         };
-        self.last_upgrade = Some(Instant::now());
+        self.linking.last_upgrade = Some(Instant::now());
         let (tx, secure) = (self.tx.clone(), self.cfg.secure.clone());
         let (sink, ended) = self.link_sink();
         std::thread::spawn(move || {
@@ -138,7 +171,7 @@ impl Worker {
         let still = self.session.link.is_none()
             && self.conns.contains_key(&self.active)
             && self.routing != Some(self.active)
-            && self.last_addr == Some(addr);
+            && self.finding.last_addr == Some(addr);
         match r {
             Ok(l) if still => {
                 let old = self.active;
@@ -149,7 +182,8 @@ impl Worker {
                 match self.start_session_as(addr, control, Some(l), true) {
                     Ok(()) => {
                         self.log(format!("moved the session with {addr} to the IDN link"));
-                        self.retiring = Some((old, Instant::now() + Duration::from_secs(1)));
+                        self.linking.retiring =
+                            Some((old, Instant::now() + Duration::from_secs(1)));
                     }
                     // The session was half moved by then (its ids renewed, multicast
                     // left, QUIC stopped): ended, and the reconnect starts a whole one
@@ -175,7 +209,7 @@ impl Worker {
 
     /// Closes the TCP session left behind by a move to the link.
     pub(super) fn retire_old_session(&mut self) {
-        if let Some((id, _)) = self.retiring.take()
+        if let Some((id, _)) = self.linking.retiring.take()
             && let Some(c) = self.conns.remove(&id)
         {
             let _ = c.shutdown(std::net::Shutdown::Both);
@@ -192,13 +226,15 @@ impl Worker {
     ) -> io::Result<(TcpStream, Option<crate::link::LinkClient>)> {
         self.check_link_probe();
         let recently_failed = self
-            .link_failed
+            .linking
+            .failed
             .get(&addr)
             .is_some_and(|t| t.elapsed() < LINK_FAILURE_MEMORY);
         let Some(lc) = self
-            .link_cfg
+            .linking
+            .cfg
             .clone()
-            .filter(|_| self.link_hint != Some(false) && !recently_failed)
+            .filter(|_| self.linking.hint != Some(false) && !recently_failed)
         else {
             return Ok((TcpStream::connect_timeout(&addr, timeout)?, None));
         };
@@ -240,7 +276,7 @@ impl Worker {
             match rx.recv_timeout(left) {
                 Ok(Attempt::Link(Ok(l))) => {
                     decided.store(true, Ordering::Relaxed);
-                    self.link_failed.remove(&addr);
+                    self.linking.failed.remove(&addr);
                     return Ok((l.control.try_clone()?, Some(l)));
                 }
                 Ok(Attempt::Tcp(Ok(t))) => {
@@ -248,7 +284,7 @@ impl Worker {
                     match link_err {
                         Some(e) => self.link_unreachable(addr, &e),
                         // Still trying: its outcome is checked later.
-                        None => self.link_probe = Some((addr, rx)),
+                        None => self.linking.probe = Some((addr, rx)),
                     }
                     return Ok((t, None));
                 }
@@ -274,17 +310,17 @@ impl Worker {
     /// The outcome of a link attempt that lost the race to TCP: if it failed, UDP is
     /// blocked towards that sender; if it succeeded, the session moves to it (§E.11.3).
     pub(super) fn check_link_probe(&mut self) {
-        let Some((addr, rx)) = &self.link_probe else {
+        let Some((addr, rx)) = &self.linking.probe else {
             return;
         };
         let addr = *addr;
         match rx.try_recv() {
             Ok(Attempt::Link(r)) => {
-                self.link_probe = None;
-                self.last_upgrade = Some(Instant::now());
+                self.linking.probe = None;
+                self.linking.last_upgrade = Some(Instant::now());
                 self.on_upgrade(addr, r);
             }
-            Err(mpsc::TryRecvError::Disconnected) => self.link_probe = None,
+            Err(mpsc::TryRecvError::Disconnected) => self.linking.probe = None,
             Ok(Attempt::Tcp(_)) | Err(mpsc::TryRecvError::Empty) => {}
         }
     }
@@ -312,7 +348,8 @@ impl Worker {
             return;
         }
         let suspect = self
-            .link_suspect
+            .linking
+            .suspect
             .insert(addr, Instant::now())
             .is_some_and(|t| t.elapsed() < LINK_FAILURE_MEMORY);
         if suspect {
@@ -320,7 +357,7 @@ impl Worker {
                 "{e}; TCP works: UDP to {addr} looks blocked, using TCP for this source for {} min",
                 LINK_FAILURE_MEMORY.as_secs() / 60
             ));
-            self.link_failed.insert(addr, Instant::now());
+            self.linking.failed.insert(addr, Instant::now());
         } else {
             self.log(format!(
                 "{e}; TCP works: using TCP for this session, trying the link again next time"
@@ -393,39 +430,18 @@ impl Worker {
         same_source: bool,
         started: Instant,
     ) -> io::Result<()> {
-        sock.set_nodelay(true)?;
-        // Notice a source that vanishes without closing (power loss, cable pull, PoE
-        // switch reboot) within about 6 s: nothing else is sent on this connection for
-        // long periods, so it would otherwise stay open forever and the input would never
-        // reconnect. A source that stops reading can't block this input either.
-        crate::transport::keepalive(&sock, Duration::from_secs(3));
-        // The same while this input's own reports and pings wait for their ACKs (keepalive
-        // is silent then): Linux only; elsewhere the write timeout, once the send buffer
-        // fills.
-        crate::transport::user_timeout(&sock, CONTROL_USER_TIMEOUT);
-        sock.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
-        *self.sender_ip.lock_ok() = Some((addr.ip(), self.media_epoch.load(Ordering::Relaxed)));
+        prepare_control(&sock)?;
+        *self.intake.sender_ip.lock_ok() =
+            Some((addr.ip(), self.intake.media_epoch.load(Ordering::Relaxed)));
         let version = self.version_said();
-        let mut link_peer_key = None;
-        let (mut sock, secure, creds, pre, peer_fp) = match (&link, &self.cfg.secure) {
-            // Inside TLS already: no plain-text start (§E.11.5).
-            (Some(l), _) => {
-                link_peer_key = self.link_policy(l, &sock)?;
-                let mut sock = sock;
-                send_text(&mut sock, kind::CONTROL, &version)?;
-                let fp = Some(l.peer_fingerprint.clone()).filter(|f| !f.is_empty());
-                (sock, true, l.mode.creds().cloned(), Vec::new(), fp)
-            }
-            (None, Some(sc)) => {
-                let n = crate::secure::negotiate_receiver(sock, sc, &version, &self.cfg.source)?;
-                (n.stream, n.secure, n.creds, n.pre, n.peer_fp)
-            }
-            (None, None) => {
-                let mut sock = sock;
-                send_text(&mut sock, kind::CONTROL, &version)?;
-                (sock, false, None, Vec::new(), None)
-            }
-        };
+        let Greeted {
+            mut sock,
+            secure,
+            creds,
+            pre,
+            peer_fp,
+            link_peer_key,
+        } = self.greet(sock, link.as_ref(), &version)?;
         self.log(format!("-> kind 1: {version}"));
         let link_mode = link.as_ref().map(|l| l.mode.name());
         if let Some(m) = link_mode {
@@ -449,34 +465,130 @@ impl Worker {
         self.replace_session(next, same_source);
         if let Some(c) = creds.as_ref().filter(|_| link_mode.is_none()) {
             self.log(format!("session is encrypted ({})", c.mode()));
-            // Secure QUIC with the same credentials (§E.8.4).
-            match &self.squic {
-                Some(sq) => {
-                    if let Err(e) = sq.set_creds(c) {
-                        self.log(format!("secure QUIC: {e}"));
-                    }
-                }
-                None => match crate::squic::SquicServer::start(c, 0, Limits::default(), self.sink.clone()) {
-                    Ok(sq) => {
-                        self.log(format!("secure QUIC media endpoint on UDP port {}", sq.port()));
-                        self.squic = Some(sq);
-                    }
-                    Err(e) => self.log(format!("secure QUIC unavailable ({e}); encrypted media will use the control connection")),
-                },
-            }
+            self.start_secure_quic(c);
         }
-        let site_trust = creds.as_ref().is_some_and(|c| c.mode() == "secure/2");
-        let linked = creds.as_ref().is_some_and(|c| c.mode() == "pair/1");
+        self.note_start(secure, creds.as_ref(), link_mode, peer_fp);
+        self.intake.new_session();
+        // No `identify/1` until the sender's ndi_version arrives: a session moved to the link
+        // (no state change) kept the last one's say (§E.29).
+        self.queue.identify.lock_ok().supported = false;
+        self.finding.last_addr = Some(addr);
+        let streams = self.streams_asked(addr, secure, link_mode.is_some());
+        for xml in [
+            control::ndi_identify(&self.full_name),
+            control::ndi_video(self.video.quality),
+            streams,
+            control::ndi_tally(self.tally.0, self.tally.1),
+        ] {
+            self.log(format!("-> kind 1: {}", redact_token(&xml)));
+            send_text(&mut sock, kind::CONTROL, &xml)?;
+        }
+        let id = self.read_control(&sock, pre)?;
+        self.conns.insert(id, sock);
+        self.active = id;
+        Ok(())
+    }
+
+    /// The receiver's side of the start on a control connection (§1.4), with encryption
+    /// where it is set up: `version` said, and what is known of the source by then.
+    fn greet(
+        &self,
+        sock: TcpStream,
+        link: Option<&crate::link::LinkClient>,
+        version: &str,
+    ) -> io::Result<Greeted> {
+        Ok(match (link, &self.cfg.secure) {
+            // Inside TLS already: no plain-text start (§E.11.5).
+            (Some(l), _) => {
+                let link_peer_key = self.link_policy(l, &sock)?;
+                let mut sock = sock;
+                send_text(&mut sock, kind::CONTROL, version)?;
+                let peer_fp = Some(l.peer_fingerprint.clone()).filter(|f| !f.is_empty());
+                Greeted {
+                    sock,
+                    secure: true,
+                    creds: l.mode.creds().cloned(),
+                    pre: Vec::new(),
+                    peer_fp,
+                    link_peer_key,
+                }
+            }
+            (None, Some(sc)) => {
+                let n = crate::secure::negotiate_receiver(sock, sc, version, &self.cfg.source)?;
+                Greeted {
+                    sock: n.stream,
+                    secure: n.secure,
+                    creds: n.creds,
+                    pre: n.pre,
+                    peer_fp: n.peer_fp,
+                    link_peer_key: None,
+                }
+            }
+            (None, None) => {
+                let mut sock = sock;
+                send_text(&mut sock, kind::CONTROL, version)?;
+                Greeted {
+                    sock,
+                    secure: false,
+                    creds: None,
+                    pre: Vec::new(),
+                    peer_fp: None,
+                    link_peer_key: None,
+                }
+            }
+        })
+    }
+
+    /// The secure QUIC endpoint (§E.8.4) takes media with these credentials: started if this
+    /// is the first encrypted session.
+    fn start_secure_quic(&mut self, c: &crate::secure::Creds) {
+        match &self.intake.squic {
+            Some(sq) => {
+                if let Err(e) = sq.set_creds(c) {
+                    self.log(format!("secure QUIC: {e}"));
+                }
+            }
+            None => match crate::squic::SquicServer::start(
+                c,
+                0,
+                Limits::default(),
+                self.intake.sink.clone(),
+            ) {
+                Ok(sq) => {
+                    self.log(format!(
+                        "secure QUIC media endpoint on UDP port {}",
+                        sq.port()
+                    ));
+                    self.intake.squic = Some(sq);
+                }
+                Err(e) => self.log(format!(
+                    "secure QUIC unavailable ({e}); encrypted media will use the control connection"
+                )),
+            },
+        }
+    }
+
+    /// The statistics as a session starts: how it is secured, and what its reports to the
+    /// source count from.
+    fn note_start(
+        &mut self,
+        secure: bool,
+        creds: Option<&crate::secure::Creds>,
+        link_mode: Option<&'static str>,
+        peer_fp: Option<String>,
+    ) {
+        let site_trust = creds.is_some_and(|c| c.mode() == "secure/2");
+        let linked = creds.is_some_and(|c| c.mode() == "pair/1");
         self.stat(|s| {
             s.encrypted = secure;
             s.site_trust = site_trust;
             s.linked = linked;
             s.link_mode = link_mode;
-            s.peer_fp = peer_fp.clone();
+            s.peer_fp = peer_fp;
         });
         let st = self.queue.stats_now();
         self.session.report_base = [
-            (st.video + st.late + self.more_fields) as u64,
+            (st.video + st.late + self.video.more_fields) as u64,
             (st.hx_discarded + st.video_lost) as u64,
             (st.video_dropped + st.late) as u64,
             st.video_errors as u64,
@@ -484,34 +596,15 @@ impl Worker {
             st.audio_lost as u64,
             st.hx_discarded as u64,
         ];
-        // New identifiers, then the new generation: the UDP loops take the identifiers
-        // when they see it.
-        if let Some(i) = &self.stream_ids[0] {
-            let (v, a) = i.renew();
-            if let Some(((vp, _), (ap, _))) = self.ports.udp {
-                self.ports.udp = Some(((vp, v), (ap, a)));
-            }
-        }
-        if let Some(i) = &self.stream_ids[1] {
-            let (v, a) = i.renew();
-            if let Some((port, _, _)) = self.ports.quic {
-                self.ports.quic = Some((port, v, a));
-            }
-        }
-        if let Some(g) = &self.udp_session {
-            // Release: the identifiers renewed above are seen with it (the UDP loops).
-            g.fetch_add(1, Ordering::Release);
-        }
-        // Media queued until now was the last session's.
-        self.media_epoch.fetch_add(1, Ordering::AcqRel);
-        // No `identify/1` until the sender's ndi_version arrives: a session moved to the link
-        // (no state change) kept the last one's say (§E.29).
-        self.queue.identify.lock_ok().supported = false;
-        self.last_addr = Some(addr);
+    }
+
+    /// The streams asked for (`ndi_enabled_streams`), and the way they are to come: with
+    /// secure QUIC, a fresh media token is made for them. `linked`: the session is on a link.
+    fn streams_asked(&mut self, addr: SocketAddr, secure: bool, linked: bool) -> String {
         // Encrypted sessions advertise no baseline transports; secure QUIC is offered with
         // a fresh media token (§E.8.4). The offer travels only inside TLS.
-        let offer = if secure && link_mode.is_none() {
-            self.squic.as_ref().map(|s| s.new_session())
+        let offer = if secure && !linked {
+            self.intake.squic.as_ref().map(|s| s.new_session())
         } else {
             None
         };
@@ -530,31 +623,27 @@ impl Worker {
                 self.cfg.wants_lossless(),
                 streams::Way::SecureQuic(o.attrs()),
             ),
-            None if link_mode.is_some() => (self.lossless, streams::Way::Link { multicast }),
-            None if secure => (self.lossless, streams::Way::Inline),
+            None if linked => (self.sound.lossless, streams::Way::Link { multicast }),
+            None if secure => (self.sound.lossless, streams::Way::Inline),
             None => (
-                self.lossless,
+                self.sound.lossless,
                 streams::Way::Plain {
-                    ports: self.ports,
+                    ports: self.intake.ports,
                     multicast,
                 },
             ),
         };
         let streams = streams::wanted(&self.cfg, lossless, way).to_xml();
         let extra = self.streams_extra(addr);
-        let streams = match streams.strip_suffix("/>") {
+        match streams.strip_suffix("/>") {
             Some(head) if !extra.is_empty() => format!("{head}{extra}/>"),
             _ => streams,
-        };
-        for xml in [
-            control::ndi_identify(&self.full_name),
-            control::ndi_video(self.quality),
-            streams,
-            control::ndi_tally(self.tally.0, self.tally.1),
-        ] {
-            self.log(format!("-> kind 1: {}", redact_token(&xml)));
-            send_text(&mut sock, kind::CONTROL, &xml)?;
         }
+    }
+
+    /// Reads the control connection on a thread of its own, into the inbox, as the
+    /// connection of the number given back; `pre` was read from it already.
+    fn read_control(&mut self, sock: &TcpStream, pre: Vec<Frame>) -> io::Result<u32> {
         let mut reader = io::BufReader::with_capacity(1 << 20, sock.try_clone()?);
         self.next_conn += 1;
         let id = self.next_conn;
@@ -572,9 +661,7 @@ impl Worker {
                 }
             }
         });
-        self.conns.insert(id, sock);
-        self.active = id;
-        Ok(())
+        Ok(id)
     }
 
     /// The `ndi_version` this input says first, with what it takes part in (§E.2).
@@ -586,7 +673,7 @@ impl Worker {
             None if crate::ext::test_plain_ndi() => crate::control::ndi_version(),
             None => crate::ext::ndi_version_with(false, None),
         };
-        let version = if self.link_cfg.is_some() {
+        let version = if self.linking.cfg.is_some() {
             crate::link::announce(&version)
         } else {
             version
@@ -597,7 +684,7 @@ impl Worker {
         } else {
             version
         };
-        let version = if self.link_cfg.is_some() && self.cfg.frame_streams {
+        let version = if self.linking.cfg.is_some() && self.cfg.frame_streams {
             crate::link::announce_token(&version, crate::link::FRAMES_TOKEN)
         } else {
             version
@@ -674,14 +761,14 @@ impl Worker {
     /// name in the background and tries a connection; one that answers comes back as
     /// `Incoming::RouterLook`.
     pub(super) fn look_for_router(&mut self) {
-        let Some(at) = self.router_gone else {
+        let Some(at) = self.router.gone else {
             return;
         };
         if Instant::now() < at {
             return;
         }
         // A look takes at most ROUTER_LOOK and a second: the next one starts after it.
-        self.router_gone = Some(Instant::now() + ROUTER_LOOK * 2);
+        self.router.gone = Some(Instant::now() + ROUTER_LOOK * 2);
         let (src, iface, server, tx) = (
             self.cfg.source.clone(),
             self.cfg.interface,
@@ -702,10 +789,10 @@ impl Worker {
     /// Starts resolving the source name in the background; the result arrives as
     /// `Incoming::Resolved`, so the worker keeps running (fast retries, media) meanwhile.
     pub(super) fn start_resolve(&mut self, timeout: Duration) {
-        if self.resolving {
+        if self.finding.resolving {
             return;
         }
-        self.resolving = true;
+        self.finding.resolving = true;
         let (src, iface, server, tx) = (
             self.cfg.source.clone(),
             self.cfg.interface,
@@ -726,7 +813,7 @@ impl Worker {
         r: Result<(SocketAddr, String, Option<bool>), String>,
         retry_at: &mut Option<Instant>,
     ) -> bool {
-        self.resolving = false;
+        self.finding.resolving = false;
         if !self.conns.is_empty() {
             return true; // a fast reconnect already won
         }
@@ -734,7 +821,7 @@ impl Worker {
             if !how.is_empty() {
                 self.log(how);
             }
-            self.link_hint = hint;
+            self.linking.hint = hint;
             self.open_session_timeout(a, Duration::from_secs(1))
                 .map(|_| a)
                 .map_err(|e| e.to_string())
@@ -742,18 +829,18 @@ impl Worker {
         match r {
             Ok(a) => {
                 *retry_at = None;
-                self.last_failure = None;
+                self.finding.last_failure = None;
                 self.connected_ok(a);
                 true
             }
             Err(e) => {
                 self.stat(|s| s.retries += 1);
-                if !self.ever_connected {
+                if !self.finding.ever_connected {
                     // In the log too (once a reason): hosts that only log (OBS) showed
                     // nothing while the Node held the program for approval.
-                    if self.last_failure.as_deref() != Some(e.as_str()) {
+                    if self.finding.last_failure.as_deref() != Some(e.as_str()) {
                         self.log(format!("not connected: {e}"));
-                        self.last_failure = Some(e.clone());
+                        self.finding.last_failure = Some(e.clone());
                     }
                     self.emit(InputEvent::State(ConnectionState::Lost(e)));
                 } else {
@@ -765,6 +852,7 @@ impl Worker {
                 // Every second for 30 s after a loss (a restarted sender is back within
                 // a second, not two), then every 2 s.
                 let soon = self
+                    .finding
                     .lost_at
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(30));
                 *retry_at = Some(Instant::now() + Duration::from_secs(if soon { 1 } else { 2 }));
@@ -774,13 +862,13 @@ impl Worker {
     }
 
     pub(super) fn connected_ok(&mut self, a: SocketAddr) {
-        self.lost_at = None;
+        self.finding.lost_at = None;
         self.stat(|s| s.retries = 0);
-        if self.ever_connected {
+        if self.finding.ever_connected {
             self.stat(|s| s.reconnects += 1);
         }
-        self.ever_connected = true;
-        self.fast_until = None;
+        self.finding.ever_connected = true;
+        self.finding.fast_until = None;
         self.emit(InputEvent::State(ConnectionState::Connected(a)));
     }
 
@@ -798,8 +886,8 @@ impl Worker {
                 .codec_meta
                 .back()
                 .is_some_and(|m| m.3.elapsed() < Duration::from_secs(1));
-        if busy || self.decoder_polled.elapsed() >= IDLE_DECODER_POLL {
-            self.decoder_polled = Instant::now();
+        if busy || self.video.decoder_polled.elapsed() >= IDLE_DECODER_POLL {
+            self.video.decoder_polled = Instant::now();
             self.poll_decoder();
         }
         // Per-frame streams (§E.13.2): stragglers dropped because a newer frame came
@@ -811,19 +899,26 @@ impl Worker {
             self.session.link_late_seen = n;
             self.stat(|s| s.late += d);
         }
-        if self.retiring.is_some_and(|(_, at)| Instant::now() >= at) {
+        if self
+            .linking
+            .retiring
+            .is_some_and(|(_, at)| Instant::now() >= at)
+        {
             self.retire_old_session();
         }
         let now = Instant::now();
-        if self.monitor.is_some() && now.duration_since(self.monitor_at) >= Duration::from_secs(1) {
+        if self.report.monitor.is_some()
+            && now.duration_since(self.report.monitor_at) >= Duration::from_secs(1)
+        {
             self.report_monitor(now);
         }
-        if let (Some(until), Some(addr)) = (self.fast_until, self.last_addr) {
+        if let (Some(until), Some(addr)) = (self.finding.fast_until, self.finding.last_addr) {
             if now >= until {
-                self.fast_until = None;
-            } else if now >= self.next_fast {
-                self.next_fast = now + Duration::from_millis(250);
-                self.expect_name = self
+                self.finding.fast_until = None;
+            } else if now >= self.finding.next_fast {
+                self.finding.next_fast = now + Duration::from_millis(250);
+                self.finding.expect_name = self
+                    .finding
                     .peer_name
                     .clone()
                     .map(|n| (n, now + Duration::from_secs(5)));
@@ -877,9 +972,9 @@ impl Worker {
             return;
         }
         if self.session.ext.has("stats")
-            && now.duration_since(self.last_report) >= Duration::from_secs(1)
+            && now.duration_since(self.report.last_report) >= Duration::from_secs(1)
         {
-            self.last_report = now;
+            self.report.last_report = now;
             let st = self.queue.stats_now();
             let q_depth = self
                 .queue
@@ -892,7 +987,7 @@ impl Worker {
             let r = crate::ext::ReceiverReport {
                 // Pictures received (shown or skipped as late), and those that came too
                 // late to show: skipped, or dropped from the application's queue (§E.5).
-                v_rx: ((st.video + st.late + self.more_fields) as u64).saturating_sub(b[0]),
+                v_rx: ((st.video + st.late + self.video.more_fields) as u64).saturating_sub(b[0]),
                 // Lost on the way, and HX pictures held back because of it.
                 v_lost: ((st.hx_discarded + st.video_lost) as u64).saturating_sub(b[1]),
                 v_held: (st.hx_discarded as u64).saturating_sub(b[6]),
@@ -916,16 +1011,16 @@ impl Worker {
             (self.session.source.dec_time, self.session.source.dec_n) = (0.0, 0);
             self.send_active(kind::CONTROL, &r.to_xml());
         }
-        if self.session.ext.has("stats") && now >= self.next_ping {
+        if self.session.ext.has("stats") && now >= self.report.next_ping {
             // Every second while synced: the clock offset needs samples (§E.14.3).
             let every = if self.sync.is_some() { 1 } else { 2 };
-            self.next_ping = now + Duration::from_secs(every);
-            self.ping_id += 1;
-            let t = self.started.elapsed().as_micros() as u64;
+            self.report.next_ping = now + Duration::from_secs(every);
+            self.report.ping_id += 1;
+            let t = self.report.started.elapsed().as_micros() as u64;
             if let Some(s) = &mut self.sync {
-                s.ping_sent(self.ping_id);
+                s.ping_sent(self.report.ping_id);
             }
-            self.send_active(kind::CONTROL, &crate::ext::ping(self.ping_id, t));
+            self.send_active(kind::CONTROL, &crate::ext::ping(self.report.ping_id, t));
         }
         // Sync: the report to the sender (§E.14.4), and the statistics.
         if let Some(s) = &mut self.sync {
@@ -946,23 +1041,23 @@ impl Worker {
         }
         self.active = 0;
         self.routing = None;
-        self.router_gone = None;
+        self.router.gone = None;
         // Its link, groups, rings and decoder go with it, and what it still held; the next
         // session is a new one (a source left behind went on adding its pictures to the next
         // one's).
         let left = self.session.ended(self.cfg.picture_rate);
         self.replace_session(left, false);
-        *self.sender_ip.lock_ok() = None;
+        *self.intake.sender_ip.lock_ok() = None;
         // Its media from now on, and what is queued, belongs to no session: the
         // epoch moves on, and its stream ids too (the UDP loops and QUIC drop the old).
-        self.media_epoch.fetch_add(1, Ordering::AcqRel);
-        if let Some(i) = &self.stream_ids[0] {
+        self.intake.media_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Some(i) = &self.intake.stream_ids[0] {
             i.renew();
         }
-        if let Some(i) = &self.stream_ids[1] {
+        if let Some(i) = &self.intake.stream_ids[1] {
             i.renew();
         }
-        if let Some(g) = &self.udp_session {
+        if let Some(g) = &self.intake.udp_session {
             g.fetch_add(1, Ordering::Release);
         }
     }
@@ -972,8 +1067,8 @@ impl Worker {
         // Close the control connections for real: their reader threads hold clones, so
         // without a shutdown the source would keep a session (and our tally) open.
         self.end_session();
-        self.endpoints.clear();
-        for t in self.threads.drain(..) {
+        self.intake.endpoints.clear();
+        for t in self.intake.threads.drain(..) {
             let _ = t.join();
         }
     }

@@ -6,7 +6,8 @@
 //! lines no longer wanted (steps turned back and dropped, steps fallen off) outgrow the
 //! ones kept.
 
-use super::{EditList, Marker, Region, undo_file};
+use super::{EditList, Marker, Region};
+use idn_library::recording::NamedFiles;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -253,6 +254,8 @@ pub struct History {
     pending: Option<Vec<String>>,
     /// Lines in the file now.
     lines: usize,
+    /// Its file is there and couldn't be read: kept beside the new one at the next save.
+    unread: bool,
 }
 
 impl History {
@@ -264,6 +267,7 @@ impl History {
             max: max.max(1),
             pending: None,
             lines: 0,
+            unread: false,
         }
     }
 
@@ -295,13 +299,24 @@ impl History {
         h
     }
 
-    /// The history of list `name` kept in folder `dir` (none there, or unreadable: empty).
+    /// The history of list `name` kept in folder `dir` (none there: empty). One that can't be
+    /// read: empty too, said in the log, and its file not written over ([`save`](Self::save)).
     pub fn load(dir: &Path, name: &str, max: usize) -> History {
-        let text = undo_file(name)
-            .and_then(|f| idn_common::fsutil::read_capped(&dir.join(f), BYTES_MAX as u64 * 2).ok());
-        match text {
-            Some(b) => History::parse(&String::from_utf8_lossy(&b), max),
-            None => History::new(max),
+        let mut empty = History::new(max);
+        let Some(path) = NamedFiles::Edit.history(name).map(|f| dir.join(f)) else {
+            return empty;
+        };
+        match idn_common::fsutil::read_capped(&path, BYTES_MAX as u64 * 2) {
+            Ok(b) => History::parse(&String::from_utf8_lossy(&b), max),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => empty,
+            Err(e) => {
+                idn_open_protocol::log::log(&format!(
+                    "mixer: {}: an edit list's history not read: {e}",
+                    path.display()
+                ));
+                empty.unread = true;
+                empty
+            }
         }
     }
 
@@ -436,11 +451,19 @@ impl History {
     }
 
     /// Brought up to date in folder `dir` for list `name`. An error leaves its file as it
-    /// was; this history, saved again, is then written whole.
+    /// was; this history, saved again, is then written whole. A file that couldn't be read
+    /// is kept beside it first, as `.bak`.
     pub fn save(&mut self, dir: &Path, name: &str) -> io::Result<()> {
-        let file = undo_file(name)
+        let file = NamedFiles::Edit
+            .history(name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a list's name"))?;
         let path = dir.join(file);
+        if self.unread {
+            match std::fs::rename(&path, path.with_extension("jsonl.bak")) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => self.unread = false,
+            }
+        }
         let add = self.pending.take();
         let grown = add.as_ref().map_or(0, Vec::len) + self.lines;
         match add {

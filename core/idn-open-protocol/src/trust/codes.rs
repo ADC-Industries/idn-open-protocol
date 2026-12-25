@@ -31,7 +31,7 @@ pub fn normalize(typed: &str) -> Option<String> {
 }
 
 /// One code: its digits, when it ends (Unix milliseconds) and the wrong tries it has left.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OneTimeCode {
     /// The digits.
     pub code: String,
@@ -39,6 +39,23 @@ pub struct OneTimeCode {
     pub expires_ms: u64,
     /// Wrong tries left; none: burned.
     pub tries: u32,
+}
+
+impl std::fmt::Debug for OneTimeCode {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            code: _,
+            expires_ms,
+            tries,
+        } = self;
+        f.debug_struct("OneTimeCode")
+            .field("code", &idn_common::secret::Hidden)
+            .field("expires_ms", expires_ms)
+            .field("tries", tries)
+            .finish()
+    }
 }
 
 impl OneTimeCode {

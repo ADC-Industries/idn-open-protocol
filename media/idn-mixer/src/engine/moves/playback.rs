@@ -78,7 +78,7 @@ pub(super) fn load_player(
     let open = sh.moves.version.lock_ok().clone();
     let version = match open {
         Some((n, _)) => match version_found(sh, dir, &n) {
-            Some(s) => Version::load(&store_dir(sh, dir, s), &n, sh.rate)
+            Some(s) => Version::load(places(sh, dir).dir(s), &n, sh.rate)
                 .map_err(|e| format!("mix version {n}: {e}"))?,
             None => None,
         },

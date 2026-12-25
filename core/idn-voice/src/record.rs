@@ -6,13 +6,14 @@
 //! neither is moved aside there ([`set_aside`]), never deleted.
 
 use crate::store::Transmission;
+use idn_common::sync::LockOk as _;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The file of transmission `id` in `dir`.
@@ -86,6 +87,7 @@ pub struct Writer {
     tx: SyncSender<Msg>,
     /// Recordings whose sound ends before their talk did, since the start.
     cut_short: Arc<AtomicU64>,
+    disk: Arc<DiskWatch>,
 }
 
 impl Writer {
@@ -111,10 +113,20 @@ impl Writer {
         let dir = dir.to_path_buf();
         let cut_short = Arc::new(AtomicU64::new(0));
         let count = cut_short.clone();
+        let disk = Arc::new(DiskWatch {
+            dir: dir.clone(),
+            log_name,
+            now: Mutex::default(),
+        });
+        let watch = disk.clone();
         std::thread::Builder::new()
             .name("idn-voice-rec".into())
-            .spawn(move || write_all(&dir, rx, make, log_name.as_deref(), &count))?;
-        Ok(Writer { tx, cut_short })
+            .spawn(move || write_all(&dir, rx, make, &watch, &count))?;
+        Ok(Writer {
+            tx,
+            cut_short,
+            disk,
+        })
     }
 
     /// Recordings whose sound ends before their talk did, since the start: those the disk
@@ -122,6 +134,33 @@ impl Writer {
     /// start ([`Writer::found_cut_short`]).
     pub fn cut_short(&self) -> u64 {
         self.cut_short.load(Ordering::Relaxed)
+    }
+
+    /// Looks at the recordings' disk ([`Writer::disk_low`]) while they are made (`on`); else
+    /// it is no concern. Cheap: the disk itself is asked once a minute at most, by a thread
+    /// of its own.
+    pub(crate) fn look_at_disk(&self, on: bool) {
+        if on {
+            self.disk.look();
+        } else {
+            *self.disk.now.lock_ok() = Disk::default();
+        }
+    }
+
+    /// Whether the disk was looked at (and has any room).
+    #[cfg(test)]
+    pub(crate) fn disk_seen(&self) -> bool {
+        self.disk.now.lock_ok().free > 0
+    }
+
+    /// The recordings' disk while it is almost full, as last looked at.
+    pub fn disk_low(&self) -> Option<DiskLow> {
+        let now = self.disk.now.lock_ok();
+        (!now.level.is_empty()).then(|| DiskLow {
+            level: now.level,
+            path: self.disk.dir.join("rec"),
+            free: now.free,
+        })
     }
 
     /// `n` recordings the program's last end left cut short, listed at this start.
@@ -288,7 +327,9 @@ struct Rec<F> {
 
 /// Where a frame at `ms` ends, ms from the talk's start.
 fn frame_end(ms: u32, data: &[u8]) -> u32 {
-    ms.saturating_add(crate::ogg::packet_samples(data).unwrap_or(0).div_ceil(48))
+    // (120 ms at most.)
+    let len = crate::ogg::packet_samples(data).unwrap_or(0).div_ceil(48);
+    ms.saturating_add(len as u32)
 }
 
 impl<F: Cut> Rec<F> {
@@ -375,21 +416,74 @@ impl<F: Cut> Rec<F> {
     }
 }
 
-/// How old the disk's free space may be when a recording starts.
+/// The disk is asked for its free space at most this often.
 const DISK_LOOK: Duration = Duration::from_secs(60);
 
-/// The line for the log when the recordings' disk went from the level `was` to another
-/// ([`idn_web::problems::disk_level`]), kept in `was`.
-fn disk_said(was: &mut &'static str, free: u64, total: u64) -> Option<String> {
-    let now = idn_web::problems::disk_level(free, total, was);
-    if now == std::mem::replace(was, now) {
-        return None;
+/// The recordings' disk, almost full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskLow {
+    /// `warning` or `error` ([`idn_web::problems::disk_level`]).
+    pub level: &'static str,
+    /// The recordings' folder.
+    pub path: PathBuf,
+    /// Bytes left on it at the last look.
+    pub free: u64,
+}
+
+/// How full the recordings' disk was at the last look.
+#[derive(Default)]
+struct Disk {
+    /// `""`: there is room, or it isn't looked at.
+    level: &'static str,
+    free: u64,
+}
+
+impl Disk {
+    /// `free` of `total` bytes at this look: the line for the log when it went to another
+    /// level.
+    fn seen(&mut self, free: u64, total: u64) -> Option<String> {
+        self.free = free;
+        let now = idn_web::problems::disk_level(free, total, self.level);
+        if now == std::mem::replace(&mut self.level, now) {
+            return None;
+        }
+        let gb = free as f64 / 1e9;
+        Some(match now {
+            "" => format!("voice: the recordings' disk has room again ({gb:.1} GB left)"),
+            level => {
+                format!("voice: {level}: the recordings' disk is almost full ({gb:.1} GB left)")
+            }
+        })
     }
-    let gb = free as f64 / 1e9;
-    Some(match now {
-        "" => format!("voice: the recordings' disk has room again ({gb:.1} GB left)"),
-        level => format!("voice: {level}: the recordings' disk is almost full ({gb:.1} GB left)"),
-    })
+}
+
+/// The watch of the disk recordings are written to: looked at by the hub now and then, and
+/// by the writer as a recording starts. Each change of level is said once.
+struct DiskWatch {
+    dir: PathBuf,
+    log_name: Option<String>,
+    now: Mutex<Disk>,
+}
+
+impl DiskWatch {
+    fn look(&self) {
+        // (Asked before the lock: the first time waits for the disk a little.)
+        let seen = |p: &Path| idn_open_protocol::diag::free_space_seen(p, DISK_LOOK);
+        let Some((free, total)) = recordings_space(&self.dir, seen) else {
+            return;
+        };
+        let said = self.now.lock_ok().seen(free, total);
+        if let Some(said) = said {
+            crate::log_as(self.log_name.as_deref(), &said);
+        }
+    }
+}
+
+/// The free and whole space where `dir`'s recordings go, as `space` tells a folder's: the
+/// `rec` folder's (it may be a disk of its own), or, while there is none yet, `dir`'s,
+/// where it will be made.
+fn recordings_space(dir: &Path, space: impl Fn(&Path) -> Option<(u64, u64)>) -> Option<(u64, u64)> {
+    space(&dir.join("rec")).or_else(|| space(dir))
 }
 
 /// The writer's thread: every recording's file, until the queue's senders are all gone.
@@ -401,9 +495,10 @@ fn write_all<F: Cut>(
     dir: &Path,
     rx: Receiver<Msg>,
     make: impl Fn(&Path) -> io::Result<F>,
-    log_name: Option<&str>,
+    disk: &DiskWatch,
     cut_short: &AtomicU64,
 ) {
+    let log_name = disk.log_name.as_deref();
     let mut open: HashMap<u64, Rec<F>> = HashMap::new();
     let failed = |id: u64, e: io::Error| {
         cut_short.fetch_add(1, Ordering::Relaxed);
@@ -412,8 +507,6 @@ fn write_all<F: Cut>(
             &format!("voice: recording {id}: its file can't be written, it ends here: {e}"),
         );
     };
-    // How full the disk was at the last recording's start: each change said once.
-    let mut disk = "";
     // When what waits is given to the files; none: nothing waits.
     let mut due: Option<Instant> = None;
     loop {
@@ -438,12 +531,7 @@ fn write_all<F: Cut>(
         match m {
             Msg::Open(t) => {
                 let id = t.id;
-                if let Some((free, total)) =
-                    idn_open_protocol::diag::free_space_seen(dir, DISK_LOOK)
-                    && let Some(said) = disk_said(&mut disk, free, total)
-                {
-                    crate::log_as(log_name, &said);
-                }
+                disk.look();
                 let p = path(dir, id);
                 let file = p
                     .parent()
@@ -643,23 +731,9 @@ pub fn remove_unlisted(dir: &Path, before_ms: i64) {
     }
 }
 
-/// A recording's frames: (ms from its start, the Opus packet).
+/// A recording's frames, all of them ([`Frames`]): (ms from its start, the Opus packet).
 pub fn read(dir: &Path, id: u64) -> io::Result<Vec<(u32, Vec<u8>)>> {
-    let mut b = Vec::new();
-    std::fs::File::open(path(dir, id))?.read_to_end(&mut b)?;
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 6 <= b.len() {
-        let ms = u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-        let n = u16::from_le_bytes(b[i + 4..i + 6].try_into().unwrap()) as usize;
-        i += 6;
-        if i + n > b.len() {
-            break;
-        }
-        out.push((ms, b[i..i + n].to_vec()));
-        i += n;
-    }
-    Ok(out)
+    Frames::open(dir, id)?.collect()
 }
 
 /// A recording's frames read one by one from its file, as [`read`] gives them all: a long
@@ -714,14 +788,48 @@ mod tests {
     #[test]
     fn a_filling_disk_is_said_once_a_level() {
         const GB: u64 = 1_000_000_000;
-        let mut was = "";
-        let mut said = |free: u64| disk_said(&mut was, free, 100 * GB);
+        let mut disk = Disk::default();
+        let mut said = |free: u64| disk.seen(free, 100 * GB);
         assert_eq!(said(50 * GB), None);
         assert!(said(4 * GB).unwrap().contains("warning: "));
         assert_eq!(said(4 * GB), None);
         assert!(said(GB / 2).unwrap().contains("error: "));
         assert!(said(50 * GB).unwrap().contains("room again (50.0 GB left)"));
         assert_eq!(said(50 * GB), None);
+    }
+
+    /// The disk almost full is told for as long as it is, with what is left now, and not
+    /// while nothing is recorded.
+    #[test]
+    fn a_low_disk_is_told_while_it_lasts() {
+        const GB: u64 = 1_000_000_000;
+        let d = idn_common::testing::TempDir::new("voice-rec-disk");
+        let w = Writer::start(&d).unwrap();
+        let seen = |free: u64| {
+            w.disk.now.lock_ok().seen(free, 100 * GB);
+            w.disk_low().map(|l| (l.level, l.free))
+        };
+        assert_eq!(seen(50 * GB), None);
+        assert_eq!(seen(4 * GB), Some(("warning", 4 * GB)));
+        assert_eq!(seen(3 * GB), Some(("warning", 3 * GB)));
+        assert_eq!(seen(GB / 2), Some(("error", GB / 2)));
+        assert_eq!(w.disk_low().unwrap().path, d.join("rec"));
+        assert_eq!(seen(50 * GB), None);
+        assert_eq!(seen(4 * GB), Some(("warning", 4 * GB)));
+        w.look_at_disk(false);
+        assert_eq!(w.disk_low(), None);
+    }
+
+    /// The disk looked at is the `rec` folder's, which may be another than Voice's folder's;
+    /// before there is a `rec`, that of the folder it will be in.
+    #[test]
+    fn the_disk_looked_at_is_the_recordings_own() {
+        let d = Path::new("voice");
+        let both = |p: &Path| Some(if p.ends_with("rec") { (1, 10) } else { (5, 50) });
+        assert_eq!(recordings_space(d, both), Some((1, 10)));
+        let no_rec = |p: &Path| (!p.ends_with("rec")).then_some((5, 50));
+        assert_eq!(recordings_space(d, no_rec), Some((5, 50)));
+        assert_eq!(recordings_space(d, |_| None), None);
     }
 
     fn packet(b: &[u8]) -> Arc<[u8]> {

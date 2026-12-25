@@ -631,3 +631,92 @@ fn an_unneeded_object_is_written_before_its_item() {
     back.save().unwrap();
     assert!(Index::load(&d).unwrap().unneeded.is_empty());
 }
+
+/// Another index put in the folder's place since this one was read: this one is not written
+/// over it, whole or as a journal's records, and a look at the folder changes nothing; read
+/// anew, it is the one there, its feed past both.
+#[test]
+fn another_index_in_the_folder_is_not_written_over() {
+    let d = dir("another");
+    let meta = d.join(META_DIR);
+    let mut ix = Index::load(&d).unwrap();
+    assert!(ix.folder_is_same());
+    ix.put(entry("00000000000000a1", "x.mp4"));
+    ix.seq = 3;
+    // One made elsewhere, put there.
+    let other = dir("another-other");
+    let mut theirs = Index::load(&other).unwrap();
+    theirs.put(entry("00000000000000b2", "y.mp4"));
+    theirs.seq = 9;
+    theirs.save().unwrap();
+    let file = |d: &Path| d.join(META_DIR).join(crate::index::INDEX_FILE);
+    std::fs::copy(file(&other), file(&d)).unwrap();
+    let kept = std::fs::read(file(&d)).unwrap();
+    assert_eq!(ix.folder_now().unwrap(), FolderNow::Another);
+    assert!(ix.save().is_err() && ix.save_whole().is_err());
+    assert!(!ix.rescan());
+    assert!(ix.get("00000000000000a1").is_some());
+    assert_eq!(std::fs::read(file(&d)).unwrap(), kept);
+    assert!(!meta.join(JOURNAL_FILE).exists());
+    let mut now = ix.read_anew().unwrap();
+    assert!(now.get("00000000000000b2").is_some() && now.get("00000000000000a1").is_none());
+    assert_eq!(now.seq, 10);
+    assert!(now.changes(3).2 && now.changes(9).2, "missed by all");
+    // That one is written as any other.
+    now.put(entry("00000000000000c3", "z.mp4"));
+    now.save().unwrap();
+    now.save_whole().unwrap();
+    assert!(now.folder_is_same());
+    // Its files gone: nothing written either.
+    std::fs::remove_dir_all(&meta).unwrap();
+    assert_eq!(now.folder_now().unwrap(), FolderNow::Gone);
+    assert!(now.save_whole().is_err());
+    assert!(!meta.exists());
+}
+
+/// A write that couldn't be made, its cause gone: the next one goes through.
+#[test]
+fn a_failed_write_is_made_good_by_the_next() {
+    let d = dir("failed");
+    let mut ix = Index::load(&d).unwrap();
+    ix.put(entry("00000000000000a1", "x.mp4"));
+    ix.save().unwrap();
+    // (A folder in the journal's place: it can't be written.)
+    std::fs::create_dir(journal_path(&ix)).unwrap();
+    ix.put(entry("00000000000000b2", "y.mp4"));
+    assert!(ix.save().is_err() && ix.save_whole().is_err());
+    std::fs::remove_dir(journal_path(&ix)).unwrap();
+    ix.save().unwrap();
+    assert_eq!(Index::load(&d).unwrap().items, ix.items);
+}
+
+/// The library's files can't be looked at just after this index wrote them: the next write
+/// doesn't take what is there for another index, and looks again.
+#[test]
+fn a_look_that_fails_after_a_write_refuses_nothing() {
+    let d = dir("unseen");
+    let mut ix = Index::load(&d).unwrap();
+    ix.put(entry("00000000000000a1", "x.mp4"));
+    ix.save().unwrap();
+    let before = ix.written.borrow().seen.clone();
+    ix.put(entry("00000000000000b2", "y.mp4"));
+    ix.save().unwrap();
+    // As the second write leaves it when its look fails: a folder where a file would be
+    // read can be opened and not read.
+    let bad = d.join(META_DIR).join(OLD_JOURNAL_FILE);
+    std::fs::create_dir(&bad).unwrap();
+    {
+        let mut w = ix.written.borrow_mut();
+        w.seen = before;
+        w.see_again(&d);
+    }
+    std::fs::remove_dir(&bad).unwrap();
+    assert_eq!(ix.folder_now().unwrap(), FolderNow::Same);
+    ix.put(entry("00000000000000c3", "z.mp4"));
+    ix.save().unwrap();
+    assert!(!ix.written.borrow().unseen, "looked at again");
+    let back = Index::load(&d).unwrap();
+    for id in ["00000000000000a1", "00000000000000b2", "00000000000000c3"] {
+        assert!(back.get(id).is_some(), "{id}");
+    }
+}

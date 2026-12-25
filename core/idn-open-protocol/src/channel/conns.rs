@@ -370,9 +370,11 @@ impl Channel {
         });
     }
 
-    /// The description of a file this device serves, with its SHA-256 (cached while the
-    /// file is unchanged).
-    pub(super) fn file_info(&self, id: &str, path: &Path) -> io::Result<FileInfo> {
+    /// The description of a file this device serves, with its SHA-256 (worked out once, and
+    /// kept while the file is unchanged): as [`Channel::push`] offers it. An error is this
+    /// device's own (the file gone, not readable, a link in its place), nothing asked of
+    /// any other.
+    pub fn file_info(&self, id: &str, path: &Path) -> io::Result<FileInfo> {
         // Not through a link swapped in since it was offered.
         let meta = open_plain(path, std::fs::OpenOptions::new().read(true), false)?.metadata()?;
         let key = (path.to_owned(), meta.len(), meta.modified().ok());

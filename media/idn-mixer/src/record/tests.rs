@@ -490,3 +490,52 @@ fn a_recording_whose_desk_stopped_is_played_to_all_it_wrote() {
         .unwrap();
     assert!(being_made(&root));
 }
+
+/// What the desk plays of every WAV it may meet: its rate, a frame's bytes, where its
+/// sound starts, and its frames as its header has them and by the file's size (as a
+/// recording being made is followed).
+#[test]
+fn the_sound_of_odd_wavs() {
+    let root = dir("odd-wavs");
+    let want = [
+        ("as written", Some((48_000, 4, 58, 4, 4))),
+        ("not brought up to date", Some((48_000, 4, 58, 4, 4))),
+        ("no size known", Some((48_000, 4, 58, 4, 4))),
+        ("cut short", Some((48_000, 4, 58, 2, 2))),
+        ("header behind its sound", Some((48_000, 4, 58, 2, 4))),
+        ("markers after its sound", Some((48_000, 4, 58, 4, 4))),
+        ("chunks before its sound", Some((44_100, 4, 68, 2, 2))),
+        ("an extensible format", Some((48_000, 3, 68, 2, 2))),
+        ("sixty-four chunks first", Some((48_000, 2, 556, 2, 2))),
+        ("its sound past 64 KB", Some((48_000, 2, 70_052, 2, 2))),
+        ("a long format", None),
+        ("8-bit samples", None),
+        ("no channels", None),
+        ("no rate", Some((0, 2, 44, 2, 2))),
+        ("a short format", None),
+        ("sound before its format", None),
+        ("no sound", None),
+        ("cut in its format", None),
+        ("cut in its head", None),
+        ("an RF64", None),
+    ];
+    let files = idn_common::testing::odd_wavs();
+    assert_eq!(files.len(), want.len());
+    for ((name, bytes), (of, want)) in files.into_iter().zip(want) {
+        assert_eq!(name, of);
+        let path = root.join("x.wav");
+        std::fs::write(&path, bytes).unwrap();
+        let got = WavIn::open(&path).ok().map(|mut w| {
+            // Read without a seek first: from its first sample.
+            let mut out = vec![Vec::new(); usize::from(w.channels)];
+            assert_eq!(w.read(100, &mut out).unwrap() as u64, w.frames, "{name}");
+            assert!(
+                out.iter().flatten().all(|s| *s == 0.0),
+                "{name}: sound only"
+            );
+            let by_size = frames_now(&path, w.data_at, w.frame_bytes(), true).unwrap();
+            (w.rate, w.frame_bytes(), w.data_at, w.frames, by_size)
+        });
+        assert_eq!(got, want, "{name}");
+    }
+}

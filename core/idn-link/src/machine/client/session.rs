@@ -9,10 +9,9 @@ use idn_common::code::{Code, Refusal};
 /// Items sent together on one stream, in order.
 const BATCH: usize = 64;
 const BATCH_BYTES: usize = 4 << 20;
-/// How long the Site Manager has to answer a batch, the hello, a ping.
+/// How long the Site Manager has to answer a batch, the hello.
 const BATCH_WAIT: Duration = Duration::from_secs(120);
 const HELLO_WAIT: Duration = Duration::from_secs(10);
-const PING_WAIT: Duration = Duration::from_secs(15);
 
 impl LinkClient {
     /// Keeps a link to the active site up until the link client stops.
@@ -326,7 +325,9 @@ impl LinkClient {
                     .await
                     .unwrap_or(false);
                 if !ours {
-                    return err("the outbox holds another site's items that can't be deleted");
+                    return err(
+                        "the outbox holds another site's items that can't be deleted, or can't say whose they are",
+                    );
                 }
             }
             // The next batch, within the byte budget (at least one item, however large),
@@ -517,7 +518,7 @@ async fn ping(link: &Link, every: &std::sync::atomic::AtomicU64) -> io::Error {
         let s = every.load(std::sync::atomic::Ordering::Relaxed).max(1);
         tokio::time::sleep(Duration::from_secs(s)).await;
         let it = Item::new(wire::OP_PING, "idn.ping", Vec::new());
-        if let Err(e) = ask(link, &it, PING_WAIT).await {
+        if let Err(e) = ask(link, &it, wire::PING_WAIT).await {
             return e;
         }
     }

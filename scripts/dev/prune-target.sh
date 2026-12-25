@@ -7,16 +7,20 @@
 # build that is out of date is brought up to date on the way (as the next build would).
 #   prune-target.sh            what it would remove, by folder
 #   prune-target.sh --delete   removes it
-# The builds are package.sh's (Linux, the GPU programs, Windows with OBS's FFmpeg and
-# with FFmpeg 8.1), the test builds (debug and release, the library with `gpu`) and the
-# clippy checks (Linux, Windows): keep the list in step with them.
+# The builds are package.sh's for Windows (scripts/programs.sh has them for both), the test
+# builds (debug and release, the library with `gpu`) and the clippy checks (Linux, Windows).
+# Not package.sh's Linux build: a container makes it, in a target folder outside this one.
+# What only a `cargo build` by hand made (an example, a program with other features) is a
+# leftover here.
 # It waits for the heavy-build lock and holds it to the end: a build running beside it
 # could lose its files. Each build runs memory-capped, through IDN_CAP (default
 # capped.sh): PRUNE_MEM (default 20G), PRUNE_JOBS (default 4).
 S=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); source "$S/common.sh"
-# package.sh's program and crate lists.
+# package.sh's program and crate lists, and its Windows builds.
 # shellcheck source=../programs.sh
 source "$S/../programs.sh"
+# shellcheck source=../remap.sh
+IMPL=$ROOT; source "$S/../remap.sh"
 # shellcheck source=../lock.sh
 source "$S/../lock.sh"
 set -u
@@ -29,21 +33,25 @@ W=$(workdir prune)
 keep=$W/keep.txt
 : > "$keep"
 cd "$ROOT"
+# package.sh's stamps on its Windows programs: the builds below may make those anew.
+rm -f target/x86_64-pc-windows-gnu/release/package-stamp \
+  target/win-ffmpeg8/x86_64-pc-windows-gnu/release/package-stamp
 KW=$K/windows
-F8=$KW/ffmpeg8-dl/ffmpeg-n8.1.3-9-g29e619e767-win64-lgpl-shared-8.1
+F8=$KW/$WINDOWS_FFMPEG8
 export Vulkan_INCLUDE_DIR=$K/vulkan-include
 [ -z "${PCSC_LIB_DIR:-}" ] && [ -d "$K/pcsc" ] && export PCSC_LIB_DIR="$K/pcsc"
 WIN=(--release --target x86_64-pc-windows-gnu)
 # One build's artifacts into the keep list: every hash in its artifacts' paths and out
-# dirs. The builds' settings (NAME=VALUE), `cargo` and its arguments follow.
-failed=0
+# dirs. The builds' settings (NAME=VALUE), `cargo` and its arguments follow; `through`: what
+# runs it, if anything.
+failed=0 through=()
 units() {
   echo "listing: $*" >&2
   local vars=()
   while [ "$1" != cargo ]; do vars+=("$1"); shift; done
   shift
   # (capped.sh's own lines in the output are no JSON: passed over below.)
-  env "${vars[@]}" "$CAP" prune "${PRUNE_MEM:-20G}" "${PRUNE_JOBS:-4}" "$@" --message-format=json 2>/dev/null > "$W/units.json" || { echo "  that build failed: nothing is removed" >&2; failed=1; }
+  "${through[@]}" env "${vars[@]}" "$CAP" prune "${PRUNE_MEM:-20G}" "${PRUNE_JOBS:-4}" "$@" --message-format=json 2>/dev/null > "$W/units.json" || { echo "  that build failed: nothing is removed" >&2; failed=1; }
   python3 -c '
 import json, os, re, sys
 # A program or example is listed as its copy beside deps/ (target/release/idn), with no
@@ -86,31 +94,19 @@ for line in sys.stdin:
             print(h)
 ' < "$W/units.json" >> "$keep"
 }
-units cargo build --release --workspace "${GPU_EXCLUDES[@]}"
-# (package.sh's exact builds: with `sound` too, or every prune removed what it uses.)
-units cargo build --release "${GPU_ARGS[@]}" --bins --example va_gpu_check
-units cargo build --release -p idn-open-protocol --example avsync --example stream_log --example beep_offset --example audio_chain
-units cargo build --release -p idn-open-protocol --features gpu --example gpu_recv
-units cargo build --release -p idn-mqtt --example mqtt
-units cargo build --release -p idn-ffmpeg --example decode_bench
-units cargo build --release -p idn-switcher --example compose_bench
-units cargo build --release -p idn-node --example mqtt_watch --example modbus_sim
 units cargo test --release --workspace --no-run
 units cargo test --release --features gpu -p idn-open-protocol --no-run
 units cargo test --workspace --no-run
 units cargo clippy --release --workspace --all-targets
-units FFMPEG_DIR=$KW/ffmpeg IDN_OBS_INCLUDE=$KW/include IDN_OBS_LIB=$KW/dll cargo build "${WIN[@]}" \
-  "${WINDOWS_ARGS[@]}" --bins --lib --features idn-site-manager/postgres
-# The OBS plugin's FFmpeg 8 build (OBS 33), in its own folder as package.sh makes it.
-units CARGO_TARGET_DIR=target/win-obs-ff8 FFMPEG_DIR=$KW/ffmpeg-obs33 IDN_OBS_INCLUDE=$KW/include IDN_OBS_LIB=$KW/dll \
-  cargo build "${WIN[@]}" -p idn-obs
-units FFMPEG_DIR=$KW/ffmpeg IDN_OBS_INCLUDE=$KW/include IDN_OBS_LIB=$KW/dll cargo build "${WIN[@]}" -p idn-display --bins
-units FFMPEG_DIR=$KW/ffmpeg cargo build "${WIN[@]}" -p idn-audio --examples
-for c in "-p idn-ffmpeg --features gpu,sound --bins --examples" "-p idn-switcher --bins --examples" \
-  "-p idn-display --bins" "-p idn-node --features capture --bin idn-session"; do
-  # shellcheck disable=SC2086
-  units CARGO_TARGET_DIR=target/win-ffmpeg8 FFMPEG_DIR=$F8 cargo build "${WIN[@]}" $c
-done
+# One of package.sh's Windows builds (its NAME there not needed), with the paths replaced as
+# package.sh has them: other flags would be other units.
+windows_unit() { # NAME [VAR=VALUE…] cargo ARG…
+  shift
+  through=(remapped x86_64-pc-windows-gnu)
+  units "$@"
+  through=()
+}
+windows_builds windows_unit "$KW"
 # (Without the Node binding, whose build for Windows wants Node's own library, and the
 # Android library, which is not for Windows.)
 units CARGO_TARGET_DIR=target/win-ffmpeg8 FFMPEG_DIR=$F8 IDN_OBS_INCLUDE=$KW/include IDN_OBS_LIB=$KW/dll \

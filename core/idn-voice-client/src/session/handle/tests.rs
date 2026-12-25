@@ -232,6 +232,121 @@ fn a_refused_join_takes_out_its_own_channel_only() {
     assert!(st.joining.is_empty());
 }
 
+/// What waits in the outbox, taken as sent.
+fn sent(sh: &Shared) -> Vec<String> {
+    let mut sent = Vec::new();
+    let mut ob = sh.outbox.lock_ok();
+    while let Some(Item::Cmd(c)) = ob.front().cloned() {
+        sent.push(c.json);
+        ob.sent();
+    }
+    sent
+}
+
+/// A channel joined again on a fresh session and refused only for now is joined again
+/// after a wait, a few times, then forgotten; each refusal is told with its code and
+/// channel. Left meanwhile, it isn't tried; on another fresh session it is joined at once.
+#[test]
+fn a_rejoin_refused_for_now_is_tried_again() {
+    let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let t2 = told.clone();
+    let cfg = Config::from_json(r#"{"credential": "c", "urls": ["https://h/voice"]}"#).unwrap();
+    let sh = Shared::new(
+        cfg,
+        Box::new(move |e| t2.lock_ok().push(e)),
+        watch::channel(false).0,
+    );
+    let hello = json!({"t": "hello", "sid": 1, "channels": [{"id": 3, "name": "Crew"}]});
+    let hello = || {
+        sh.on_json(&hello.to_string(), true);
+    };
+    let refuse = |code: &str| {
+        let e = json!({"t": "error", "what": "join", "channel": 3, "error": "no", "code": code});
+        sh.on_json(&e.to_string(), false);
+    };
+    let joined = || {
+        sh.on_json(&json!({"t": "joined", "channel": 3}).to_string(), false);
+    };
+    let late = || sh.rejoin_due(Instant::now() + Duration::from_secs(3600));
+    let cmd = json!({"t": "join", "channel": 3, "password": "pw"});
+    let join = [cmd.to_string()];
+    // The app's own first join: refused for good, it has its answer.
+    hello();
+    sh.join(3, &cmd);
+    assert_eq!(sent(&sh), join);
+    refuse("busy");
+    assert_eq!(sh.rejoin_at(), None);
+    assert_eq!(
+        told.lock_ok().last(),
+        Some(&Event::Error {
+            what: Some("join".into()),
+            error: "no".into(),
+            code: Some("busy".into()),
+            channel: Some(3),
+        })
+    );
+    sh.join(3, &cmd);
+    sent(&sh);
+    joined();
+    // Joined again on a fresh session, refused once as busy: in after the next.
+    hello();
+    assert_eq!(sent(&sh), join);
+    refuse("busy");
+    let at = sh.rejoin_at().expect("tried again");
+    sh.rejoin_due(at - Duration::from_millis(1));
+    assert!(sent(&sh).is_empty(), "not before its time");
+    sh.rejoin_due(at);
+    assert_eq!(sent(&sh), join);
+    joined();
+    assert_eq!(sh.rejoin_at(), None);
+    assert!(sh.state.lock_ok().joined.contains_key(&3));
+    // Waiting when the link drops: joined at once on the next session. Then each try
+    // refused: given up after the last.
+    hello();
+    sent(&sh);
+    refuse("too_many");
+    hello();
+    assert_eq!(sent(&sh), join);
+    assert_eq!(sh.rejoin_at(), None);
+    for _ in 0..REJOIN_TRIES {
+        refuse("too_many");
+        late();
+        assert_eq!(sent(&sh), join);
+    }
+    refuse("too_many");
+    assert_eq!(sh.rejoin_at(), None);
+    hello();
+    assert!(sent(&sh).is_empty(), "forgotten");
+    // Left while it waits; and one refused for good.
+    for last in ["busy", "code_wrong"] {
+        sh.join(3, &cmd);
+        sent(&sh);
+        joined();
+        hello();
+        sent(&sh);
+        refuse(last);
+        sh.left(3);
+        assert_eq!(sh.rejoin_at(), None);
+        late();
+        assert!(sent(&sh).is_empty());
+    }
+}
+
+/// The waits grow, spread over as long again; other refusals aren't tried again.
+#[test]
+fn the_waits_before_a_rejoin_grow() {
+    for (code, first) in [("busy", REJOIN_BUSY), ("too_many", REJOIN_TOO_MANY)] {
+        for n in 1..=REJOIN_TRIES {
+            let least = first * 2u32.pow(n - 1);
+            let w = rejoin_wait(Some(code), n).unwrap();
+            assert!(w >= least && w < least * 2, "{code} {n}: {w:?}");
+        }
+        assert_eq!(rejoin_wait(Some(code), REJOIN_TRIES + 1), None);
+    }
+    assert_eq!(rejoin_wait(Some("code_wrong"), 1), None);
+    assert_eq!(rejoin_wait(None, 1), None);
+}
+
 /// Joined, then left and joined again while the link was down: a fresh session joins
 /// the channel again and doesn't leave it after.
 #[test]
@@ -444,5 +559,43 @@ fn has_quic_target_agrees_with_quic_target() {
         // The site turned QUIC off.
         sh.state.lock_ok().link.quic = false;
         agree(&sh);
+    }
+}
+
+/// The joins of the cases the browser library's tests read too.
+#[test]
+fn joins_of_the_shared_cases() {
+    let id = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap();
+    for c in crate::rules::cases("joins") {
+        let sh = shared(r#"{"credential": "c", "urls": ["https://h/voice"]}"#);
+        sh.on_json(
+            &json!({"t": "hello", "sid": 1,
+                    "channels": [{"id": 3, "name": "Crew"}, {"id": 4, "name": "Yard"},
+                                 {"id": 9, "name": "Gate"}]})
+            .to_string(),
+            true,
+        );
+        for (i, step) in c["steps"].as_array().unwrap().iter().enumerate() {
+            let at = format!("{}, step {i}: {step}", c["name"]);
+            let (what, v) = step.as_object().unwrap().iter().next().unwrap();
+            match what.as_str() {
+                "join" => sh.join(id(v), &json!({"t": "join", "channel": v})),
+                "leave" => sh.left(id(v)),
+                "server" => {
+                    sh.on_json(&v.to_string(), false);
+                }
+                "remembered" => {
+                    let got: Vec<u32> = sh.state.lock_ok().joined.keys().copied().collect();
+                    assert_eq!(json!(got), *crate::rules::native(v), "{at}");
+                }
+                "pending" => {
+                    let got: Vec<u32> = (sh.state.lock_ok().joining.iter())
+                        .map(|j| j.channel)
+                        .collect();
+                    assert_eq!(json!(got), *crate::rules::native(v), "{at}");
+                }
+                _ => panic!("an unknown step: {at}"),
+            }
+        }
     }
 }

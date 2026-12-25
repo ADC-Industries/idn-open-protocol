@@ -322,6 +322,7 @@ impl Authority {
                     &join_status("approved")
                         .with_attr("psk_mac", &theirs)
                         .to_xml(),
+                    None,
                 )?;
                 return Ok(true);
             }
@@ -367,14 +368,16 @@ impl Authority {
     }
 
     /// The end of every approved join: the device enrolled (its certificate issued and
-    /// recorded), told so with `approved`, and sent its certificate.
-    fn finish_join(
+    /// recorded), told so with `approved`, and sent its certificate. One an operator was
+    /// asked about (`asked`, its request) that then can't be enrolled is told as cancelled.
+    pub(super) fn finish_join(
         &self,
         s: &mut TcpStream,
         spki: &[u8],
         name: &str,
         kind: &str,
         approved: &str,
+        asked: Option<u64>,
     ) -> io::Result<Record> {
         let (cert, rec) = match self.enrol(spki, name, kind) {
             Ok(r) => r,
@@ -382,12 +385,18 @@ impl Authority {
                 if e.kind() == io::ErrorKind::PermissionDenied {
                     let _ = proto::send(s, &join_status("denied").to_xml());
                 }
+                // (The request is gone, and nothing said so.)
+                if let Some(id) = asked {
+                    self.event(AuthorityEvent::JoinCancelled(id));
+                }
                 return Err(e);
             }
         };
+        // On the site from here on, also when the device has gone away and never gets its
+        // certificate: told before it is sent.
+        self.event(AuthorityEvent::Approved(self.enrolled(&rec)));
         proto::send(s, approved)?;
         proto::send(s, &format!(r#"<idn_cert cert="{}"/>"#, b64(&cert)))?;
-        self.event(AuthorityEvent::Approved(self.enrolled(&rec)));
         Ok(rec)
     }
 
@@ -482,6 +491,7 @@ impl Authority {
                     given.as_deref().unwrap_or(w.name),
                     w.kind,
                     approved,
+                    Some(id),
                 )?;
                 Ok(Some(rec))
             }
@@ -651,7 +661,7 @@ impl Authority {
         });
         let approved = join_status("approved").with_attr("by", "code").to_xml();
         if mode != idn_open_protocol::trust::JoinMode::CodeAndApproval {
-            self.finish_join(s, w.spki, w.name, w.kind, &approved)?;
+            self.finish_join(s, w.spki, w.name, w.kind, &approved, None)?;
             return Ok(());
         }
         // Code and approval: waits for an operator, for as long as a code lasts, the
@@ -689,7 +699,15 @@ impl Authority {
             }
             st.devices.push(rec.clone());
         }
-        self.save()?;
+        if let Err(e) = self.save() {
+            // Not kept, and its certificate goes to nobody: not on the list either. (It stood
+            // there as a machine of the site, and the next change saved it.)
+            let mut st = self.0.lists.lock_ok();
+            st.devices.retain(|r| r.info.serial != rec.info.serial);
+            // (Another change may have saved it meanwhile.)
+            st.unsaved = true;
+            return Err(e);
+        }
         // The site's device count, to those watching the directory.
         self.directory_changed(Vec::new(), 0);
         Ok((cert, rec))

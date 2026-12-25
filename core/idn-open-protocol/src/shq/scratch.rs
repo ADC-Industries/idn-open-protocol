@@ -1,11 +1,12 @@
 //! Canvas buffers freed by the last pictures, taken again by the next: a 2160p picture
 //! is about 17 MB of canvas, and allocated afresh each time it was mapped, zeroed by the
 //! kernel page by page and handed back (4,300 page faults a picture; about half of a
-//! receiver's CPU). Bounded: at most 64 buffers and 512 MB.
+//! receiver's CPU). Bounded: at most 64 buffers and 512 MB, let go once nothing took one
+//! for a while ([`watch`]).
 
 use idn_common::sync::LockOk as _;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const MAX_BUFFERS: usize = 64;
 const MAX_BYTES: usize = 512 << 20;
@@ -61,6 +62,8 @@ impl<T: Copy + Default> Pool<T> {
             // biggest pictures in use (a 2160p input's planes, not a preview's).
             free[i] = v;
         }
+        drop(free);
+        watch();
     }
 
     /// A buffer of `n` values (the smallest kept one that is big enough). `overwritten`:
@@ -79,7 +82,10 @@ impl<T: Copy + Default> Pool<T> {
                 .map(|(i, _)| i);
             best.map(|i| free.swap_remove(i))
         };
-        let mut v = found.unwrap_or_else(|| Vec::with_capacity(n));
+        // None kept: new memory, zero from the system (not written over once more here).
+        let Some(mut v) = found else {
+            return vec![T::default(); n];
+        };
         if overwritten {
             // As it is; a recycled picture's plane (its visible size) grows by its
             // padding rows, only those set.
@@ -143,6 +149,64 @@ impl<T: Copy + Default> Pool<T> {
         while free.len() > MAX_BUFFERS || free.iter().map(size).sum::<usize>() > MAX_BYTES {
             free.remove(0);
         }
+        drop(free);
+        watch();
+    }
+
+    /// Lets every kept buffer go when none was taken for [`IDLE`] by `now` (as
+    /// [`now_ms`]); whether that is so.
+    fn let_go_idle(&self, now: u64) -> bool {
+        if now.saturating_sub(self.last_take.load(Ordering::Relaxed)) <= IDLE {
+            return false;
+        }
+        // (Freed after the lock.)
+        let old = std::mem::take(&mut *self.free.lock_ok());
+        drop(old);
+        true
+    }
+
+    fn is_empty(&self) -> bool {
+        self.free.lock_ok().is_empty()
+    }
+}
+
+/// Whether the thread of [`watch`] runs.
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// Sees to it that kept buffers go once pictures stop: a thread, one for all pools, there
+/// only while they are in use. (They went when a later buffer was handed back: after the
+/// last input closed none was, and up to 512 MB a pool stayed for the program's life.)
+/// Called after a buffer was kept; one atomic read while the thread runs.
+fn watch() {
+    if WATCHED.load(Ordering::Relaxed) || WATCHED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("idn-spare-memory".into())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(IDLE));
+                let now = now_ms();
+                // (Every pool asked, whatever the others say.)
+                let idle = BYTES.let_go_idle(now)
+                    & WORDS.let_go_idle(now)
+                    & BLOCKS.let_go_idle(now)
+                    & VALUES.let_go_idle(now);
+                if !idle {
+                    continue;
+                }
+                WATCHED.store(false, Ordering::Release);
+                // One kept since, by a thread that still saw this one running: go on,
+                // unless another was started for it.
+                let empty =
+                    BYTES.is_empty() && WORDS.is_empty() && BLOCKS.is_empty() && VALUES.is_empty();
+                if empty || WATCHED.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+            }
+        });
+    if spawned.is_err() {
+        WATCHED.store(false, Ordering::Release);
     }
 }
 
@@ -151,3 +215,39 @@ pub(super) static WORDS: Pool<u16> = Pool::new();
 /// Coefficient pictures' block tables and values ([`CoefPicture`](super::CoefPicture)).
 pub(super) static BLOCKS: Pool<u32> = Pool::new();
 pub(super) static VALUES: Pool<i16> = Pool::new();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_buffers_are_let_go() {
+        let pool: Pool<u8> = Pool::new();
+        let (a, b) = (pool.take(1 << 20, true), pool.take(1 << 20, true));
+        pool.give(a);
+        pool.recycle(b);
+        assert_eq!(pool.free.lock_ok().len(), 2);
+        // In use a moment ago: kept.
+        let taken = pool.last_take.load(Ordering::Relaxed);
+        assert!(!pool.let_go_idle(taken + IDLE));
+        assert_eq!(pool.free.lock_ok().len(), 2);
+        // No picture for longer: let go, with nothing handed back.
+        assert!(pool.let_go_idle(taken + IDLE + 1));
+        assert!(pool.is_empty());
+        // And in use again as before.
+        let c = pool.take(1 << 20, true);
+        pool.give(c);
+        assert!(!pool.is_empty());
+    }
+
+    #[test]
+    fn a_new_buffer_is_default_values_of_the_length_asked() {
+        let pool: Pool<u16> = Pool::new();
+        assert_eq!(pool.take(1000, true), vec![0; 1000]);
+        pool.give(vec![7; 2000]);
+        // A kept one as it is, cut to the length; or cleared when asked.
+        assert_eq!(pool.take(1000, true), vec![7; 1000]);
+        pool.give(vec![7; 2000]);
+        assert_eq!(pool.take(1500, false), vec![0; 1500]);
+    }
+}

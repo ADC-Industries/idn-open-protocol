@@ -1,6 +1,7 @@
 //! The track files: WAVs written (their format) and read, and markers after the sound.
 
 use super::*;
+use idn_common::wav::{WavChunks, WavFmt, marker_chunk_at, said_data};
 
 /// A mono WAV being written, its header kept true as it grows.
 pub(super) type WavOut = WavWriter<BufWriter<File>>;
@@ -69,82 +70,44 @@ impl WavIn {
     pub fn open(path: &Path) -> io::Result<WavIn> {
         let bad = |m: &str| idn_common::err::invalid_data(format!("{}: {m}", path.display()));
         let mut f = io::BufReader::with_capacity(1 << 18, File::open(path)?);
-        let mut head = [0u8; 12];
-        f.read_exact(&mut head)?;
-        if &head[..4] != b"RIFF" || &head[8..12] != b"WAVE" {
-            return Err(bad("not a WAV file"));
-        }
-        let (mut fmt, mut at) = (None, 12u64);
-        loop {
-            let mut ch = [0u8; 8];
-            if f.read_exact(&mut ch).is_err() {
+        let mut w = WavChunks::open(&mut f)?.ok_or_else(|| bad("not a WAV file"))?;
+        let mut fmt = None;
+        let data = loop {
+            let Ok(Some(c)) = w.chunk() else {
                 return Err(bad("no data"));
-            }
-            let len = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]) as u64;
-            at += 8;
-            match &ch[..4] {
+            };
+            match &c.id {
                 b"fmt " => {
                     // (A format chunk is a few dozen bytes: a file's claim of more isn't
                     // allocated.)
-                    if len > 1024 {
+                    if c.len > 1024 {
                         return Err(bad("a format chunk too long"));
                     }
-                    let mut b = vec![0u8; len as usize];
-                    f.read_exact(&mut b)?;
-                    if b.len() < 16 {
-                        return Err(bad("a short format"));
-                    }
-                    let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
-                    let mut format = u16_at(0);
-                    // WAVE_FORMAT_EXTENSIBLE: the sub-format's first two bytes.
-                    if format == 0xFFFE && b.len() >= 26 {
-                        format = u16_at(24);
-                    }
-                    fmt = Some((
-                        format,
-                        u16_at(2),
-                        u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
-                        u16_at(14),
-                    ));
-                    if len % 2 == 1 {
-                        f.seek(SeekFrom::Current(1))?;
-                    }
-                    at += len + len % 2;
+                    let b = w.contents(&c, c.len)?;
+                    fmt = Some(WavFmt::of(&b).ok_or_else(|| bad("a short format"))?);
                 }
-                b"data" => {
-                    let (format, channels, rate, bits) =
-                        fmt.ok_or_else(|| bad("data before its format"))?;
-                    if !matches!((format, bits), (1, 16) | (1, 24) | (1, 32) | (3, 32))
-                        || channels == 0
-                    {
-                        return Err(bad("not 16/24/32-bit PCM or 32-bit float"));
-                    }
-                    let frame = channels as u64 * bits as u64 / 8;
-                    // A file still being written (or cut short) says less, or 0 / ~0.
-                    let size = f.get_ref().metadata()?.len().saturating_sub(at);
-                    let len = if len == 0 || len == 0xFFFF_FFFF || len > size {
-                        size
-                    } else {
-                        len
-                    };
-                    return Ok(WavIn {
-                        file: f,
-                        path: path.to_owned(),
-                        channels,
-                        rate,
-                        format,
-                        bits,
-                        data_at: at,
-                        frames: len / frame,
-                        pos: 0,
-                    });
-                }
-                _ => {
-                    f.seek(SeekFrom::Current((len + len % 2) as i64))?;
-                    at += len + len % 2;
-                }
+                b"data" => break c,
+                _ => {}
             }
+        };
+        let fmt = fmt.ok_or_else(|| bad("data before its format"))?;
+        if fmt.pcm().is_none() || fmt.channels == 0 {
+            return Err(bad("not 16/24/32-bit PCM or 32-bit float"));
         }
+        // A file still being written (or cut short) says less, or 0 / ~0.
+        let size = f.get_ref().metadata()?.len().saturating_sub(data.at);
+        // (The file is at its first sample now.)
+        Ok(WavIn {
+            file: f,
+            path: path.to_owned(),
+            channels: fmt.channels,
+            rate: fmt.rate,
+            format: fmt.tag,
+            bits: fmt.bits,
+            data_at: data.at,
+            frames: said_data(data.len, size).unwrap_or(size) / fmt.frame(),
+            pos: 0,
+        })
     }
 
     /// One frame, bytes.
@@ -203,23 +166,16 @@ pub(super) fn frames_now(path: &Path, data_at: u64, frame: u64, by_size: bool) -
     let mut b = [0u8; 4];
     f.seek(SeekFrom::Start(data_at.saturating_sub(4)))?;
     f.read_exact(&mut b)?;
-    let said = u64::from(u32::from_le_bytes(b));
-    let told = said != 0 && said != 0xFFFF_FFFF && said <= size;
-    let bytes = if !by_size {
-        if told { said } else { size }
-    } else if told && said < size && marker_chunk_at(&mut f, data_at + said + said % 2) {
+    let bytes = match said_data(u32::from_le_bytes(b), size) {
+        Some(said) if !by_size => said,
         // (Its desk finished it and is writing its markers into it: its header is true.)
-        said
-    } else {
-        size
+        Some(said)
+            if said < size
+                && marker_chunk_at(&mut f, data_at + said + said % 2).unwrap_or(false) =>
+        {
+            said
+        }
+        _ => size,
     };
     Ok(bytes / frame.max(1))
-}
-
-/// Whether a marker chunk (`cue `, `LIST`) starts at `at` in `f`.
-pub(super) fn marker_chunk_at(f: &mut File, at: u64) -> bool {
-    let mut id = [0u8; 4];
-    f.seek(SeekFrom::Start(at)).is_ok()
-        && f.read_exact(&mut id).is_ok()
-        && matches!(&id, b"cue " | b"LIST")
 }

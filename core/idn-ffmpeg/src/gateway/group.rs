@@ -676,7 +676,7 @@ impl Group {
                     (Some(pic), Some(hand))
                         if f.planes.first().is_some_and(|p| p.data.is_empty()) =>
                     {
-                        match read_back(f, pic, hand, &st.down) {
+                        match crate::gpu_planes::read_back(&f.planes, pic, hand, &st.down) {
                             Ok(r) => Arc::new(r),
                             Err(e) => {
                                 log(&format!("gateway: reading a picture back: {e}"));

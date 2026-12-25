@@ -361,6 +361,12 @@ impl Outbox {
         })
     }
 
+    /// The last sequence number given: what is queued later has a higher one.
+    pub(crate) fn last_seq(&self) -> io::Result<u64> {
+        let seq = self.db()?.read(|r| r.get(COUNTS, "seq"))?;
+        Ok(seq.unwrap_or(0))
+    }
+
     /// The queue's size in bytes.
     pub fn bytes(&self) -> u64 {
         self.db()

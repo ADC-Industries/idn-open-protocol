@@ -21,26 +21,20 @@
 use idn_open_protocol::api::{
     AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig,
 };
+use idn_voice_audio::feed::{Event, Feed};
+use idn_voice_audio::message::{
+    ClientMessage, DEFAULT_LIMITS, Frames, JitterLimits, ServerMessage, TalkerEntry,
+};
 use idn_voice_audio::{AudioFrame, Limiter, Talker, TalkerPolicy};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io;
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tungstenite::Message;
-use tungstenite::stream::MaybeTlsStream;
-
-use idn_common::err::other as err;
-
-/// The Voice WebSocket as the programs hold it.
-pub(crate) type Socket = tungstenite::WebSocket<MaybeTlsStream<TcpStream>>;
 
 /// A talker's jitter buffer grows to this at most, ms, whatever the channel allows (a live
 /// desk input: late sound is worse than a gap).
 pub const OUT_MAX_MS: u32 = 300;
-/// The jitter settings when the server gave none, ms (the site's defaults, §V.13.8).
-const DEFAULT_LIMITS: (u32, u32) = (200, 2_000);
 /// A talker idle this long is forgotten (its decoder with it).
 const FORGET: Duration = Duration::from_secs(30);
 
@@ -51,7 +45,7 @@ struct Heard {
 }
 
 impl Heard {
-    fn new(limits: (u32, u32)) -> io::Result<Heard> {
+    fn new(limits: JitterLimits) -> io::Result<Heard> {
         Ok(Heard {
             // (Played as stereo: a mono talk on both sides, an IEM channel's stereo.)
             talker: Talker::new(false, true, limits, TalkerPolicy::DESK)?,
@@ -60,34 +54,27 @@ impl Heard {
     }
 }
 
-/// The jitter settings (start, max), ms, in a channel list entry; `None` without a start.
-fn limits_in(c: &serde_json::Value) -> Option<(u32, u32)> {
-    let start = c["jitter_start_ms"].as_u64()?.min(u64::from(u32::MAX)) as u32;
-    let max = c["jitter_max_ms"]
-        .as_u64()
-        .map_or(DEFAULT_LIMITS.1, |m| m.min(u64::from(u32::MAX)) as u32);
-    Some((start, max))
-}
-
 /// The jitter settings a Voice message gives: the site's (its `link` block: `hello`,
 /// `settings`, `link`) and each channel's (`hello`'s and `channels`' lists, by id).
 fn jitter_settings(
-    v: &serde_json::Value,
-    site: &mut (u32, u32),
-    each: &mut HashMap<u64, (u32, u32)>,
+    m: &ServerMessage,
+    site: &mut JitterLimits,
+    each: &mut HashMap<u64, JitterLimits>,
 ) {
-    if let Some(l) = limits_in(&v["link"]) {
-        *site = l;
-    }
-    if (v["t"] == "hello" || v["t"] == "channels")
-        && let Some(list) = v["channels"].as_array()
+    if let ServerMessage::Hello { jitter, .. }
+    | ServerMessage::Settings { jitter, .. }
+    | ServerMessage::Link { jitter } = m
+        && let Some(l) = jitter
     {
-        each.clear();
-        for c in list {
-            if let (Some(id), Some(l)) = (c["id"].as_u64(), limits_in(c)) {
-                each.insert(id, l);
-            }
-        }
+        *site = *l;
+    }
+    if let ServerMessage::Hello { channels, .. } | ServerMessage::Channels { channels } = m
+        && let Some(list) = channels
+    {
+        *each = list
+            .iter()
+            .filter_map(|c| Some((c.id, c.jitter?)))
+            .collect();
     }
 }
 
@@ -99,9 +86,9 @@ pub const OUT_START_MAX_MS: u32 = 40;
 /// maximum no more than [`OUT_MAX_MS`] and not below the start.
 fn effective(
     channel: Option<u64>,
-    site: (u32, u32),
-    each: &HashMap<u64, (u32, u32)>,
-) -> (u32, u32) {
+    site: JitterLimits,
+    each: &HashMap<u64, JitterLimits>,
+) -> JitterLimits {
     let (start, max) = channel.and_then(|c| each.get(&c).copied()).unwrap_or(site);
     // (The desk is on the site's network: started at most `OUT_START_MAX_MS`, grown by
     // itself when the network needs it, not at a handset's start.)
@@ -119,92 +106,6 @@ const FAREWELL: Duration = Duration::from_millis(150);
 /// The longest `<idn_talkers>` element sent: receivers drop longer ones (§E.30), so the
 /// names that would pass it are left out.
 const TALKERS_MOST: usize = 4096;
-
-/// The frame length `frame_ms` in a Voice message or a channel list entry, ms: 10 or 20;
-/// `None` without one.
-fn frame_ms(v: &serde_json::Value) -> Option<u32> {
-    match v["frame_ms"].as_u64() {
-        Some(10) => Some(10),
-        Some(20) => Some(20),
-        _ => None,
-    }
-}
-
-/// The frame lengths sound is coded in (§V.8): the site's (`frame_ms` at the top of
-/// `hello` and `settings`) and each channel's (its own mode's, else the site's: `frame_ms`
-/// in `hello`'s and `channels`' lists, by id). Packets of either length are decoded by
-/// their own; this is the length to code (an IEM feed) and to send blocks in (voice-out).
-pub(crate) struct Frames {
-    site: u32,
-    each: HashMap<u64, u32>,
-}
-
-impl Frames {
-    /// 20 ms (the standard mode) until a message says otherwise.
-    pub(crate) fn new() -> Frames {
-        Frames {
-            site: 20,
-            each: HashMap::new(),
-        }
-    }
-
-    /// What a server message says of them.
-    pub(crate) fn learn(&mut self, v: &serde_json::Value) {
-        if (v["t"] == "hello" || v["t"] == "settings")
-            && let Some(f) = frame_ms(v)
-        {
-            self.site = f;
-        }
-        if (v["t"] == "hello" || v["t"] == "channels")
-            && let Some(list) = v["channels"].as_array()
-        {
-            self.each = list
-                .iter()
-                .filter_map(|c| Some((c["id"].as_u64()?, frame_ms(c)?)))
-                .collect();
-        }
-    }
-
-    /// Channel `channel`'s frame length (not known or not listed: the site's), ms.
-    pub(crate) fn of(&self, channel: Option<u64>) -> u32 {
-        channel
-            .and_then(|c| self.each.get(&c).copied())
-            .unwrap_or(self.site)
-    }
-}
-
-/// This program's channel from its `hello` (the first it joined), if there.
-pub(crate) fn hello_channel(hello: &serde_json::Value) -> Option<u64> {
-    hello["joined"].as_array()?.first()?["channel"].as_u64()
-}
-
-/// Waits up to 3 s for the server's `hello` (the messages before it are only looked at
-/// for their frame length) and returns it; `None` if it didn't come in time.
-pub(crate) fn wait_hello(ws: &mut Socket) -> io::Result<Option<serde_json::Value>> {
-    let until = Instant::now() + Duration::from_secs(3);
-    if let MaybeTlsStream::Plain(s) = ws.get_ref() {
-        s.set_read_timeout(Some(Duration::from_millis(100)))?;
-    }
-    while Instant::now() < until {
-        match ws.read() {
-            Ok(Message::Text(t)) => {
-                let v: serde_json::Value = serde_json::from_str(&t).unwrap_or_default();
-                if v["t"] == "hello" {
-                    return Ok(Some(v));
-                }
-            }
-            Ok(Message::Close(_)) => return Err(err("the server closed the connection")),
-            Ok(_) => {}
-            Err(tungstenite::Error::Io(e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            Err(e) => return Err(err(e)),
-        }
-    }
-    Ok(None)
-}
 
 /// The `<idn_talkers>` element for `talkers` (§E.30), each (name, lasting id): a
 /// `<talker name="…" id="…"/>`, both escaped as XML attributes, `id` left out where the
@@ -236,9 +137,6 @@ pub(crate) fn talkers_xml(talkers: &[(String, Option<String>)]) -> String {
     x
 }
 
-/// A talker as a `talkers` message gives it: (sid, name, lasting key).
-type Talking = (u64, String, Option<String>);
-
 /// Text as an XML attribute value (in double quotes): the five markup characters as
 /// entities, and control characters (which XML 1.0 can't carry) as spaces.
 fn attr_escape(s: &str) -> String {
@@ -257,72 +155,44 @@ fn attr_escape(s: &str) -> String {
     o
 }
 
-/// Who talks, from a `talkers` message (`{"t":"talkers","channel":c,"talkers":
-/// [{"sid","name","key"}]}`) for channel `ours` (any channel while it isn't known yet), in
-/// the server's order: (sid, name, lasting key; `None` where null, empty or not given);
-/// `None` for another channel's or a message that isn't one.
-fn talkers_of(v: &serde_json::Value, ours: Option<u64>) -> Option<Vec<Talking>> {
-    if v["t"] != "talkers" {
-        return None;
-    }
-    if let Some(c) = ours
-        && v["channel"].as_u64() != Some(c)
-    {
-        return None;
-    }
-    Some(
-        v["talkers"]
-            .as_array()?
-            .iter()
-            .map(|t| {
-                (
-                    t["sid"].as_u64().unwrap_or(0),
-                    t["name"].as_str().unwrap_or("").to_owned(),
-                    t["key"]
-                        .as_str()
-                        .filter(|k| !k.is_empty())
-                        .map(str::to_owned),
-                )
-            })
-            .collect(),
-    )
-}
-
 /// Runs until `stop` or the connection ends: `url` the Voice WebSocket, `token` this
 /// program's, `name` the source's name. However it ends (stopped, the server's Close,
 /// the connection lost), `<idn_talkers/>` goes last: receivers don't keep showing who
 /// talked (§E.30.3; a receiver also forgets talkers not repeated for a while, for a
 /// program that dies without it).
 pub fn run(url: &str, token: &str, name: &str, stop: &AtomicBool) -> io::Result<()> {
-    let (mut ws, _) = tungstenite::connect(format!("{url}?feed={token}")).map_err(err)?;
+    let mut feed = Feed::connect(url, token)?;
     let publisher = Publisher::new(PublisherConfig::default())?;
     let out = Output::new(&publisher, OutputConfig::new(name))?;
-    let r = serve(&mut ws, &out, stop);
+    let r = serve(&mut feed, &out, stop);
     if out.send_metadata(&talkers_xml(&[])).is_ok() {
         std::thread::sleep(FAREWELL);
     }
     if r.is_ok() {
-        let _ = ws.close(None);
+        feed.close();
     }
     r
 }
 
 /// The channel's sound and talkers on `out` until `stop` or the connection ends.
-fn serve(ws: &mut Socket, out: &Output, stop: &AtomicBool) -> io::Result<()> {
+fn serve(feed: &mut Feed, out: &Output, stop: &AtomicBool) -> io::Result<()> {
     // The frame lengths from the hello; this program's channel from it, or from the
     // `joined` the server sends when it puts the program in its channel (after the hello).
-    let hello = wait_hello(ws)?;
-    let mut frames = Frames::new();
+    let hello = feed.wait_hello()?;
+    let mut frames = Frames::default();
     if let Some(h) = &hello {
         frames.learn(h);
     }
-    let mut channel: Option<u64> = hello.as_ref().and_then(hello_channel);
+    let mut channel: Option<u64> = match &hello {
+        Some(ServerMessage::Hello { joined, .. }) => *joined,
+        _ => None,
+    };
     let mut frame = frames.of(channel);
     // Each talker by (kind, talker): a talk (1) and an IEM channel's sound (3, talker 0).
     let mut talkers: HashMap<(u8, u32), Heard> = HashMap::new();
     // The jitter settings: the site's, each channel's, and those the talkers keep to now.
     let mut site_limits = DEFAULT_LIMITS;
-    let mut each_limits: HashMap<u64, (u32, u32)> = HashMap::new();
+    let mut each_limits: HashMap<u64, JitterLimits> = HashMap::new();
     if let Some(h) = &hello {
         jitter_settings(h, &mut site_limits, &mut each_limits);
     }
@@ -330,7 +200,7 @@ fn serve(ws: &mut Socket, out: &Output, stop: &AtomicBool) -> io::Result<()> {
     let mut limiter = Limiter::default();
     // Who talks (sid, name, key) as the server last said; the element for them, and the
     // one last sent and when.
-    let mut talking: Vec<Talking> = Vec::new();
+    let mut talking: Vec<TalkerEntry> = Vec::new();
     let mut talkers_now = talkers_xml(&[]);
     let mut sent_talkers: Option<(String, Instant)> = None;
     // When the next block is due: one frame after the last, by the clock.
@@ -340,16 +210,14 @@ fn serve(ws: &mut Socket, out: &Output, stop: &AtomicBool) -> io::Result<()> {
         let period = Duration::from_millis(u64::from(frame));
         // Plain WebSocket: woken by a packet, or when the next block is due (at least
         // 1 ms: a zero timeout is refused); not every few ms in between.
-        if let MaybeTlsStream::Plain(s) = ws.get_ref() {
-            let wait = due
-                .saturating_duration_since(Instant::now())
-                .clamp(Duration::from_millis(1), period);
-            s.set_read_timeout(Some(wait))?;
-        }
-        match ws.read() {
+        feed.set_wait(
+            due.saturating_duration_since(Instant::now())
+                .clamp(Duration::from_millis(1), period),
+        )?;
+        match feed.recv()? {
             // Sound, either packet length (the browser's 20 ms beside 10 ms clients): each
             // packet says its own.
-            Ok(Message::Binary(b)) => {
+            Event::Sound(b) => {
                 if let Some(f) = AudioFrame::parse(&b)
                     && !f.packet.is_empty()
                     && (f.kind == 1 || f.kind == 3)
@@ -362,18 +230,19 @@ fn serve(ws: &mut Socket, out: &Output, stop: &AtomicBool) -> io::Result<()> {
                     t.last = Instant::now();
                 }
             }
-            Ok(Message::Text(t)) => {
-                let v: serde_json::Value = serde_json::from_str(&t).unwrap_or_default();
-                if v["t"] == "joined" && channel.is_none() {
-                    channel = v["channel"].as_u64();
+            Event::Message { message, .. } => {
+                if let ServerMessage::Joined { channel: c } = &message
+                    && channel.is_none()
+                {
+                    channel = *c;
                 }
                 // The channel's (or the site's) frame length changed: the blocks follow
                 // from the next one.
-                frames.learn(&v);
+                frames.learn(&message);
                 frame = frames.of(channel);
                 // The jitter settings changed (the latency mode, the channel's own): the
                 // talkers' buffers keep to the new ones.
-                jitter_settings(&v, &mut site_limits, &mut each_limits);
+                jitter_settings(&message, &mut site_limits, &mut each_limits);
                 let now = effective(channel, site_limits, &each_limits);
                 if now != limits {
                     limits = now;
@@ -381,25 +250,19 @@ fn serve(ws: &mut Socket, out: &Output, stop: &AtomicBool) -> io::Result<()> {
                         t.talker.set_limits(limits.0, limits.1);
                     }
                 }
-                if let Some(t) = talkers_of(&v, channel)
+                if let Some(t) = message.talkers_in(channel)
                     && t != talking
                 {
-                    talking = t;
+                    talking = t.to_vec();
                     let who: Vec<(String, Option<String>)> = talking
                         .iter()
-                        .map(|(_, n, k)| (n.clone(), k.clone()))
+                        .map(|t| (t.name.clone(), t.key.clone()))
                         .collect();
                     talkers_now = talkers_xml(&who);
                 }
             }
-            Ok(Message::Close(_)) => return Ok(()),
-            Ok(_) => {}
-            Err(tungstenite::Error::Io(e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            Err(e) => return Err(err(e)),
+            Event::Closed => return Ok(()),
+            Event::Nothing => {}
         }
         // Who talks, on its Output: when it changes, and again every 2 s.
         let send = match &sent_talkers {
@@ -430,8 +293,7 @@ fn serve(ws: &mut Socket, out: &Output, stop: &AtomicBool) -> io::Result<()> {
             talkers.retain(|_, t| t.last.elapsed() < FORGET || !t.talker.idle());
         }
         if pinged.elapsed() > Duration::from_secs(10) {
-            ws.send(Message::Text(r#"{"t":"ping"}"#.into()))
-                .map_err(err)?;
+            feed.send(ClientMessage::Ping)?;
             pinged = Instant::now();
         }
     }
@@ -475,69 +337,18 @@ mod tests {
         assert!(idn_open_protocol::xml::parse(&x).is_some());
     }
 
-    /// The talkers of this program's channel are taken, another channel's not; a message
-    /// of another kind is none; the frame length is 10 or 20 ms only.
-    #[test]
-    fn talkers_and_frames_from_messages() {
-        let m = json!({"t": "talkers", "channel": 4,
-            "talkers": [{"sid": 7, "name": "Alice", "key": "alice"},
-                        {"sid": 9, "name": "Bob", "key": "handset:3"},
-                        {"sid": 11, "name": "Visitor (guest)", "key": null}]});
-        assert_eq!(
-            talkers_of(&m, Some(4)),
-            Some(vec![
-                (7, "Alice".to_owned(), Some("alice".to_owned())),
-                (9, "Bob".to_owned(), Some("handset:3".to_owned())),
-                (11, "Visitor (guest)".to_owned(), None),
-            ])
-        );
-        // A server that gives no key: the names alone.
-        let old = json!({"t": "talkers", "channel": 4,
-            "talkers": [{"sid": 7, "name": "Alice"}]});
-        assert_eq!(
-            talkers_of(&old, Some(4)),
-            Some(vec![(7, "Alice".to_owned(), None)])
-        );
-        assert_eq!(talkers_of(&m, None).map(|t| t.len()), Some(3));
-        assert_eq!(talkers_of(&m, Some(5)), None);
-        assert_eq!(talkers_of(&json!({"t": "hello"}), Some(4)), None);
-        let empty = json!({"t": "talkers", "channel": 4, "talkers": []});
-        assert_eq!(talkers_of(&empty, Some(4)), Some(Vec::new()));
-        assert_eq!(frame_ms(&json!({"t": "hello", "frame_ms": 10})), Some(10));
-        assert_eq!(frame_ms(&json!({"t": "hello", "frame_ms": 20})), Some(20));
-        assert_eq!(frame_ms(&json!({"t": "hello", "frame_ms": 15})), None);
-        assert_eq!(frame_ms(&json!({"t": "hello"})), None);
-    }
-
-    /// The frame length: the channel's own where its list entry gives one, else the
-    /// site's; a talk's `talking` or another message's `frame_ms` changes nothing.
-    #[test]
-    fn frames_per_channel() {
-        let mut f = Frames::new();
-        assert_eq!(f.of(None), 20);
-        let hello = json!({"t": "hello", "frame_ms": 20, "joined": [{"channel": 4}],
-            "channels": [{"id": 4, "frame_ms": 10}, {"id": 5}]});
-        f.learn(&hello);
-        assert_eq!(hello_channel(&hello), Some(4));
-        assert_eq!((f.of(Some(4)), f.of(Some(5)), f.of(None)), (10, 20, 20));
-        f.learn(&json!({"t": "talking", "on": true, "frame_ms": 20}));
-        assert_eq!(f.of(Some(4)), 10);
-        f.learn(&json!({"t": "settings", "frame_ms": 10}));
-        // (5 listed without a length of its own: the site's.)
-        assert_eq!((f.of(Some(4)), f.of(Some(5)), f.of(None)), (10, 10, 10));
-        f.learn(&json!({"t": "channels", "channels": [{"id": 4, "frame_ms": 20}]}));
-        assert_eq!((f.of(Some(4)), f.of(Some(5))), (20, 10));
-    }
-
     /// The jitter settings: the channel's own where the channel list gives it, else the
     /// site's; the maximum within OUT_MAX_MS.
     #[test]
     fn jitter_settings_from_messages() {
         let mut site = DEFAULT_LIMITS;
         let mut each = HashMap::new();
-        let hello = json!({"t": "hello", "link": {"jitter_start_ms": 20, "jitter_max_ms": 2000},
+        let read = |v: serde_json::Value| ServerMessage::from_json(&v);
+        let hello = read(
+            json!({"t": "hello", "link": {"jitter_start_ms": 20, "jitter_max_ms": 2000},
             "channels": [{"id": 4, "jitter_start_ms": 60, "jitter_max_ms": 250},
-                         {"id": 5, "jitter_start_ms": 20, "jitter_max_ms": 2000}]});
+                         {"id": 5, "jitter_start_ms": 20, "jitter_max_ms": 2000}]}),
+        );
         jitter_settings(&hello, &mut site, &mut each);
         assert_eq!(site, (20, 2000));
         // (Started at most OUT_START_MAX_MS: the desk's feed.)
@@ -545,7 +356,7 @@ mod tests {
         assert_eq!(effective(Some(5), site, &each), (20, OUT_MAX_MS));
         assert_eq!(effective(None, site, &each), (20, OUT_MAX_MS));
         let settings =
-            json!({"t": "settings", "link": {"jitter_start_ms": 200, "jitter_max_ms": 2000}});
+            read(json!({"t": "settings", "link": {"jitter_start_ms": 200, "jitter_max_ms": 2000}}));
         jitter_settings(&settings, &mut site, &mut each);
         assert_eq!(
             effective(Some(9), site, &each),

@@ -2,9 +2,10 @@
 //! (mono, 24 kbit/s, in-band FEC: [`EncoderConfig::handset`]), a Voice feed's sound
 //! (stereo, low delay, constrained VBR: [`EncoderConfig::feed`]), the desk's IEM flow (its
 //! own settings, in idn-iem). A decoder takes packets of any length (each by its own
-//! duration, [`packet_samples`]), conceals a lost frame and rebuilds one from the next
-//! packet's FEC.
+//! duration, [`packet_samples`](crate::ogg::packet_samples)), conceals a lost frame and
+//! rebuilds one from the next packet's FEC.
 
+use crate::ogg::MAX_PACKET_SAMPLES;
 use opusic_c::{Application, Bitrate, Channels, InbandFec, SampleRate, Signal};
 use std::io;
 
@@ -13,8 +14,6 @@ pub const HANDSET_BITRATE: u32 = 24_000;
 /// The rates the encoder takes as they are, Hz (any other is converted to 48 kHz first,
 /// by whoever feeds it).
 pub const ENCODER_RATES: [u32; 5] = [8_000, 12_000, 16_000, 24_000, 48_000];
-/// A packet's longest, samples a channel at 48 kHz: 120 ms.
-pub const MAX_PACKET_SAMPLES: usize = 5_760;
 /// The room for one coded packet, bytes (a 20 ms frame is at most 1275, RFC 6716 §3.2.1).
 const PACKET_ROOM: usize = 4_000;
 
@@ -256,28 +255,6 @@ impl StreamEncoder {
     }
 }
 
-/// An Opus packet's duration in samples at 48 kHz, from its table-of-contents byte (RFC
-/// 6716 §3.1): its frames' length times their count. `None` for a packet that isn't one
-/// (empty, or a count past 120 ms).
-pub fn packet_samples(p: &[u8]) -> Option<usize> {
-    let toc = *p.first()?;
-    let config = toc >> 3;
-    // Each frame's length at 48 kHz: SILK 10/20/40/60 ms, hybrid 10/20 ms, CELT
-    // 2.5/5/10/20 ms.
-    let frame = match config {
-        0..=11 => [480, 960, 1_920, 2_880][(config % 4) as usize],
-        12..=15 => [480, 960][(config % 2) as usize],
-        _ => [120, 240, 480, 960][(config % 4) as usize],
-    };
-    let frames = match toc & 3 {
-        0 => 1,
-        1 | 2 => 2,
-        _ => (*p.get(1)? & 0x3f) as usize,
-    };
-    let n = frame * frames;
-    (n > 0 && n <= MAX_PACKET_SAMPLES).then_some(n)
-}
-
 /// Decodes one stream at 48 kHz.
 pub struct Decoder {
     dec: opusic_c::Decoder,
@@ -351,8 +328,8 @@ impl Decoder {
     }
 
     /// A frame of `out.len()` mono samples (a stereo stream mixed down), as [`decode`]
-    /// says (`out` as long as the packet, [`packet_samples`]; for FEC or concealment as
-    /// long as the frame lost). Whatever the packet held beyond `out` is dropped, and
+    /// says (`out` as long as the packet, [`packet_samples`](crate::ogg::packet_samples);
+    /// for FEC or concealment as long as the frame lost). Whatever the packet held beyond `out` is dropped, and
     /// `out` past what it held is silence.
     ///
     /// [`decode`]: Decoder::decode
@@ -409,6 +386,7 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ogg::packet_samples;
 
     /// Speech-like sound (a gliding voiced pitch, its level rising and falling) through
     /// the handset's coding; a lost frame rebuilt from the next packet's FEC comes back

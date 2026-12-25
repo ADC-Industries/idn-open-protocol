@@ -22,32 +22,56 @@ pub(super) fn whole_cue(v: &mut Value, own: Option<&crate::show::Cue>, all: &[cr
     whole_addresses(v, &all.iter().map(crate::show::Cue::to_json).collect());
 }
 
+/// The shows saved by name (`shows.json`).
+/// (One that can't be read is set aside and said, not saved over with the one show
+/// saved next.)
+fn shows_in(store: &store::Store) -> serde_json::Map<String, Value> {
+    store
+        .value(SHOWS_FILE)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// The Planning Center token, if one is kept.
+fn pco_in(store: &store::Store) -> Option<crate::show::Pco> {
+    let v = store.value(PCO_FILE)?;
+    Some(crate::show::Pco {
+        app_id: v["app_id"].as_str()?.to_owned(),
+        secret: v["secret"].as_str()?.to_owned(),
+    })
+}
+
 impl Service {
-    /// The shows saved by name (`shows.json`).
-    /// (One that can't be read is set aside and said, not saved over with the one show
-    /// saved next.)
+    /// The shows saved by name.
     pub(super) fn saved_shows(&self) -> serde_json::Map<String, Value> {
-        super::saved::load_saved_value(SHOWS_FILE)
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default()
+        shows_in(&self.store)
+    }
+
+    /// The names of the shows saved (a list), for the state.
+    pub(super) fn show_names(&self) -> Arc<Value> {
+        self.store.shown(SHOWS_FILE, |store| {
+            json!(shows_in(store).keys().collect::<Vec<_>>())
+        })
+    }
+
+    /// Whether a Planning Center token is kept, for the state.
+    pub(super) fn has_pco(&self) -> Arc<Value> {
+        self.store
+            .shown(PCO_FILE, |store| json!(pco_in(store).is_some()))
     }
 
     /// Puts `show` in place of the one here, in its file first, with the show held: a cue
     /// fired between the two wrote the old show over the new one's file.
     pub(super) fn new_show(&self, show: crate::show::Show) -> Result<(), String> {
         let mut r = self.show.lock_ok();
-        Self::write_state_file(SHOW_FILE, &show.to_json())?;
+        self.store.write(SHOW_FILE, &show.to_json())?;
         *r = crate::show::Runner::new(show);
         Ok(())
     }
 
     /// The Planning Center token, if one is kept.
     pub(super) fn pco(&self) -> Option<crate::show::Pco> {
-        let v = super::saved::load_saved_value(PCO_FILE)?;
-        Some(crate::show::Pco {
-            app_id: v["app_id"].as_str()?.to_owned(),
-            secret: v["secret"].as_str()?.to_owned(),
-        })
+        pco_in(&self.store)
     }
 
     /// Fires cue `k` of the show (§S.27): the switcher's own actions here and now, in
@@ -111,7 +135,7 @@ impl Service {
         // show never written over a newer one).
         {
             let r = self.show.lock_ok();
-            let _ = Self::write_state_file(SHOW_FILE, &r.show.to_json());
+            self.store.keep(SHOW_FILE, &r.show.to_json());
         }
         {
             // (Under cue `k` while the cues haven't moved since it fired.)
@@ -125,9 +149,10 @@ impl Service {
         self.show_changed();
         if !external.is_empty() {
             let (errors, version) = (self.show_errors.clone(), self.show_version.clone());
+            let local = self.local_cue_web;
             std::thread::spawn(move || {
                 for a in external {
-                    if let Err(e) = crate::show::run_external(&a) {
+                    if let Err(e) = crate::show::run_external(&a, local) {
                         let mut list = errors.lock_ok();
                         // Not kept once the cues have moved or the show was replaced: `k`
                         // may be another cue's place now. (Its answer was given already.)
@@ -144,11 +169,11 @@ impl Service {
 
     /// The show's `if_version` (if given) against its version now: a UI that read an
     /// older show doesn't write over another's edit.
-    pub(super) fn check_show_version(show: &crate::show::Show, v: &Value) -> Result<(), String> {
+    pub(super) fn check_show_version(r: &mut crate::show::Runner, v: &Value) -> Result<(), String> {
         match &v["if_version"] {
             Value::Null => Ok(()),
             want => {
-                let now = rules::show_version(show);
+                let now = r.version();
                 if want.as_u64() == Some(now) {
                     Ok(())
                 } else {
@@ -169,7 +194,7 @@ impl Service {
         edit: impl FnOnce(&mut Vec<(Option<usize>, crate::show::Cue)>) -> Result<Value, String>,
     ) -> Result<Value, String> {
         let mut r = self.show.lock_ok();
-        Self::check_show_version(&r.show, v)?;
+        Self::check_show_version(&mut r, v)?;
         let mut cues: Vec<_> = r
             .show
             .cues
@@ -187,13 +212,13 @@ impl Service {
             cues: cues.into_iter().map(|c| c.1).collect(),
             ..r.show.clone()
         };
-        Self::write_state_file(SHOW_FILE, &show.to_json())?;
+        self.store.write(SHOW_FILE, &show.to_json())?;
         r.rearrange(show, &old_of_new);
         // The cues' errors follow their cues (a removed cue's go).
         self.show_errors
             .lock_ok()
             .follow(|k| old_of_new.iter().position(|o| *o == Some(k)));
-        out["version"] = json!(rules::show_version(&r.show));
+        out["version"] = json!(r.version());
         Ok(out)
     }
 

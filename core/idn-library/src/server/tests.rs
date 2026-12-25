@@ -353,12 +353,19 @@ fn an_upload_cut_part_way_is_taken_up_again() {
 
     // The library's own side failing (no room): failed, not cut.
     let full = || own_side(io::Error::from(io::ErrorKind::StorageFull));
-    assert!(!is_cut(&full()));
-    assert!(is_cut(&io::Error::other("a QUIC stream reset")));
+    assert_eq!(state_after(&full()), "failed");
+    // However the way broke, and with the uploading program gone: a cut.
+    for e in [
+        io::Error::other("a QUIC stream reset"),
+        idn_open_protocol::fetch::final_answer(io::ErrorKind::NotFound, "no such file"),
+    ] {
+        assert_eq!(state_after(&e), "cut", "{e}");
+    }
     s.on_received(&info, Err(full()));
     assert_eq!(state()["state"], "failed");
     // A file that isn't the one offered isn't a cut either.
-    assert!(!is_cut(&io::Error::from(io::ErrorKind::InvalidData)));
+    let other = io::Error::from(io::ErrorKind::InvalidData);
+    assert_eq!(state_after(&other), "failed");
     drop(new);
     drop(s);
 }
@@ -880,18 +887,16 @@ fn hosted_copies_wait_retry_and_stop_at_close() {
     assert!(s.request(&peer, kinds::PROXY, long.as_bytes()).is_none());
 }
 
-/// Without ffmpeg on this machine: turning copies on says which program is missing,
-/// and so do the settings; none is attempted. (Nothing to check where ffmpeg is.)
+/// Without ffmpeg on this machine (or as if it had none): turning copies on says which
+/// program is missing, and so do the settings; none is attempted.
 #[test]
 fn a_missing_ffmpeg_is_named_when_copies_are_turned_on() {
-    if idn_common::paths::find_program("ffmpeg", true).is_some() {
-        return;
-    }
     let base = idn_common::testing::TempDir::new("lib-host-copies-noff");
     let dir = base.join("library");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("Talk.mp4"), b"a long talk").unwrap();
     let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+    s.work.no_programs.store(true, Ordering::Relaxed);
     s.set_prober(test_prober());
     let e = s.make_previews(true).unwrap_err();
     assert!(
@@ -1797,6 +1802,109 @@ fn an_item_put_aside_comes_back_as_itself_with_a_copy_s_file() {
     );
 }
 
+/// Files put aside together: what came of each is told in order, one that went with the item
+/// it was attached to is nobody's by its turn, and the note made for a stop is gone.
+#[test]
+fn files_are_put_aside_together() {
+    let base = idn_common::testing::TempDir::new("lib-aside-all");
+    let dir = base.join("library");
+    for f in ["film.mp4", "film.srt", "a.wav", "kept.wav"] {
+        put_with_time(&dir, f, f.as_bytes(), 1_000_000);
+    }
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let id = |f: &str| s.id_of(f).unwrap();
+    let (film, words, a, kept) = (id("film.mp4"), id("film.srt"), id("a.wav"), id("kept.wav"));
+    crate::filekinds::attach(&mut s.index.lock_ok(), &words, &film, "subtitle").unwrap();
+    s.index.lock_ok().items.get_mut(&kept).unwrap().protected = Some(index::Protected::default());
+    let files = [
+        ("film.mp4", false),
+        ("film.srt", false),
+        ("kept.wav", false),
+        ("a.wav", true),
+        ("none.wav", true),
+    ];
+    let r = s.put_aside_all(&files, "restore");
+    assert_eq!(r.len(), 5);
+    assert_eq!(
+        (&r[0], &r[1], &r[3], &r[4]),
+        (&Some(Ok(())), &None, &Some(Ok(())), &None)
+    );
+    let refused = r[2].clone().unwrap().unwrap_err();
+    assert!(refused.contains("protected"), "{refused}");
+    assert!(dir.join("kept.wav").exists() && !dir.join("a.wav").exists());
+    {
+        let ix = s.index.lock_ok();
+        assert!(ix.trash.contains_key(&film) && ix.trash.contains_key(&words));
+        assert!(!ix.trash.contains_key(&a) && ix.trash.len() == 3);
+        assert!(ix.gone.iter().any(|(e, ..)| e.id == a));
+    }
+    assert!(!dir.join(META_DIR).join("aside.json").exists());
+    // As the index's files have it too.
+    s.close().unwrap();
+    assert_eq!(Index::load(&dir).unwrap().trash.len(), 3);
+}
+
+/// A stop while files are put aside together, before the index is written: at the next open
+/// each one moved is listed in the trash, and each not moved is at its place, still itself.
+#[test]
+fn a_stop_while_files_are_put_aside_loses_none() {
+    for moved in 0..=2 {
+        let base = idn_common::testing::TempDir::new("lib-aside-stop");
+        let dir = base.join("library");
+        for (n, f) in ["film.mp4", "film.srt", "a.wav", "b.wav"]
+            .iter()
+            .enumerate()
+        {
+            put_with_time(&dir, f, f.as_bytes(), 1_000_000 + n as u64);
+        }
+        let s = LibraryServer::open(&dir, "Lib").unwrap();
+        let id = |f: &str| s.id_of(f).unwrap();
+        let (film, words, a, b) = (id("film.mp4"), id("film.srt"), id("a.wav"), id("b.wav"));
+        s.set_info(&a, "Said here", &[]).unwrap();
+        crate::filekinds::attach(&mut s.index.lock_ok(), &words, &film, "subtitle").unwrap();
+        s.close().unwrap();
+        // The film with its words, then `a`, then the stop: nothing written after the moves.
+        let files = [("film.mp4", false), ("a.wav", true), ("b.wav", true)];
+        let mut ix = Index::load(&dir).unwrap();
+        let (ids, noted) = ix.note_aside(&files, "restore");
+        noted.unwrap();
+        if moved > 0 {
+            ix.delete_in_use(&film, "restore", &film).unwrap();
+        }
+        if moved > 1 {
+            ix.put_aside_as("a.wav", "restore", ids[1].clone()).unwrap();
+        }
+        drop(ix);
+        let s = LibraryServer::open(&dir, "Lib").unwrap();
+        assert!(!dir.join(META_DIR).join("aside.json").exists());
+        assert_eq!(s.id_of("b.wav"), Some(b));
+        assert_eq!(s.id_of("film.mp4"), (moved < 1).then(|| film.clone()));
+        assert_eq!(s.id_of("film.srt"), (moved < 1).then(|| words.clone()));
+        assert_eq!(s.id_of("a.wav"), (moved < 2).then(|| a.clone()));
+        let listed = s.index.lock_ok().trash.len();
+        assert_eq!(listed, [0, 2, 3][moved]);
+        if moved > 0 {
+            // (Its words come back with it.)
+            assert_eq!(s.restore(&film).unwrap().path, "film.mp4");
+            assert_eq!(std::fs::read(dir.join("film.mp4")).unwrap(), b"film.mp4");
+            assert_eq!(s.id_of("film.srt"), Some(words));
+        }
+        if moved > 1 {
+            assert!(s.index.lock_ok().gone.iter().any(|(e, ..)| e.id == a));
+            let back = s.restore(&ids[1]).unwrap();
+            assert_eq!(
+                (back.path.as_str(), back.title.as_str()),
+                ("a.wav", "Said here")
+            );
+            assert_eq!(std::fs::read(dir.join("a.wav")).unwrap(), b"a.wav");
+        }
+        // Opened again: nothing is taken in twice.
+        s.close().unwrap();
+        let s = LibraryServer::open(&dir, "Lib").unwrap();
+        assert_eq!(s.index.lock_ok().trash.len(), 0);
+    }
+}
+
 /// A set changed while a restore's files are still coming keeps the items expected back:
 /// they are in it again once their files are here.
 #[test]
@@ -2007,4 +2115,197 @@ fn the_check_puts_items_right_in_the_background() {
     assert_eq!(it.sha256, index::sha256_of(&dir.join("a.mp4"), 0).ok());
     // Stopped when none runs: as it was.
     assert_eq!(s.check_stop()["state"], "done");
+}
+
+/// A program on the library's machine is told where an item's file is, by id (one merged
+/// into it too) and by library path, those of a folder indexed in place too; never one in the
+/// trash, away or outside its folder.
+#[test]
+fn a_program_here_is_told_where_an_items_file_is() {
+    let base = idn_common::testing::TempDir::new("lib-file-here");
+    let (dir, disk) = (base.join("library"), base.join("disk"));
+    for d in [dir.join("co"), disk.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(dir.join("co/a.mp4"), b"a video").unwrap();
+    std::fs::write(dir.join("away.mp4"), b"one that goes away").unwrap();
+    std::fs::write(disk.join("b.mp4"), b"another video").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    s.add_root("Disk", &disk).unwrap();
+    let ask = |v: Value| s.local(&v);
+    let a = s.id_of("co/a.mp4").unwrap();
+    s.index.lock_ok().put_alias("0a0a0a0a0a0a0a0a", &a);
+    for (path, at) in [
+        ("co/a.mp4", dir.join("co/a.mp4")),
+        ("@Disk/b.mp4", disk.join("b.mp4")),
+    ] {
+        let id = s.id_of(path).unwrap();
+        let file = at.canonicalize().unwrap();
+        let told = json!({"id": id, "path": path, "file": file.to_string_lossy()});
+        assert_eq!(ask(json!({"op": "file", "id": id})), Ok(told.clone()));
+        assert_eq!(ask(json!({"op": "file", "path": path})), Ok(told));
+    }
+    let merged = ask(json!({"op": "file", "id": "0a0a0a0a0a0a0a0a"})).unwrap();
+    assert_eq!(merged["id"], a.as_str());
+
+    let none = Err(NO_SUCH_ITEM.to_owned());
+    for v in [
+        json!({"op": "file"}),
+        json!({"op": "file", "id": "0123456789abcdef"}),
+        json!({"op": "file", "path": "co/none.mp4"}),
+        json!({"op": "file", "path": "co/../co/a.mp4"}),
+        json!({"op": "file", "path": dir.join("co/a.mp4").to_string_lossy()}),
+    ] {
+        assert_eq!(ask(v.clone()), none, "{v}");
+    }
+    assert!(ask(json!({"op": "file", "id": a, "folder": "co"})).is_err());
+    let away = s.id_of("away.mp4").unwrap();
+    std::fs::remove_file(dir.join("away.mp4")).unwrap();
+    let e = ask(json!({"op": "file", "id": away})).unwrap_err();
+    assert!(e.contains("isn't in the library's folder"), "{e}");
+    // A link put in its place since: what it leads to is not the library's.
+    #[cfg(unix)]
+    {
+        let out = base.join("private.mp4");
+        std::fs::write(&out, b"not the library's").unwrap();
+        std::os::unix::fs::symlink(&out, dir.join("away.mp4")).unwrap();
+        assert!(ask(json!({"op": "file", "id": away})).is_err());
+    }
+    s.delete(&a, "test", None).unwrap();
+    assert_eq!(ask(json!({"op": "file", "id": a})), none, "in the trash");
+    // Over the site there is no such request.
+    let peer = Peer {
+        fingerprint: "cd".repeat(32),
+        name: "BOOTH".into(),
+        kind: "app".into(),
+    };
+    let asked = json!({"path": "@Disk/b.mp4"}).to_string();
+    assert!(
+        s.request(&peer, "idn.library.file", asked.as_bytes())
+            .is_none()
+    );
+}
+
+/// A library with one item and a set of it, its facts read, closed again: the item's id.
+fn library_on_a_disk(dir: &Path) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("Talk.mp4"), b"a long talk").unwrap();
+    let s = LibraryServer::open(dir, "MyLibrary").unwrap();
+    let id = s.id_of("Talk.mp4").unwrap();
+    {
+        let mut facts = s.known.facts.lock_ok();
+        let mut ix = s.index.lock_ok();
+        let e = ix.get(&id).unwrap();
+        facts.insert(id.clone(), (e.size, e.mtime, json!({"duration": 5.0})));
+        s.work.facts_dirty.store(true, Ordering::Relaxed);
+        ix.sets.insert(
+            DISK_SET.into(),
+            index::Set {
+                id: DISK_SET.into(),
+                name: "Sunday".into(),
+                items: vec![id.clone()],
+                ..Default::default()
+            },
+        );
+        ix.top_sets.push(DISK_SET.into());
+        s.saved(&ix);
+    }
+    s.close().unwrap();
+    id
+}
+
+const DISK_SET: &str = "5e70000000000001";
+
+/// `s` holds the library [`library_on_a_disk`] made.
+fn holds_the_disks(s: &LibraryServer, id: &str) {
+    assert_eq!(s.id_of("Talk.mp4").as_deref(), Some(id));
+    assert!(s.known.facts.lock_ok().contains_key(id), "its facts");
+    let ix = s.index.lock_ok();
+    assert_eq!(ix.items.len(), 1);
+    assert_eq!(ix.sets()[DISK_SET].items, [id.to_owned()]);
+}
+
+/// The library's disk mounted after the library opened on its empty folder: the disk's own
+/// index is taken in, its items, sets and facts as they were, and still there at the next
+/// open.
+#[test]
+fn a_disk_mounted_after_the_open_keeps_its_library() {
+    let base = idn_common::testing::TempDir::new("lib-late-disk");
+    let (dir, disk) = (base.join("library"), base.join("disk"));
+    let id = library_on_a_disk(&disk);
+    let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+    let (_, at, _) = s.changes(0, Duration::ZERO);
+    std::fs::rename(&dir, base.join("under")).unwrap();
+    std::fs::rename(&disk, &dir).unwrap();
+    assert!(s.rescan());
+    holds_the_disks(&s, &id);
+    let (_, _, missed) = s.changes(at, Duration::ZERO);
+    assert!(missed, "the catalog is to be read again");
+    s.close().unwrap();
+    let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+    holds_the_disks(&s, &id);
+}
+
+/// The same with something saved in the folder before its disk was there: neither index is
+/// written into the other.
+#[test]
+fn a_disk_mounted_over_a_saved_index_keeps_its_library() {
+    let base = idn_common::testing::TempDir::new("lib-late-disk-saved");
+    let (dir, disk) = (base.join("library"), base.join("disk"));
+    let id = library_on_a_disk(&disk);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Early.mp4"), b"came in first").unwrap();
+    let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+    let early = s.id_of("Early.mp4").unwrap();
+    std::fs::rename(&dir, base.join("under")).unwrap();
+    std::fs::rename(&disk, &dir).unwrap();
+    let kept = std::fs::read(dir.join(META_DIR).join(index::INDEX_FILE)).unwrap();
+    {
+        // A change to the index held: not written over the disk's, nor beside it.
+        let mut ix = s.index.lock_ok();
+        assert_eq!(ix.folder_now().unwrap(), index::FolderNow::Another);
+        ix.items.get_mut(&early).unwrap().title = "First".into();
+        assert!(!s.saved_whether(&ix));
+        assert!(s.index_unsaved());
+        let now = std::fs::read(dir.join(META_DIR).join(index::INDEX_FILE)).unwrap();
+        assert!(now == kept);
+        assert!(!dir.join(META_DIR).join(index::JOURNAL_FILE).exists());
+    }
+    s.rescan();
+    holds_the_disks(&s, &id);
+    assert!(s.item(&early).is_none());
+    assert!(!s.index_unsaved(), "written again");
+}
+
+/// The library's disk gone while it runs, its folder empty: the items stay, nothing is
+/// written there, and all goes on once the disk is back. A file deleted is an item gone, the
+/// last one too.
+#[test]
+fn a_disk_gone_a_while_loses_no_items() {
+    let base = idn_common::testing::TempDir::new("lib-disk-gone");
+    let (dir, away) = (base.join("library"), base.join("away"));
+    let id = library_on_a_disk(&dir);
+    let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+    std::fs::rename(&dir, &away).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    assert!(!s.rescan());
+    assert_eq!(s.id_of("Talk.mp4").as_ref(), Some(&id));
+    {
+        let mut ix = s.index.lock_ok();
+        ix.items.get_mut(&id).unwrap().title = "The talk".into();
+        assert!(!s.saved_whether(&ix));
+    }
+    assert!(!dir.join(META_DIR).join(index::INDEX_FILE).exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::rename(&away, &dir).unwrap();
+    s.rescan();
+    holds_the_disks(&s, &id);
+    assert!(s.saved_whether(&s.index.lock_ok()));
+    assert_eq!(
+        Index::load(&dir).unwrap().get(&id).unwrap().title,
+        "The talk"
+    );
+    std::fs::remove_file(dir.join("Talk.mp4")).unwrap();
+    s.rescan();
+    assert!(s.id_of("Talk.mp4").is_none());
 }

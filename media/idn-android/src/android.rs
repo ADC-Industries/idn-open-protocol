@@ -5,10 +5,9 @@
 //! for Surface output), from the next keyframe after the turn changes.
 
 use crate::clock;
+use crate::decode_queue::{Pending, Queue, Release, Step};
 use crate::keepup::DecoderLoad;
-// (`DECODE_AHEAD`: how long before its moment a synced access unit goes to the decoder,
-// the player's one value, also told to the wall's sync as its decode allowance.)
-use crate::player::{AudioOut, DECODE_AHEAD, VideoOut};
+use crate::player::{AudioOut, VideoOut};
 use crate::sound::{self, Fit};
 use crate::thumb::Planes420;
 use idn_common::sync::LockOk as _;
@@ -23,7 +22,6 @@ use ndk::media::media_codec::{
     MediaFormat,
 };
 use ndk::native_window::NativeWindow;
-use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
@@ -77,10 +75,8 @@ struct Open {
     rotation: u16,
     /// The decoder's name (`c2.vendor.hevc.decoder`).
     name: String,
-    /// Access units in the decoder, in decode order: their presentation time (µs, as
-    /// queued) and the moment they should be on screen (monotonic ns), if synced. Output
-    /// comes in presentation order (B-pictures): each is found by its exact time.
-    pending: VecDeque<(u64, Option<i64>)>,
+    /// The access units in the decoder.
+    pending: Pending,
 }
 
 impl Drop for Open {
@@ -89,43 +85,20 @@ impl Drop for Open {
     }
 }
 
-/// An access unit waiting to go to the decoder (synced: until shortly before its
-/// moment, so a long wall delay waits here, compressed, not in the decoder's buffers).
-struct Waiting {
-    data: Vec<u8>,
-    keyframe: bool,
-    codec: Codec,
-    size: (u32, u32),
-    us: u64,
-    at: Option<i64>,
-}
-
 #[derive(Default)]
 struct Inner {
     window: Option<NativeWindow>,
     open: Option<Open>,
-    waiting: VecDeque<Waiting>,
-    shown: u64,
-    dropped: u64,
+    /// What waits for the decoder, and the rules it goes by.
+    queue: Queue,
     errors: u64,
-    /// Of `dropped`, pictures whose moment had passed; and times the access units
-    /// waiting overflowed (the decoder can't keep up).
-    late: u64,
-    overflows: u64,
     /// The name of the decoder last opened.
     name: Option<String>,
     /// The size the decoder says it puts out, cropped (it may differ from the header's).
     out_size: Option<(u32, u32)>,
-    /// A picture went to the screen since the player last asked (`poll`).
-    shown_since: bool,
-    /// Waiting for a keyframe to start on (after a reset or an overflow).
-    need_key: bool,
-    /// That wait is for the first keyframe since the Surface came back: the pictures up to
-    /// it couldn't have been shown, and don't count as dropped.
-    coming_back: bool,
     /// The feed's latest keyframe (its codec, size, access unit): a thumbnail's picture
-    /// where the screen can't be read back.
-    last_key: Option<(Codec, (u32, u32), Vec<u8>)>,
+    /// where the screen can't be read back. (The one that went to the decoder, shared.)
+    last_key: Option<(Codec, (u32, u32), Arc<Vec<u8>>)>,
     /// The turn asked for (clockwise: 0, 90, 180, 270): a decoder opened with another
     /// one is opened again at the next keyframe.
     rotation: u16,
@@ -138,14 +111,6 @@ unsafe impl Send for Inner {}
 /// The decoder and the Surface: shared between the player and the app's Surface changes.
 #[derive(Clone, Default)]
 pub struct Video(Arc<Mutex<Inner>>);
-
-/// A picture whose moment passed by more than this is dropped, not shown late.
-const LATE_NS: i64 = 40_000_000;
-/// Access units waiting at most (about 2 s at 60 fps): more and they are dropped up to
-/// the next keyframe (the decoder can't keep up).
-const MAX_WAITING: usize = 120;
-/// Access units remembered in the decoder at most.
-const MAX_PENDING: usize = 64;
 
 impl Video {
     /// The app's Surface (or none: it went). A decoder open goes on the new one; with no
@@ -165,14 +130,12 @@ impl Video {
             (Some(w), Some(o)) => {
                 if o.codec.set_output_surface(w).is_err() {
                     g.open = None;
-                    g.need_key = true;
+                    g.queue.need_key();
                 }
             }
             (None, _) => {
                 g.open = None;
-                g.waiting.clear();
-                g.need_key = true;
-                g.coming_back = true;
+                g.queue.surface_gone();
             }
             _ => {}
         }
@@ -254,7 +217,7 @@ fn open(window: &NativeWindow, which: Codec, size: (u32, u32), rotation: u16) ->
         size,
         rotation,
         name,
-        pending: VecDeque::new(),
+        pending: Pending::default(),
     })
 }
 
@@ -280,60 +243,45 @@ impl Inner {
     /// waits.
     fn feed(&mut self) -> io::Result<()> {
         let now = clock::now_ns();
-        let ahead = DECODE_AHEAD.as_nanos() as i64;
-        while let Some(w) = self.waiting.front() {
-            if w.at.is_some_and(|at| at - ahead > now) {
-                break;
-            }
+        while self.queue.due(now).is_some() {
             let Some(window) = self.window.clone() else {
-                self.waiting.clear();
+                self.queue.clear();
                 return Ok(());
             };
-            // (A new turn waits for a keyframe: the pictures up to it stay as they were.)
-            let fits = self.open.as_ref().is_some_and(|o| {
-                o.which == w.codec
-                    && o.size == w.size
-                    && (!w.keyframe || o.rotation == self.rotation)
-            });
-            if !fits {
-                if !w.keyframe {
-                    // Nothing to start on: dropped up to the next keyframe.
-                    self.waiting.pop_front();
-                    self.dropped += 1;
-                    continue;
-                }
-                self.open = None;
-                let (codec, size) = (w.codec, w.size);
-                match open(&window, codec, size, self.rotation) {
-                    Ok(o) => {
-                        self.name = Some(o.name.clone());
-                        self.open = Some(o);
+            let on = self.open.as_ref().map(|o| (o.which, o.size, o.rotation));
+            match self.queue.step(on, self.rotation) {
+                Some(Step::Feed) => {}
+                Some(Step::Open(codec, size)) => {
+                    self.open = None;
+                    match open(&window, codec, size, self.rotation) {
+                        Ok(o) => {
+                            self.name = Some(o.name.clone());
+                            self.open = Some(o);
+                        }
+                        Err(e) => {
+                            self.queue.failed();
+                            self.errors += 1;
+                            return Err(e);
+                        }
                     }
-                    Err(e) => {
-                        self.waiting.pop_front();
-                        self.errors += 1;
-                        return Err(e);
-                    }
+                    self.out_size = None;
                 }
-                self.out_size = None;
+                Some(Step::Dropped) => continue,
+                None => break,
             }
+            let Some(w) = self.queue.due(now) else {
+                break;
+            };
             let o = self.open.as_mut().expect("open");
-            let (us, at) = (w.us, w.at);
-            match queue(&o.codec, &w.data, us, 0, Duration::ZERO) {
-                Ok(true) => {
-                    self.waiting.pop_front();
-                    o.pending.push_back((us, at));
-                    while o.pending.len() > MAX_PENDING {
-                        o.pending.pop_front();
-                    }
-                }
+            match queue(&o.codec, &w.data, w.us, 0, Duration::ZERO) {
+                Ok(true) => self.queue.fed(&mut o.pending),
                 // Full: the rest waits for its pictures to come out.
                 Ok(false) => break,
                 Err(e) => {
-                    self.waiting.pop_front();
+                    self.queue.failed();
                     self.errors += 1;
                     self.open = None;
-                    self.need_key = true;
+                    self.queue.need_key();
                     return Err(e);
                 }
             }
@@ -352,31 +300,15 @@ impl Inner {
             match o.codec.dequeue_output_buffer(Duration::ZERO) {
                 Ok(DequeuedOutputBufferInfoResult::Buffer(b)) => {
                     let us = b.info().presentation_time_us() as u64;
-                    let at = match o.pending.iter().position(|(p, _)| *p == us) {
-                        Some(i) => o.pending.remove(i).and_then(|(_, a)| a),
-                        None => None,
-                    };
-                    let r = match at {
-                        Some(ns) if ns < now - LATE_NS => {
-                            self.dropped += 1;
-                            self.late += 1;
-                            o.codec.release_output_buffer(b, false)
-                        }
-                        Some(ns) => {
-                            self.shown += 1;
-                            self.shown_since = true;
-                            o.codec.release_output_buffer_at_time(b, ns)
-                        }
-                        None => {
-                            self.shown += 1;
-                            self.shown_since = true;
-                            o.codec.release_output_buffer(b, true)
-                        }
+                    let r = match self.queue.release(&mut o.pending, us, now) {
+                        Release::Late => o.codec.release_output_buffer(b, false),
+                        Release::At(ns) => o.codec.release_output_buffer_at_time(b, ns),
+                        Release::Now => o.codec.release_output_buffer(b, true),
                     };
                     if r.is_err() {
                         self.errors += 1;
                         self.open = None;
-                        self.need_key = true;
+                        self.queue.need_key();
                         return;
                     }
                 }
@@ -390,7 +322,7 @@ impl Inner {
                 Err(_) => {
                     self.errors += 1;
                     self.open = None;
-                    self.need_key = true;
+                    self.queue.need_key();
                     return;
                 }
             }
@@ -399,57 +331,23 @@ impl Inner {
 }
 
 impl VideoOut for Video {
-    fn frame(&mut self, v: &CompressedVideo) -> io::Result<()> {
+    fn frame(&mut self, mut v: CompressedVideo) -> io::Result<()> {
         let mut g = self.0.lock_ok();
         if g.window.is_none() {
             // (Not dropped: nothing to show it on, `has_surface`.)
-            g.need_key = true;
-            g.coming_back = true;
+            g.queue.no_surface();
             return Ok(());
         }
-        if g.need_key && !v.keyframe {
-            if !g.coming_back {
-                g.dropped += 1;
-            }
-            return Ok(());
-        }
-        g.need_key = false;
-        g.coming_back = false;
+        let data = Arc::new(std::mem::take(&mut v.data));
         if v.keyframe {
-            g.last_key = Some((v.codec, (v.header.width, v.header.height), v.data.clone()));
+            g.last_key = Some((v.codec, (v.header.width, v.header.height), data.clone()));
         }
-        if g.waiting.len() >= MAX_WAITING {
-            // The decoder can't keep up: what waits goes, up to a keyframe.
-            let n = g.waiting.len() as u64;
-            g.waiting.clear();
-            g.dropped += n;
-            g.overflows += 1;
-            if !v.keyframe {
-                g.need_key = true;
-                g.dropped += 1;
-                return Ok(());
-            }
+        let g = &mut *g;
+        let at = v.present_at.map(clock::mono_ns);
+        let pending = g.open.as_ref().map(|o| &o.pending);
+        if !g.queue.take_shared(&v, data, at, pending) {
+            return Ok(());
         }
-        // Presentation times in µs as the sender stamped them (B-pictures come out in
-        // this order); one already given out is moved on by a µs.
-        let mut us = (v.pts.max(0) / 10) as u64;
-        let taken = |g: &Inner, us: u64| {
-            g.waiting.iter().any(|w| w.us == us)
-                || g.open
-                    .as_ref()
-                    .is_some_and(|o| o.pending.iter().any(|(p, _)| *p == us))
-        };
-        while taken(&g, us) {
-            us += 1;
-        }
-        g.waiting.push_back(Waiting {
-            data: v.data.clone(),
-            keyframe: v.keyframe,
-            codec: v.codec,
-            size: (v.header.width, v.header.height),
-            us,
-            at: v.present_at.map(clock::mono_ns),
-        });
         let r = g.feed();
         g.drain();
         r
@@ -461,7 +359,7 @@ impl VideoOut for Video {
         g.drain();
         let size = g.out_size.or(g.open.as_ref().map(|o| o.size))?;
         let turn = g.open.as_ref().map_or(g.rotation, |o| o.rotation);
-        std::mem::take(&mut g.shown_since).then_some((size, turn))
+        g.queue.shown_since().then_some((size, turn))
     }
 
     fn rotate(&mut self, degrees: u16) {
@@ -471,9 +369,7 @@ impl VideoOut for Video {
     fn reset(&mut self) {
         let mut g = self.0.lock_ok();
         g.open = None;
-        g.waiting.clear();
-        g.need_key = false;
-        g.coming_back = false;
+        g.queue.reset();
         g.last_key = None;
     }
 
@@ -483,16 +379,11 @@ impl VideoOut for Video {
 
     fn counts(&self) -> (u64, u64, u64) {
         let g = self.0.lock_ok();
-        (g.shown, g.dropped, g.errors)
+        (g.queue.shown, g.queue.dropped, g.errors)
     }
 
     fn load(&self) -> DecoderLoad {
-        let g = self.0.lock_ok();
-        DecoderLoad {
-            late: g.late,
-            overflows: g.overflows,
-            waiting: g.waiting.len() as u64,
-        }
+        self.0.lock_ok().queue.load()
     }
 
     fn decoder_name(&self) -> Option<String> {
@@ -519,13 +410,18 @@ impl Video {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no picture yet"))?;
             (key, g.open.as_ref().map_or(g.rotation, |o| o.rotation))
         };
-        let (w, h, y, u, v) = crate::thumb::turn_420(decode_once(which, size, &data)?, turn);
-        Ok(crate::thumb::jpeg_420(w, h, &y, &u, &v, width))
+        let (picture, colours) = decode_once(which, size, &data)?;
+        let picture = crate::thumb::turn_420(picture, turn);
+        Ok(crate::thumb::jpeg_420(&picture, colours, width))
     }
 }
 
-/// Decodes one keyframe to 4:2:0 planes.
-fn decode_once(which: Codec, size: (u32, u32), data: &[u8]) -> io::Result<Planes420> {
+/// Decodes one keyframe to 4:2:0 planes, with their colours ([`crate::thumb::colours_of`]).
+fn decode_once(
+    which: Codec,
+    size: (u32, u32),
+    data: &[u8],
+) -> io::Result<(Planes420, (idn_common::jpeg::Matrix, bool))> {
     let (codec, mut f) = decoder(which, size)?;
     f.set_i32("color-format", 0x7F42_0888);
     codec
@@ -560,11 +456,15 @@ fn decode_once(which: Codec, size: (u32, u32), data: &[u8]) -> io::Result<Planes
                         .unwrap_or(h as i32) as usize;
                     let (sw, sh) = shown_size(&f).map_or((w, h), |(a, b)| (a as usize, b as usize));
                     let planar = f.i32("color-format") == Some(COLOR_I420);
+                    let colours =
+                        crate::thumb::colours_of(f.i32("color-standard"), f.i32("color-range"));
                     let bytes = b.buffer();
                     let off = b.info().offset().max(0) as usize;
                     let r = split_420(&bytes[off.min(bytes.len())..], sw, sh, stride, rows, planar);
                     let _ = codec.release_output_buffer(b, false);
-                    return r.ok_or_else(|| io::Error::other("the decoded picture was short"));
+                    return r
+                        .map(|planes| (planes, colours))
+                        .ok_or_else(|| io::Error::other("the decoded picture was short"));
                 }
                 DequeuedOutputBufferInfoResult::Buffer(b) => {
                     let _ = codec.release_output_buffer(b, false);

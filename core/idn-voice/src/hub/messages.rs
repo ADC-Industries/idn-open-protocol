@@ -129,43 +129,55 @@ impl Hub {
         // The hub's lock goes before the store and the broker are touched (a bug run,
         // 3-7): a slow store holds up only this caller, never the rest of Voice.
         drop(st);
+        let by = store::Sender {
+            from: &from,
+            from_id: ident.as_deref(),
+            handset: handset.as_deref(),
+            handset_id: handset_id.as_deref(),
+            conversation: conversation.as_ref(),
+        };
+        self.deliver(&conv, &by, text, |st| match to {
+            Target::Channel(c) | Target::Driver(c, _) => {
+                let key = conversation.as_ref().map(|x| x.key.as_str());
+                let hears = connections(st, |s| {
+                    s.channels.contains_key(c)
+                        && line::told(&st.settings, &s.who, *c, key)
+                        && Self::on(st, &s.who, Some(*c), Feature::Messaging)
+                });
+                (Some(*c), hears)
+            }
+            Target::User(name) => {
+                let hears = connections(st, |s| {
+                    (s.who.answers_to(name) || s.who.answers_to(&key)) && s.features.messaging
+                });
+                (None, hears)
+            }
+            _ => (None, Vec::new()),
+        })?;
+        Ok(())
+    }
+
+    /// A message kept, sent to who hears it and published where it is a channel's, all in
+    /// the order of the messages' numbers. `hears`: the channel it is in (none: not on the
+    /// broker) and the connections it goes to. Never under the hub's lock.
+    fn deliver(
+        &self,
+        conv: &str,
+        by: &store::Sender<'_>,
+        text: &str,
+        hears: impl FnOnce(&State) -> (Option<u32>, Vec<Listener>),
+    ) -> Result<store::Message, Refusal> {
         let order = self.messages.lock_ok();
-        let m = self.store.add_message_by(
-            &conv,
-            &store::Sender {
-                from: &from,
-                from_id: ident.as_deref(),
-                handset: handset.as_deref(),
-                handset_id: handset_id.as_deref(),
-                conversation: conversation.as_ref(),
-            },
-            text,
-            now_ms(),
-        )?;
+        let m = self.store.add_message_by(conv, by, text, now_ms())?;
         // Who hears it, read after the write: a session that joined while the store
         // worked still gets the message live rather than only in its history.
         let (topic, listeners) = {
             let st = self.st.lock_ok();
-            match to {
-                Target::Channel(c) | Target::Driver(c, _) => {
-                    let key = conversation.as_ref().map(|x| x.key.as_str());
-                    (
-                        st.channels.get(c).map(|ch| messages_topic(&ch.name)),
-                        connections(&st, |s| {
-                            s.channels.contains_key(c)
-                                && line::told(&st.settings, &s.who, *c, key)
-                                && Self::on(&st, &s.who, Some(*c), Feature::Messaging)
-                        }),
-                    )
-                }
-                Target::User(name) => (
-                    None,
-                    connections(&st, |s| {
-                        (s.who.answers_to(name) || s.who.answers_to(&key)) && s.features.messaging
-                    }),
-                ),
-                _ => (None, Vec::new()),
-            }
+            let (channel, listeners) = hears(&st);
+            let topic = channel
+                .and_then(|c| st.channels.get(&c))
+                .map(|ch| messages_topic(&ch.name));
+            (topic, listeners)
         };
         let v = json!({"t": "message", "message": m});
         for r in &listeners {
@@ -175,7 +187,7 @@ impl Hub {
             self.host.publish(&topic, &json!(m), false);
         }
         drop(order);
-        Ok(())
+        Ok(m)
     }
 
     /// A program's message (a dispatch system's HTTP API, cues): into a channel, as
@@ -192,30 +204,17 @@ impl Hub {
             // (The program is nobody with switches of their own.)
             Self::need(&st, &Who::default(), Some(channel), Feature::Messaging)?;
         }
-        // As in [`Hub::message`]: nothing of the store or the broker under the hub's lock.
-        let order = self.messages.lock_ok();
-        let m = self
-            .store
-            .add_message(&store::in_channel(channel), from, text, now_ms())?;
-        let (topic, listeners) = {
-            let st = self.st.lock_ok();
-            (
-                st.channels.get(&channel).map(|ch| messages_topic(&ch.name)),
-                connections(&st, |s| {
-                    s.channels.contains_key(&channel)
-                        && Self::on(&st, &s.who, Some(channel), Feature::Messaging)
-                }),
-            )
+        let by = store::Sender {
+            from,
+            ..Default::default()
         };
-        let v = json!({"t": "message", "message": m});
-        for r in &listeners {
-            let _ = r.send(Out::Json(v.clone()));
-        }
-        if let Some(topic) = topic {
-            self.host.publish(&topic, &json!(m), false);
-        }
-        drop(order);
-        Ok(m)
+        self.deliver(&store::in_channel(channel), &by, text, |st| {
+            let hears = connections(st, |s| {
+                s.channels.contains_key(&channel)
+                    && Self::on(st, &s.who, Some(channel), Feature::Messaging)
+            });
+            (Some(channel), hears)
+        })
     }
 
     /// The newest messages of `to`, as `id` may read them. Refused (`turned_off`) where

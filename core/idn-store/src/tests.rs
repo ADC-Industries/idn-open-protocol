@@ -1448,3 +1448,129 @@ fn the_probe_says_closed_only_once_the_file_can_be_opened_again() {
         t.join().unwrap();
     }
 }
+
+/// What stands between a store and its database and can be told to pass nothing on, every
+/// connection kept open: a network that loses everything, or a frozen server.
+#[cfg(feature = "postgres")]
+struct Between {
+    port: u16,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "postgres")]
+impl Between {
+    fn start(host: String, port: u16) -> Between {
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let here = l.local_addr().unwrap().port();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let held = |stopped: &AtomicBool| {
+            while stopped.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let off = stopped.clone();
+        std::thread::spawn(move || {
+            for a in l.incoming() {
+                let (Ok(a), off, host) = (a, off.clone(), host.clone()) else {
+                    return;
+                };
+                std::thread::spawn(move || {
+                    held(&off);
+                    let Ok(b) = TcpStream::connect((host.as_str(), port)) else {
+                        return;
+                    };
+                    let (a2, b2) = (a.try_clone().unwrap(), b.try_clone().unwrap());
+                    let pass = move |mut from: TcpStream, mut to: TcpStream, off: &AtomicBool| {
+                        let mut buf = [0u8; 16 * 1024];
+                        while let Ok(n) = from.read(&mut buf) {
+                            held(off);
+                            if n == 0 || to.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                    };
+                    let off2 = off.clone();
+                    std::thread::spawn(move || pass(a2, b2, &off2));
+                    pass(b, a, &off);
+                });
+            }
+        });
+        Between {
+            port: here,
+            stopped,
+        }
+    }
+}
+
+/// A database that goes without a word: a call waiting fails in seconds, the next ones at
+/// once, and the store works again soon after it is back. A statement that is only slow is
+/// waited for.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_gone_without_a_word_is_noticed_in_seconds() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let Some(url) = idn_common::testing::need_value("postgres", "IDN_TEST_POSTGRES") else {
+        return;
+    };
+    let c: postgres::Config = super::pgtls::settings(&url).unwrap().url.parse().unwrap();
+    let Some(postgres::config::Host::Tcp(host)) = c.get_hosts().first() else {
+        // (Over a socket there is no network to lose.)
+        return;
+    };
+    let port = c.get_ports().first().copied().unwrap_or(5432);
+    let between = Between::start(host.clone(), port);
+    let word = |s: &str| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"));
+    let mut by = format!("host=127.0.0.1 port={}", between.port);
+    for (k, v) in [
+        ("user", c.get_user().map(str::to_owned)),
+        ("dbname", c.get_dbname().map(str::to_owned)),
+        (
+            "password",
+            c.get_password()
+                .map(|p| String::from_utf8_lossy(p).into_owned()),
+        ),
+    ] {
+        if let Some(v) = v {
+            by.push_str(&format!(" {k}={}", word(&v)));
+        }
+    }
+    let schema = format!("idn_gone_{}", idn_open_protocol::random::token_hex(6));
+    let cfg = PgConfig::new(&by, &schema).unwrap().migrate(true);
+    let s = Store::open_postgres(&cfg).unwrap();
+    s.write(|w| w.insert(COUNTS, "a", &1)).unwrap();
+    // Slower than the time after which the server is asked.
+    let Kept::Pg(p) = &s.0.kept else {
+        panic!("postgres expected");
+    };
+    p.on_writer(|c| c.batch_execute("SELECT pg_sleep(9)"))
+        .unwrap();
+    assert_eq!(s.unreachable_since_ms(), None);
+    between.stopped.store(true, Ordering::SeqCst);
+    let began = Instant::now();
+    let e = s.write(|w| w.insert(COUNTS, "a", &2)).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted, "{e}");
+    assert!(
+        began.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(s.unreachable_since_ms().is_some());
+    let began = Instant::now();
+    assert!(s.read(|r| r.get(COUNTS, "a")).is_err());
+    assert!(s.write(|w| w.insert(COUNTS, "a", &3)).is_err());
+    assert!(began.elapsed() < Duration::from_secs(2));
+    between.stopped.store(false, Ordering::SeqCst);
+    let began = Instant::now();
+    while s.write(|w| w.insert(COUNTS, "a", &4)).is_err() {
+        assert!(began.elapsed() < Duration::from_secs(30), "not back");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(s.unreachable_since_ms(), None);
+    assert_eq!(s.read(|r| r.get(COUNTS, "a")).unwrap(), Some(4));
+    drop_schema(&s);
+}

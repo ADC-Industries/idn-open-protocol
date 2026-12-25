@@ -51,6 +51,30 @@ pub(super) fn complete(s: &mut State) {
     s.running = false;
 }
 
+/// Puts scene `id` straight on program: a cut that ends a transition under way. Preview
+/// stays, unless it was this scene: then the old program goes there, as a cut would do.
+pub(super) fn put_on_program(s: &mut State, id: u32) {
+    if s.preview == Some(id) {
+        s.preview = s.program;
+    }
+    s.program = Some(id);
+    s.running = false;
+    s.position = 0.0;
+    // A stinger's swap at its cut point ends with it: left set, the next transition
+    // played out and snapped back.
+    s.cut_done = false;
+}
+
+/// Puts scene `id` on preview.
+pub(super) fn put_on_preview(s: &mut State, id: u32) {
+    s.preview = Some(id);
+}
+
+/// Fades to black (`on`) or back; the frame clock moves the level there.
+pub(super) fn set_ftb(s: &mut State, on: bool) {
+    s.ftb = on;
+}
+
 /// Stinger slot `n` (1–8), if set.
 pub(super) fn stinger_of(s: &State, n: u8) -> Option<Stinger> {
     s.stingers

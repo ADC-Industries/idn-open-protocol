@@ -10,7 +10,12 @@ impl Index {
     /// Looks at the folder again: new files get ids (or keep that of the item they were,
     /// moved or renamed, where size, time and name say which), files gone are removed,
     /// rewritten ones lose their SHA-256 (worked out again). Says whether anything changed.
+    /// Nothing does while the folder isn't the one this index is of
+    /// ([`folder_now`](Self::folder_now)).
     pub fn rescan(&mut self) -> bool {
+        if !self.folder_is_same() {
+            return false;
+        }
         let Some(mut l) = look(&self.dir, &self.roots) else {
             return false;
         };
@@ -295,7 +300,10 @@ impl Index {
         if let Some(e) = self.items.get_mut(id) {
             e.archived = None;
             e.mtime = mtime;
-            (e.unsettled, e.sha_here) = (false, true);
+            // (A recording has no SHA-256.)
+            if e.kind != crate::recording::KIND {
+                (e.unsettled, e.sha_here) = (false, true);
+            }
             e.rev += 1;
             // (Read now: the rule leaves it for its days again.)
             e.used = idn_common::epoch::secs();
@@ -637,15 +645,7 @@ impl Index {
     /// an item kept aside is it again soon; the checks last, but those of a new file's size
     /// before it (one that fails gives an item back that the new file may be).
     pub fn unhashed(&self) -> Vec<(String, String)> {
-        let left: Vec<&Entry> = self
-            .items
-            .values()
-            .filter(|e| {
-                (e.sha256.is_none() || e.unsettled)
-                    && e.kind != crate::recording::KIND
-                    && e.archived.is_none()
-            })
-            .collect();
+        let left: Vec<&Entry> = self.items.values().filter(|e| e.to_hash()).collect();
         let new: HashSet<u64> = left
             .iter()
             .filter(|e| e.unsettled && e.sha256.is_none())
@@ -667,6 +667,38 @@ impl Index {
         left.into_iter()
             .map(|(_, e)| (e.id.clone(), e.path.clone()))
             .collect()
+    }
+
+    /// The first of [`unhashed`](Self::unhashed) that `may` be done now, without the list
+    /// (asked for before each file: a new library has thousands).
+    pub(crate) fn next_unhashed(&self, may: impl Fn(&Entry) -> bool) -> Option<&Entry> {
+        let left = || self.items.values().filter(|e| e.to_hash());
+        // The first new file, the first other one without a SHA-256, the first check.
+        let mut first: [Option<&Entry>; 3] = [None; 3];
+        let mut any_new = false;
+        for e in left() {
+            let turn = match (e.sha256.is_some(), e.unsettled) {
+                (false, true) => 0,
+                (false, false) => 1,
+                (true, _) => 2,
+            };
+            any_new |= turn == 0;
+            if first[turn].is_none() && may(e) {
+                first[turn] = Some(e);
+            }
+        }
+        // (A check of a new file's size goes before it.)
+        if any_new && first[2].is_some() {
+            let new: HashSet<u64> = left()
+                .filter(|e| e.unsettled && e.sha256.is_none())
+                .map(|e| e.size)
+                .collect();
+            let before = left().find(|e| e.sha256.is_some() && new.contains(&e.size) && may(e));
+            if before.is_some() {
+                return before;
+            }
+        }
+        first.into_iter().flatten().next()
     }
 
     /// Item `id`'s SHA-256, worked out for the file at size and time `(size, mtime)` (not
@@ -1467,6 +1499,16 @@ pub(super) fn walk(
         {
             out.insert(p, (m.len(), mtime_of(&m)));
         }
+    }
+}
+
+impl Entry {
+    /// Whether its SHA-256 is to be worked out, or checked after a move
+    /// ([`Index::unhashed`]).
+    pub(crate) fn to_hash(&self) -> bool {
+        (self.sha256.is_none() || self.unsettled)
+            && self.kind != crate::recording::KIND
+            && self.archived.is_none()
     }
 }
 

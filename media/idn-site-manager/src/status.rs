@@ -597,6 +597,9 @@ impl State {
                 }
             })
             .collect();
+        // (Taken before: a guard in the literal below lives to its end, and every line logged
+        // waited while the broker's store was read there.)
+        let log = self.log.lock_ok().iter().cloned().collect();
         SiteStatus {
             site: SiteInfo {
                 host: idn_open_protocol::discovery::hostname(),
@@ -661,7 +664,7 @@ impl State {
             backups: self.backups_state(),
             cloud: self.cloud_state(),
             storage: self.storage_state(),
-            log: self.log.lock_ok().iter().cloned().collect(),
+            log,
             version: 0,
             me: Me {
                 user: String::new(),

@@ -49,12 +49,17 @@ pub(super) struct Shared {
     pub(super) rt: tokio::runtime::Handle,
     /// When each named key was last told used.
     pub(super) keys_noted: crate::tokens::KeyUse,
-    /// Held while a machine's record is first made (or taken back): its topic is picked
-    /// against the records there, so two joins at once never get the same one.
+    /// Every machine's level in the site's MQTT topics.
+    pub(super) topics: crate::topics::Topics,
+    /// Held while a machine's record is first made (or taken back).
     pub(super) new_records: Mutex<()>,
     /// Machines enrolling by token now (their record made by the enrolment itself, not
     /// by the authority's event of their join).
     pub(super) enrolling: Mutex<std::collections::HashSet<String>>,
+    /// The machines enrolled by a token that haven't linked since
+    /// ([`TokenRecord::unlinked`]), so that a link looks through the tokens for these only;
+    /// `None` until the first link reads them from the store.
+    pub(super) unlinked: Mutex<Option<std::collections::HashSet<String>>>,
     /// Connected machines: their link, its details and a number telling links apart.
     pub(super) online: Mutex<HashMap<String, (Link, Online, u64)>>,
     /// What each machine is owed of its settings, by fingerprint (§SM.5.3, a lab check):

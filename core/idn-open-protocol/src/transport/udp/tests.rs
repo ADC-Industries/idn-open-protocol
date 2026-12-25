@@ -430,3 +430,101 @@ fn garbage_is_harmless() {
         r.push(&d, &mut out);
     }
 }
+
+/// Whole datagrams and ones in pieces (some empty) leave alike, more than a batch of them.
+#[test]
+fn datagrams_in_pieces_arrive_joined() {
+    let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let _ = socket2::SockRef::from(&rx).set_recv_buffer_size(4 << 20);
+    rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let to = rx.local_addr().unwrap();
+    let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let packets: Vec<Vec<u8>> = (0..70).map(|i| message(i * 3 + 1)).collect();
+    crate::transport::send_batch(&tx, to, &packets).unwrap();
+    crate::transport::send_pieces(&tx, to, &packets, |p| {
+        let (a, b) = p.split_at(p.len() / 2);
+        [a, &p[..0], b]
+    })
+    .unwrap();
+    let mut buf = [0u8; MAX_PACKET];
+    for (i, want) in packets.iter().chain(&packets).enumerate() {
+        let n = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &want[..], "datagram {i}");
+    }
+}
+
+/// What a message put together from pieces gives, however it is cut, is what the whole
+/// message gives: good ones, and ones cut short, too long, with a wrong length or a header
+/// past the limits.
+#[test]
+fn a_message_in_pieces_is_read_as_the_whole_one() {
+    let limits = Limits {
+        max_hdr_len: 200,
+        max_data_len: 10_000,
+    };
+    let good = frame(3000, 9).encode();
+    let with = |at: usize, v: u32| {
+        let mut m = good.clone();
+        m[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        m
+    };
+    let messages = [
+        good.clone(),
+        frame(0, 1).encode(),
+        Vec::new(),
+        good[..5].to_vec(),
+        good[..30].to_vec(),
+        good[..good.len() - 1].to_vec(),
+        [&good[..], b"x"].concat(),
+        with(4, 201),
+        with(4, u32::MAX),
+        with(8, 10_001),
+        with(8, 2999),
+        with(4, 58),
+    ];
+    // One kept from message to message: nothing of the last one stays.
+    let mut a = Assembly::default();
+    for (i, m) in messages.iter().enumerate() {
+        let want = match Frame::decode(m, &limits) {
+            Ok(Some((f, used))) if used == m.len() => Ok(f),
+            Err(e) => Err(e),
+            _ => Err(FrameError::BadText),
+        };
+        for piece in [1, 7, 12, 69, 1438, 20_000] {
+            a.start(None);
+            m.chunks(piece).for_each(|p| a.push(p));
+            assert_eq!(a.len(), m.len());
+            assert_eq!(a.finish(&limits), want, "message {i} in pieces of {piece}");
+        }
+        // Unparsed: the bytes as they came, the stream's in front.
+        a.start(Some(2));
+        m.chunks(100).for_each(|p| a.push(p));
+        assert_eq!(
+            a.finish(&limits).unwrap().payload,
+            [&[2u8][..], &m[..]].concat()
+        );
+    }
+}
+
+/// Packet buffers are used again, and a short packet in one that held a long packet brings
+/// nothing of it: large and small messages in turn, a packet lost in each and rebuilt.
+#[test]
+fn packet_buffers_used_again_carry_nothing_over() {
+    let mut r = UdpReassembler::new(9, Limits::default());
+    let (mut seq, mut out, mut want) = (0u16, Vec::new(), Vec::new());
+    for i in 0..40 {
+        let f = frame(if i % 2 == 0 { 40_000 } else { 90 }, i);
+        for (k, p) in packetize(&f.encode(), 9, &mut seq).iter().enumerate() {
+            if k != 3 {
+                r.push(p, &mut out);
+            }
+            assert!(r.spares.len() <= SPARES);
+        }
+        want.push(f);
+    }
+    assert!(!r.spares.is_empty());
+    let got: Vec<Frame> = out.into_iter().map(Result::unwrap).collect();
+    assert_eq!(got, want);
+    assert_eq!(r.stats.recovered, 40);
+}

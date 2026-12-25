@@ -624,3 +624,41 @@ fn a_mixdown_in_the_library_is_the_mix() {
     let (lag, err) = best_lag(&out[1], &neg, 48_000);
     assert!(lag == 0 && err < 0.03, "the mixdown's right: {lag} {err}");
 }
+
+/// What the browser's player reads of every WAV it may meet: its rate, where its sound
+/// starts and its frames.
+#[test]
+fn the_sound_of_odd_wavs() {
+    let d = idn_common::testing::TempDir::new("lib-play-odd-wavs");
+    let want = [
+        ("as written", Some((48_000, 58, 4))),
+        ("not brought up to date", Some((48_000, 58, 4))),
+        ("no size known", Some((48_000, 58, 4))),
+        ("cut short", Some((48_000, 58, 2))),
+        ("header behind its sound", Some((48_000, 58, 2))),
+        ("markers after its sound", Some((48_000, 58, 4))),
+        ("chunks before its sound", Some((44_100, 68, 2))),
+        ("an extensible format", Some((48_000, 68, 2))),
+        ("sixty-four chunks first", Some((48_000, 556, 2))),
+        ("its sound past 64 KB", None),
+        ("a long format", Some((48_000, 2028, 2))),
+        ("8-bit samples", None),
+        ("no channels", None),
+        ("no rate", None),
+        ("a short format", None),
+        ("sound before its format", None),
+        ("no sound", None),
+        ("cut in its format", None),
+        ("cut in its head", None),
+        ("an RF64", None),
+    ];
+    let files = idn_common::testing::odd_wavs();
+    assert_eq!(files.len(), want.len());
+    for ((name, bytes), (of, want)) in files.into_iter().zip(want) {
+        assert_eq!(name, of);
+        let path = d.join("x.wav");
+        std::fs::write(&path, bytes).unwrap();
+        let got = source::part(Bytes::File(path)).ok();
+        assert_eq!(got.map(|p| (p.rate, p.data_at, p.frames)), want, "{name}");
+    }
+}

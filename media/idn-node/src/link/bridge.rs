@@ -205,7 +205,7 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
                     "id": f.id, "name": f.name, "size": f.size, "sha256": f.sha256,
                 });
                 let m = crate::link::mqtt::Msg::new(
-                    "idn/local/file",
+                    idn_mqtt::topic::LOCAL_FILE,
                     serde_json::to_vec(&body).unwrap_or_default(),
                     1,
                     false,

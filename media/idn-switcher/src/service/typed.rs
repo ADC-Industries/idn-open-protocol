@@ -27,7 +27,7 @@ fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D:
 }
 
 /// One switcher command (§S.8): its name is the `cmd` tag, its JSON body the `body`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "cmd", content = "body", rename_all = "snake_case")]
 pub enum Command {
     /// Adds a starter's inputs, timers and show (G6, §S.32).
@@ -562,7 +562,10 @@ pub enum Command {
         /// The setup's name.
         name: String,
     },
-    /// Loads a saved setup.
+    /// Loads a saved setup. Answers `missing`: what isn't here as the setup has it, each
+    /// `{part, name, error, waiting}` (an empty list: all of it is). `part`: `input`, `scene`,
+    /// `global_layer`, `mix`, `multiview`, `timer`, `program`, `show` or `setting`;
+    /// `waiting`: it is kept as saved and comes by itself once it can.
     SetupLoad {
         /// The setup's name.
         name: String,
@@ -852,6 +855,35 @@ pub enum Command {
         /// The stream's id.
         id: u64,
     },
+}
+
+impl std::fmt::Debug for Command {
+    /// As it goes over the API, its secrets hidden: a token's secret, a password, and the
+    /// logins and keys in addresses.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        /// The values of keys that hold a secret, at any depth.
+        fn hide(v: &mut Value) {
+            match v {
+                Value::Object(m) => {
+                    for (k, x) in m.iter_mut() {
+                        if ["secret", "password", "passphrase", "token"].contains(&k.as_str())
+                            && !x.is_null()
+                        {
+                            *x = json!("…");
+                        } else {
+                            hide(x);
+                        }
+                    }
+                }
+                Value::Array(a) => a.iter_mut().for_each(hide),
+                _ => {}
+            }
+        }
+        let mut v = serde_json::to_value(self).map_err(|_| std::fmt::Error)?;
+        crate::address::hide_addresses(&mut v);
+        hide(&mut v);
+        write!(f, "Command({v})")
+    }
 }
 
 /// The JSON schema of [`Command`]: every command, its body's keys and their meaning.

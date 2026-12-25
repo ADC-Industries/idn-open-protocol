@@ -5,7 +5,7 @@
 //! descriptor), then copied on the GPU into the encoder's CUDA frame. libcuda is loaded
 //! at run time (the NVIDIA driver's own library).
 
-use super::nv12::{Nv12Draw, nv12_pitch, nv12_size};
+use super::nv12::{Nv12Draw, nv12_at, nv12_pitch, nv12_size};
 use crate::ffi;
 use crate::gpu_convert::err;
 use ffmpeg_sys_next as ff;
@@ -277,7 +277,7 @@ impl CudaWriter {
         let pitch = nv12_pitch(dw);
         let ptr = self.shared((dw, dh, pitch), ctx)?.ptr;
         let out = &self.shared.as_ref().expect("made").1.buffer;
-        self.draw.draw(pic, out, (dw, dh), pitch)?;
+        self.draw.draw(pic, out, (dw, dh), nv12_at(dh, pitch))?;
         // Into the encoder's frame, on the GPU: Y, then CbCr.
         let c = cuda()?;
         // SAFETY: `hw` is the encoder's live CUDA NV12 frame of dw × dh; the copies stay inside the

@@ -226,7 +226,10 @@ fn plugins_recorder_x32_cards_and_load() {
     assert!(w.round(&l, at(0)).is_empty());
     // Plugins.
     l.plugin_restarts = 1;
-    l.plugin_errors.insert("channel 3".into(), "crashed".into());
+    l.plugin_errors.insert(
+        ("channel 3".into(), None),
+        json!({"strip": "channel 3", "error": "crashed"}),
+    );
     let e = w.round(&l, at(1));
     assert_eq!(names(&e), ["plugin_failed", "plugin_failed"]);
     assert_eq!(e[0].3["strip"], "host");
@@ -237,6 +240,7 @@ fn plugins_recorder_x32_cards_and_load() {
         folder: "Sunday".into(),
         path: "/rec/Sunday".into(),
         error: None,
+        ended: false,
         free: Some((50_000_000_000, 100_000_000_000)),
     });
     assert!(w.round(&l, at(3)).is_empty());
@@ -245,6 +249,7 @@ fn plugins_recorder_x32_cards_and_load() {
     assert_eq!((e[0].0, e[0].1), ("disk_low", "warning"));
     l.record.as_mut().unwrap().free = Some((500_000_000, 100_000_000_000));
     l.record.as_mut().unwrap().error = Some("No space left on device".into());
+    l.record.as_mut().unwrap().ended = true;
     let e = w.round(&l, at(5));
     assert_eq!(names(&e), ["recorder_failed", "disk_low"]);
     assert_eq!(e[1].1, "error");
@@ -293,6 +298,43 @@ fn plugins_recorder_x32_cards_and_load() {
     assert_eq!(w.round(&l, at(37))[0].1, "ok");
     l.slow_blocks = SLOW_PER_ROUND;
     assert_eq!(names(&w.round(&l, at(38))), ["overloaded"]);
+}
+
+/// A strip's plugin that fails is named by its place, name and key, in the event, in the
+/// problem and when it is over; two on one strip are told apart.
+#[test]
+fn a_failed_plugin_is_named() {
+    let t0 = Instant::now();
+    let mut w = Watcher::default();
+    let mut l = Look::default();
+    assert!(w.round(&l, t0).is_empty());
+    let entry = |index: u64, name: &str| {
+        json!({"strip": "channel 1", "error": format!("{name}: no such file"),
+               "index": index, "name": name, "key": format!("clap:/{name}#x")})
+    };
+    let at = |index: u64| ("channel 1".to_owned(), Some(index));
+    l.plugin_errors.insert(at(0), entry(0, "EQ"));
+    l.plugin_errors.insert(at(1), entry(1, "Verb"));
+    let e = w.round(&l, t0);
+    assert_eq!(names(&e), ["plugin_failed", "plugin_failed"]);
+    assert_eq!(e[1].3, entry(1, "Verb"));
+    let p = w.problems();
+    assert_eq!(p.len(), 2);
+    assert_eq!(
+        (&p[1]["index"], &p[1]["name"], &p[1]["key"]),
+        (&json!(1), &json!("Verb"), &json!("clap:/Verb#x"))
+    );
+    assert!(w.round(&l, t0).is_empty(), "told once");
+    l.plugin_errors.remove(&at(1));
+    let e = w.round(&l, t0);
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0].1, "ok");
+    assert_eq!(
+        e[0].3,
+        json!({"strip": "channel 1", "over": true, "index": 1, "name": "Verb",
+               "key": "clap:/Verb#x"})
+    );
+    assert_eq!(w.problems().len(), 1);
 }
 
 /// The transmitter chosen as the clock and not followed: missing after the grace,
@@ -455,4 +497,29 @@ fn a_brief_return_within_the_settle_time_tells_nothing() {
     let e = w.round(&l, at(5000));
     assert_eq!(e[0].3["now"].as_bool(), Some(false));
     assert_eq!(e[0].3["times"].as_u64(), Some(3));
+}
+
+/// An error the recording goes on after isn't said to have stopped it; the same error is
+/// said again as what stopped it once it has.
+#[test]
+fn a_recording_that_goes_on_isnt_said_stopped() {
+    let mut w = Watcher::default();
+    let now = Instant::now();
+    let mut l = Look {
+        record: Some(RecordLook {
+            folder: "Sunday".into(),
+            error: Some("Input/output error".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let e = w.round(&l, now);
+    assert_eq!((e[0].0, e[0].1), ("recorder_failed", "warning"));
+    assert!(!e[0].2.contains("stopped"), "{}", e[0].2);
+    assert!(w.round(&l, now).is_empty());
+    l.record.as_mut().unwrap().ended = true;
+    let e = w.round(&l, now);
+    assert_eq!((e[0].0, e[0].1), ("recorder_failed", "error"));
+    assert!(e[0].2.contains("stopped"), "{}", e[0].2);
+    assert_eq!(w.problems().len(), 1);
 }

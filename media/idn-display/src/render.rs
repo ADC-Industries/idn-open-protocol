@@ -80,20 +80,14 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
 
 /// The shader's terms for `c` (SDR): Y' scale, Y' offset (of 1), Cr→R, Cb→G, Cr→G, Cb→B.
 pub fn terms(c: &idn_open_protocol::color::ColorConfig) -> [f32; 8] {
-    let (kr, kb) = c.matrix.kr_kb();
-    let kg = 1.0 - kr - kb;
-    let (ys, cs, yo) = if c.limited {
-        (255.0 / 219.0, 255.0 / 224.0, 16.0 / 255.0)
-    } else {
-        (1.0, 1.0, 0.0)
-    };
+    let t = c.rgb_terms(255.0);
     [
-        ys as f32,
-        yo as f32,
-        (2.0 * (1.0 - kr) * cs) as f32,
-        (-2.0 * (1.0 - kb) * kb / kg * cs) as f32,
-        (-2.0 * (1.0 - kr) * kr / kg * cs) as f32,
-        (2.0 * (1.0 - kb) * cs) as f32,
+        t.y as f32,
+        (t.black / 255.0) as f32,
+        t.cr_r as f32,
+        t.cb_g as f32,
+        t.cr_g as f32,
+        t.cb_b as f32,
         0.0,
         0.0,
     ]
@@ -1002,6 +996,40 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// The shader's terms: the standards' own numbers.
+    #[test]
+    fn the_shaders_terms_are_the_standards() {
+        use idn_open_protocol::color::{ColorConfig, Matrix};
+        for (matrix, limited, want) in [
+            (
+                Matrix::Bt709,
+                true,
+                [
+                    1.164384, 0.0627451, 1.792741, -0.213249, -0.532909, 2.112402,
+                ],
+            ),
+            (
+                Matrix::Bt709,
+                false,
+                [1.0, 0.0, 1.5748, -0.187324, -0.468124, 1.8556],
+            ),
+            (
+                Matrix::Bt601,
+                false,
+                [1.0, 0.0, 1.402, -0.344136, -0.714136, 1.772],
+            ),
+        ] {
+            let got = super::terms(&ColorConfig {
+                matrix,
+                limited,
+                ..Default::default()
+            });
+            for (g, w) in got.into_iter().zip(want.into_iter().chain([0.0, 0.0])) {
+                assert!((g - w).abs() < 2e-6, "{matrix:?} {limited}: {got:?}");
             }
         }
     }

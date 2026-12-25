@@ -1,5 +1,15 @@
 use super::*;
 
+/// The machines' levels, in a store of their own in `dir`.
+fn topics(dir: &Path, file: &str) -> Topics {
+    Topics::open(&idn_store::Store::open_redb(&dir.join(file)).unwrap()).unwrap()
+}
+
+/// The site's broker in `dir`, none given.
+fn opened(dir: &Path) -> SiteMqtt {
+    SiteMqtt::with_broker(dir, None, topics(dir, "topics.redb"), None).unwrap()
+}
+
 /// The broker's default address is MQTT's port in the port list (idn-ports.md P.5).
 #[test]
 fn the_default_listen_is_the_mqtt_port() {
@@ -30,7 +40,7 @@ fn levels(m: &SiteMqtt, machines: Value) -> Vec<(String, String)> {
 #[test]
 fn two_machines_are_never_under_one_topic() {
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-levels");
-    let m = SiteMqtt::new(&dir, None).unwrap();
+    let m = opened(&dir);
     // (Nothing is published while the broker is off.)
     m.set(true, "127.0.0.1:0").unwrap();
     let booth = |name: &str, fp: &str| {
@@ -49,14 +59,27 @@ fn two_machines_are_never_under_one_topic() {
     );
     // The site listing them the other way round: the same topics.
     assert_eq!(levels(&m, json!([b, a])), one);
-    // Nothing of either name kept: still apart, and never an empty level.
+    // The first gone, and the site started again on a store without the levels (one from
+    // before they were kept there): each under the topic it was published by.
+    assert_eq!(levels(&m, json!([b])), one[1..]);
+    levels(&m, json!([a, b]));
+    let again = SiteMqtt::with_broker(
+        &dir,
+        Some(m.broker().clone()),
+        topics(&dir, "again.redb"),
+        None,
+    )
+    .unwrap();
+    again.set_link();
+    assert_eq!(levels(&again, json!([b])), one[1..]);
+    // Nothing of a name kept: still apart, and never an empty level.
     let two = levels(
         &m,
-        json!([booth("  ", "aa11bb22cc33"), booth("#", "ff99ee88dd77")]),
+        json!([booth("  ", "bb11bb22cc33"), booth("#", "ee99ee88dd77")]),
     );
     assert_eq!(
         two.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
-        ["machine-aa11bb22", "machine-ff99ee88"]
+        ["machine-bb11bb22", "machine-ee99ee88"]
     );
 }
 
@@ -65,9 +88,8 @@ fn two_machines_are_never_under_one_topic() {
 #[test]
 fn machines_published_with_the_link_and_no_tcp_broker() {
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-link-only");
-    let m = SiteMqtt::new(&dir, None).unwrap();
+    let m = opened(&dir);
     assert!(!m.running() && !m.publishes());
-    use std::sync::Arc;
     let machine = |online: bool| {
         json!({"machines": [{"name": "Lobby", "fingerprint": "ab12", "kind": "node",
                 "online": online, "revoked": false}]})
@@ -76,7 +98,7 @@ fn machines_published_with_the_link_and_no_tcp_broker() {
     assert!(m.said.lock_ok().is_empty() && reports(&m).is_empty());
     assert_eq!(m.level_of("ab12").as_deref(), Some("lobby"));
     assert!(m.level_of("cd34").is_none());
-    m.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
+    m.set_link();
     assert!(m.publishes());
     m.publish_machines(&machine(false));
     assert!(m.said.lock_ok().contains_key(""), "the list published");
@@ -100,10 +122,9 @@ fn reports(m: &SiteMqtt) -> Vec<String> {
 /// at the next start too, not left showing it for good.
 #[test]
 fn a_report_kept_from_before_a_start_goes_with_its_machine() {
-    use std::sync::Arc;
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-restart");
-    let m = SiteMqtt::new(&dir, None).unwrap();
-    m.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
+    let m = opened(&dir);
+    m.set_link();
     let machine = |name: &str, fp: &str| {
         json!({"name": name, "fingerprint": fp, "kind": "node", "online": true,
                 "revoked": false})
@@ -112,30 +133,38 @@ fn a_report_kept_from_before_a_start_goes_with_its_machine() {
     m.publish_machines(&json!({ "machines": [machine("Booth", "ab12"), lobby] }));
     assert_eq!(reports(&m), ["idn/booth/report", "idn/lobby/report"]);
     // Started again on the same broker (its store kept), Booth removed meanwhile.
-    let again = SiteMqtt::with_broker(&dir, Some(m.broker().clone()), None).unwrap();
-    again.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
+    let again = SiteMqtt::with_broker(
+        &dir,
+        Some(m.broker().clone()),
+        topics(&dir, "again.redb"),
+        None,
+    )
+    .unwrap();
+    again.set_link();
     again.publish_machines(&json!({ "machines": [lobby] }));
     assert_eq!(reports(&again), ["idn/lobby/report"]);
 }
 
-/// A machine renamed, or gone from the site: its old topic is cleared.
+/// A machine renamed keeps its topic (its new name in its report); gone from the site, its
+/// report is cleared.
 #[test]
-fn a_topic_no_machine_has_is_cleared() {
-    use std::sync::Arc;
+fn a_renamed_machine_keeps_its_topic() {
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-rename");
-    let m = SiteMqtt::new(&dir, None).unwrap();
-    m.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
+    let m = opened(&dir);
+    m.set_link();
     let booth = |name: &str| {
-        json!({"machines": [{"name": name, "fingerprint": "ab12", "kind": "node",
-                "online": true, "revoked": false}]})
+        json!([{"name": name, "fingerprint": "ab12", "kind": "node",
+                "online": true, "revoked": false}])
     };
-    m.publish_machines(&booth("Booth"));
-    m.publish_machines(&booth("Booth 2"));
-    assert_eq!(reports(&m), ["idn/booth-2/report"]);
-    assert_eq!(m.level_of("ab12").as_deref(), Some("booth-2"));
+    let named = |name: &str| vec![(name.to_owned(), "booth".to_owned())];
+    assert_eq!(levels(&m, booth("Booth")), named("Booth"));
+    assert_eq!(levels(&m, booth("Stage")), named("Stage"));
+    assert_eq!(reports(&m), ["idn/booth/report"]);
+    assert_eq!(m.level_of("ab12").as_deref(), Some("booth"));
     m.publish_machines(&json!({ "machines": [] }));
     assert!(reports(&m).is_empty());
-    assert!(m.level_of("ab12").is_none());
+    // (Back again: the same.)
+    assert_eq!(levels(&m, booth("Stage")), named("Stage"));
 }
 
 /// The broker on loopback: a program connects without a login, gets the machines
@@ -146,7 +175,7 @@ fn the_sites_broker_carries_machines_and_programs_topics() {
     use rumqttc::v5::mqttbytes::QoS;
     use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt");
-    let m = SiteMqtt::new(&dir, None).unwrap();
+    let m = opened(&dir);
     m.set(true, "127.0.0.1:0").unwrap();
     let addr: SocketAddr = m.settings()["listening"].as_str().unwrap().parse().unwrap();
     m.publish_machines(&json!({"machines": [
@@ -210,7 +239,7 @@ fn the_journals_events_are_published() {
     use rumqttc::v5::mqttbytes::QoS;
     use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-ev");
-    let m = SiteMqtt::new(&dir, None).unwrap();
+    let m = opened(&dir);
     m.set(true, "127.0.0.1:0").unwrap();
     let addr: SocketAddr = m.settings()["listening"].as_str().unwrap().parse().unwrap();
     let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
@@ -249,7 +278,7 @@ fn off_disconnects_the_connected() {
     use rumqttc::v5::mqttbytes::QoS;
     use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-off");
-    let m = SiteMqtt::new(&dir, None).unwrap();
+    let m = opened(&dir);
     m.set(true, "127.0.0.1:0").unwrap();
     let addr: SocketAddr = m.settings()["listening"].as_str().unwrap().parse().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();

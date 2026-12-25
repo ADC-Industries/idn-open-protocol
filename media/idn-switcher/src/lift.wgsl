@@ -56,7 +56,7 @@ fn lift(y: f32, cb: f32, cr: f32) -> vec3<f32> {
     var e: vec3<f32>;
     if job.tf.x > 0.5 {
         // HLG on a 1000 nit display (γ 1.2): its inverse OOTF, then the OETF.
-        let f = lin * (white / 1000.0);
+        let f = lin * (white / HLG_PEAK);
         let yd = KR * f.x + (1.0 - KR - KB) * f.y + KB * f.z;
         let k = select(0.0, pow(yd, (1.0 - 1.2) / 1.2), yd > 0.0);
         e = vec3<f32>(hlg(f.x * k), hlg(f.y * k), hlg(f.z * k));

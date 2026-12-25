@@ -270,9 +270,11 @@ pub fn thumbnail(
         let at = duration.map_or(1.0, |d| (d / 10.0).min(60.0));
         c.arg("-ss").arg(format!("{at:.2}"));
     }
+    // (JPEG's Y'CbCr is BT.601's: an HD video's BT.709 went in as it was, its colours off.)
     c.arg("-i")
         .arg(path)
-        .args(["-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "5"])
+        .args(["-frames:v", "1", "-vf"])
+        .args(["scale=320:-2:out_color_matrix=bt601", "-q:v", "5"])
         .arg(to);
     run_until(&mut c, PROBE_LIMIT, stop).is_ok_and(|r| r.status.success()) && to.exists()
 }

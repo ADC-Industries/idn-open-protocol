@@ -12,6 +12,20 @@ use serde::Deserialize;
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
 
+/// Why `text`, the settings file `file`, wasn't taken, by its place only: line and column.
+/// The parser's own error quotes the line, and for a value of the wrong type the value
+/// itself: a password's, perhaps, in a log that others read than may read the file.
+pub fn unreadable(file: &str, text: &str, e: &toml::de::Error) -> String {
+    match e.span().and_then(|s| text.get(..s.start)) {
+        Some(before) => {
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            format!("{file} can't be read as settings (line {line}, column {column})")
+        }
+        None => format!("{file} can't be read as settings"),
+    }
+}
+
 /// One file's worth (or all of them merged).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Settings {
@@ -77,7 +91,7 @@ pub struct HealthConfig {
 
 /// The local MQTT endpoint (§N.47.5): loopback without a login; the plant's network with
 /// one.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[derive(Clone, Default, Deserialize, PartialEq)]
 pub struct MqttConfig {
     /// Runs only when on (default off).
     #[serde(default)]
@@ -93,6 +107,29 @@ pub struct MqttConfig {
     /// Local topics sent up (filters; default everything).
     #[serde(default)]
     pub up: Vec<String>,
+}
+
+impl std::fmt::Debug for MqttConfig {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            enabled,
+            loopback,
+            listen,
+            username,
+            password: _,
+            up,
+        } = self;
+        f.debug_struct("MqttConfig")
+            .field("enabled", enabled)
+            .field("loopback", loopback)
+            .field("listen", listen)
+            .field("username", username)
+            .field("password", &idn_common::secret::hidden(&self.password))
+            .field("up", up)
+            .finish()
+    }
 }
 
 /// Remote support (§N.48). Roles and notify-or-silent are the Site Manager's to decide, so
@@ -263,7 +300,7 @@ pub enum WordOrder {
 }
 
 /// An HTTP/HTTPS poll (`[[http]]`, §N.47.3).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Poll {
     /// Polled only when on (default off).
     #[serde(default)]
@@ -293,6 +330,37 @@ pub struct Poll {
     pub insecure: bool,
 }
 
+impl std::fmt::Debug for Poll {
+    /// The address by its host, the headers by their names: either may hold a key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            enabled,
+            name,
+            url: _,
+            method,
+            every_s,
+            headers: _,
+            body: _,
+            values,
+            message,
+            insecure,
+        } = self;
+        f.debug_struct("Poll")
+            .field("enabled", enabled)
+            .field("name", name)
+            .field("url", &idn_common::text::url_host_only(&self.url))
+            .field("method", method)
+            .field("every_s", every_s)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("body", &idn_common::secret::hidden(&self.body))
+            .field("values", values)
+            .field("message", message)
+            .field("insecure", insecure)
+            .finish()
+    }
+}
+
 fn get() -> String {
     "GET".into()
 }
@@ -312,7 +380,7 @@ pub struct Extract {
 
 /// A webhook (`[[webhook]]`, §N.47.3): `POST /webhooks/<name>` on the local API becomes a
 /// message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Webhook {
     /// Taken only when on (default off).
     #[serde(default)]
@@ -324,6 +392,25 @@ pub struct Webhook {
     pub kind: String,
     /// Its own token (else the API token's).
     pub token: Option<String>,
+}
+
+impl std::fmt::Debug for Webhook {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            enabled,
+            name,
+            kind,
+            token: _,
+        } = self;
+        f.debug_struct("Webhook")
+            .field("enabled", enabled)
+            .field("name", name)
+            .field("kind", kind)
+            .field("token", &idn_common::secret::hidden(&self.token))
+            .finish()
+    }
 }
 
 /// A named action a command may run (`[[action]]`, §N.47.4); the machine's own files only.
@@ -393,7 +480,7 @@ pub enum Identity {
 }
 
 /// A database connection (`[[sql.connection]]`).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Connection {
     /// Its name, as queries give it.
     pub name: String,
@@ -430,6 +517,47 @@ pub struct Connection {
     pub allow_run: bool,
     /// The most such reads a minute (6 by default; 1 to 60).
     pub run_per_minute: Option<u32>,
+}
+
+impl std::fmt::Debug for Connection {
+    /// No password, nor the connection string texts that may hold one.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            name,
+            driver,
+            server,
+            database,
+            extra: _,
+            connect: _,
+            identity,
+            account,
+            login,
+            password: _,
+            lock_timeout_ms,
+            dialect,
+            init,
+            allow_run,
+            run_per_minute,
+        } = self;
+        f.debug_struct("Connection")
+            .field("name", name)
+            .field("driver", driver)
+            .field("server", server)
+            .field("database", database)
+            .field("extra", &idn_common::secret::hidden(&self.extra))
+            .field("connect", &idn_common::secret::hidden(&self.connect))
+            .field("identity", identity)
+            .field("account", account)
+            .field("login", login)
+            .field("password", &idn_common::secret::hidden(&self.password))
+            .field("lock_timeout_ms", lock_timeout_ms)
+            .field("dialect", dialect)
+            .field("init", init)
+            .field("allow_run", allow_run)
+            .field("run_per_minute", run_per_minute)
+            .finish()
+    }
 }
 
 /// How a query runs and what it sends.
@@ -567,5 +695,56 @@ mod tests {
         assert!(!s.modbus[0].enabled);
         assert!(s.http[0].enabled);
         assert!(!s.sql.unwrap().enabled);
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    /// A file that isn't TOML, or holds a value of the wrong type, is told by its place.
+    #[test]
+    fn a_settings_error_has_no_secret() {
+        for text in [
+            "[mqtt]\npassword = 12345678\n",
+            "[mqtt]\npassword = hunter2\n",
+        ] {
+            let e = toml::from_str::<Settings>(text).unwrap_err();
+            let why = unreadable("node.toml", text, &e);
+            assert!(why.starts_with("node.toml can't be read"), "{why}");
+            assert!(why.contains("line 2"), "{why}");
+            assert!(
+                !why.contains("12345678") && !why.contains("hunter2"),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_debug_line_has_no_secret() {
+        let s: Settings = toml::from_str(
+            r#"
+            [mqtt]
+            password = "hunter2"
+            [[webhook]]
+            name = "w"
+            type = "t"
+            token = "hunter2"
+            [[http]]
+            name = "p"
+            url = "http://u:hunter2@plc/x?key=hunter2"
+            headers = { Authorization = "hunter2" }
+            body = "hunter2"
+            [sql]
+            [[sql.connection]]
+            name = "c"
+            password = "hunter2"
+            connect = "PWD=hunter2"
+            extra = "PWD=hunter2"
+            "#,
+        )
+        .expect("settings");
+        let line = format!("{:?}", s);
+        assert!(!line.contains("hunter2"), "{line}");
     }
 }

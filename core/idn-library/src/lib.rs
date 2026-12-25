@@ -48,7 +48,7 @@ pub use index::{
 pub use merge::Rev;
 pub use play::PlaySettings;
 pub use proxy::{Previews, Proxy, proxy_file};
-pub use server::{COMING, Caller, ComingCounts};
+pub use server::{COMING, Caller, ComingCounts, NO_SUCH_ITEM};
 pub use transcripts::{
     TranscribeJob, Transcriber, TranscriberModel, Transcript, TranscriptSegment, TranscriptSettings,
 };

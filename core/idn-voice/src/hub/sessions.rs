@@ -77,6 +77,7 @@ impl Hub {
             by_driver: BTreeSet::new(),
             channels: BTreeMap::new(),
             talk: None,
+            feed_wait: FEED_FOLLOWS,
             seq: 0,
             datagram: None,
             sent: Default::default(),

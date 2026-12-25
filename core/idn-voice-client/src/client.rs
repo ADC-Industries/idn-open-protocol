@@ -120,11 +120,9 @@ impl Client {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         // Two workers (the session, its connection's reader and writer, QUIC's driver),
         // two more at most for name lookups: a handset's small processor.
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(2)
-            .thread_name("idn-voice-client")
-            .enable_all()
+        let rt = idn_common::runtime::Builder::workers(2)
+            .max_blocking(2)
+            .name("idn-voice-client")
             .build()?;
         let (close_tx, close_rx) = watch::channel(false);
         let sh = Arc::new(Shared::new(config, Box::new(events), close_tx));

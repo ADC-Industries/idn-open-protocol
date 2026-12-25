@@ -1,9 +1,45 @@
 //! Encryption settings: trusted devices (sticky secure), `SecureConfig`, a session's credentials.
 
 use super::*;
+use idn_common::fsutil::{self, read_saved};
 
 /// The trusted devices as (key id, name) pairs, and how often they changed.
 type SeenDevices = (BTreeSet<(String, String)>, u64);
+
+/// Where the file stands against the devices remembered.
+#[derive(Debug, Default)]
+struct Saved {
+    /// The change count the file holds.
+    count: u64,
+    /// The file couldn't be read: its devices aren't known here, so it isn't written over
+    /// until it has been read.
+    unread: bool,
+    /// That a save was held back for it has been said.
+    said: bool,
+}
+
+/// The devices a sticky file names (none when there is no file). One that isn't text is
+/// damaged and set aside, which is said: none. The error: it can't be read now, and stays.
+fn read_devices(path: &std::path::Path) -> Result<BTreeSet<(String, String)>, String> {
+    let read = read_saved(path, |b| {
+        let lines = std::str::from_utf8(b).ok()?.lines();
+        Some(
+            lines
+                .filter_map(|l| l.split_once(' ').map(|(k, n)| (k.to_owned(), n.to_owned())))
+                .collect(),
+        )
+    });
+    match read {
+        fsutil::Saved::Read(devices) => Ok(devices.unwrap_or_default()),
+        fsutil::Saved::Damaged(why) => {
+            crate::log::log(&format!(
+                "secure: the sticky file {why}; the devices it named aren't remembered"
+            ));
+            Ok(Default::default())
+        }
+        fsutil::Saved::Unread(why) => Err(why),
+    }
+}
 
 /// Devices this one has encrypted with before ("trusted devices").
 ///
@@ -18,8 +54,8 @@ type SeenDevices = (BTreeSet<(String, String)>, u64);
 pub struct StickyStore {
     /// The devices, and how often they changed (what a save has caught up with).
     seen: Arc<Mutex<SeenDevices>>,
-    /// The change count the file holds; held while the file is written or deleted.
-    saved: Arc<Mutex<u64>>,
+    /// What the file holds; held while the file is read, written or deleted.
+    saved: Arc<Mutex<Saved>>,
     path: Option<PathBuf>,
 }
 
@@ -30,28 +66,24 @@ impl StickyStore {
     }
 
     /// A store kept in a text file (one `keyid name` line per device), loaded now and
-    /// rewritten whenever a new device is added. A missing or unreadable file starts
-    /// empty.
+    /// rewritten whenever a new device is added. A missing file starts empty. One that
+    /// can't be read starts empty too, and is not written until it can be read: its
+    /// devices are then joined with those remembered meanwhile. One that isn't text is set
+    /// aside beside it (`NAME.bad-SECS-PID-N`), and a new one begun.
     pub fn with_file(path: PathBuf) -> Arc<Self> {
-        let seen = match std::fs::read_to_string(&path) {
-            Ok(t) => t
-                .lines()
-                .filter_map(|l| l.split_once(' ').map(|(k, n)| (k.to_owned(), n.to_owned())))
-                .collect(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
-            // Not silently: downgrade protection (§E.8.5) is off for every peer until
-            // they are seen again.
-            Err(e) => {
-                crate::log::log(&format!(
-                    "secure: can't read the sticky file {}: {e}; starting with none remembered",
-                    path.display()
-                ));
-                Default::default()
-            }
-        };
+        let mut saved = Saved::default();
+        // Not silently: downgrade protection (§E.8.5) is off for every peer until they are
+        // seen again.
+        let seen = read_devices(&path).unwrap_or_else(|e| {
+            crate::log::log(&format!(
+                "secure: can't read the sticky file {e}; starting with none remembered"
+            ));
+            saved.unread = true;
+            Default::default()
+        });
         Arc::new(StickyStore {
             seen: Arc::new(Mutex::new((seen, 0))),
-            saved: Default::default(),
+            saved: Arc::new(Mutex::new(saved)),
             path: Some(path),
         })
     }
@@ -95,23 +127,38 @@ impl StickyStore {
     }
 
     /// Writes the devices as they are now, unless the file holds them already.
-    fn save(
-        p: &std::path::Path,
-        seen: &Mutex<(BTreeSet<(String, String)>, u64)>,
-        saved: &Mutex<u64>,
-    ) {
+    fn save(p: &std::path::Path, seen: &Mutex<SeenDevices>, saved: &Mutex<Saved>) {
         let mut saved = saved.lock_ok();
+        if seen.lock_ok().1 == saved.count {
+            return;
+        }
+        if saved.unread {
+            match read_devices(p) {
+                Ok(kept) => {
+                    seen.lock_ok().0.extend(kept);
+                    saved.unread = false;
+                }
+                // (Written now, the file would lose every device it names for good.)
+                Err(e) => {
+                    if !saved.said {
+                        saved.said = true;
+                        crate::log::log(&format!(
+                            "secure: the sticky file still can't be read ({e}): not written; \
+                             repair or remove it"
+                        ));
+                    }
+                    return;
+                }
+            }
+        }
         let (text, n) = {
             let s = seen.lock_ok();
-            if s.1 == *saved {
-                return;
-            }
             let t: String = s.0.iter().map(|(k, n)| format!("{k} {n}\n")).collect();
             (t, s.1)
         };
         // Replaced whole or not at all (a power cut mid-write used to leave it empty).
         match idn_common::fsutil::write_private(p, text.as_bytes()) {
-            Ok(()) => *saved = n,
+            Ok(()) => saved.count = n,
             Err(e) => crate::log::log(&format!(
                 "secure: can't write the sticky file {}: {e}",
                 p.display()
@@ -128,7 +175,11 @@ impl StickyStore {
         let mut s = self.seen.lock_ok();
         s.0.clear();
         s.1 += 1;
-        *saved = s.1;
+        // (Forgotten on purpose: nothing of an unread file is to be kept.)
+        *saved = Saved {
+            count: s.1,
+            ..Default::default()
+        };
         drop(s);
         if let Some(p) = &self.path {
             let _ = std::fs::remove_file(p);
@@ -448,5 +499,68 @@ impl Creds {
             lease.track(&raw);
         }
         Ok((s, fp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One more device, with no save behind it (which might look while a test changes the
+    /// file).
+    fn add(store: &StickyStore, key_id: &str, peer: &str) {
+        let mut s = store.seen.lock_ok();
+        s.0.insert((key_id.to_owned(), peer.to_owned()));
+        s.1 += 1;
+    }
+
+    /// A sticky file that couldn't be read at the start is not written over: its devices
+    /// are kept, joined with the new ones once it can be read.
+    #[test]
+    fn an_unread_sticky_file_is_not_written_over() {
+        let dir = idn_common::testing::TempDir::new("sticky-unread");
+        let path = dir.join("sticky");
+        // A folder in the file's place can't be read.
+        std::fs::create_dir(&path).unwrap();
+        let store = StickyStore::with_file(path.clone());
+        add(&store, "k", "new");
+        store.flush();
+        assert!(path.is_dir());
+        assert!(store.contains("k", "new"));
+        // Readable again: both.
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "k old\n").unwrap();
+        store.flush();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "k new\nk old\n");
+        assert!(store.contains("k", "old"));
+        assert!(fsutil::set_aside_copies(&path).is_empty());
+    }
+
+    /// A sticky file that is no text is set aside, and the devices remembered from then on
+    /// are kept: found so at the start, or once it can be read.
+    #[test]
+    fn a_sticky_file_that_is_no_text_is_set_aside() {
+        let dir = idn_common::testing::TempDir::new("sticky-damaged");
+        for unread_first in [false, true] {
+            let path = dir.join(format!("sticky-{unread_first}"));
+            let damage = || std::fs::write(&path, b"\xff\xfe").unwrap();
+            if unread_first {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                damage();
+            }
+            let store = StickyStore::with_file(path.clone());
+            if unread_first {
+                std::fs::remove_dir(&path).unwrap();
+                damage();
+            }
+            add(&store, "k", "new");
+            store.flush();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "k new\n");
+            let copies = fsutil::set_aside_copies(&path);
+            assert_eq!(copies.len(), 1, "{copies:?}");
+            assert_eq!(std::fs::read(&copies[0]).unwrap(), b"\xff\xfe");
+            assert!(StickyStore::with_file(path.clone()).contains("k", "new"));
+        }
     }
 }

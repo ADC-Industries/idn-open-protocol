@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::record::{self, peaks};
+use idn_library::recording::{NamedFiles, RecordingFolder};
 use idn_open_protocol::node::folders::OwnFolder;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -63,6 +64,17 @@ impl Places {
             peaks_job: Arc::default(),
             moving: Arc::default(),
         }
+    }
+
+    /// Whether the peaks of the recording in `dir` are being made.
+    pub(super) fn makes_peaks_of(&self, dir: &Path) -> bool {
+        self.peaks_job.lock_ok().as_deref() == Some(dir)
+    }
+
+    /// Whether the recording in `dir` is being moved (to there or away), renamed or
+    /// deleted.
+    pub(super) fn moves(&self, dir: &Path) -> bool {
+        self.moving.lock_ok().contains(dir)
     }
 }
 
@@ -192,9 +204,9 @@ impl Console {
                 v["place"] = json!(place);
                 if let Some(name) = v["name"].as_str().map(str::to_owned) {
                     let local = self.local_versions(dir.join(&name));
-                    let mixes = record::moves::listing(&dir.join(&name), Some(local.as_path()));
+                    let mixes = NamedFiles::Mix.listing(&dir.join(&name), Some(local.as_path()));
                     v["mixes"] = json!(mixes);
-                    let edits = record::edit::listing(&dir.join(&name), Some(local.as_path()));
+                    let edits = NamedFiles::Edit.listing(&dir.join(&name), Some(local.as_path()));
                     v["edits"] = json!(edits);
                 }
                 all.push((t, v));
@@ -224,7 +236,7 @@ impl Console {
     pub(in crate::engine) fn finish_left(&self, dir: &Path) {
         if self.shared.cfg.offline
             || !dir.starts_with(self.folder_recordings())
-            || !dir.join(idn_library::recording::LOCK).is_file()
+            || RecordingFolder::new(dir).finished()
             || record::made_here(dir)
         {
             return;
@@ -251,9 +263,10 @@ impl Console {
     }
 
     /// Takes the recording in `from` for a move (to `to`), a renaming or a deletion: held
-    /// until dropped. Refused while another has it, and while an export of it runs or
-    /// waits.
+    /// until dropped. Refused while it is being made, loaded in the soundcheck, moved, or
+    /// has its peaks made, and while an export of it runs or waits.
     fn take_away(&self, from: &Path, to: Option<&Path>) -> Result<Leaving, String> {
+        self.not_in_use(from, To::TakeAway)?;
         let dirs: Vec<PathBuf> = std::iter::once(from).chain(to).map(Into::into).collect();
         let moving = self.shared.places.moving.clone();
         {
@@ -266,27 +279,8 @@ impl Console {
         let held = Leaving { moving, dirs };
         // (Held first, then looked: an export asked for at this moment looks the other
         // way round, so one of the two is refused.)
-        self.shared.render.not_wanted(from)?;
+        self.not_in_use(from, To::Taken)?;
         Ok(held)
-    }
-
-    /// Refused while the recording in `dir` is being moved, renamed or deleted.
-    pub(in crate::engine) fn not_moving(&self, dir: &Path) -> Result<(), String> {
-        if self.shared.places.moving.lock_ok().contains(dir) {
-            return Err("the recording is being moved".into());
-        }
-        Ok(())
-    }
-
-    /// Whether the recording in `dir` is being made: by this desk, or (its growing mark)
-    /// by another.
-    fn being_recorded(&self, dir: &Path) -> bool {
-        self.shared
-            .recorder
-            .lock_ok()
-            .as_ref()
-            .is_some_and(|r| r.dir.as_path() == dir)
-            || idn_library::recording::growing(dir)
     }
 
     /// Recording `recording`'s desk settings as it started (`end`: as it stopped), as a
@@ -351,7 +345,9 @@ impl Console {
         edit: Option<&str>,
     ) -> Result<Value, String> {
         let dir = self.recording_dir(recording)?;
-        let files = record::track_files(&dir).map_err(|e| e.to_string())?;
+        let files = RecordingFolder::new(&dir)
+            .track_files()
+            .map_err(|e| e.to_string())?;
         let (_, file) = files
             .into_iter()
             .find(|(n, _)| *n == track)
@@ -442,11 +438,10 @@ impl Console {
     /// at a time; refused for a recording being made (its peaks are written as it records).
     pub fn peaks_make(&self, recording: &str) -> Result<(), String> {
         let dir = self.recording_dir(recording)?;
-        if self.being_recorded(&dir) {
-            return Err("the recording is being made: its peaks are written as it records".into());
-        }
-        self.not_moving(&dir)?;
-        let tracks = record::track_files(&dir).map_err(|e| e.to_string())?;
+        self.not_in_use(&dir, To::MakePeaks)?;
+        let tracks = RecordingFolder::new(&dir)
+            .track_files()
+            .map_err(|e| e.to_string())?;
         if tracks.is_empty() {
             return Err(format!("{recording:?} has no tracks"));
         }
@@ -523,24 +518,6 @@ impl Console {
         if target.exists() {
             return Err(format!("the {to} has a recording {recording:?} already"));
         }
-        if self.being_recorded(&from) {
-            return Err("the recording is being made (stop the recording first)".into());
-        }
-        let playing = self
-            .shared
-            .soundcheck
-            .lock_ok()
-            .as_ref()
-            .is_some_and(|sc| sc.name == recording);
-        if playing {
-            return Err(
-                "the recording is loaded in the soundcheck (soundcheck with no name ends it)"
-                    .into(),
-            );
-        }
-        if self.shared.places.peaks_job.lock_ok().as_ref() == Some(&from) {
-            return Err("busy: its peaks are being made".into());
-        }
         let held = self.take_away(&from, Some(&target))?;
         let (events, name, to) = (
             self.shared.events.clone(),
@@ -593,24 +570,6 @@ impl Console {
                 format!("no recording {recording:?}")
             });
         }
-        if self.being_recorded(&dir) {
-            return Err("the recording is being made (stop the recording first)".into());
-        }
-        let playing = self
-            .shared
-            .soundcheck
-            .lock_ok()
-            .as_ref()
-            .is_some_and(|sc| sc.name == recording);
-        if playing {
-            return Err(
-                "the recording is loaded in the soundcheck (soundcheck with no name ends it)"
-                    .into(),
-            );
-        }
-        if self.shared.places.peaks_job.lock_ok().as_ref() == Some(&dir) {
-            return Err("busy: its peaks are being made".into());
-        }
         let held = self.take_away(&dir, None)?;
         Ok((dir, held))
     }
@@ -623,10 +582,14 @@ impl Console {
     /// under `name` already (of a recording gone).
     pub fn recording_rename(&self, recording: &str, name: &str) -> Result<(), String> {
         let (dir, _held) = self.own_idle(recording)?;
-        if name_ok(name).is_err() || name.trim() != name || name.len() > 200 {
+        // (The rule of the library and the player, on every system: a recording given a
+        // name Windows can't hold could not be restored there. `name_ok` stays as it is,
+        // for recordings that have such a name already.)
+        if !idn_common::fsutil::safe_name(name) || name.trim() != name || name.len() > 200 {
             return Err(
-                "name: a folder name (no / \\ : or leading dot, no space at its ends, at \
-                 most 200 bytes)"
+                "name: a folder name every system takes (no / \\ < > : \" | ? * or leading \
+                 dot, no dot at its end, no space at its ends, not a Windows device name \
+                 such as CON, at most 200 bytes)"
                     .into(),
             );
         }

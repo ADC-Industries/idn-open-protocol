@@ -31,6 +31,7 @@ impl Index {
             dir: dir.to_owned(),
             ..Default::default()
         };
+        let seen = journal::FilesSeen::now(dir)?;
         // (Its file, else one kept as JSON before: brought over at the next write.)
         let read = |path: &Path| match std::fs::read(path) {
             Ok(b) => Ok(Some(b)),
@@ -60,7 +61,7 @@ impl Index {
                     (v, true)
                 }
                 None => {
-                    journal::replay(&mut ix, false)?;
+                    journal::replay(&mut ix, false, seen)?;
                     ix.set_events_start();
                     ix.follow_all();
                     return Ok(ix);
@@ -106,7 +107,7 @@ impl Index {
             }
         }
         // The changes since the snapshot, from the journal.
-        journal::replay(&mut ix, old)?;
+        journal::replay(&mut ix, old, seen)?;
         ix.set_events_start();
         ix.follow_all();
         Ok(ix)
@@ -228,6 +229,8 @@ impl Index {
     /// Writes what changed since the last write: a line in the journal for each item, set,
     /// alias or setting changed; the whole index once the journal is long (or at the
     /// first write), the journal then emptied.
+    /// Refused, nothing written, when the library's folder has another index now than the one
+    /// read, or none any more (a disk mounted there since, or taken away).
     /// A share whose index is on it gets its part (when no other server wrote there since
     /// this one read it; else after [`Index::follow_shares`]).
     pub fn save(&self) -> io::Result<()> {

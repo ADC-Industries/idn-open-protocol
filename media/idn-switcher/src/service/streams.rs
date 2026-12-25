@@ -179,18 +179,13 @@ impl Streams {
         if let Some(n) = self.names.lock_ok().get(&id) {
             return n.clone();
         }
-        let t = target.split_once("://").map_or(target, |x| x.1);
-        let host = t.split(['/', '?']).next().unwrap_or(t);
         // No login in a name (the state reaches every client); `[v6]:port` and a bare
         // IPv6 address read as hosts.
-        let host = host.rsplit_once('@').map_or(host, |x| x.1);
-        let host = idn_common::net::split_host(host).0;
-        if target.contains("://") {
-            host.to_owned()
-        } else {
-            std::path::Path::new(target)
+        match idn_common::text::url_parts(target) {
+            Some(p) => idn_common::net::split_host(p.host).0.to_owned(),
+            None => std::path::Path::new(target)
                 .file_name()
-                .map_or(target.to_owned(), |f| f.to_string_lossy().into_owned())
+                .map_or(target.to_owned(), |f| f.to_string_lossy().into_owned()),
         }
     }
 
@@ -304,12 +299,13 @@ impl Streams {
     }
 
     /// One look at every stream's and recording's health (every 2 s, §S.30): a problem
-    /// that lasts [`ALERT_AFTER`] (or a lowered rate, at once) and its end are alerts, as
-    /// is a recording's disk filling.
+    /// that lasts (or a lowered rate, at once) and its end are alerts, as is a recording's
+    /// disk filling ([`problems::Watched`]).
     #[cfg(feature = "ffmpeg")]
     pub(super) fn watch(&self) {
         let now = Instant::now();
-        let mut out: Vec<(&'static str, String)> = Vec::new();
+        let mut out: Vec<problems::Alert> = Vec::new();
+        let mut room_again = false;
         self.drop_finished();
         let ds = self.statuses();
         self.stream_events(&ds);
@@ -328,64 +324,46 @@ impl Streams {
             for (d, _, _) in &ds {
                 let name = self.name_of(d.id, &d.target);
                 let (level, why) = health(d);
-                let e = w.entry(d.id).or_insert_with(|| Watched {
-                    level: "ok",
-                    ..Default::default()
-                });
-                if e.level != level {
-                    e.level = level;
-                    e.since = Some(now);
-                }
-                let lasted = e.since.map_or(Duration::ZERO, |t| now - t);
-                // A lowered rate is the rate control's own verdict: no wait.
-                let due = lasted >= ALERT_AFTER || (d.adaptive && d.video_kbps < d.target_kbps);
-                if level != "ok" && e.alerted != level && due {
-                    e.alerted = level;
-                    out.push((level, format!("{name}: {why}")));
-                } else if level == "ok" && !e.alerted.is_empty() {
-                    e.alerted = "";
-                    out.push(("ok", format!("{name}: back to normal")));
-                }
+                let e = w.entry(d.id).or_insert_with(problems::Watched::new);
+                let lowered = d.adaptive && d.video_kbps < d.target_kbps;
+                out.extend(e.health(&name, level, &why, lowered, now));
                 // A recording's disk.
-                if let Some(dir) = recording_dir(&d.target)
-                    && !matches!(d.state, idn_ffmpeg::gateway::State::Failed(_))
+                let was_low = e.disk_is_low();
+                if matches!(d.state, idn_ffmpeg::gateway::State::Failed(_)) {
+                    e.disk_let_go();
+                } else if let Some(dir) = recording_dir(&d.target)
                     && let Some((free, total)) =
                         idn_open_protocol::diag::free_space_seen(&dir, DISK_LOOK)
                 {
-                    let gb = free as f64 / 1e9;
-                    let disk = idn_web::problems::disk_level(free, total, e.disk);
-                    if disk != e.disk {
-                        e.disk = disk;
-                        if !disk.is_empty() {
-                            out.push((
-                                disk,
-                                format!("{name}: the disk is almost full ({gb:.1} GB left)"),
-                            ));
-                        }
-                    }
+                    out.extend(e.disk(&name, free, total));
                 }
+                room_again |= was_low && !e.disk_is_low();
             }
+        }
+        // (No alert, but a problem less in the state.)
+        if room_again {
+            *self.version.lock_ok() += 1;
         }
         for (level, text) in out {
             self.alert(level, &text);
         }
     }
 
-    /// An alert (§S.30): the state's list, the log, and the Site Manager through the Node.
-    pub(super) fn alert(&self, level: &str, text: &str) {
+    /// An alert (§S.30): to the log, and the Site Manager through the Node. (The state has
+    /// each stream's `health` and `why`: its version moves.)
+    #[cfg(feature = "ffmpeg")]
+    fn alert(&self, level: &str, text: &str) {
         idn_open_protocol::log::log(&format!("alert ({level}): {text}"));
-        let at = idn_common::epoch::now().as_secs();
-        {
-            let mut a = self.alerts.lock_ok();
-            if a.len() >= 50 {
-                a.pop_front();
-            }
-            a.push_back(json!({"at": at, "level": level, "text": text}));
-        }
         *self.version.lock_ok() += 1;
         if let Some(n) = self.node.get() {
             let _ = n.alert(level, text);
         }
+    }
+
+    /// The folder recordings go in: without a home for one, the switcher's own files'.
+    #[cfg(feature = "ffmpeg")]
+    fn recordings_base(&self) -> &std::path::Path {
+        self.recordings.as_deref().unwrap_or(&self.own_files)
     }
 
     /// The folders a recording may be written in (§S.17a): as [`Media::roots`].
@@ -404,7 +382,7 @@ impl Streams {
             let dest = if let Some(u) = v["url"].as_str() {
                 stream_destination(u).ok_or("url: rtmp://, rtmps:// or srt://")?
             } else if let Some(f) = v["file"].as_str() {
-                let made = recording_path(f, self.recordings.as_deref(), &self.roots())?;
+                let made = recording_path(f, self.recordings_base(), &self.roots())?;
                 let path = made.path().to_path_buf();
                 file = Some(made);
                 Destination::File(path, container_of(f))
@@ -457,7 +435,7 @@ impl Streams {
                 // Its file checked before the stream starts (§S.17a).
                 Some(r) => Some((
                     r.to_owned(),
-                    recording_path(r, self.recordings.as_deref(), &self.roots())?,
+                    recording_path(r, self.recordings_base(), &self.roots())?,
                 )),
                 None => None,
             };
@@ -795,7 +773,7 @@ impl Streams {
             }
             // The file written (" (2)" after a name already taken; in the recordings
             // folder without one of its own; only in the allowed folders, §S.17a).
-            let made = recording_path(f, self.recordings.as_deref(), &self.roots())?;
+            let made = recording_path(f, self.recordings_base(), &self.roots())?;
             let path = made.path().to_path_buf();
             let file = path.to_string_lossy().into_owned();
             let gateway = Arc::new(Gateway::new(self.ff.clone()));

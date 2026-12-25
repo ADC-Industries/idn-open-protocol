@@ -85,6 +85,27 @@ fn a_frame_makes_a_jpeg() {
     }
 }
 
+/// A preview's colours as a viewer shows them are the picture's (they came out of the wrong
+/// matrix: 204, 34, 34 was shown as 188, 15, 36).
+#[test]
+fn a_jpeg_keeps_the_colours() {
+    let (w, h) = (64, 36);
+    for rgb in [[204u8, 34, 34], [34, 204, 34]] {
+        for s in [Sampling::S422, Sampling::S420] {
+            let f = Frame::solid_as(w, h, Ycc::from_rgb(rgb[0], rgb[1], rgb[2]), s);
+            let j = f.jpeg(90);
+            let mut d = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(&j));
+            let shown = d.decode().unwrap();
+            let mid = (h / 2 * w + w / 2) * 3;
+            let px = &shown[mid..mid + 3];
+            assert!(
+                px.iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= 2),
+                "{s:?}: {rgb:?} shown as {px:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn colours_go_both_ways() {
     for hex in ["#203060", "#ff0000", "#000000", "#ffffff", "#808080"] {
@@ -115,6 +136,28 @@ fn fitting_letterboxes_and_keeps_colour() {
     assert_eq!(f.y()[540 * 1920 + 100], 16);
     assert_eq!(f.cr()[540 * 960 + 480], red.2);
     assert_eq!(f.cr()[540 * 960 + 50], 128);
+}
+
+/// Where pictures go in the program: any whole sizes, an even column, never nothing.
+#[test]
+fn a_picture_fits_the_program() {
+    for (from, into, want) in [
+        ((640, 480), (1920, 1080), (240, 0, 1440, 1080)),
+        // 719.65 rows; 607.5 columns; 607.5 rows; 267.75 rows; 37.4 columns.
+        ((1366, 768), (1280, 720), (0, 0, 1280, 720)),
+        ((1080, 1920), (1920, 1080), (656, 0, 608, 1080)),
+        ((1920, 1080), (1080, 1920), (0, 656, 1080, 608)),
+        ((1920, 1080), (476, 268), (0, 0, 476, 268)),
+        ((100, 99), (64, 37), (12, 0, 37, 37)),
+        // A third of a row: one.
+        ((2000, 1), (640, 480), (0, 239, 640, 1)),
+    ] {
+        assert_eq!(
+            Letterbox::fit(from.0, from.1, into.0, into.1, 1).rect(),
+            want,
+            "{from:?} in {into:?}"
+        );
+    }
 }
 
 #[test]

@@ -349,8 +349,8 @@ pub fn put_readable_index(dir: &Path, made: io::Result<String>) {
 
 /// What a program does before each job's run (the readable index of a library): more
 /// rules to leave out of that run alone, beside the job's own (a library's recordings
-/// being made: copied whole by a later run).
-pub type BeforeRun = Arc<dyn Fn(&Job) -> Vec<String> + Send + Sync>;
+/// being made: copied whole by a later run). An error: the job isn't run, and fails with it.
+pub type BeforeRun = Arc<dyn Fn(&Job) -> io::Result<Vec<String>> + Send + Sync>;
 
 /// How one folder's copy is doing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -441,7 +441,7 @@ impl Backup {
     /// Starts copying by `plan`, its files in `work`, its location opened by `storage`, alone:
     /// nothing done before a job, no restore to make way for.
     pub fn start(work: PathBuf, plan: Plan, storage: Arc<Storage>) -> Backup {
-        let before: BeforeRun = Arc::new(|_: &Job| Vec::new());
+        let before: BeforeRun = Arc::new(|_: &Job| Ok(Vec::new()));
         Backup::start_after(None, work, plan, before, storage, Arc::default())
     }
 
@@ -928,9 +928,9 @@ fn run(
         let Some(copying) = gate.copy() else {
             continue;
         };
-        // (This run's own rules beside the job's.)
+        // (This run's own rules beside the job's; never run without them.)
         let mut job = plan.jobs[i].clone();
-        job.exclude.extend((**before)(&job));
+        let ready = (**before)(&job).map(|rules| job.exclude.extend(rules));
         let job = &job;
         let stamp = {
             let t = idn_open_protocol::localtime::now();
@@ -947,7 +947,7 @@ fn run(
             stamps[i] = s.clone();
             s
         };
-        let result = {
+        let result = ready.map_err(Fail::Failed).and_then(|()| {
             let _busy = place.sending();
             copy(
                 &**place,
@@ -964,7 +964,7 @@ fn run(
                 now_round.is_some(),
                 gate,
             )
-        };
+        });
         let ok = result.is_ok();
         // Whether what failed is the location: told to its health, not found again in every
         // job.

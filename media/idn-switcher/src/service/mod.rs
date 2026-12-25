@@ -20,9 +20,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod commands;
+pub(crate) use commands::{ADMIN_NAMES, barred_from_cues};
 mod destinations;
 mod format;
 mod http;
+mod library;
 mod media;
 pub mod problems;
 mod rules;
@@ -30,6 +32,7 @@ mod saved;
 mod setups;
 mod shows;
 pub mod state_schema;
+mod store;
 pub use format::saved_format;
 mod streams;
 pub mod typed;
@@ -104,9 +107,7 @@ struct Streams {
     /// The streams started from a saved destination (`go_live`), by id: the destination's.
     saved: Mutex<std::collections::BTreeMap<u64, String>>,
     /// The health watch (§S.30): each stream's and recording's last health.
-    watch: Mutex<std::collections::BTreeMap<u64, Watched>>,
-    /// The last alerts (§S.30), newest last: the state lists them.
-    alerts: Mutex<std::collections::VecDeque<Value>>,
+    watch: Mutex<std::collections::BTreeMap<u64, problems::Watched>>,
     /// Each stream's and recording's sent rate (unix seconds, kbit/s) over the last two
     /// minutes, sampled by the health watch, by id.
     history: Mutex<std::collections::BTreeMap<u64, std::collections::VecDeque<(u64, u32)>>>,
@@ -115,6 +116,8 @@ struct Streams {
     /// Where recordings may be written besides the Node's media folder as it is now
     /// (§S.17a): as [`Media`]'s.
     roots: Vec<std::path::PathBuf>,
+    /// The switcher's own files' folder ([`files_dir_in`]).
+    own_files: std::path::PathBuf,
     /// The folder recordings go in ([`files::recordings_dir`]); `None`: no home to have one
     /// in.
     recordings: Option<std::path::PathBuf>,
@@ -129,22 +132,8 @@ struct Streams {
 /// reason said, the state as the API says it.
 type StreamSeen = (u64, u64, Option<&'static str>, &'static str);
 
-/// What the health watch knows of one destination (§S.30).
-#[derive(Debug, Clone, Default)]
-struct Watched {
-    /// `"ok"`, `"warning"` or `"error"`, and since when.
-    level: &'static str,
-    since: Option<Instant>,
-    /// The level last alerted (`""`: none, or back to normal).
-    alerted: &'static str,
-    /// A recording's disk: `"warning"` or `"error"` alerted, else `""`.
-    disk: &'static str,
-}
-
 /// A stream's video rate never goes under this while it adapts, by default (Mbit/s).
 const STREAM_FLOOR_MBPS: f64 = 1.5;
-/// How long a problem lasts before it is an alert (a reconnect of a second or two isn't).
-const ALERT_AFTER: Duration = Duration::from_secs(4);
 
 /// A recording with an encoder of its own: one input on its own (ISO), or the program with
 /// extra sound tracks. Its gateway, the file's destination, and the taps that feed it.
@@ -205,10 +194,17 @@ pub struct Service {
     /// Asks for `unrestored` to be tried now; gone with the service, or once it is closed
     /// (`None`), which ends their thread.
     retry_now: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-    /// Held while something kept in the folder (the inputs, scenes, mixes, timers…) is
-    /// looked at and written: an older look never goes over a newer one. (Not the show:
-    /// that is written with `show` held.)
-    saving: Mutex<()>,
+    /// Its folder, and every file of what it keeps there.
+    store: Arc<store::Store>,
+    /// The settings kept for each input, each saved by a thread of its own
+    /// ([`Service::keep_by_input`]).
+    kept_settings: OnceLock<Vec<Arc<setups::KeptSetting>>>,
+    /// Held while destinations are started: two asks at once would both find one not
+    /// running.
+    starting: Mutex<()>,
+    /// A cue's web request or OSC message may go to this machine
+    /// ([`SwitcherConfig::local_cue_web`]).
+    local_cue_web: bool,
     /// Saved scene items whose input isn't here, by the scene's uid: kept the same way.
     unplaced_items: Mutex<std::collections::BTreeMap<String, Vec<saved::Unplaced>>>,
     /// Saved global layers whose input isn't here, by id, as saved (§S.5).
@@ -413,17 +409,6 @@ const SETUP_CURRENT: &str = "setup-current.txt";
 /// The Planning Center personal access token (this machine only; never in the state).
 const PCO_FILE: &str = "planning-center.json";
 
-/// The service's folder (its saved setup, shows, templates; [`ServiceConfig::dir`]), set
-/// at its start: one switcher service a process.
-static STATE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
-fn state_dir() -> std::path::PathBuf {
-    STATE_DIR
-        .get()
-        .cloned()
-        .unwrap_or_else(|| idn_common::paths::program_dir("switcher"))
-}
-
 /// The switcher's own files' folder (`files` in its folder): the one place of its own
 /// that inputs, pictures, titles' data and recordings may use. Not the folder itself,
 /// which holds its credentials (stream keys, the Planning Center token;
@@ -480,15 +465,12 @@ struct MediaFiles {
     /// (§S.17a): the titles' data folders (the switcher's own, the media folder at start)
     /// and the recordings folder.
     roots: Vec<std::path::PathBuf>,
-    /// The site's library and its catalog, kept 30 s: a list of library items found the
+    /// The switcher's own files' folder ([`files_dir_in`]): where names are looked for
+    /// without a Node.
+    own: std::path::PathBuf,
+    /// The site's library with its catalog, kept a while: a list of library items found the
     /// library and fetched its whole catalog for each item.
-    library: Mutex<
-        Option<(
-            std::time::Instant,
-            Arc<idn_library::Library>,
-            idn_library::Catalog,
-        )>,
-    >,
+    library: library::Libraries,
     /// The library's files being fetched now, by where they go: one asked for twice is
     /// fetched once.
     fetching: Arc<UnderWay<std::path::PathBuf>>,
@@ -507,7 +489,8 @@ pub struct ServiceConfig {
     /// The engine's: name, format, HDR, outputs, GPU.
     pub switcher: SwitcherConfig,
     /// Its folder (saved setup, shows, templates, setups); default the switcher's state
-    /// folder (`idn_common::paths::program_dir("switcher")`).
+    /// folder (`idn_common::paths::program_dir("switcher")`). Two services running at once
+    /// each need one of their own.
     pub dir: Option<std::path::PathBuf>,
     /// Network sources taken as inputs at the start (before the saved setup is restored).
     pub inputs: Vec<String>,
@@ -520,13 +503,6 @@ pub struct ServiceConfig {
     /// the user's home. A folder of this machine, and not one the switcher's own folder is
     /// in: local files are read from it too (§S.17a).
     pub recordings: Option<std::path::PathBuf>,
-}
-
-impl Service {
-    /// The service's folder (its settings, shows, templates).
-    pub fn folder(&self) -> std::path::PathBuf {
-        state_dir()
-    }
 }
 
 #[cfg(test)]

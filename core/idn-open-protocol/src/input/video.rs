@@ -57,6 +57,7 @@ impl Worker {
             // Loss detection by the frame counter (§7.1.4): after a gap, or before the
             // first keyframe, discard non-keyframes and ask for a keyframe.
             let in_sequence = self
+                .video
                 .hx_last_counter
                 .is_some_and(|c| pkt.counter == c.wrapping_add(1));
             if self.queue.hx_broken.swap(false, Ordering::Relaxed) {
@@ -70,7 +71,7 @@ impl Worker {
                 if !self.session.source.hx_need_key {
                     self.log(format!(
                         "<- video: HX counter gap ({:?} -> {}); waiting for a keyframe",
-                        self.hx_last_counter, pkt.counter
+                        self.video.hx_last_counter, pkt.counter
                     ));
                     self.session.source.hx_wait = None;
                 }
@@ -84,12 +85,12 @@ impl Worker {
                         .map(|l| l.peer_fingerprint.as_str()),
                 );
                 self.ask_keyframe();
-                self.hx_last_counter = Some(pkt.counter);
+                self.video.hx_last_counter = Some(pkt.counter);
                 return;
             }
             self.session.source.hx_need_key = false;
             self.session.source.hx_wait = None;
-            self.hx_last_counter = Some(pkt.counter);
+            self.video.hx_last_counter = Some(pkt.counter);
             // Keyframes always reach the decoder with the parameter sets in-band, also from
             // senders that put them only in the extra data (§7.1.1).
             let data = if codec == Codec::Av1 {
@@ -163,7 +164,7 @@ impl Worker {
                 .is_some_and(|f| one_frame(&f.vh, &vh))
         {
             self.forget_first_field();
-            self.more_fields += 1;
+            self.video.more_fields += 1;
             self.stat(|s| s.fields_unpaired += 1);
             return;
         }
@@ -246,7 +247,7 @@ impl Worker {
         received: Instant,
     ) {
         if vh.field_id == 1 {
-            self.more_fields += 1;
+            self.video.more_fields += 1;
             self.session.first_field = Some(FirstField { vh, picture, cpu });
             return;
         }
@@ -258,7 +259,7 @@ impl Worker {
         first.picture.recycle();
         picture.recycle();
         let Some(whole) = whole else {
-            self.more_fields += 1;
+            self.video.more_fields += 1;
             return self.stat(|s| s.fields_unpaired += 2);
         };
         let mut header = first.vh;
@@ -936,7 +937,7 @@ impl Worker {
         received: Instant,
     ) {
         self.session.source.reference = None;
-        if self.ahead.in_flight.len() >= AHEAD {
+        if self.video.ahead.in_flight.len() >= AHEAD {
             if self.cfg.skip_late {
                 if self
                     .session
@@ -948,7 +949,7 @@ impl Worker {
                 }
                 return;
             }
-            while self.ahead.in_flight.len() >= AHEAD {
+            while self.video.ahead.in_flight.len() >= AHEAD {
                 self.collect_one_ahead();
             }
         }
@@ -963,15 +964,15 @@ impl Worker {
         received: Instant,
     ) {
         let (color, conv) = self.picture_color(&vh, vh.height as usize, None);
-        let seq = self.ahead.seq;
-        self.ahead.seq += 1;
+        let seq = self.video.ahead.seq;
+        self.video.ahead.seq += 1;
         let (mode, limits, alpha) = (self.shq_mode(&vh), self.cfg.max_picture, self.cfg.rgba);
         let params = vh.shq_params();
         let mut buf = alpha.map(|_| self.spare_rgba());
-        let (results, wake) = (self.ahead.results.0.clone(), self.tx.tx.clone());
+        let (results, wake) = (self.video.ahead.results.0.clone(), self.tx.tx.clone());
         let (bytes, b0) = (f.payload.len(), f.payload.first().copied());
         let payload = f.payload;
-        self.ahead.run(Box::new(move || {
+        self.video.ahead.run(Box::new(move || {
             let t = Instant::now();
             let (picture, cpu) = crate::pool::metered(|| {
                 std::panic::catch_unwind(|| decode_shq(&params, &payload, &limits, mode))
@@ -999,7 +1000,7 @@ impl Worker {
             ));
             let _ = wake.send(Incoming::Decoded);
         }));
-        self.ahead.in_flight.push_back((
+        self.video.ahead.in_flight.push_back((
             seq,
             AheadPicture {
                 vh,
@@ -1009,7 +1010,7 @@ impl Worker {
                 received,
                 bytes,
                 b0,
-                epoch: self.media_epoch.load(Ordering::Relaxed),
+                epoch: self.intake.media_epoch.load(Ordering::Relaxed),
             },
         ));
     }
@@ -1017,24 +1018,24 @@ impl Worker {
     /// Hands over the pictures decoded on the side, in order, and starts the waiting
     /// one. With `all`, first waits for every picture still decoding.
     pub(super) fn collect_ahead(&mut self, all: bool) {
-        while let Ok((seq, d)) = self.ahead.results.1.try_recv() {
-            self.ahead.done.insert(seq, d);
+        while let Ok((seq, d)) = self.video.ahead.results.1.try_recv() {
+            self.video.ahead.done.insert(seq, d);
         }
         self.hand_over_ahead();
-        while all && !self.ahead.in_flight.is_empty() {
+        while all && !self.video.ahead.in_flight.is_empty() {
             self.collect_one_ahead();
         }
     }
 
     /// Waits for the oldest picture decoding on the side and hands it over.
     pub(super) fn collect_one_ahead(&mut self) {
-        let Some(&(oldest, _)) = self.ahead.in_flight.front() else {
+        let Some(&(oldest, _)) = self.video.ahead.in_flight.front() else {
             return;
         };
-        while !self.ahead.done.contains_key(&oldest) {
-            match self.ahead.results.1.recv() {
+        while !self.video.ahead.done.contains_key(&oldest) {
+            match self.video.ahead.results.1.recv() {
                 Ok((seq, d)) => {
-                    self.ahead.done.insert(seq, d);
+                    self.video.ahead.done.insert(seq, d);
                 }
                 Err(_) => return, // cannot happen: `results.0` lives here
             }
@@ -1043,14 +1044,14 @@ impl Worker {
     }
 
     pub(super) fn hand_over_ahead(&mut self) {
-        while let Some(&(seq, _)) = self.ahead.in_flight.front() {
-            let Some(d) = self.ahead.done.remove(&seq) else {
+        while let Some(&(seq, _)) = self.video.ahead.in_flight.front() {
+            let Some(d) = self.video.ahead.done.remove(&seq) else {
                 break;
             };
-            let (_, p) = self.ahead.in_flight.pop_front().expect("checked");
+            let (_, p) = self.video.ahead.in_flight.pop_front().expect("checked");
             self.finish_ahead(p, d);
         }
-        if self.ahead.in_flight.len() < AHEAD
+        if self.video.ahead.in_flight.len() < AHEAD
             && let Some((f, vh, via, received)) = self.session.ahead_next.take()
         {
             self.dispatch_ahead(f, vh, via, received);
@@ -1061,7 +1062,7 @@ impl Worker {
         // One of an ended session (still decoding as the route moved) isn't handed over:
         // it set the never-back-in-time mark from the last sender's clock, and the next
         // sender's pictures were dropped for up to 2 s.
-        if p.epoch != self.media_epoch.load(Ordering::Relaxed) {
+        if p.epoch != self.intake.media_epoch.load(Ordering::Relaxed) {
             return;
         }
         let vh = p.vh;

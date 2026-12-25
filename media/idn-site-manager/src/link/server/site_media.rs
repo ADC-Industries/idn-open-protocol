@@ -76,7 +76,7 @@ impl SiteMedia {
 }
 
 /// The gateway as it runs now: where its hand-offs go, and its secret.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct GatewayNow {
     port: Option<u16>,
     token: String,
@@ -84,6 +84,25 @@ pub(crate) struct GatewayNow {
     pub(crate) error: Option<String>,
     /// The last line it printed since it started, for the error when it ends.
     said: Option<String>,
+}
+
+impl std::fmt::Debug for GatewayNow {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            port,
+            token: _,
+            error,
+            said,
+        } = self;
+        f.debug_struct("GatewayNow")
+            .field("port", port)
+            .field("token", &idn_common::secret::Hidden)
+            .field("error", error)
+            .field("said", said)
+            .finish()
+    }
 }
 
 impl GatewayNow {

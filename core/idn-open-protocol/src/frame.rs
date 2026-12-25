@@ -170,19 +170,10 @@ impl Frame {
         out
     }
 
-    /// Builds a frame from a parsed header and its raw (still scrambled) body. The body's
-    /// buffer becomes the payload (only the small extension header is copied out).
-    pub fn from_wire(h: Header, body: Vec<u8>) -> Self {
-        Self::from_buffer(h, body, 0)
-    }
-
-    /// As [`from_wire`](Self::from_wire), for a buffer holding the whole message from
-    /// `at` (e.g. the 12-byte header first): no copy of the payload.
-    pub fn from_buffer(h: Header, mut buf: Vec<u8>, at: usize) -> Self {
-        let n = h.hdr_len as usize;
-        let mut ext = buf[at..at + n].to_vec();
-        buf.drain(..at + n);
-        let mut payload = buf;
+    /// Builds a frame from a parsed header and the two parts of its body as they came
+    /// (still scrambled): the payload's buffer becomes the frame's, neither copied nor
+    /// moved.
+    pub fn from_parts(h: Header, mut ext: Vec<u8>, mut payload: Vec<u8>) -> Self {
         if h.scrambled() {
             descramble_body(h.kind(), h.version, &mut ext, &mut payload);
         }
@@ -209,17 +200,7 @@ impl Frame {
         // The payload is copied once, straight out of `buf` (not copied whole and then
         // shifted down past the extension header).
         let (ext, payload) = body.split_at(h.hdr_len as usize);
-        let (mut ext, mut payload) = (ext.to_vec(), payload.to_vec());
-        if h.scrambled() {
-            descramble_body(h.kind(), h.version, &mut ext, &mut payload);
-        }
-        let f = Frame {
-            kind: h.kind(),
-            scrambled: h.scrambled(),
-            version: h.version,
-            ext,
-            payload,
-        };
+        let f = Frame::from_parts(h, ext.to_vec(), payload.to_vec());
         Ok(Some((f, HEADER_LEN + body_len)))
     }
 
@@ -288,7 +269,7 @@ impl FrameReader {
 /// Reads one frame from a blocking reader. Returns `Ok(None)` on clean EOF at a frame
 /// boundary.
 pub fn read_frame<R: std::io::Read>(r: &mut R, limits: &Limits) -> std::io::Result<Option<Frame>> {
-    use std::io::{Error, ErrorKind};
+    use std::io::{Error, ErrorKind, Read as _};
     let mut hb = [0u8; HEADER_LEN];
     match r.read_exact(&mut hb) {
         Ok(()) => {}
@@ -296,20 +277,22 @@ pub fn read_frame<R: std::io::Read>(r: &mut R, limits: &Limits) -> std::io::Resu
         Err(e) => return Err(e),
     }
     let h = Header::parse(&hb);
-    let body_len = h
-        .check(limits)
+    h.check(limits)
         .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
     // Grown as the data comes, not allocated at the size the header claims (up to the
     // limit, 64 MB), which a peer could send and then not follow.
-    let mut body = Vec::with_capacity(body_len.min(1 << 20));
-    let got = std::io::Read::read_to_end(
-        &mut std::io::Read::take(&mut *r, body_len as u64),
-        &mut body,
-    )?;
-    if got < body_len {
-        return Err(Error::new(ErrorKind::UnexpectedEof, "frame cut short"));
-    }
-    Ok(Some(Frame::from_wire(h, body)))
+    // The two parts each into a buffer of its own: the payload stays where it was read.
+    let mut part = |len: u32| {
+        let mut b = Vec::with_capacity((len as usize).min(1 << 20));
+        let got = std::io::Read::take(&mut *r, len as u64).read_to_end(&mut b)?;
+        if got < len as usize {
+            return Err(Error::new(ErrorKind::UnexpectedEof, "frame cut short"));
+        }
+        Ok(b)
+    };
+    let ext = part(h.hdr_len)?;
+    let payload = part(h.data_len)?;
+    Ok(Some(Frame::from_parts(h, ext, payload)))
 }
 
 #[cfg(test)]
@@ -402,6 +385,40 @@ mod tests {
             .unwrap();
         assert_eq!(d, f);
         assert_eq!(d.payload.capacity(), d.payload.len());
+    }
+
+    #[test]
+    fn a_frame_read_from_a_stream_is_the_one_sent() {
+        // With and without a header extension and a payload, scrambled and not.
+        let mut wire = Vec::new();
+        let mut frames = Vec::new();
+        for scrambled in [true, false] {
+            for (ext, payload) in [(0, 0), (0, 9), (57, 0), (57, 300_000)] {
+                let f = Frame {
+                    kind: kind::VIDEO,
+                    scrambled,
+                    version: 0,
+                    ext: (0..ext).map(|i| i as u8).collect(),
+                    payload: (0..payload).map(|i| (i * 7) as u8).collect(),
+                };
+                wire.extend(f.encode());
+                frames.push(f);
+            }
+        }
+        let mut r = &wire[..];
+        for f in &frames {
+            assert_eq!(
+                read_frame(&mut r, &Limits::default()).unwrap().as_ref(),
+                Some(f)
+            );
+        }
+        assert_eq!(read_frame(&mut r, &Limits::default()).unwrap(), None);
+        // Cut in the extension header and in the payload.
+        let whole = frames[3].encode();
+        for cut in [HEADER_LEN + 3, whole.len() - 1] {
+            let e = read_frame(&mut &whole[..cut], &Limits::default()).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof, "cut at {cut}");
+        }
     }
 
     #[test]

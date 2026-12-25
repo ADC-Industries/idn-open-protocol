@@ -11,12 +11,14 @@
 //! of the machine is refused it. Each change that moved sound along the timeline moves
 //! the lines of the mix versions made on the list's timeline with it.
 
+use super::recording::To;
 use super::*;
 use crate::record::edit::{
     self as ed, Done, Edit, EditList, Ground, Lane, Lengths, Op, Taken, Turn,
 };
 use crate::record::moves::Store;
 use crate::record::{LOOK_EVERY, Parts, Session};
+use idn_library::recording::{NamedFiles, Places, file_name_ok};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::Path;
@@ -264,7 +266,8 @@ impl Loaded {
     fn read(dir: &Path) -> Result<Loaded, String> {
         let s = Session::open_now(dir).map_err(|e| format!("the recording: {e}"))?;
         // (By the session's own numbers, in its order: the two list the same files.)
-        let files = crate::record::track_files(dir)
+        let files = idn_library::recording::RecordingFolder::new(dir)
+            .track_files()
             .map_err(|e| format!("the recording's tracks: {e}"))?
             .into_iter()
             .zip(s.lanes())
@@ -396,10 +399,10 @@ fn not_made(name: &str) -> String {
 
 /// Both names a list's; `to` taken (in either place) refused by the caller.
 fn names_ok(from: &str, to: &str) -> Result<(), String> {
-    if !ed::list_name_ok(from) {
+    if !file_name_ok(from) {
         return Err(format!("from: {NAME_WORDS}"));
     }
-    if !ed::list_name_ok(to) {
+    if !file_name_ok(to) {
         return Err(format!("to: {NAME_WORDS}"));
     }
     Ok(())
@@ -638,22 +641,16 @@ impl Console {
         })
     }
 
-    /// The folder that keeps `store`'s lists of the recording `here`: the recording's
-    /// own, or this desk's local one for it (the mix versions' too).
-    fn edit_folder(&self, here: &Here, store: Store) -> PathBuf {
-        match store {
-            Store::Library => here.dir.clone(),
-            Store::Local => self.local_versions(&here.dir),
-        }
+    /// The two places this machine keeps the lists of the recording in `dir` in (the mix
+    /// versions' too).
+    fn edit_places(&self, dir: &Path) -> Places {
+        super::moves::places(&self.shared, dir)
     }
 
     /// Where the list `name` of the recording `here` is kept: this desk's local place
     /// first, then the recording's folder; `None`: in neither.
     fn edit_found(&self, here: &Here, name: &str) -> Option<Store> {
-        let file = ed::list_file(name)?;
-        [Store::Local, Store::Library]
-            .into_iter()
-            .find(|s| self.edit_folder(here, *s).join(&file).is_file())
+        self.edit_places(&here.dir).find(NamedFiles::Edit, name)
     }
 
     /// [`Self::edit_open_in`] with no store: the list `name` opened where it is kept,
@@ -686,7 +683,7 @@ impl Console {
             }
             return Ok(false);
         };
-        if !ed::list_name_ok(n) {
+        if !file_name_ok(n) {
             return Err(format!("name: {NAME_WORDS}"));
         }
         let max = self.shared.desk.lock_ok().settings().edit_history_max;
@@ -729,10 +726,11 @@ impl Console {
                 None => s,
             },
         };
-        let folder = self.edit_folder(&here, store);
-        let hold = Hold::take(&folder, n)?.ok_or_else(|| held_elsewhere(n))?;
+        let places = self.edit_places(&here.dir);
+        let folder = places.dir(store);
+        let hold = Hold::take(folder, n)?.ok_or_else(|| held_elsewhere(n))?;
         let ground = Loaded::read(&here.dir)?;
-        let edit = Edit::open(&folder, n, here.rate, &ground, max)
+        let edit = Edit::open(folder, n, here.rate, &ground, max)
             .map_err(|e| format!("edit list {n}: {e}"))?;
         *slot = Some(Open {
             edit,
@@ -785,7 +783,7 @@ impl Console {
         by: Option<&str>,
     ) -> Result<Value, String> {
         let here = self.edit_here()?;
-        self.shared.render.not_exported(&here.dir)?;
+        self.not_in_use(&here.dir, To::ChangeEdit)?;
         if let Some(g) = gesture
             && (g.is_empty() || g.chars().count() > GESTURE_MAX)
         {
@@ -911,7 +909,7 @@ impl Console {
             EditAsked::Recorded => return Ok(None),
             EditAsked::Open => None,
             EditAsked::Named(n) => {
-                if !ed::list_name_ok(n) {
+                if !file_name_ok(n) {
                     return Err(format!("edit: {NAME_WORDS}, or false"));
                 }
                 Some(n)
@@ -935,10 +933,10 @@ impl Console {
             return Ok(None);
         };
         let ground = Loaded::read(dir)?;
-        let local = self.local_versions(dir);
-        let list = [local.as_path(), dir]
+        let places = self.edit_places(dir);
+        let list = [Store::Local, Store::Library]
             .into_iter()
-            .find_map(|at| EditList::load(at, n).transpose())
+            .find_map(|s| EditList::load(places.dir(s), n).transpose())
             .transpose()
             .map_err(|e| format!("edit list {n}: {e}"))?
             .ok_or_else(|| format!("edit: {recording} has no edit list {n}"))?;
@@ -964,7 +962,7 @@ impl Console {
         by: Option<&str>,
     ) -> Result<Value, String> {
         let here = self.edit_here()?;
-        self.shared.render.not_exported(&here.dir)?;
+        self.not_in_use(&here.dir, To::ChangeEdit)?;
         let n = steps.unwrap_or(1);
         if n == 0 {
             return Err("steps: 1 or more".into());
@@ -1025,11 +1023,11 @@ impl Console {
             }
         }
         let n = name.ok_or(NONE_OPEN)?;
-        if !ed::list_name_ok(n) {
+        if !file_name_ok(n) {
             return Err(format!("name: {NAME_WORDS}"));
         }
         let store = self.edit_found(&here, n).ok_or_else(|| no_list(n))?;
-        let list = EditList::load(&self.edit_folder(&here, store), n)
+        let list = EditList::load(self.edit_places(&here.dir).dir(store), n)
             .map_err(|e| format!("edit list {n}: {e}"))?
             .ok_or_else(|| no_list(n))?;
         let ground = Loaded::read(&here.dir)?;
@@ -1048,13 +1046,9 @@ impl Console {
         if self.edit_found(&here, to).is_some() {
             return Err(taken(to));
         }
-        ed::copy_list(
-            &self.edit_folder(&here, store),
-            from,
-            &self.edit_folder(&here, Store::Local),
-            to,
-        )
-        .map_err(|e| format!("the edit list couldn't be copied: {e}"))?;
+        let places = self.edit_places(&here.dir);
+        ed::copy_list(places.dir(store), from, places.dir(Store::Local), to)
+            .map_err(|e| format!("the edit list couldn't be copied: {e}"))?;
         self.bump();
         Ok(())
     }
@@ -1065,7 +1059,7 @@ impl Console {
     /// when the recording has a list `to`, and for a list another desk has open.
     pub fn edit_rename(&self, from: &str, to: &str) -> Result<(), String> {
         let here = self.edit_here()?;
-        self.shared.render.not_exported(&here.dir)?;
+        self.not_in_use(&here.dir, To::ChangeEdit)?;
         names_ok(from, to)?;
         let mut slot = self.shared.edits.open.lock_ok();
         let open = slot
@@ -1078,14 +1072,15 @@ impl Console {
         if self.edit_found(&here, to).is_some() {
             return Err(taken(to));
         }
-        let folder = self.edit_folder(&here, store);
+        let places = self.edit_places(&here.dir);
+        let folder = places.dir(store);
         // (The list held while it is renamed: by this desk when it is open here.)
         let old = match &open {
             Some(_) => None,
-            None => Some(Hold::take(&folder, from)?.ok_or_else(|| held_elsewhere(from))?),
+            None => Some(Hold::take(folder, from)?.ok_or_else(|| held_elsewhere(from))?),
         };
-        let new = Hold::take(&folder, to)?.ok_or_else(|| held_elsewhere(to))?;
-        ed::rename_list(&folder, from, to)
+        let new = Hold::take(folder, to)?.ok_or_else(|| held_elsewhere(to))?;
+        ed::rename_list(folder, from, to)
             .map_err(|e| format!("the edit list couldn't be renamed: {e}"))?;
         drop(old);
         let renamed = match open {
@@ -1116,8 +1111,8 @@ impl Console {
     /// Refused for the one open, here or on another desk. How many versions that changed.
     pub fn edit_delete(&self, name: &str) -> Result<usize, String> {
         let here = self.edit_here()?;
-        self.shared.render.not_exported(&here.dir)?;
-        if !ed::list_name_ok(name) {
+        self.not_in_use(&here.dir, To::ChangeEdit)?;
+        if !file_name_ok(name) {
             return Err(format!("name: {NAME_WORDS}"));
         }
         let slot = self.shared.edits.open.lock_ok();
@@ -1128,15 +1123,14 @@ impl Console {
             return Err("the edit list is open: open another first (edit_open)".into());
         }
         let store = self.edit_found(&here, name).ok_or_else(|| no_list(name))?;
-        let at = self.edit_folder(&here, store);
-        let hold = Hold::take(&at, name)?.ok_or_else(|| held_elsewhere(name))?;
-        ed::delete_list(&at, name)
+        let places = self.edit_places(&here.dir);
+        let at = places.dir(store);
+        let hold = Hold::take(at, name)?.ok_or_else(|| held_elsewhere(name))?;
+        NamedFiles::Edit
+            .remove(at, name)
             .map_err(|e| format!("the edit list couldn't be deleted: {e}"))?;
         drop(hold);
-        if store == Store::Local {
-            // (The recording's local folder too, when that was its last.)
-            let _ = std::fs::remove_dir(&at);
-        }
+        places.tidy(store);
         drop(slot);
         // (The mix versions on its timeline name a list that is gone no more.)
         let versions =
@@ -1157,21 +1151,17 @@ impl Console {
     /// Event `edit_stored {recording, name, store}`. Already there: nothing to do.
     pub fn edit_store(&self, name: &str, to: Store, replace: bool) -> Result<(), String> {
         let here = self.edit_here()?;
-        self.shared.render.not_exported(&here.dir)?;
-        self.not_moving(&here.dir)?;
-        if !ed::list_name_ok(name) {
+        self.not_in_use(&here.dir, To::StoreEdit)?;
+        if !file_name_ok(name) {
             return Err(format!("name: {NAME_WORDS}"));
         }
-        let from = match to {
-            Store::Local => Store::Library,
-            Store::Library => Store::Local,
-        };
-        let (a, b) = (self.edit_folder(&here, from), self.edit_folder(&here, to));
-        let has = |dir: &Path| ed::list_file(name).is_some_and(|f| dir.join(f).is_file());
+        let from = to.other();
+        let places = self.edit_places(&here.dir);
+        let has = |s: Store| NamedFiles::Edit.there(places.dir(s), name);
         let mut slot = self.shared.edits.open.lock_ok();
         // (The one in the other place is the one moved, also when both places have the
         // name: then over the one there, which is refused without `replace`.)
-        match (has(&a), has(&b)) {
+        match (has(from), has(to)) {
             (false, true) => return Ok(()),
             (false, false) => return Err(no_list(name)),
             (true, _) => {}
@@ -1193,10 +1183,11 @@ impl Console {
         let mine = if moving_open {
             None
         } else {
-            Some(Hold::take(&a, name)?.ok_or_else(|| held_elsewhere(name))?)
+            Some(Hold::take(places.dir(from), name)?.ok_or_else(|| held_elsewhere(name))?)
         };
-        let there = Hold::take(&b, name)?.ok_or_else(|| held_elsewhere(name))?;
-        ed::move_list(name, &a, &b, replace).map_err(|e| {
+        let there = Hold::take(places.dir(to), name)?.ok_or_else(|| held_elsewhere(name))?;
+        let moved = places.move_to(NamedFiles::Edit, name, to, replace);
+        moved.map_err(|e| {
             if e.kind() == io::ErrorKind::AlreadyExists {
                 format!(
                     "there is an edit list {name} stored {} already: replace: true stores \
@@ -1210,7 +1201,7 @@ impl Console {
         match slot.as_mut().filter(|_| moving_open) {
             Some(o) => {
                 o.edit.gesture_end();
-                o.edit.moved(&b);
+                o.edit.moved(places.dir(to));
                 o.store = to;
                 // (Where it was let go: its lock's file removed.)
                 drop(std::mem::replace(&mut o.hold, there));
@@ -1219,10 +1210,7 @@ impl Console {
         }
         drop(mine);
         drop(slot);
-        if from == Store::Local {
-            // (The recording's local folder too, when that was its last.)
-            let _ = std::fs::remove_dir(&a);
-        }
+        places.tidy(from);
         self.shared.events.emit(
             "edit_stored",
             "info",

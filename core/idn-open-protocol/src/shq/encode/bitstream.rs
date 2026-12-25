@@ -1,4 +1,4 @@
-//! The bit writer, the VLC tables, and writing blocks and macroblocks.
+//! The bit writer, and writing blocks and macroblocks.
 
 use super::*;
 
@@ -69,57 +69,6 @@ impl BitWriter {
     }
 }
 
-/// A code as (bits in transmission order packed LSB-first, length).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Vlc(pub(super) u32, pub(super) u32);
-
-const fn vlc_bytes(c: &[u8]) -> Vlc {
-    let mut v = 0u32;
-    let mut i = 0;
-    while i < c.len() {
-        if c[i] == b'1' {
-            v |= 1 << i;
-        }
-        i += 1;
-    }
-    Vlc(v, c.len() as u32)
-}
-
-pub(super) fn vlc(c: &str) -> Vlc {
-    vlc_bytes(c.as_bytes())
-}
-
-const EOB: Vlc = vlc_bytes(b"0110");
-pub(super) const ESC: Vlc = vlc_bytes(b"000001");
-
-const DC_LUMA: [Vlc; 12] = [
-    vlc_bytes(b"100"),
-    vlc_bytes(b"00"),
-    vlc_bytes(b"01"),
-    vlc_bytes(b"101"),
-    vlc_bytes(b"110"),
-    vlc_bytes(b"1110"),
-    vlc_bytes(b"11110"),
-    vlc_bytes(b"111110"),
-    vlc_bytes(b"1111110"),
-    vlc_bytes(b"11111110"),
-    vlc_bytes(b"111111110"),
-    vlc_bytes(b"111111111"),
-];
-const DC_CHROMA: [Vlc; 12] = [
-    vlc_bytes(b"00"),
-    vlc_bytes(b"01"),
-    vlc_bytes(b"10"),
-    vlc_bytes(b"110"),
-    vlc_bytes(b"1110"),
-    vlc_bytes(b"11110"),
-    vlc_bytes(b"111110"),
-    vlc_bytes(b"1111110"),
-    vlc_bytes(b"11111110"),
-    vlc_bytes(b"111111110"),
-    vlc_bytes(b"1111111110"),
-    vlc_bytes(b"1111111111"),
-];
 fn dc_size(diff: i32) -> u32 {
     if diff == 0 {
         0
@@ -131,9 +80,9 @@ fn dc_size(diff: i32) -> u32 {
 fn dc_bits(diff: i32, chroma: bool) -> u32 {
     let s = dc_size(diff);
     (if chroma {
-        DC_CHROMA[s as usize]
+        DC_CHROMA_VLC[s as usize]
     } else {
-        DC_LUMA[s as usize]
+        DC_LUMA_VLC[s as usize]
     })
     .1 + s
 }
@@ -171,9 +120,9 @@ fn write_dc(w: &mut BitWriter, diff: i32, chroma: bool) {
     };
     debug_assert!(s <= 11, "DC difference out of range");
     w.vlc(if chroma {
-        DC_CHROMA[s as usize]
+        DC_CHROMA_VLC[s as usize]
     } else {
-        DC_LUMA[s as usize]
+        DC_LUMA_VLC[s as usize]
     });
     if s > 0 {
         let v = if diff > 0 { diff } else { diff + (1 << s) - 1 };
@@ -220,14 +169,6 @@ pub(super) fn mb_blocks(
     preds: &[i32; 4],
 ) {
     let (cl, al) = inp.fourcc.blocks();
-    let (cmw, cmh) = inp.fourcc.chroma_mb();
-    let origin = |pl: usize| {
-        if pl == 1 || pl == 2 {
-            (cmw * m, cmh * r)
-        } else {
-            (16 * m, 16 * r)
-        }
-    };
     arena.clear();
     colour.clear();
     alpha.clear();
@@ -249,11 +190,11 @@ pub(super) fn mb_blocks(
         (pl, c)
     };
     for &(pl, dx, dy) in cl {
-        let (x0, y0) = origin(pl);
+        let (x0, y0) = inp.fourcc.mb_origin(pl, m, r);
         colour.push(one(pl, x0 + dx, y0 + dy, arena));
     }
     for &(pl, dx, dy) in al {
-        let (x0, y0) = origin(pl);
+        let (x0, y0) = inp.fourcc.mb_origin(pl, m, r);
         alpha.push(one(pl, x0 + dx, y0 + dy, arena));
     }
 }
@@ -316,7 +257,7 @@ pub(super) fn write_mb_compact(
     let mut p = *preds;
     let mut tally = |blocks: &[(usize, Coded)], ks: &[Kind], p: &mut [i32; 4]| {
         for ((pl, c), k) in blocks.iter().zip(ks) {
-            let chroma = *pl == 1 || *pl == 2;
+            let chroma = is_chroma(*pl);
             let full =
                 dc_bits(p[*pl] - c.d, chroma) + if c.has_ac { ac_bits(&c.sym) } else { EOB.1 };
             cost[0] += full;
@@ -336,7 +277,7 @@ pub(super) fn write_mb_compact(
     w.put(mode1);
     let emit = |w: &mut BitWriter, blocks: &[(usize, Coded)], ks: &[Kind], preds: &mut [i32; 4]| {
         for ((pl, c), k) in blocks.iter().zip(ks) {
-            let chroma = *pl == 1 || *pl == 2;
+            let chroma = is_chroma(*pl);
             match (mode1, k) {
                 (true, _) | (false, Kind::Full) => {
                     if !mode1 {
@@ -375,24 +316,16 @@ pub(super) fn write_mb(
     arena: &mut SymArena,
 ) {
     let (colour, alpha) = inp.fourcc.blocks();
-    let (cmw, cmh) = inp.fourcc.chroma_mb();
-    let origin = |pl: usize| {
-        if pl == 1 || pl == 2 {
-            (cmw * m, cmh * r)
-        } else {
-            (16 * m, 16 * r)
-        }
-    };
     let mut one =
         |w: &mut BitWriter, preds: &mut [i32; 4], &(pl, dx, dy): &(usize, usize, usize)| {
-            let (x0, y0) = origin(pl);
+            let (x0, y0) = inp.fourcc.mb_origin(pl, m, r);
             arena.clear();
             let c = if new_format {
                 code_block(inp, pl, x0 + dx, y0 + dy, q, false, arena)
             } else {
                 quantise(&block(&inp.planes[pl], x0 + dx, y0 + dy), q, false, arena)
             };
-            write_full(w, &mut preds[pl], &c, pl == 1 || pl == 2, arena);
+            write_full(w, &mut preds[pl], &c, is_chroma(pl), arena);
         };
     for b in colour {
         one(w, preds, b);

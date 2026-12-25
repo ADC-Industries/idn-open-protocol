@@ -110,7 +110,7 @@ fn host(args: &[String]) -> io::Result<()> {
         }
         match idn_captions::Transcriber::start(cfg) {
             Ok(t) => {
-                lib.set_transcriber(Some(idn_captions::library::for_library(t)));
+                lib.set_transcriber(Some(std::sync::Arc::new(t)));
                 println!("transcripts: on (models in {dir})");
             }
             Err(e) => println!("transcripts: off ({e})"),

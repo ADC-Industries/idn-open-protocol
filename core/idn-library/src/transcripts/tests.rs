@@ -245,7 +245,7 @@ fn ask(s: &LibraryServer, op: &str, mut v: Value) -> Result<Value, String> {
 fn ended(s: &LibraryServer, job: u64) -> Job {
     let end = Instant::now() + Duration::from_secs(20);
     loop {
-        let j = s.transcripts.job(job).expect("the job");
+        let j = s.transcripts.jobs.job(job).expect("the job");
         if j.state.ended() {
             return j;
         }
@@ -283,7 +283,7 @@ fn rec_file(r: &Rig, stem: &str, lang: &str) -> PathBuf {
 fn an_items_a_mix_and_a_tracks_transcripts_are_made_and_read_back() {
     let r = rig("lib-transcripts-made");
     // Nothing is made by itself.
-    assert!(r.s.transcripts.list().is_empty());
+    assert!(r.s.transcripts.jobs.list().is_empty());
     assert!(r.s.item(&r.item).unwrap().transcripts.is_empty());
     let a = ask(&r.s, "transcribe", json!({"id": r.item})).unwrap();
     assert_eq!(a["id"], json!(r.item));
@@ -369,7 +369,7 @@ fn an_items_a_mix_and_a_tracks_transcripts_are_made_and_read_back() {
     s.close().unwrap();
     let s = LibraryServer::open(&dir, "Lib").unwrap();
     assert_eq!(s.item(&item).unwrap().transcripts, ["en", "es"]);
-    assert!(s.transcripts.list().is_empty());
+    assert!(s.transcripts.jobs.list().is_empty());
     let t = ask(&s, "transcript", json!({"id": rec, "track": 1})).unwrap();
     assert_eq!(t["transcript"]["text"], "hello world");
     drop(s);
@@ -715,22 +715,9 @@ fn transcripts_are_searched() {
     );
 }
 
-/// Any case; a whole word only when asked; a phrase across words; accented letters are
-/// letters.
+/// A language is `auto`, or a code of two or three small letters.
 #[test]
-fn text_is_found_in_any_case_and_as_a_whole_word() {
-    let m = TextMatch::new(" Gate ", false).unwrap();
-    assert!(m.hits("the GATE is open"));
-    assert!(m.hits("the gates are open"));
-    let w = TextMatch::new("gate", true).unwrap();
-    assert!(w.hits("Gate two, open."));
-    assert!(!w.hits("the gates are open"));
-    assert!(!w.hits("tailgate"));
-    assert!(w.hits("tailgate at the gate"));
-    assert!(TextMatch::new("  ", false).is_none());
-    let es = TextMatch::new("camión", true).unwrap();
-    assert!(es.hits("El CAMIÓN llegó"));
-    assert!(!es.hits("camiónes"));
+fn a_languages_form() {
     assert!(language_form("es") && language_form("haw") && language_form(AUTO));
     assert!(!language_form("EN") && !language_form("e") && !language_form("engl"));
 }
@@ -801,7 +788,7 @@ fn removing_all_of_a_recording_cancels_all_its_jobs() {
     assert_eq!(gone["id"], json!(r.rec));
     assert_eq!(ended(&r.s, t0).state, JobState::Cancelled);
     assert_eq!(ended(&r.s, t1).state, JobState::Cancelled);
-    assert!(!r.s.transcripts.job(item).unwrap().state.ended());
+    assert!(!r.s.transcripts.jobs.job(item).unwrap().state.ended());
     r.fake.hold(false);
     assert_eq!(ended(&r.s, item).state, JobState::Done);
 }
@@ -915,7 +902,7 @@ fn a_job_is_stopped_where_it_was_handed() {
     assert_eq!(other.0.submitted.load(Ordering::Relaxed), 1);
     let third = Fake::default();
     r.s.set_transcriber(Some(Arc::new(third.clone())));
-    assert!(!r.s.transcripts.job(second).unwrap().state.ended());
+    assert!(!r.s.transcripts.jobs.job(second).unwrap().state.ended());
     let Rig { base, s, fake, .. } = r;
     s.close().unwrap();
     let end = Instant::now() + Duration::from_secs(10);
@@ -971,21 +958,25 @@ fn the_jobs_that_ended_last_are_listed() {
     };
     let jobs: Vec<u64> = (0..202)
         .map(|_| {
-            r.s.transcripts
-                .enqueue(&r.s, s.clone(), "en", "small", "test", None, None)
-                .job
+            let asked = Asked {
+                subject: s.clone(),
+                duration_ms: None,
+                of: None,
+            };
+            let jobs = &r.s.transcripts.jobs;
+            jobs.enqueue(asked, "en", "small", "test", false).job
         })
         .collect();
     // Ended from the newest to the oldest: the two newest ended first, and go.
     for j in jobs.iter().rev() {
-        assert!(r.s.transcripts.cancel_job(None, *j));
+        assert!(r.s.transcripts.jobs.cancel_job(*j));
     }
-    let list = r.s.transcripts.list();
+    let list = r.s.transcripts.jobs.list();
     assert_eq!(list.len(), 200);
     assert_eq!(list[0].job, jobs[0], "the one that ended last first");
-    assert!(r.s.transcripts.job(jobs[201]).is_none());
-    assert!(r.s.transcripts.job(jobs[200]).is_none());
-    assert!(r.s.transcripts.job(jobs[199]).is_some());
+    assert!(r.s.transcripts.jobs.job(jobs[201]).is_none());
+    assert!(r.s.transcripts.jobs.job(jobs[200]).is_none());
+    assert!(r.s.transcripts.jobs.job(jobs[199]).is_some());
 }
 
 /// An Ogg Opus item is read a page at a time (pages over the reads' ends), its pre-skip
@@ -1018,5 +1009,144 @@ fn an_ogg_opus_item_is_read_a_piece_at_a_time() {
         j.error.as_deref().unwrap_or("").contains("ogg"),
         "{:?}",
         j.error
+    );
+}
+
+/// A transcriber that keeps the jobs it is handed for the test to run by hand.
+#[derive(Default)]
+struct ByHand(Mutex<Vec<TranscribeJob>>);
+
+impl Transcriber for ByHand {
+    fn models(&self) -> Vec<TranscriberModel> {
+        Vec::new()
+    }
+
+    fn resolve(&self, language: &str, _: Option<&str>) -> Result<(String, String), String> {
+        Ok((language.to_owned(), "small".to_owned()))
+    }
+
+    fn submit(&self, job: TranscribeJob) -> Result<u64, String> {
+        let mut g = self.0.lock_ok();
+        g.push(job);
+        Ok(g.len() as u64)
+    }
+
+    fn cancel(&self, _: u64) -> bool {
+        true
+    }
+}
+
+/// `v` as text, each of its times (`…_ms`, a number) as `"T"`.
+fn timeless(v: &Value) -> String {
+    let mut v = v.clone();
+    if let Some(o) = v.as_object_mut() {
+        for (k, x) in o.iter_mut() {
+            if k.ends_with("_ms") && x.is_i64() {
+                *x = json!("T");
+            }
+        }
+    }
+    v.to_string()
+}
+
+/// A job as the requests and the changes feed give it, in each of its states, to the
+/// letter: programs read them.
+#[test]
+fn a_jobs_json_in_each_state() {
+    let r = rig("lib-transcripts-json");
+    let hand = Arc::new(ByHand::default());
+    r.s.set_transcriber(Some(hand.clone()));
+    r.s.set_transcript_settings(TranscriptSettings {
+        jobs_at_once: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let asked = |mut v: Value| {
+        v["as"] = json!({"user": "ann"});
+        ask(&r.s, "transcribe", v).unwrap()["job"].clone()
+    };
+    let item = asked(json!({"id": r.item}));
+    let mix = asked(json!({"id": r.rec}));
+    let track = asked(json!({"id": r.rec, "track": 1}));
+    let (i, c) = (&r.item, &r.rec);
+    assert_eq!(
+        timeless(&item),
+        format!(
+            r#"{{"by":"ann","ended_ms":null,"error":null,"id":"{i}","job":1,"language":"en","model":"small","progress":0.0,"queued_ms":"T","started_ms":null,"state":"queued","text":""}}"#
+        )
+    );
+    assert_eq!(
+        timeless(&mix),
+        format!(
+            r#"{{"by":"ann","ended_ms":null,"error":null,"id":"{c}","job":2,"language":"en","model":"small","progress":0.0,"queued_ms":"T","started_ms":null,"state":"queued","text":"","track":"mix"}}"#
+        )
+    );
+    assert_eq!(track["track"], json!(1));
+    let cancelled = ask(&r.s, "transcript_cancel", json!({"job": 3})).unwrap();
+    assert_eq!(
+        timeless(&cancelled["job"]),
+        format!(
+            r#"{{"by":"ann","ended_ms":"T","error":"cancelled","id":"{c}","job":3,"language":"en","model":"small","progress":0.0,"queued_ms":"T","started_ms":null,"state":"cancelled","text":"","track":1}}"#
+        )
+    );
+    let mut jobs = std::mem::take(&mut *hand.0.lock_ok());
+    assert_eq!(jobs.len(), 2, "two at a time");
+    let (second, first) = (jobs.pop().unwrap(), jobs.pop().unwrap());
+    (first.progress)(0.25, "so");
+    let listed = || ask(&r.s, "transcript_jobs", json!({})).unwrap()["jobs"].clone();
+    assert_eq!(
+        timeless(&listed()[0]),
+        format!(
+            r#"{{"by":"ann","ended_ms":null,"error":null,"id":"{i}","job":1,"language":"en","model":"small","progress":0.25,"queued_ms":"T","started_ms":"T","state":"running","text":"so"}}"#
+        )
+    );
+    (first.done)(Ok(Transcript {
+        language: "en".into(),
+        model: "small".into(),
+        made_ms: 1,
+        duration_ms: 1000,
+        text: "so it is".into(),
+        segments: Vec::new(),
+    }));
+    (second.done)(Err("the worker ended".into()));
+    // (Those ended: the last to end first.)
+    let ended = listed();
+    assert_eq!(
+        timeless(&ended[0]),
+        format!(
+            r#"{{"by":"ann","ended_ms":"T","error":"the worker ended","id":"{c}","job":2,"language":"en","model":"small","progress":0.0,"queued_ms":"T","started_ms":null,"state":"failed","text":"","track":"mix"}}"#
+        )
+    );
+    assert_eq!(
+        timeless(&ended[1]),
+        format!(
+            r#"{{"by":"ann","ended_ms":"T","error":null,"id":"{i}","job":1,"language":"en","model":"small","progress":1.0,"queued_ms":"T","started_ms":"T","state":"done","text":"so it is"}}"#
+        )
+    );
+    assert_eq!(ended[2]["job"], 3);
+    // On the feed.
+    let (ch, _, _) = r.s.changes(0, Duration::ZERO);
+    let told: Vec<String> = ch
+        .iter()
+        .filter(|c| c.kind == "transcript")
+        .filter_map(|c| c.detail.as_ref().map(Value::to_string))
+        .collect();
+    let event = |job: u64, state: &str, progress: &str, error: &str, track: &str| {
+        format!(
+            r#"{{"by":"ann","error":{error},"job":{job},"language":"en","model":"small","progress":{progress},"state":"{state}"{track}}}"#
+        )
+    };
+    let (mix, one) = (r#","track":"mix""#, r#","track":1"#);
+    assert_eq!(
+        told,
+        [
+            event(1, "queued", "0.0", "null", ""),
+            event(2, "queued", "0.0", "null", mix),
+            event(3, "queued", "0.0", "null", one),
+            event(3, "cancelled", "0.0", r#""cancelled""#, one),
+            event(1, "running", "0.25", "null", ""),
+            event(1, "done", "1.0", "null", ""),
+            event(2, "failed", "0.0", r#""the worker ended""#, mix),
+        ]
     );
 }

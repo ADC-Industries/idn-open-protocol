@@ -15,7 +15,7 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.53-Beta88`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.54-Beta89`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
@@ -472,8 +472,11 @@ let input = Input::open(InputConfig { secure: Some(sc), ..InputConfig::new(name)
   encrypt.
 - Once a pair of devices has encrypted, they refuse an unencrypted connection to each
   other later, because an attacker could strip the encryption offer. Keep that memory
-  across restarts with `sc.sticky = StickyStore::with_file(path)`. Offer a "reset trusted
-  devices" button that calls `sc.sticky.forget_all()` for when a device is replaced.
+  across restarts with `sc.sticky = StickyStore::with_file(path)`. A file that can't be
+  read is not written over; its devices count again once it can be read. One that isn't
+  text is set aside beside it (`NAME.bad-…`) and a new one begun. Offer a "reset
+  trusted devices" button that calls `sc.sticky.forget_all()` for when a device is
+  replaced.
 - Encrypted media travels over QUIC with standard TLS 1.3, like unencrypted media but
   with real keys. If UDP is blocked, it falls back after 2 s to the encrypted control
   connection (TCP). `input.stats().secure_fallback` tells the UI, and `idn doctor

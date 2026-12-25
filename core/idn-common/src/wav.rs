@@ -1,6 +1,6 @@
 //! WAV files written as sound comes, their header kept true as they grow (a recording's
-//! tracks, `idn recv`'s sound, a test handset's speaker): one writer, beside [`crate::pcm`]
-//! for the samples.
+//! tracks, `idn recv`'s sound, a test handset's speaker), and read: one writer and one
+//! reader of a WAV's chunks ([`WavChunks`]), beside [`crate::pcm`] for the samples.
 //!
 //! Integers (16, 24 or 32 bits) are written as PCM (format 1, a 16-byte `fmt `: 44 bytes
 //! of header); 32-bit float as IEEE float (format 3, an 18-byte `fmt ` and a `fact` chunk,
@@ -10,7 +10,7 @@
 
 use crate::pcm::{self, Pcm};
 use std::fs::File;
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// The most sound data a WAV says it holds, bytes (its sizes are 32 bits; less room for
@@ -57,6 +57,9 @@ pub struct WavWriter<W: Write + Seek> {
     data: u64,
     full: bool,
     buf: Vec<u8>,
+    /// Not at the end of the file: a header's writing failed part way. Put right before
+    /// anything more is written.
+    away: bool,
 }
 
 impl WavWriter<BufWriter<File>> {
@@ -89,6 +92,7 @@ impl<W: Write + Seek> WavWriter<W> {
             data: 0,
             full: false,
             buf: Vec::new(),
+            away: false,
         })
     }
 
@@ -104,6 +108,9 @@ impl<W: Write + Seek> WavWriter<W> {
 
     /// Interleaved samples (−1…+1, `channels` a frame) appended.
     pub fn write(&mut self, samples: &[f32]) -> io::Result<()> {
+        if self.away {
+            self.back_to_end()?;
+        }
         self.buf.clear();
         pcm::write(self.fmt, false, samples, &mut self.buf);
         let frame = (self.fmt.bytes() * usize::from(self.channels.max(1))) as u64;
@@ -129,14 +136,28 @@ impl<W: Write + Seek> WavWriter<W> {
         self.write(&all)
     }
 
-    /// The header brought up to date, then back at the end; flushed.
+    /// The header brought up to date, then back at the end; flushed. After an error too,
+    /// what is written next goes to the end.
     pub fn update_header(&mut self) -> io::Result<()> {
         self.out.flush()?;
+        self.away = true;
         self.out.seek(SeekFrom::Start(0))?;
-        self.out
-            .write_all(&header(self.fmt, self.channels, self.rate, self.data))?;
-        self.out.seek(SeekFrom::End(0))?;
+        let put = self
+            .out
+            .write_all(&header(self.fmt, self.channels, self.rate, self.data));
+        // (Also when the header's writing failed: the next sound was written over the
+        // first.)
+        let back = self.back_to_end();
+        put.and(back)?;
         self.out.flush()
+    }
+
+    /// At the end again. (A buffered writer writes what it holds of a header first, at
+    /// the start where it belongs.)
+    fn back_to_end(&mut self) -> io::Result<()> {
+        self.out.seek(SeekFrom::End(0))?;
+        self.away = false;
+        Ok(())
     }
 
     /// The writer it writes into.
@@ -163,6 +184,197 @@ impl<W: Write + Seek> WavWriter<W> {
         self.out.write_all(&riff.to_le_bytes())?;
         self.out.seek(SeekFrom::End(0))?;
         self.out.flush()
+    }
+}
+
+/// A chunk of a WAV: its id, where its contents start and how long it says they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chunk {
+    pub id: [u8; 4],
+    pub at: u64,
+    pub len: u32,
+}
+
+impl Chunk {
+    /// The chunk whose 8-byte head `h` starts at `at`.
+    fn of(at: u64, h: [u8; 8]) -> Chunk {
+        Chunk {
+            id: [h[0], h[1], h[2], h[3]],
+            at: at + 8,
+            len: u32::from_le_bytes([h[4], h[5], h[6], h[7]]),
+        }
+    }
+
+    /// Where the next chunk starts: after its contents and their pad byte.
+    pub fn end(&self) -> u64 {
+        self.at + u64::from(self.len) + u64::from(self.len % 2)
+    }
+}
+
+/// A WAV's chunks read one after the other, their contents only when asked for. What a
+/// chunk must hold, and what is refused, is the caller's to say.
+///
+/// Just after [`WavChunks::chunk`] gave a chunk, the file is at the start of its contents:
+/// a reader of the sound goes on from there.
+pub struct WavChunks<R> {
+    r: R,
+    riff: u32,
+    /// Where the next chunk starts, and where the file is (`None`: not known, after a
+    /// failed read).
+    next: u64,
+    pos: Option<u64>,
+}
+
+impl<R: Read + Seek> WavChunks<R> {
+    /// The WAV in `r`, from its start; `None` when it isn't one (`RIFF` … `WAVE`). Too
+    /// short for that head is an error (`UnexpectedEof`).
+    pub fn open(mut r: R) -> io::Result<Option<WavChunks<R>>> {
+        let mut head = [0u8; 12];
+        r.seek(SeekFrom::Start(0))?;
+        r.read_exact(&mut head)?;
+        if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
+            return Ok(None);
+        }
+        Ok(Some(WavChunks {
+            r,
+            riff: u32::from_le_bytes([head[4], head[5], head[6], head[7]]),
+            next: 12,
+            pos: Some(12),
+        }))
+    }
+
+    /// What its RIFF header says the rest of the file is, bytes.
+    pub fn riff(&self) -> u32 {
+        self.riff
+    }
+
+    /// The next chunk; `None` where the file ends before a whole chunk's head.
+    pub fn chunk(&mut self) -> io::Result<Option<Chunk>> {
+        let (at, mut head) = (self.next, [0u8; 8]);
+        match self.read_at(at, &mut head) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            r => r?,
+        }
+        let c = Chunk::of(at, head);
+        self.next = c.end();
+        Ok(Some(c))
+    }
+
+    /// The first `n` bytes of the contents of `c` (`UnexpectedEof` when the file ends
+    /// before).
+    pub fn contents(&mut self, c: &Chunk, n: u32) -> io::Result<Vec<u8>> {
+        let mut b = vec![0u8; n as usize];
+        self.read_at(c.at, &mut b)?;
+        Ok(b)
+    }
+
+    /// The next chunk is looked for at `at`: after sound that goes on past what its chunk
+    /// says.
+    pub fn go_on_at(&mut self, at: u64) {
+        self.next = at;
+    }
+
+    fn read_at(&mut self, at: u64, b: &mut [u8]) -> io::Result<()> {
+        // (Sought only when it isn't there already: a buffered file keeps what it has read.)
+        if self.pos != Some(at) {
+            self.r.seek(SeekFrom::Start(at))?;
+        }
+        self.pos = None;
+        self.r.read_exact(b)?;
+        self.pos = Some(at + b.len() as u64);
+        Ok(())
+    }
+}
+
+/// What a `fmt ` chunk says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WavFmt {
+    /// 1: PCM, 3: IEEE float; of a WAVE_FORMAT_EXTENSIBLE its sub-format's.
+    pub tag: u16,
+    pub channels: u16,
+    pub rate: u32,
+    /// Bytes a frame, as it says.
+    pub align: u16,
+    /// Bits a sample.
+    pub bits: u16,
+}
+
+impl WavFmt {
+    /// From the chunk's contents (their first 26 bytes tell all); `None` when they are
+    /// shorter than a format (16 bytes).
+    pub fn of(b: &[u8]) -> Option<WavFmt> {
+        if b.len() < 16 {
+            return None;
+        }
+        let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+        let mut tag = u16_at(0);
+        // WAVE_FORMAT_EXTENSIBLE: the sub-format's first two bytes.
+        if tag == 0xFFFE && b.len() >= 26 {
+            tag = u16_at(24);
+        }
+        Some(WavFmt {
+            tag,
+            channels: u16_at(2),
+            rate: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            align: u16_at(12),
+            bits: u16_at(14),
+        })
+    }
+
+    /// Its samples, when they are 16, 24 or 32-bit PCM or 32-bit float.
+    pub fn pcm(&self) -> Option<Pcm> {
+        match self.tag {
+            1 => Pcm::of(usize::from(self.bits), false),
+            3 => Pcm::of(usize::from(self.bits), true),
+            _ => None,
+        }
+    }
+
+    /// Bytes a frame, by its channels (one at least) and bits.
+    pub fn frame(&self) -> u64 {
+        u64::from(self.channels.max(1)) * u64::from(self.bits) / 8
+    }
+}
+
+/// The bytes of sound a `data` chunk says it has, with `room` bytes from its start to the
+/// file's end; `None` when it doesn't say (0 or the greatest: still being written) or says
+/// more than there is (cut short). The sound is then what is there.
+pub fn said_data(said: u32, room: u64) -> Option<u64> {
+    (said != 0 && said != u32::MAX && u64::from(said) <= room).then_some(u64::from(said))
+}
+
+/// The chunks from `at` to `end` in `r`, if that is what is there: each a four-character
+/// id and a size that fits (the last one's pad byte may be missing).
+pub fn chunks_to(
+    r: &mut (impl Read + Seek),
+    mut at: u64,
+    end: u64,
+) -> io::Result<Option<Vec<Chunk>>> {
+    let mut out = Vec::new();
+    while at < end {
+        if at + 8 > end {
+            return Ok(None);
+        }
+        let mut head = [0u8; 8];
+        r.seek(SeekFrom::Start(at))?;
+        r.read_exact(&mut head)?;
+        let c = Chunk::of(at, head);
+        if !c.id.iter().all(|b| (0x20..0x7f).contains(b)) || c.at + u64::from(c.len) > end {
+            return Ok(None);
+        }
+        at = c.end();
+        out.push(c);
+    }
+    Ok(Some(out))
+}
+
+/// Whether a marker chunk (`cue `, `LIST`) starts at `at` in `r`.
+pub fn marker_chunk_at(r: &mut (impl Read + Seek), at: u64) -> io::Result<bool> {
+    let mut id = [0u8; 4];
+    r.seek(SeekFrom::Start(at))?;
+    match r.read_exact(&mut id) {
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        r => r.map(|()| matches!(&id, b"cue " | b"LIST")),
     }
 }
 
@@ -241,6 +453,69 @@ mod tests {
         assert_eq!(u32::from_le_bytes(p[40..44].try_into().unwrap()), 8);
     }
 
+    /// Fails one write at the start of the file, once armed.
+    struct Flaky {
+        file: Cursor<Vec<u8>>,
+        armed: bool,
+    }
+
+    impl Write for Flaky {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if self.armed && self.file.position() == 0 {
+                self.armed = false;
+                return Err(io::Error::other("not this time"));
+            }
+            self.file.write(b)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Flaky {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
+
+    fn flaky() -> Flaky {
+        Flaky {
+            file: Cursor::new(Vec::new()),
+            armed: false,
+        }
+    }
+
+    /// The header written over by one with `samples` after it, as it should be.
+    fn whole(samples: &[f32]) -> Vec<u8> {
+        let mut w = WavWriter::new(Cursor::new(Vec::new()), Pcm::I16, 1, 48_000).unwrap();
+        w.write(samples).unwrap();
+        w.update_header().unwrap();
+        w.get_mut().get_ref().clone()
+    }
+
+    /// After a header that couldn't be written, what comes next goes to the end of the
+    /// file, not over its first sound: written through, and through a buffer.
+    #[test]
+    fn a_header_that_fails_leaves_the_sound_in_place() {
+        let mut w = WavWriter::new(flaky(), Pcm::I16, 1, 48_000).unwrap();
+        w.write(&[0.5, 0.5]).unwrap();
+        w.get_mut().armed = true;
+        assert!(w.update_header().is_err());
+        w.write(&[0.25]).unwrap();
+        w.update_header().unwrap();
+        assert_eq!(*w.get_mut().file.get_ref(), whole(&[0.5, 0.5, 0.25]));
+
+        let mut w = WavWriter::new(BufWriter::new(flaky()), Pcm::I16, 1, 48_000).unwrap();
+        w.write(&[0.5, 0.5]).unwrap();
+        w.get_mut().get_mut().armed = true;
+        assert!(w.update_header().is_err());
+        w.write(&[0.25]).unwrap();
+        w.update_header().unwrap();
+        let file = w.get_mut().get_ref().file.get_ref();
+        assert_eq!(*file, whole(&[0.5, 0.5, 0.25]));
+    }
+
     #[test]
     fn a_file_grows_and_its_header_follows() {
         let mut w = WavWriter::new(Cursor::new(Vec::new()), Pcm::I16, 2, 48_000).unwrap();
@@ -302,5 +577,64 @@ mod tests {
         );
         assert_eq!(u32::from_le_bytes(b[40..44].try_into().unwrap()), 8);
         assert_eq!(&b[52..56], b"cue ");
+    }
+
+    /// The chunks in turn, contents or not; the file left at the sound's start.
+    #[test]
+    fn the_chunks_are_read_in_turn() {
+        let files = crate::testing::odd_wavs();
+        let file = |name: &str| &files.iter().find(|(n, _)| *n == name).unwrap().1;
+        let mut r = Cursor::new(file("chunks before its sound").clone());
+        let mut w = WavChunks::open(&mut r).unwrap().unwrap();
+        assert_eq!(w.riff(), 68);
+        let junk = w.chunk().unwrap().unwrap();
+        assert_eq!(
+            (&junk.id, junk.at, junk.len, junk.end()),
+            (b"JUNK", 20, 3, 24)
+        );
+        let f = w.chunk().unwrap().unwrap();
+        let fmt = WavFmt::of(&w.contents(&f, f.len).unwrap()).unwrap();
+        assert_eq!((fmt.tag, fmt.channels, fmt.rate), (1, 2, 44_100));
+        assert_eq!((fmt.align, fmt.bits, fmt.frame()), (4, 16, 4));
+        assert_eq!(fmt.pcm(), Some(Pcm::I16));
+        assert_eq!(&w.chunk().unwrap().unwrap().id, b"LIST");
+        let data = w.chunk().unwrap().unwrap();
+        assert_eq!((&data.id, data.at, data.len), (b"data", 68, 8));
+        // Read back, then on from there.
+        assert_eq!(w.contents(&junk, 3).unwrap(), [0; 3]);
+        assert!(w.contents(&data, 9).is_err());
+        assert_eq!(w.chunk().unwrap(), None);
+        w.go_on_at(24);
+        assert_eq!(w.chunk().unwrap(), Some(f));
+        assert_eq!(r.position(), f.at);
+        assert!(WavChunks::open(Cursor::new(b"RIFF")).is_err());
+        let rf64 = Cursor::new(file("an RF64"));
+        assert!(WavChunks::open(rf64).unwrap().is_none());
+    }
+
+    #[test]
+    fn what_a_header_says_of_its_sound() {
+        assert_eq!(said_data(8, 8), Some(8));
+        assert_eq!(said_data(8, 20), Some(8));
+        for (said, room) in [(0, 8), (u32::MAX, 8), (u32::MAX, u64::MAX), (9, 8)] {
+            assert_eq!(said_data(said, room), None, "{said} of {room}");
+        }
+        // The chunks after it, as far as they are chunks.
+        let mut b = cue_chunks(&[WavCue {
+            id: 1,
+            at: 0,
+            label: "One".into(),
+        }]);
+        let end = b.len() as u64;
+        let of = |b: &[u8]| chunks_to(&mut Cursor::new(b), 0, b.len() as u64).unwrap();
+        let ids: Vec<[u8; 4]> = of(&b).unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(ids, [*b"cue ", *b"LIST"]);
+        assert!(marker_chunk_at(&mut Cursor::new(&b), 0).unwrap());
+        assert!(!marker_chunk_at(&mut Cursor::new(&b), 4).unwrap());
+        assert!(!marker_chunk_at(&mut Cursor::new(&b), end - 2).unwrap());
+        assert_eq!(of(&b[..b.len() - 1]), None, "cut");
+        b.extend_from_slice(&[0; 8]);
+        assert_eq!(of(&b), None, "no id");
+        assert_eq!(of(&[]), Some(Vec::new()));
     }
 }

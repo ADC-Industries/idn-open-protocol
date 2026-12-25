@@ -139,7 +139,9 @@ test('voice and messaging as options and while it runs', { timeout: 60000 }, asy
   await assert.rejects(ep.answerData(-1, 'ok'), code('bad_request'));
   await assert.rejects(ep.setFeatures({ mesaging: true }), code('bad_request'));
   await assert.rejects(ep.setFeatures({ voice: 'on' }), code('bad_request'));
-  await assert.rejects(ep.setFeatures(), code('bad_request'));
+  for (const none of [undefined, null, 'voice', 1, []]) {
+    await assert.rejects(ep.setFeatures(none), code('bad_request'), String(none));
+  }
   assert.deepEqual(await ep.close(), { closed: true });
   await assert.rejects(ep.setFeatures({ voice: true }), code('not_running'));
 

@@ -31,7 +31,9 @@ pub const DIRECT_OFFER: &str = "idn.direct.offer";
 pub const DIRECT_STUN: &str = "idn.direct.stun";
 /// A machine may ask for direct paths at most this many times a minute.
 pub const DIRECT_ASKS_PER_MINUTE: u32 = 30;
-/// The Site Manager waits this long for the machine with the source.
+/// How long a direct path may take, on either side of it: the Site Manager waits this long
+/// for the machine with the source, and a display this long for the path's first keyframe
+/// before it stays with the site's copy (idn-link.md §L.4.6).
 pub const DIRECT_WAIT: Duration = Duration::from_secs(8);
 
 /// A machine may ask the Site Manager to punch at most this often.

@@ -399,7 +399,7 @@ impl Voice {
     }
 
     /// Opens its store (`voice.redb` in its folder) and starts the quarter-second tick,
-    /// the retention and the IEM feeds.
+    /// the clean-up and the IEM feeds.
     pub fn start(cfg: VoiceConfig, host: Arc<dyn Host>) -> std::io::Result<Voice> {
         let store = store::Store::open_with(&cfg.dir, cfg.log_name.clone(), cfg.writes.clone())?;
         Voice::start_on(cfg, store, host)
@@ -471,13 +471,10 @@ impl Voice {
                         }
                         settings_tried = std::time::Instant::now();
                     }
-                    // Each hour, from the first minute: what is past its retention.
-                    if n % 14_400 == 240 {
-                        prune(&h);
-                    }
                     n += 1;
                 }
             })?;
+        v.hub.start_cleaner()?;
         v.sync_feeds();
         Ok(v)
     }
@@ -592,40 +589,6 @@ impl Voice {
             }
         });
         Ok(())
-    }
-}
-
-/// Forgets what is older than the site's retention (§V.7), and the record of who listened
-/// to what older than its own (`listened_keep_days`). Nothing while the site's settings
-/// can't be read: it may keep them longer than the defaults, or for ever.
-fn prune(h: &hub::Hub) {
-    if h.settings_error().is_some() {
-        return;
-    }
-    let s = h.settings();
-    let now = hub::now_ms();
-    if s.keep_days != 0 {
-        let before = now - s.keep_days as i64 * 86_400_000;
-        prune_before(h, before);
-        h.prune_set_aside(before);
-    }
-    if s.listened_keep_days != 0 {
-        let _ = h
-            .store
-            .prune_listened(now - s.listened_keep_days as i64 * 86_400_000);
-    }
-}
-
-/// Forgets the messages and recordings that ended before `before_ms`: the recordings'
-/// files, and their objects where each was put (marked in the store, removed by the sender).
-pub(crate) fn prune_before(h: &hub::Hub, before_ms: i64) {
-    if let Ok(gone) = h.store.prune(before_ms) {
-        for (id, object) in gone {
-            record::remove(&h.dir, id);
-            if let (Some(at), Some(c)) = (object, h.clips()) {
-                c.delete(at);
-            }
-        }
     }
 }
 

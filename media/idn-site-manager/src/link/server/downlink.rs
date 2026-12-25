@@ -313,7 +313,33 @@ impl SiteManager {
                         "sent down",
                     );
                     let (me, key) = (self.clone(), key.clone());
-                    let _ = tokio::task::spawn_blocking(move || me.done_down(&key)).await;
+                    let gone = tokio::task::spawn_blocking(move || me.done_down(&key))
+                        .await
+                        .unwrap_or_else(|e| Err(idn_common::err::other(e)));
+                    // Still in the queue: said, and gone on with after the retry interval
+                    // (sent again then, the machine knows it as a repeat). It was sent again
+                    // at once, for as long as the store took no changes.
+                    if let Err(e) = gone {
+                        static KEPT: std::sync::Mutex<idn_open_protocol::log::Throttle> =
+                            std::sync::Mutex::new(idn_open_protocol::log::Throttle::new(
+                                Duration::from_secs(60),
+                            ));
+                        KEPT.lock_ok().log(
+                            &named_line(
+                                self.0.cfg.log_name.as_deref(),
+                                &format!(
+                                    "site manager: down {id} to {name}: taken, but not \
+                                     removed from its queue: {e} (sent again in {} s)",
+                                    self.0.cfg.inbox.downlink_retry.as_secs()
+                                ),
+                            ),
+                            "items not removed from their queue",
+                        );
+                        tokio::select! {
+                            _ = link.closed() => return,
+                            _ = tokio::time::sleep(self.0.cfg.inbox.downlink_retry) => {}
+                        }
+                    }
                     continue;
                 }
                 Tried::Refused(code, why) => (code, why),

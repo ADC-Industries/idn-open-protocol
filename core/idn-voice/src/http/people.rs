@@ -4,7 +4,9 @@
 //! which can't set a header on a WebSocket) and the link's `auth` frame alike. Every
 //! change is audited; credentials are never logged.
 
-use super::{OverTls, admin, asked_here, bad, err, identify, not_here, safe_for_handsets};
+use super::{
+    OverTls, admin, as_admin, asked_here, bad, err, identify, not_here, safe_for_handsets,
+};
 use crate::Voice;
 use crate::hub::Who;
 use crate::model::Driver;
@@ -70,7 +72,7 @@ async fn put(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
+    let who = match admin(&v, &headers).await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -100,7 +102,7 @@ async fn remove(State(v): State<Voice>, headers: HeaderMap, Path(id): Path<Strin
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
+    let who = match admin(&v, &headers).await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -117,10 +119,10 @@ async fn remove(State(v): State<Voice>, headers: HeaderMap, Path(id): Path<Strin
 
 /// `GET /api/people`: every person the program signed in, with their sessions on now.
 async fn list(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    if let Err(e) = admin(&v, &headers) {
-        return e;
-    }
-    Json(json!(v.hub.people_list())).into_response()
+    as_admin(v, headers, |v, _, _| {
+        Json(json!(v.hub.people_list())).into_response()
+    })
+    .await
 }
 
 /// Who an `auth` message signed in, and a handset's way back to its session.

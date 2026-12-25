@@ -2,6 +2,7 @@
 //! and each machine's folder in the storage location ([`folder_for`]).
 
 use super::*;
+use crate::saved::{Kept, read_kept, unread};
 
 /// The settings' file in the Site Manager's folder.
 pub(super) const CLOUD_FILE: &str = "cloud-backup.json";
@@ -30,6 +31,9 @@ pub(super) struct Settings {
     /// Each machine's folder (fingerprint → name), this Site Manager's under the site's
     /// fingerprint ([`folder_for`]).
     pub machines: BTreeMap<String, String>,
+    /// Their file can't be read now, and why: these are the ones read last, or the defaults
+    /// when none were. Not saved ([`store`] refuses); not in the file.
+    pub unread: Option<String>,
 }
 
 impl Default for Settings {
@@ -41,6 +45,7 @@ impl Default for Settings {
             parts: Parts::default(),
             overdue_days: watch::OVERDUE_DAYS,
             machines: BTreeMap::new(),
+            unread: None,
         }
     }
 }
@@ -73,6 +78,7 @@ impl Settings {
                         .collect()
                 })
                 .unwrap_or_default(),
+            unread: None,
         }
     }
 
@@ -82,18 +88,50 @@ impl Settings {
     }
 }
 
-/// The settings kept in `dir`; a file that can't be read said after `log_name` when there
-/// is one.
-pub(super) fn load(dir: &Path, log_name: Option<&str>) -> Settings {
-    let v: Option<Value> =
-        idn_common::fsutil::load_json(&dir.join(CLOUD_FILE)).unwrap_or_else(|e| {
-            crate::link::server::log_as(log_name, &format!("cloud backup: {e}"));
-            None
+/// The settings read last, for the looks while their file can't be read.
+#[derive(Default)]
+pub(super) struct Last(Mutex<Option<Settings>>);
+
+impl Last {
+    /// The settings kept in `dir`. A damaged file is set aside and said by `say`: the
+    /// defaults. While it can't be read ([`Settings::unread`], said once): the ones read
+    /// last. (It was set aside then too: the backup was off from there on.) `true` with them
+    /// when they read again.
+    pub(super) fn load(&self, dir: &Path, say: impl Fn(&str)) -> (Settings, bool) {
+        let read = read_kept(&dir.join(CLOUD_FILE), |b| {
+            serde_json::from_slice::<Value>(b).ok()
         });
-    Settings::from_json(&v.unwrap_or_else(|| json!({})))
+        let v = match read {
+            Kept::Read(v) => v,
+            Kept::Damaged(why) => {
+                say(&why);
+                None
+            }
+            Kept::Unread(why) => {
+                let (s, first) = {
+                    let mut last = self.0.lock_ok();
+                    let s = last.get_or_insert_default();
+                    let first = s.unread.replace(why.clone()).is_none();
+                    (s.clone(), first)
+                };
+                if first {
+                    say(&why);
+                }
+                return (s, false);
+            }
+        };
+        let s = Settings::from_json(&v.unwrap_or_else(|| json!({})));
+        let before = self.0.lock_ok().replace(s.clone());
+        (s, before.is_some_and(|b| b.unread.is_some()))
+    }
 }
 
+/// `s` kept in `dir`; refused for settings that are [`Settings::unread`].
 pub(super) fn store(dir: &Path, s: &Settings) -> io::Result<()> {
+    if let Some(why) = &s.unread {
+        let no = unread(why);
+        return Err(no.code.io(no.text));
+    }
     idn_common::fsutil::write_private(
         &dir.join(CLOUD_FILE),
         serde_json::to_vec_pretty(&s.to_json())
@@ -152,9 +190,15 @@ impl Planned {
 }
 
 impl State {
-    /// The settings as kept now.
+    /// The settings as kept now ([`Last::load`]).
     pub(super) fn cloud_settings(&self) -> Settings {
-        load(&self.dir, self.log_name.as_deref())
+        let say = |why: &str| self.log_named(&format!("cloud backup: {why}"));
+        let (s, again) = self.cloud.last.load(&self.dir, say);
+        if again {
+            // (Not known at the start, perhaps.)
+            self.cloud_uses(&s);
+        }
+        s
     }
 
     /// The settings, each of `machines` (fingerprint, name) given its folder and kept with
@@ -173,7 +217,10 @@ impl State {
                 made |= folder_for(&mut s, fp, name).1;
             }
         }
-        if made && let Err(e) = store(&self.dir, &s) {
+        if made
+            && s.unread.is_none()
+            && let Err(e) = store(&self.dir, &s)
+        {
             self.log_named(&format!("cloud backup: {e}"));
         }
         s
@@ -223,7 +270,11 @@ impl State {
     /// The whole plan (no jobs; this Site Manager's folder), when on.
     pub(super) fn plan_of(&self, s: &Settings) -> Planned {
         if !s.on {
-            return Planned::Off;
+            // (Not known to be off: no plan is taken back.)
+            return match &s.unread {
+                Some(why) => Planned::Broken(unread(why)),
+                None => Planned::Off,
+            };
         }
         match self.location_of(s) {
             Ok(Some(l)) => Planned::On(Box::new(s.plan(l, self.own_folder(s)))),
@@ -293,6 +344,42 @@ mod tests {
         assert_eq!(back.machines, s.machines);
     }
 
+    /// While the file can't be read (a folder where it is) the settings read last are gone on
+    /// with and never saved over it; a damaged one is set aside.
+    #[test]
+    fn settings_that_cant_be_read_are_kept() {
+        let d = idn_common::testing::TempDir::new("idn-sm-cloud-unread");
+        let said = std::cell::Cell::new(0);
+        let load = |last: &Last| last.load(&d, |_| said.set(said.get() + 1));
+        let on = Settings {
+            on: true,
+            location: "loc-1".into(),
+            ..Default::default()
+        };
+        store(&d, &on).unwrap();
+        let last = Last::default();
+        assert_eq!(load(&last), (on.clone(), false));
+        let (file, away) = (d.join(CLOUD_FILE), d.join("away"));
+        std::fs::rename(&file, &away).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        for _ in 0..2 {
+            let (s, _) = load(&last);
+            assert!(s.on && s.location == "loc-1" && s.unread.is_some());
+            assert!(store(&d, &s).is_err());
+        }
+        assert_eq!(said.get(), 1, "said once");
+        // (After a restart: nothing to go by.)
+        let (s, _) = load(&Last::default());
+        assert!(!s.on && s.unread.is_some());
+        assert!(file.is_dir(), "left where it is");
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&away, &file).unwrap();
+        assert_eq!(load(&last), (on, true));
+        std::fs::write(&file, b"{\"on\": tru").unwrap();
+        assert_eq!(load(&last), (Settings::default(), false));
+        assert!(!file.exists());
+    }
+
     #[test]
     fn settings_are_read_back_as_kept() {
         assert_eq!(Settings::from_json(&json!({})), Settings::default());
@@ -311,6 +398,7 @@ mod tests {
             },
             overdue_days: 0,
             machines: [("ab".to_owned(), "Stage PC (ab)".to_owned())].into(),
+            unread: None,
         };
         assert_eq!(Settings::from_json(&s.to_json()), s);
     }

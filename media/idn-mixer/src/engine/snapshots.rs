@@ -206,11 +206,7 @@ impl Console {
     /// The snapshot last saved or recalled, kept for the next start.
     pub(super) fn set_snapshot(&self, name: &str) {
         *self.shared.snapshot.lock_ok() = Some(name.to_owned());
-        if let Some(dir) = &self.shared.cfg.state_dir {
-            let _ = std::fs::create_dir_all(dir).and_then(|()| {
-                idn_common::fsutil::write_atomic(&dir.join(SNAPSHOT_FILE), name.as_bytes())
-            });
-        }
+        save_snapshot_name(&self.shared);
     }
 
     /// Copies channel `from`'s processing to channel `to` (as a preset would: plugins with

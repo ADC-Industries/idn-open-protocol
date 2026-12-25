@@ -716,14 +716,14 @@ fn markers_are_added_changed_and_removed() {
     let out = done(
         &mut l,
         &[op(
-            json!({"op": "marker_add", "at": 100, "name": "A", "colour": "#f00"}),
+            json!({"op": "marker_add", "at": 100, "name": "A", "color": "#f00"}),
         )],
     );
     let id = out.places["marker"].as_str().expect("its id").to_owned();
     done(
         &mut l,
         &[op(
-            json!({"op": "marker_set", "marker": id, "at": 200, "colour": null}),
+            json!({"op": "marker_set", "marker": id, "at": 200, "color": null}),
         )],
     );
     assert_eq!(
@@ -732,7 +732,7 @@ fn markers_are_added_changed_and_removed() {
             id: id.clone(),
             at: 200,
             name: "A".into(),
-            colour: None
+            color: None
         }]
     );
     let out = done(
@@ -1193,16 +1193,18 @@ fn lists_are_copied_renamed_moved_and_removed() {
         "a copy starts its own history"
     );
     rename_list(&local, "a", "c").expect("renamed");
-    assert_eq!(lists(&local), ["b", "c"]);
+    assert_eq!(NamedFiles::Edit.names(&local), ["b", "c"]);
     assert!(local.join("edit.c.undo.jsonl").is_file());
     assert_eq!(
         rename_list(&local, "c", "b").map_err(|e| e.kind()),
         Err(io::ErrorKind::AlreadyExists)
     );
     // (To the recording's folder and back, the history with it.)
-    move_list("c", &local, &d, false).expect("moved");
+    NamedFiles::Edit
+        .move_to("c", &local, &d, false)
+        .expect("moved");
     assert_eq!(
-        listing(&d, Some(&local)),
+        NamedFiles::Edit.listing(&d, Some(&local)),
         [
             json!({"name": "b", "store": "local"}),
             json!({"name": "c", "store": "library"})
@@ -1213,11 +1215,15 @@ fn lists_are_copied_renamed_moved_and_removed() {
     drop(e);
     copy_list(&local, "b", &local, "c").expect("copied");
     assert_eq!(
-        move_list("c", &d, &local, false).map_err(|e| e.kind()),
+        NamedFiles::Edit
+            .move_to("c", &d, &local, false)
+            .map_err(|e| e.kind()),
         Err(io::ErrorKind::AlreadyExists)
     );
-    move_list("c", &d, &local, true).expect("replaced");
-    assert!(lists(&d).is_empty() && local.join("edit.c.json.bak").is_file());
+    NamedFiles::Edit
+        .move_to("c", &d, &local, true)
+        .expect("replaced");
+    assert!(NamedFiles::Edit.names(&d).is_empty() && local.join("edit.c.json.bak").is_file());
     assert_eq!(
         EditList::load(&local, "c")
             .expect("reads")
@@ -1226,10 +1232,10 @@ fn lists_are_copied_renamed_moved_and_removed() {
             .len(),
         3
     );
-    delete_list(&local, "c").expect("removed");
-    assert_eq!(lists(&local), ["b"]);
+    NamedFiles::Edit.remove(&local, "c").expect("removed");
+    assert_eq!(NamedFiles::Edit.names(&local), ["b"]);
     assert!(!local.join("edit.c.undo.jsonl").exists());
-    assert!(list_file("no/pe").is_none());
+    assert!(NamedFiles::Edit.file("no/pe").is_none());
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&local);
 }
@@ -1331,8 +1337,8 @@ fn a_step_not_saved_is_not_done() {
     let marker = |at: u64| [op(json!({"op": "marker_add", "at": at}))];
     e.apply(&marker(5), None, None, None, &g).expect("done");
     e.apply(&marker(6), None, None, None, &g).expect("done");
-    let file = d.join(list_file("cut").unwrap());
-    let undo = d.join(undo_file("cut").unwrap());
+    let file = d.join(NamedFiles::Edit.file("cut").unwrap());
+    let undo = d.join(NamedFiles::Edit.history("cut").unwrap());
     let (list, state) = (e.list.clone(), e.state(&g));
     let text = std::fs::read_to_string(&file).unwrap();
     // (A folder in the history's place: it can't be written.)
@@ -1378,7 +1384,8 @@ fn the_newest_of_a_history_fits_a_limit() {
     h.undo();
     let dir = idn_common::testing::TempDir::new("mixer-edit-history-newest");
     h.save(dir.path(), "cut").unwrap();
-    let text = std::fs::read_to_string(dir.path().join(undo_file("cut").unwrap())).unwrap();
+    let text =
+        std::fs::read_to_string(dir.path().join(NamedFiles::Edit.history("cut").unwrap())).unwrap();
     // What fits goes as it is.
     assert_eq!(
         idn_library::recording::edit_history_newest(&text, text.len()),
@@ -1396,4 +1403,129 @@ fn the_newest_of_a_history_fits_a_limit() {
     let none = History::parse(&idn_library::recording::edit_history_newest(&text, 20), 100).json();
     assert_eq!(none["steps"], serde_json::json!([]));
     assert_eq!(none["position"], 0);
+}
+
+/// A mix version and an edit list, saved with the recording and saved on this machine:
+/// the files' places and names, and every byte in them (other machines, and the library,
+/// read them as they are).
+#[test]
+fn kept_files_have_their_places_and_their_bytes() {
+    use crate::record::moves::{LOCAL_FOLDER, Version, VersionLine, local_dir};
+    let root = idn_common::testing::TempDir::new("mixer-kept-files");
+    let rec = root.path().join("Sunday");
+    let local = local_dir(&root.path().join("state").join(LOCAL_FOLDER), &rec);
+    std::fs::create_dir_all(&rec).unwrap();
+    assert_eq!(local, root.path().join("state/versions/Sunday"));
+
+    let mut mix = Version::new("a", RATE);
+    mix.edit = Some("cut".into());
+    mix.add([VersionLine::Set {
+        at: 5,
+        set: json!({"main": {"fader": -1.0}}),
+    }]);
+    let mix_text = concat!(
+        r#"{"at":0,"base":"moves.jsonl","edit":"cut","rate":48000,"version":"a"}"#,
+        "\n",
+        r#"{"at":5,"set":{"main":{"fader":-1.0}}}"#,
+        "\n"
+    );
+    let g = Lengths {
+        tracks: BTreeMap::from([(1, 100)]),
+        frames: None,
+        growing: false,
+    };
+    let mut list = EditList::new("cut", RATE, &g);
+    apply(
+        &mut list,
+        &[
+            op(json!({"op": "set", "region": "r2", "colour": "#aabbcc"})),
+            op(json!({"op": "region_marker_add", "region": "r2", "at": 2, "name": "b"})),
+            op(json!({"op": "marker_add", "at": 7, "name": "Verse", "color": "#ff0"})),
+        ],
+        &g,
+    )
+    .expect("done");
+    let list_text = concat!(
+        r#"{"edit":"cut","rate":48000,"rev":0,"next":5,"regions":["#,
+        r#"{"id":"r1","lane":"all","in":0,"out":100,"at":0},"#,
+        r##"{"id":"r2","lane":1,"in":0,"out":100,"at":0,"colour":"#aabbcc","##,
+        r#""markers":[{"id":"k3","at":2,"name":"b"}]}],"#,
+        r##""markers":[{"id":"m4","at":7,"name":"Verse","color":"#ff0"}]}"##,
+        "\n"
+    );
+    for dir in [&rec, &local] {
+        mix.save(dir).unwrap();
+        list.save(dir).unwrap();
+        // (Saved over: the one before beside it.)
+        let mut next = list.clone();
+        next.rev = 1;
+        next.save(dir).unwrap();
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+        assert_eq!(read("mix.a.jsonl"), mix_text);
+        assert_eq!(read("edit.cut.json.bak"), list_text);
+        assert_eq!(
+            read("edit.cut.json"),
+            list_text.replace(r#""rev":0"#, r#""rev":1"#)
+        );
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["edit.cut.json", "edit.cut.json.bak", "mix.a.jsonl"]);
+    }
+}
+
+/// A marker of an edit list takes the name a recording's marker takes, and its colour by
+/// the same key; a region's name stays shorter.
+#[test]
+fn a_recordings_marker_fits_an_edit_list() {
+    use crate::record::markers::{MarkerFields, MarkerList, NAME_MAX as LONGEST};
+    let mut recorded = MarkerList::new(RATE);
+    let fields = MarkerFields {
+        name: Some("x".repeat(LONGEST)),
+        color: Some("#ff8800".into()),
+        ..MarkerFields::default()
+    };
+    let m = serde_json::to_value(recorded.add(9, fields, None).expect("placed")).unwrap();
+    let mut l = list();
+    done(
+        &mut l,
+        &[op(
+            json!({"op": "marker_add", "at": 9, "name": m["name"], "color": m["color"]}),
+        )],
+    );
+    let kept = serde_json::to_value(&l.markers[0]).unwrap();
+    assert_eq!((&kept["name"], &kept["color"]), (&m["name"], &m["color"]));
+    let long = "x".repeat(LONGEST + 1);
+    for bad in [
+        json!({"op": "marker_add", "at": 9, "name": long}),
+        json!({"op": "marker_set", "marker": "m4", "name": long}),
+        json!({"op": "region_marker_add", "region": "r2", "at": 9, "name": long}),
+        json!({"op": "marker_add", "at": 9, "color": "red"}),
+        json!({"op": "set", "region": "r2", "name": "x".repeat(NAME_MAX + 1)}),
+    ] {
+        assert!(Op::parse(&bad, RATE).is_err(), "{bad}");
+    }
+}
+
+/// A history that can't be read is empty, and is not written over: kept beside the new one.
+#[test]
+fn an_unread_history_is_kept_beside_the_new_one() {
+    use super::history::{Delta, History, Step};
+    let dir = idn_common::testing::TempDir::new("mixer-edit-history-unread");
+    let undo = dir.path().join(NamedFiles::Edit.history("cut").unwrap());
+    // (A folder in its place: it can't be read.)
+    std::fs::create_dir(&undo).unwrap();
+    std::fs::write(undo.join("steps"), b"as they were").unwrap();
+    let mut h = History::load(dir.path(), "cut", 100);
+    assert!(!h.can_undo());
+    h.push(Step::new("one", 1, Delta::default(), Vec::new()));
+    h.save(dir.path(), "cut").unwrap();
+    let kept = undo.with_extension("jsonl.bak").join("steps");
+    assert_eq!(std::fs::read(kept).unwrap(), b"as they were");
+    h.push(Step::new("two", 1, Delta::default(), Vec::new()));
+    h.save(dir.path(), "cut").unwrap();
+    let again = History::load(dir.path(), "cut", 100);
+    assert_eq!(again.position(), 2);
 }

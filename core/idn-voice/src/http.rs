@@ -224,15 +224,27 @@ pub(crate) fn identify(v: &Voice, credential: &str) -> Result<(Credential, Who),
     Ok((Credential::Bearer, signed_in(v, &u, &h)))
 }
 
-/// A signed-in browser's user ([`user_of`]) as [`signed_in`] makes it, asked off the
-/// runtime that carries everyone's sound (the store, the host's users: a round trip on
-/// Postgres), as a Bearer's is.
-async fn signed_in_off_runtime(v: &Voice, headers: &HeaderMap) -> Option<Who> {
-    let (v, h) = (v.clone(), headers.clone());
-    tokio::task::spawn_blocking(move || user_of(&v, &h).map(|u| signed_in(&v, &u, &h)))
+/// `f` off the runtime that carries everyone's sound: for what asks the store or the host
+/// (its users, its files), each maybe a round trip on Postgres. It runs to its end, whatever
+/// becomes of the request. `None`: it panicked.
+async fn off_runtime<T: Send + 'static>(
+    v: Voice,
+    headers: HeaderMap,
+    f: impl FnOnce(&Voice, &HeaderMap) -> T + Send + 'static,
+) -> Option<T> {
+    tokio::task::spawn_blocking(move || f(&v, &headers))
         .await
         .ok()
-        .flatten()
+}
+
+/// A signed-in browser's user ([`user_of`]) as [`signed_in`] makes it, asked off the
+/// runtime, as a Bearer's is.
+async fn signed_in_off_runtime(v: &Voice, headers: &HeaderMap) -> Option<Who> {
+    off_runtime(v.clone(), headers.clone(), |v, h| {
+        user_of(v, h).map(|u| signed_in(v, &u, h))
+    })
+    .await
+    .flatten()
 }
 
 /// A person or the site program signed in, as `headers` say: the program by its
@@ -285,12 +297,41 @@ fn body_of<T: DeserializeOwned + Default>(b: &Bytes) -> Result<T, Response> {
 }
 
 #[allow(clippy::result_large_err)] // (a response to hand back as it is)
-fn admin(v: &Voice, h: &HeaderMap) -> Result<User, Response> {
+fn admin_now(v: &Voice, h: &HeaderMap) -> Result<User, Response> {
     match user_of(v, h) {
         Some(u) if u.admin => Ok(u),
         Some(_) => Err(denied("administrators only")),
         None => Err(err(StatusCode::UNAUTHORIZED, "sign in")),
     }
+}
+
+/// The answer to a request whose work panicked.
+fn failed() -> Response {
+    err(StatusCode::INTERNAL_SERVER_ERROR, "the request failed")
+}
+
+/// The administrator (or the site's program) a request is signed in as, asked off the
+/// runtime; `Err`: the answer to anyone else. For a call that goes on by itself; one whose
+/// work is a store's or the hub's alone is [`as_admin`]'s.
+async fn admin(v: &Voice, headers: &HeaderMap) -> Result<User, Response> {
+    off_runtime(v.clone(), headers.clone(), admin_now)
+        .await
+        .unwrap_or_else(|| Err(failed()))
+}
+
+/// The answer `f` makes for the administrator (or the site's program) a request is signed in
+/// as, or the refusal of anyone else: the sign-in and `f` off the runtime, in one go.
+async fn as_admin(
+    v: Voice,
+    headers: HeaderMap,
+    f: impl FnOnce(&Voice, &HeaderMap, User) -> Response + Send + 'static,
+) -> Response {
+    off_runtime(v, headers, |v, h| match admin_now(v, h) {
+        Ok(u) => f(v, h, u),
+        Err(e) => e,
+    })
+    .await
+    .unwrap_or_else(failed)
 }
 
 pub fn router(v: Voice) -> Router {
@@ -474,14 +515,30 @@ async fn login(
     let ip = idn_web::client_ip(&headers, peer.ip(), |p| host.trusted_proxy(p));
     // Counted here per address, and by the host's own limits (per name too).
     let (name, pw) = (b.user.clone(), b.password.clone());
-    let check = v.logins.checks.run(move || host.login(&name, &pw, ip));
-    let u = match v.logins.fails.check_async(ip, check).await {
+    let checked = v
+        .logins
+        .fails
+        .check_in_turn_async(ip, None, &v.logins.checks, move || {
+            host.login(&name, &pw, ip)
+        })
+        .await;
+    let u = match checked {
         Ok(u) => u,
         Err(crate::LoginRefused::TooMany) => {
             return err(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many tries; wait a minute",
             );
+        }
+        Err(crate::LoginRefused::Busy) => {
+            let mut r = refused(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Code::Busy,
+                idn_web::limits::LOGIN_BUSY,
+            );
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            return r;
         }
         // (Counted as it was tried.)
         Err(crate::LoginRefused::Wrong) => return denied("wrong name or password"),
@@ -569,32 +626,34 @@ async fn me(
             None => err(StatusCode::UNAUTHORIZED, people::NOT_A_PERSON),
         };
     }
-    match user_of(&v, &headers) {
+    off_runtime(v, headers, |v, headers| match user_of(v, headers) {
         Some(u) => {
             Json(json!({"name": u.name, "admin": u.admin, "dispatch": v.hub.dispatch(&who_of(&u))}))
                 .into_response()
         }
         None => Json(json!({"name": null})).into_response(),
-    }
+    })
+    .await
+    .unwrap_or_else(failed)
 }
 
 // ---- channels (administrators)
 
 async fn channels_list(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    if let Err(e) = admin(&v, &headers) {
-        return e;
-    }
-    let list: Vec<Value> = v
-        .hub
-        .channels()
-        .iter()
-        .map(|c| {
-            let mut x = c.public();
-            x["feed"] = json!(v.feeds.state(c.id));
-            x
-        })
-        .collect();
-    Json(json!(list)).into_response()
+    as_admin(v, headers, move |v, _, _| {
+        let list: Vec<Value> = v
+            .hub
+            .channels()
+            .iter()
+            .map(|c| {
+                let mut x = c.public();
+                x["feed"] = json!(v.feeds.state(c.id));
+                x
+            })
+            .collect();
+        Json(json!(list)).into_response()
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -684,163 +743,162 @@ async fn channel_put(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    let name = b.name.trim().to_owned();
-    if let Some(why) = channel_name_error(&name) {
-        return bad(why);
-    }
-    // A new password hashed first (it takes a while), then the channels read and the
-    // channel written as one edit: two at once lost one.
-    let new_hash = if b.access == "password" && !b.password.is_empty() {
-        match idn_web::hash_password(&b.password) {
-            Ok(h) => Some(h),
-            Err(e) => return bad(e),
+    as_admin(v, headers, move |v, _, who| {
+        let name = b.name.trim().to_owned();
+        if let Some(why) = channel_name_error(&name) {
+            return bad(why);
         }
-    } else {
-        None
-    };
-    let _edit = v.hub.edits.lock_ok();
-    let existing = v.hub.channels();
-    if existing
-        .iter()
-        .any(|c| c.name.eq_ignore_ascii_case(&name) && c.id != b.id)
-    {
-        return bad("there is a channel of that name");
-    }
-    if b.id == 0 {
-        let most = v.hub.settings().max_channels;
-        if existing.len() >= most as usize {
-            return bad(format!("{most} channels at most (the site's max_channels)"));
-        }
-    }
-    let old = existing.iter().find(|c| c.id == b.id && b.id != 0);
-    if b.id != 0 && old.is_none() {
-        return bad("no such channel");
-    }
-    let dispatch_line = b
-        .dispatch_line
-        .unwrap_or_else(|| old.is_some_and(|c| c.dispatch_line));
-    let kind = match b.kind.as_str() {
-        "iem" => {
-            // (`SOURCE|ch=N`: its channels N and N+1.)
-            if let Some(why) = iem_source_error(&b.source) {
-                return bad(why);
+        // A new password hashed first (it takes a while), then the channels read and the
+        // channel written as one edit: two at once lost one.
+        let new_hash = if b.access == "password" && !b.password.is_empty() {
+            match idn_web::hash_password(&b.password) {
+                Ok(h) => Some(h),
+                Err(e) => return bad(e),
             }
-            Kind::Iem {
-                source: b.source.trim().to_owned(),
-            }
-        }
-        "walkie" => Kind::Walkie {
-            // (A dispatch line is always: in each driver's conversation.)
-            half_duplex: b.half_duplex || dispatch_line,
-            limit_s: b.limit_s.unwrap_or(60).min(3600),
-        },
-        _ => return bad("kind: iem or walkie"),
-    };
-    let access = match b.access.as_str() {
-        "guest" => Access::Guest,
-        "open" => Access::Open,
-        "password" => {
-            let keep = old.and_then(|c| match &c.access {
-                Access::Password { hash } => Some(hash.clone()),
-                _ => None,
-            });
-            let hash = match new_hash.or(keep) {
-                Some(h) => h,
-                None => return bad("a password channel needs a password"),
-            };
-            Access::Password { hash }
-        }
-        "auth" => {
-            let given = match b.allow {
-                Value::Null => json!([]),
-                given => given,
-            };
-            let allow: Vec<Allowed> = match serde_json::from_value(given.clone()) {
-                Ok(a) => a,
-                Err(e) => return bad(format!("allow: {e}")),
-            };
-            if let Some(why) = allowed_error("allow", &given, &allow) {
-                return bad(why);
-            }
-            Access::Auth { allow }
-        }
-        _ => return bad("access: guest, open, password or auth"),
-    };
-    let iem = matches!(kind, Kind::Iem { .. });
-    let talkback = b
-        .talkback
-        .unwrap_or_else(|| old.is_some_and(|c| c.talkback));
-    let latency = match &b.latency {
-        None => old.and_then(|c| c.latency),
-        Some(Value::Null) => None,
-        Some(v) => match v
-            .as_str()
-            .and_then(|n| serde_json::from_value::<Latency>(json!(n)).ok())
+        } else {
+            None
+        };
+        let _edit = v.hub.edits.lock_ok();
+        let existing = v.hub.channels();
+        if existing
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(&name) && c.id != b.id)
         {
-            Some(l) => Some(l),
-            None => return bad("latency: standard, low, datagram or null"),
-        },
-    };
-    let mut c = Channel {
-        id: b.id,
-        name,
-        description: b.description.chars().take(500).collect(),
-        kind,
-        access,
-        // (A talkback channel is not recorded unless asked: it is the desk's to hear.)
-        record: b.record.unwrap_or(!iem && !talkback),
-        talk_source: Some(b.talk_source.trim().to_owned()).filter(|s| !s.is_empty() && !iem),
-        // A talkback channel is heard through its IDN source: always one.
-        as_source: b.as_source || talkback,
-        store_forward_s: None,
-        jitter_start_ms: None,
-        jitter_max_ms: None,
-        latency,
-        talkback,
-        dispatch_line,
-        voice: b.voice.unwrap_or_else(|| old.is_none_or(|c| c.voice)),
-        messaging: b
-            .messaging
-            .unwrap_or_else(|| old.is_none_or(|c| c.messaging)),
-    };
-    let o = |g: &Option<Value>, f: fn(&Channel) -> Option<u32>, n: &str| {
-        override_of(g, old.and_then(f), n)
-    };
-    match (
-        o(&b.store_forward_s, |c| c.store_forward_s, "store_forward_s"),
-        o(&b.jitter_start_ms, |c| c.jitter_start_ms, "jitter_start_ms"),
-        o(&b.jitter_max_ms, |c| c.jitter_max_ms, "jitter_max_ms"),
-    ) {
-        (Ok(a), Ok(b2), Ok(c2)) => {
-            c.store_forward_s = a;
-            c.jitter_start_ms = b2;
-            c.jitter_max_ms = c2;
+            return bad("there is a channel of that name");
         }
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return bad(e),
-    }
-    if let Err(e) = c.check_overrides() {
-        return bad(e);
-    }
-    match v.hub.put_channel(c) {
-        Ok(c) => {
-            v.hub.host.audit(
-                &who.name,
-                if b.id == 0 {
-                    "voice.channel.add"
-                } else {
-                    "voice.channel.change"
-                },
-                c.public(),
-            );
-            v.sync_feeds();
-            Json(c.public()).into_response()
+        if b.id == 0 {
+            let most = v.hub.settings().max_channels;
+            if existing.len() >= most as usize {
+                return bad(format!("{most} channels at most (the site's max_channels)"));
+            }
         }
-        Err(e) => bad(e),
-    }
+        let old = existing.iter().find(|c| c.id == b.id && b.id != 0);
+        if b.id != 0 && old.is_none() {
+            return bad("no such channel");
+        }
+        let dispatch_line = b
+            .dispatch_line
+            .unwrap_or_else(|| old.is_some_and(|c| c.dispatch_line));
+        let kind = match b.kind.as_str() {
+            "iem" => {
+                // (`SOURCE|ch=N`: its channels N and N+1.)
+                if let Some(why) = iem_source_error(&b.source) {
+                    return bad(why);
+                }
+                Kind::Iem {
+                    source: b.source.trim().to_owned(),
+                }
+            }
+            "walkie" => Kind::Walkie {
+                // (A dispatch line is always: in each driver's conversation.)
+                half_duplex: b.half_duplex || dispatch_line,
+                limit_s: b.limit_s.unwrap_or(60).min(3600),
+            },
+            _ => return bad("kind: iem or walkie"),
+        };
+        let access = match b.access.as_str() {
+            "guest" => Access::Guest,
+            "open" => Access::Open,
+            "password" => {
+                let keep = old.and_then(|c| match &c.access {
+                    Access::Password { hash } => Some(hash.clone()),
+                    _ => None,
+                });
+                let hash = match new_hash.or(keep) {
+                    Some(h) => h,
+                    None => return bad("a password channel needs a password"),
+                };
+                Access::Password { hash }
+            }
+            "auth" => {
+                let given = match b.allow {
+                    Value::Null => json!([]),
+                    given => given,
+                };
+                let allow: Vec<Allowed> = match serde_json::from_value(given.clone()) {
+                    Ok(a) => a,
+                    Err(e) => return bad(format!("allow: {e}")),
+                };
+                if let Some(why) = allowed_error("allow", &given, &allow) {
+                    return bad(why);
+                }
+                Access::Auth { allow }
+            }
+            _ => return bad("access: guest, open, password or auth"),
+        };
+        let iem = matches!(kind, Kind::Iem { .. });
+        let talkback = b
+            .talkback
+            .unwrap_or_else(|| old.is_some_and(|c| c.talkback));
+        let latency = match &b.latency {
+            None => old.and_then(|c| c.latency),
+            Some(Value::Null) => None,
+            Some(v) => match v
+                .as_str()
+                .and_then(|n| serde_json::from_value::<Latency>(json!(n)).ok())
+            {
+                Some(l) => Some(l),
+                None => return bad("latency: standard, low, datagram or null"),
+            },
+        };
+        let mut c = Channel {
+            id: b.id,
+            name,
+            description: b.description.chars().take(500).collect(),
+            kind,
+            access,
+            // (A talkback channel is not recorded unless asked: it is the desk's to hear.)
+            record: b.record.unwrap_or(!iem && !talkback),
+            talk_source: Some(b.talk_source.trim().to_owned()).filter(|s| !s.is_empty() && !iem),
+            // A talkback channel is heard through its IDN source: always one.
+            as_source: b.as_source || talkback,
+            store_forward_s: None,
+            jitter_start_ms: None,
+            jitter_max_ms: None,
+            latency,
+            talkback,
+            dispatch_line,
+            voice: b.voice.unwrap_or_else(|| old.is_none_or(|c| c.voice)),
+            messaging: b
+                .messaging
+                .unwrap_or_else(|| old.is_none_or(|c| c.messaging)),
+        };
+        let o = |g: &Option<Value>, f: fn(&Channel) -> Option<u32>, n: &str| {
+            override_of(g, old.and_then(f), n)
+        };
+        match (
+            o(&b.store_forward_s, |c| c.store_forward_s, "store_forward_s"),
+            o(&b.jitter_start_ms, |c| c.jitter_start_ms, "jitter_start_ms"),
+            o(&b.jitter_max_ms, |c| c.jitter_max_ms, "jitter_max_ms"),
+        ) {
+            (Ok(a), Ok(b2), Ok(c2)) => {
+                c.store_forward_s = a;
+                c.jitter_start_ms = b2;
+                c.jitter_max_ms = c2;
+            }
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return bad(e),
+        }
+        if let Err(e) = c.check_overrides() {
+            return bad(e);
+        }
+        match v.hub.put_channel(c) {
+            Ok(c) => {
+                v.hub.host.audit(
+                    &who.name,
+                    if b.id == 0 {
+                        "voice.channel.add"
+                    } else {
+                        "voice.channel.change"
+                    },
+                    c.public(),
+                );
+                v.sync_feeds();
+                Json(c.public()).into_response()
+            }
+            Err(e) => bad(e),
+        }
+    })
+    .await
 }
 
 async fn channel_remove(
@@ -851,21 +909,20 @@ async fn channel_remove(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    match v.hub.remove_channel(id) {
-        Ok(true) => {
-            v.hub
-                .host
-                .audit(&who.name, "voice.channel.remove", json!({"id": id}));
-            v.sync_feeds();
-            Json(json!({})).into_response()
+    as_admin(v, headers, move |v, _, who| {
+        match v.hub.remove_channel(id) {
+            Ok(true) => {
+                v.hub
+                    .host
+                    .audit(&who.name, "voice.channel.remove", json!({"id": id}));
+                v.sync_feeds();
+                Json(json!({})).into_response()
+            }
+            Ok(false) => err(StatusCode::NOT_FOUND, "no such channel"),
+            Err(e) => bad(e),
         }
-        Ok(false) => err(StatusCode::NOT_FOUND, "no such channel"),
-        Err(e) => bad(e),
-    }
+    })
+    .await
 }
 
 /// Why a list of users and roles (`what`: the site's `dispatch`, a channel's `allow`)
@@ -892,24 +949,24 @@ fn allowed_error(what: &str, given: &Value, read: &[Allowed]) -> Option<String> 
 }
 
 async fn settings_get(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    if let Err(e) = admin(&v, &headers) {
-        return e;
-    }
-    let users: Vec<Value> = v
-        .hub
-        .host
-        .users()
-        .into_iter()
-        .map(|u| json!({"name": u.name, "roles": u.roles, "admin": u.admin}))
-        .collect();
-    // (`quic`: where Voice over IDN's link is offered, §V.14; `null` where it isn't.)
-    Json(json!({
-        "settings": v.hub.settings().public(), "users": users,
-        "quic": v.hub.link_offer(),
-        // Why the site's own can't be read, while these are the defaults in their place.
-        "settings_error": v.hub.settings_error(),
-    }))
-    .into_response()
+    as_admin(v, headers, move |v, _, _| {
+        let users: Vec<Value> = v
+            .hub
+            .host
+            .users()
+            .into_iter()
+            .map(|u| json!({"name": u.name, "roles": u.roles, "admin": u.admin}))
+            .collect();
+        // (`quic`: where Voice over IDN's link is offered, §V.14; `null` where it isn't.)
+        Json(json!({
+            "settings": v.hub.settings().public(), "users": users,
+            "quic": v.hub.link_offer(),
+            // Why the site's own can't be read, while these are the defaults in their place.
+            "settings_error": v.hub.settings_error(),
+        }))
+        .into_response()
+    })
+    .await
 }
 
 /// The site's settings changed: the fields given, the others kept (each range checked).
@@ -921,79 +978,78 @@ async fn settings_put(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    let Some(given) = body.as_object() else {
-        return bad("the settings: an object");
-    };
-    // Read, changed and written as one edit: two at once lost one.
-    let _edit = v.hub.edits.lock_ok();
-    // The site's own couldn't be read: tried once more, and never replaced by defaults
-    // nobody chose for what is removed when.
-    v.hub.read_settings_again();
-    if let Some(e) = v.hub.settings_error()
-        && ["keep_days", "listened_keep_days"]
-            .iter()
-            .any(|k| !given.contains_key(*k))
-    {
-        return err(
-            StatusCode::CONFLICT,
-            format!(
-                "the site's settings can't be read ({e}): a save now replaces them all, so \
+    as_admin(v, headers, move |v, _, who| {
+        let Some(given) = body.as_object() else {
+            return bad("the settings: an object");
+        };
+        // Read, changed and written as one edit: two at once lost one.
+        let _edit = v.hub.edits.lock_ok();
+        // The site's own couldn't be read: tried once more, and never replaced by defaults
+        // nobody chose for what is removed when.
+        v.hub.read_settings_again();
+        if let Some(e) = v.hub.settings_error()
+            && ["keep_days", "listened_keep_days"]
+                .iter()
+                .any(|k| !given.contains_key(*k))
+        {
+            return err(
+                StatusCode::CONFLICT,
+                format!(
+                    "the site's settings can't be read ({e}): a save now replaces them all, so \
                  give keep_days and listened_keep_days with it"
-            ),
-        );
-    }
-    let kept = v.hub.settings();
-    let mut now = kept.public();
-    for (k, x) in given {
-        // (A misspelt setting was taken without a word, and nothing changed.)
-        if now.get(k).is_none() {
-            return bad(format!("no setting {k:?}"));
+                ),
+            );
         }
-        now[k] = x.clone();
-    }
-    let mut s: Settings = match serde_json::from_value(now) {
-        Ok(s) => s,
-        Err(e) => return bad(e),
-    };
-    s.start_options = kept.start_options;
-    // (The list given only: one stored before stays as it is.)
-    if let Some(list) = given.get("dispatch")
-        && let Some(why) = allowed_error("dispatch", list, &s.dispatch)
-    {
-        return bad(why);
-    }
-    if let Err(e) = s.check() {
-        return bad(e);
-    }
-    match v.hub.put_settings(s.clone()) {
-        Ok(()) => {
-            v.hub.host.audit(&who.name, "voice.settings", s.public());
-            // (More transcript jobs at once may be allowed now: those waiting are handed
-            // over without waiting for one to end.)
-            // (And the channels' programs run while voice is on: those stopped say goodbye
-            // first, so not waited for here.)
-            let v2 = v.clone();
-            tokio::task::spawn_blocking(move || {
-                v2.hub.transcripts.pump();
-                v2.sync_feeds();
-            });
-            Json(s.public()).into_response()
+        let kept = v.hub.settings();
+        let mut now = kept.public();
+        for (k, x) in given {
+            // (A misspelt setting was taken without a word, and nothing changed.)
+            if now.get(k).is_none() {
+                return bad(format!("no setting {k:?}"));
+            }
+            now[k] = x.clone();
         }
-        Err(e) => bad(e),
-    }
+        let mut s: Settings = match serde_json::from_value(now) {
+            Ok(s) => s,
+            Err(e) => return bad(e),
+        };
+        s.start_options = kept.start_options;
+        // (The list given only: one stored before stays as it is.)
+        if let Some(list) = given.get("dispatch")
+            && let Some(why) = allowed_error("dispatch", list, &s.dispatch)
+        {
+            return bad(why);
+        }
+        if let Err(e) = s.check() {
+            return bad(e);
+        }
+        match v.hub.put_settings(s.clone()) {
+            Ok(()) => {
+                v.hub.host.audit(&who.name, "voice.settings", s.public());
+                // (More transcript jobs at once may be allowed now: those waiting are handed
+                // over without waiting for one to end.)
+                // (And the channels' programs run while voice is on: those stopped say goodbye
+                // first, so not waited for here.)
+                let v2 = v.clone();
+                tokio::task::spawn_blocking(move || {
+                    v2.hub.transcripts.pump();
+                    v2.sync_feeds();
+                });
+                Json(s.public()).into_response()
+            }
+            Err(e) => bad(e),
+        }
+    })
+    .await
 }
 
 // ---- programs (§V.10)
 
 async fn presence(State(v): State<Voice>, headers: HeaderMap) -> Response {
-    if let Err(e) = admin(&v, &headers) {
-        return e;
-    }
-    Json(v.hub.status()).into_response()
+    as_admin(v, headers, move |v, _, _| {
+        Json(v.hub.status()).into_response()
+    })
+    .await
 }
 
 async fn status(State(v): State<Voice>, headers: HeaderMap) -> Response {
@@ -1016,28 +1072,27 @@ async fn post_message(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    let chans = v.hub.channels();
-    let c = match &b.channel {
-        Value::Number(n) => chans.iter().find(|c| Some(c.id as u64) == n.as_u64()),
-        Value::String(s) => chans.iter().find(|c| c.name.eq_ignore_ascii_case(s)),
-        _ => None,
-    };
-    let Some(c) = c else {
-        return bad("no such channel");
-    };
-    let from = b
-        .from
-        .filter(|f| valid_name(f))
-        .unwrap_or_else(|| who.name.clone());
-    match v.hub.post(c.id, &from, &b.text) {
-        Ok(m) => Json(json!(m)).into_response(),
-        Err(e) if e.code == Code::TurnedOff => refused(StatusCode::FORBIDDEN, e.code, e),
-        Err(e) => bad(e),
-    }
+    as_admin(v, headers, move |v, _, who| {
+        let chans = v.hub.channels();
+        let c = match &b.channel {
+            Value::Number(n) => chans.iter().find(|c| Some(c.id as u64) == n.as_u64()),
+            Value::String(s) => chans.iter().find(|c| c.name.eq_ignore_ascii_case(s)),
+            _ => None,
+        };
+        let Some(c) = c else {
+            return bad("no such channel");
+        };
+        let from = b
+            .from
+            .filter(|f| valid_name(f))
+            .unwrap_or_else(|| who.name.clone());
+        match v.hub.post(c.id, &from, &b.text) {
+            Ok(m) => Json(json!(m)).into_response(),
+            Err(e) if e.code == Code::TurnedOff => refused(StatusCode::FORBIDDEN, e.code, e),
+            Err(e) => bad(e),
+        }
+    })
+    .await
 }
 
 /// `PUT /api/switches/{key}` `{voice, messaging}`: one person's own switches (`key`: a site
@@ -1053,7 +1108,7 @@ async fn switches_put(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
+    let who = match admin(&v, &headers).await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -1090,24 +1145,23 @@ async fn link_make(
     if !asked_here(&headers) {
         return not_here();
     }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    if !v.hub.host.users().iter().any(|u| u.name == b.user) {
-        return bad("no such user");
-    }
-    let t = token();
-    {
-        let mut l = v.logins.links.lock_ok();
-        l.retain(|_, (_, at)| at.elapsed() < LINK_FOR);
-        l.insert(t.clone(), (b.user.clone(), Instant::now()));
-    }
-    v.hub
-        .host
-        .audit(&who.name, "voice.link", json!({"user": b.user}));
-    Json(json!({"path": format!("{}/api/link/{t}", v.cfg.base), "expires_s": LINK_FOR.as_secs()}))
-        .into_response()
+    as_admin(v, headers, move |v, _, who| {
+        if !v.hub.host.users().iter().any(|u| u.name == b.user) {
+            return bad("no such user");
+        }
+        let t = token();
+        {
+            let mut l = v.logins.links.lock_ok();
+            l.retain(|_, (_, at)| at.elapsed() < LINK_FOR);
+            l.insert(t.clone(), (b.user.clone(), Instant::now()));
+        }
+        v.hub
+            .host
+            .audit(&who.name, "voice.link", json!({"user": b.user}));
+        let path = format!("{}/api/link/{t}", v.cfg.base);
+        Json(json!({"path": path, "expires_s": LINK_FOR.as_secs()})).into_response()
+    })
+    .await
 }
 
 /// A request that came over this server's own TLS (the IDN Site Manager's port).

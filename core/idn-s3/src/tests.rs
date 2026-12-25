@@ -326,65 +326,6 @@ fn a_large_object_stays_under_ten_thousand_parts() {
     assert!(most.div_ceil(p) <= 10_000 && p.is_multiple_of(1 << 20) && p <= 5 << 30);
 }
 
-fn answer(raw: &[u8], head_only: bool) -> io::Result<wire::Answer> {
-    wire::read_answer(Box::new(io::Cursor::new(raw.to_vec())), head_only)
-}
-
-fn body_of(a: wire::Answer) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut body = a.body;
-    body.read_to_end(&mut out)?;
-    Ok(out)
-}
-
-#[test]
-fn an_answer_is_read_as_it_comes() {
-    // By its length; header names in lower case.
-    let a = answer(
-        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nETag: \"x\"\r\n\r\nhello and more",
-        false,
-    )
-    .unwrap();
-    assert_eq!(a.status, 200);
-    assert_eq!(a.header("etag"), Some("\"x\""));
-    assert_eq!(body_of(a).unwrap(), b"hello");
-    // In chunks, after an interim answer, with trailers.
-    let a = answer(
-        b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 206 Partial Content\r\n\
-          Transfer-Encoding: chunked\r\n\r\n3;x=y\r\nabc\r\n2\r\nde\r\n0\r\nT: 1\r\n\r\n",
-        false,
-    )
-    .unwrap();
-    assert_eq!(a.status, 206);
-    assert_eq!(body_of(a).unwrap(), b"abcde");
-    // A HEAD's answer has no body, whatever its length says.
-    let a = answer(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n", true).unwrap();
-    assert_eq!(body_of(a).unwrap(), b"");
-    // To the connection's end when no length is given.
-    let a = answer(b"HTTP/1.1 200 OK\r\n\r\nall of it", false).unwrap();
-    assert_eq!(body_of(a).unwrap(), b"all of it");
-    // Cut short: an error, never an early end.
-    let a = answer(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort", false).unwrap();
-    assert_eq!(body_of(a).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
-    let a = answer(
-        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
-        false,
-    )
-    .unwrap();
-    assert_eq!(body_of(a).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
-    assert!(answer(b"HTTP/1.1 200 OK\r\nContent-Le", false).is_err());
-    assert!(answer(b"garbage\r\n\r\n", false).is_err());
-    // A refusal cut short still says its code.
-    let a = answer(
-        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 50\r\n\r\n<Error><Code>AccessDenied</Code></Error>",
-        false,
-    )
-    .unwrap();
-    let e = Client::refused(&a.small(1 << 16).unwrap());
-    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
-    assert_eq!(refusal(&e).unwrap().code.as_deref(), Some("AccessDenied"));
-}
-
 /// A server on this machine that answers its connections in turn, one each from
 /// `answers`, and hands back each request's head and body.
 fn local_server(answers: Vec<Vec<u8>>) -> (String, std::sync::mpsc::Receiver<(String, Vec<u8>)>) {
@@ -420,6 +361,8 @@ fn local_server(answers: Vec<Vec<u8>>) -> (String, std::sync::mpsc::Receiver<(St
             }
             let mut s = r.into_inner();
             let _ = s.write_all(&answer);
+            // (Ended before its request is told of: the next one finds it ended.)
+            drop(s);
             let _ = tx.send((head, body));
         }
     });
@@ -453,7 +396,7 @@ fn a_body_goes_in_slices_and_an_answer_is_handed_on_as_it_comes() {
         .unwrap();
     assert_eq!(a.status, 200);
     assert_eq!(a.header("etag"), Some("\"t\""));
-    assert!(slices.iter().all(|&n| n > 0 && n <= wire::STEP));
+    assert!(slices.iter().all(|&n| n > 0 && n <= STEP));
     assert_eq!(slices.iter().sum::<usize>(), body.len());
     let (head, sent) = got.recv().unwrap();
     assert!(
@@ -486,6 +429,277 @@ fn a_body_goes_in_slices_and_an_answer_is_handed_on_as_it_comes() {
     assert_eq!(c.get_stream("gone", &mut |_| Ok(())).unwrap(), None);
     let e = c.get_stream("k", &mut |_| Ok(())).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+}
+
+/// Each kind of request, byte for byte as a store gets it: the request line, the headers in
+/// their order, the body. (The `Authorization` is worked out from what else was sent; how it
+/// is worked out has its own test, against the published example.)
+#[test]
+fn requests_go_out_as_they_are_signed() {
+    let said = |status: &str, body: &str| {
+        format!(
+            "HTTP/1.1 {status}\r\nETag: \"t\"\r\nContent-Range: bytes 2-4/9\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    };
+    let begun = "<R><UploadId>u/1</UploadId></R>";
+    let (endpoint, got) = local_server(vec![
+        said("200 OK", ""),
+        said("206 Partial Content", "abc"),
+        said("200 OK", ""),
+        said("204 No Content", ""),
+        said("200 OK", "<ListBucketResult></ListBucketResult>"),
+        said("200 OK", ""),
+        said("200 OK", ""),
+        said("200 OK", begun),
+        said("200 OK", ""),
+        said("200 OK", ""),
+        said("200 OK", ""),
+    ]);
+    let c = Client::new(Settings {
+        endpoint,
+        part_mb: 5,
+        ..settings()
+    })
+    .unwrap();
+    let wait = Duration::from_secs(10);
+    // The next request: `extra` its headers beside those of every one.
+    let next =
+        |method: &str, path: &str, query: &str, extra: &[(&str, &str)], body: Option<&[u8]>| {
+            let (head, sent) = got.recv_timeout(wait).unwrap();
+            assert!(sent == body.unwrap_or_default());
+            let date = head
+                .lines()
+                .find_map(|l| l.strip_prefix("x-amz-date: "))
+                .expect("a date");
+            let d = |r: std::ops::Range<usize>| &date[r];
+            let unix = rfc3339(&format!(
+                "{}-{}-{}T{}:{}:{}Z",
+                d(0..4),
+                d(4..6),
+                d(6..8),
+                d(9..11),
+                d(11..13),
+                d(13..15)
+            ))
+            .unwrap();
+            let sum = sign::sha256_hex(body.unwrap_or_default());
+            let mut signed = vec![
+                ("host", c.host.as_str()),
+                ("x-amz-content-sha256", sum.as_str()),
+                ("x-amz-date", date),
+            ];
+            signed.extend_from_slice(extra);
+            let authorization = sign::Signer {
+                access_key: "key",
+                secret_key: "hidden-value-1",
+                region: "us-east-1",
+            }
+            .authorization(method, path, query, &signed, &sum, unix);
+            let target = if query.is_empty() {
+                path.to_owned()
+            } else {
+                format!("{path}?{query}")
+            };
+            let mut want = format!(
+                "{method} {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: idn-open-protocol\r\n\
+             x-amz-content-sha256: {sum}\r\nx-amz-date: {date}\r\n",
+                c.host
+            );
+            for (k, v) in extra {
+                want.push_str(&format!("{k}: {v}\r\n"));
+            }
+            want.push_str(&format!("Authorization: {authorization}\r\n"));
+            if let Some(b) = body {
+                want.push_str(&format!("Content-Length: {}\r\n", b.len()));
+            }
+            assert_eq!(head, want);
+        };
+
+    c.put("a b/é", b"hello", "audio/ogg").unwrap();
+    let typed = [("content-type", "audio/ogg")];
+    next("PUT", "/clips/a%20b/%C3%A9", "", &typed, Some(b"hello"));
+    let part = c.get_range("k", 2, 3).unwrap();
+    assert_eq!(part, Some((b"abc".to_vec(), 9)));
+    next("GET", "/clips/k", "", &[("range", "bytes=2-4")], None);
+    assert_eq!(c.head("k").unwrap(), Some(0));
+    next("HEAD", "/clips/k", "", &[], None);
+    c.delete("k").unwrap();
+    next("DELETE", "/clips/k", "", &[], None);
+    c.list_page("a/", Some("t+1"), 10).unwrap();
+    let query = "continuation-token=t%2B1&list-type=2&max-keys=10&prefix=a%2F";
+    next("GET", "/clips/", query, &[], None);
+    c.copy("a b", "c").unwrap();
+    next("HEAD", "/clips/a%20b", "", &[], None);
+    let source = [("x-amz-copy-source", "/clips/a%20b")];
+    next("PUT", "/clips/c", "", &source, Some(b""));
+
+    let tmp = idn_common::testing::TempDir::new("s3-requests");
+    let file = tmp.join("large");
+    let data = vec![3u8; (5 << 20) + 9];
+    std::fs::write(&file, &data).unwrap();
+    c.put_file("p", &file, "audio/ogg", &mut |_, _| true)
+        .unwrap();
+    next("POST", "/clips/p", "uploads=", &typed, Some(b""));
+    let query = "partNumber=1&uploadId=u%2F1";
+    next("PUT", "/clips/p", query, &[], Some(&data[..5 << 20]));
+    let query = "partNumber=2&uploadId=u%2F1";
+    next("PUT", "/clips/p", query, &[], Some(&data[5 << 20..]));
+    let parts = "<CompleteMultipartUpload>\
+                 <Part><PartNumber>1</PartNumber><ETag>&quot;t&quot;</ETag></Part>\
+                 <Part><PartNumber>2</PartNumber><ETag>&quot;t&quot;</ETag></Part>\
+                 </CompleteMultipartUpload>";
+    let query = "uploadId=u%2F1";
+    next("POST", "/clips/p", query, &[], Some(parts.as_bytes()));
+}
+
+/// A large object is copied in parts that join up to the whole, its type and metadata taken
+/// along; up to 512 MiB in one request. A part refused: the copy is withdrawn.
+#[test]
+fn a_large_copy_goes_in_parts() {
+    let size = (300u64 << 20) + 7;
+    let head = |size: u64| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nETag: \"e\"\r\n\
+             Content-Type: audio/ogg\r\nx-amz-meta-sha256: {EMPTY}\r\n\r\n"
+        )
+        .into_bytes()
+    };
+    let said = |status: &str, body: &str| {
+        let n = body.len();
+        format!("HTTP/1.1 {status}\r\nContent-Length: {n}\r\n\r\n{body}").into_bytes()
+    };
+    let begun = said("200 OK", "<R><UploadId>u1</UploadId></R>");
+    let copied = |n: u32| {
+        let body = format!("<CopyPartResult><ETag>&quot;p{n}&quot;</ETag></CopyPartResult>");
+        said("200 OK", &body)
+    };
+    let (endpoint, got) = local_server(vec![
+        head(512 << 20),
+        said("200 OK", "<CopyObjectResult></CopyObjectResult>"),
+        head((512 << 20) + size),
+        begun.clone(),
+        copied(1),
+        copied(2),
+        copied(3),
+        copied(4),
+        copied(5),
+        copied(6),
+        copied(7),
+        said("200 OK", "<CompleteMultipartUploadResult/>"),
+        head(1 << 30),
+        begun,
+        copied(1),
+        said("500 Internal Server Error", ""),
+        said("204 No Content", ""),
+    ]);
+    let c = Client::new(Settings {
+        endpoint,
+        ..settings()
+    })
+    .unwrap();
+    let wait = Duration::from_secs(10);
+    let next = || got.recv_timeout(wait).unwrap();
+    let first = |head: &str| head.lines().next().unwrap_or_default().to_owned();
+
+    c.copy("one", "to").unwrap();
+    assert_eq!(first(&next().0), "HEAD /clips/one HTTP/1.1");
+    let (one, _) = next();
+    assert_eq!(first(&one), "PUT /clips/to HTTP/1.1");
+    assert!(
+        one.contains("\r\nx-amz-copy-source: /clips/one\r\n"),
+        "{one}"
+    );
+    assert!(!one.contains("range"), "{one}");
+
+    c.copy("big", "to").unwrap();
+    let _ = next();
+    let (start, _) = next();
+    assert_eq!(first(&start), "POST /clips/to?uploads= HTTP/1.1");
+    assert!(start.contains("\r\ncontent-type: audio/ogg\r\n"), "{start}");
+    assert!(
+        start.contains(&format!("\r\nx-amz-meta-sha256: {EMPTY}\r\n")),
+        "{start}"
+    );
+    let mut from = 0u64;
+    for n in 1..=7 {
+        let (part, body) = next();
+        assert_eq!(
+            first(&part),
+            format!("PUT /clips/to?partNumber={n}&uploadId=u1 HTTP/1.1")
+        );
+        assert!(body.is_empty());
+        assert!(
+            part.contains("\r\nx-amz-copy-source: /clips/big\r\n"),
+            "{part}"
+        );
+        assert!(
+            part.contains("\r\nx-amz-copy-source-if-match: \"e\"\r\n"),
+            "{part}"
+        );
+        let to = (from + (128 << 20)).min((512 << 20) + size);
+        let range = format!("\r\nx-amz-copy-source-range: bytes={from}-{}\r\n", to - 1);
+        assert!(part.contains(&range), "{range:?} in {part}");
+        from = to;
+    }
+    assert_eq!(from, (512 << 20) + size, "the parts are the whole object");
+    let (end, body) = next();
+    assert_eq!(first(&end), "POST /clips/to?uploadId=u1 HTTP/1.1");
+    let body = String::from_utf8(body).unwrap();
+    assert!(
+        body.contains("<PartNumber>7</PartNumber><ETag>&quot;p7&quot;</ETag>"),
+        "{body}"
+    );
+
+    let e = c.copy("big", "to").unwrap_err();
+    assert_eq!(refusal(&e).unwrap().status, 500);
+    let heads: Vec<String> = (0..5).map(|_| first(&next().0)).collect();
+    assert_eq!(heads[4], "DELETE /clips/to?uploadId=u1 HTTP/1.1");
+}
+
+/// The requests of one client go over one connection while the store leaves it open.
+#[test]
+fn a_clients_requests_share_a_connection() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", l.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut r = io::BufReader::new(l.accept().unwrap().0);
+        let mut firsts = Vec::new();
+        loop {
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                if r.read_line(&mut head).unwrap() == 0 {
+                    return firsts;
+                }
+            }
+            assert!(!head.contains("Connection:"), "{head}");
+            let length = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .map_or(0, |n| n.parse().unwrap());
+            let mut body = vec![0u8; length];
+            r.read_exact(&mut body).unwrap();
+            firsts.push(head.lines().next().unwrap().to_owned());
+            let _ = r
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nETag: \"t\"\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    let c = Client::new(Settings {
+        endpoint,
+        ..settings()
+    })
+    .unwrap();
+    c.put("a", b"0123", "").unwrap();
+    // (Its clones share them.)
+    c.clone().delete("a").unwrap();
+    assert_eq!(c.head("b").unwrap(), Some(0));
+    assert_eq!(c.get_stream("b", &mut |_| Ok(())).unwrap(), Some(0));
+    drop(c);
+    let firsts = server.join().unwrap();
+    assert_eq!(firsts.len(), 4, "{firsts:?}");
 }
 
 /// A large object's copy inside the store is given up between two parts when told, and
@@ -573,7 +787,7 @@ fn a_transfer_tells_its_progress_often_and_stops_when_told() {
     .unwrap();
     assert!(
         told.windows(2)
-            .all(|w| w[1].0 > w[0].0 && w[1].0 - w[0].0 <= wire::STEP as u64)
+            .all(|w| w[1].0 > w[0].0 && w[1].0 - w[0].0 <= STEP as u64)
     );
     assert_eq!(told.last(), Some(&(all, all)));
     assert!(got.recv().unwrap().1 == data);
@@ -593,7 +807,7 @@ fn a_transfer_tells_its_progress_often_and_stops_when_told() {
     );
     assert!(
         told.windows(2)
-            .all(|w| w[1].0 > w[0].0 && w[1].0 - w[0].0 < 2 * wire::STEP as u64)
+            .all(|w| w[1].0 > w[0].0 && w[1].0 - w[0].0 < 2 * STEP as u64)
     );
     assert_eq!(told.last(), Some(&(all, all)));
     assert!(std::fs::read(&to).unwrap() == data);
@@ -798,6 +1012,58 @@ fn uploads_not_ended_are_listed_and_withdrawn() {
         "{}",
         heads[5]
     );
+}
+
+/// Another server's page, and a list that says there is more and not where it begins, are
+/// errors, never a short list.
+#[test]
+fn an_answer_that_is_no_whole_list_is_an_error() {
+    let page = "<!DOCTYPE html><html><body>Sign in</body></html>";
+    let client = |body: &str| {
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+        let (endpoint, _) = local_server(vec![answer]);
+        Client::new(Settings {
+            endpoint,
+            ..settings()
+        })
+        .unwrap()
+    };
+    // The list of a store that knows only the first form of it, which names no token.
+    let old = "<ListBucketResult xmlns=\"http://s3.example.com/\"><IsTruncated>true</IsTruncated>\
+               <NextMarker>a/1</NextMarker><Contents><Key>a/1</Key><Size>1</Size></Contents>\
+               </ListBucketResult>";
+    let empty_token = "<ListBucketResult><IsTruncated>true</IsTruncated>\
+                       <NextContinuationToken></NextContinuationToken></ListBucketResult>";
+    for body in [page, old, empty_token] {
+        let said = [
+            client(body).check().unwrap_err(),
+            client(body).list_all("a/", &mut |_| Ok(())).unwrap_err(),
+            client(body).list_folders("a").unwrap_err(),
+        ];
+        for e in said {
+            assert!(refusal(&e).is_none(), "{e}");
+            let e = e.to_string();
+            assert!(e.contains("doesn't support listing"), "{e}");
+            assert!(!e.contains("hidden-value-1"), "{e}");
+        }
+    }
+    // A whole one, its root with a namespace as stores write it.
+    client(&old.replace("true", "false")).check().unwrap();
+
+    let uploads = "<ListMultipartUploadsResult><IsTruncated>true</IsTruncated>\
+                   </ListMultipartUploadsResult>";
+    for body in [page, uploads] {
+        assert!(client(body).list_uploads("a/", &mut |_| Ok(())).is_err());
+    }
+    let parts = "<ListPartsResult><IsTruncated>true</IsTruncated><Part>\
+                 <LastModified>2026-12-21T10:00:00Z</LastModified></Part></ListPartsResult>";
+    for body in [page, parts] {
+        assert!(client(body).last_part("a/z", "u1").is_err());
+    }
 }
 
 /// A file that would need more than 10,000 parts of the size set is sent in larger ones.
@@ -1034,7 +1300,7 @@ fn a_large_file_goes_in_parts_and_comes_back_in_ranges() {
     assert!(!tmp.join("to.bin.part").exists());
     // A copy in parts (forced here for an object under the one-request limit).
     let key3 = unique("copied");
-    c.copy_with(&key, &key3, 0, &mut || false).unwrap();
+    c.copy_with(&key, &key3, 0, 5, &mut || false).unwrap();
     let head = c.head_object(&key3).unwrap().unwrap();
     assert_eq!(head.size, size as u64);
     let mut back = Vec::new();

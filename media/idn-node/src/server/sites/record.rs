@@ -2,9 +2,10 @@
 //! membership are kept in (§N.43.1).
 
 use super::*;
+use idn_common::fsutil::{Saved, read_saved, still_there};
 
 /// What the Node keeps about one remembered site (`site.xml` in its slot).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(in crate::server) struct SiteRecord {
     /// The site's id (the first 16 hex digits of its CA's fingerprint): empty until it
     /// approved this machine.
@@ -27,37 +28,83 @@ pub(in crate::server) struct SiteRecord {
     /// Its file was damaged and set aside: what it held (the address, the passphrase, the
     /// pushed values) is gone, until this machine reaches the site again.
     pub damaged: bool,
+    /// Its file is there but couldn't be read just now: this is what it held when last
+    /// read, or nothing. Never written ([`Self::save`] refuses); not in the file.
+    pub unread: bool,
+}
+
+impl std::fmt::Debug for SiteRecord {
+    /// No passphrase key, and the pushed values by their names.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            id,
+            name,
+            server,
+            last_address,
+            psk: _,
+            last_active,
+            revoked,
+            pushed: _,
+            damaged,
+            unread,
+        } = self;
+        f.debug_struct("SiteRecord")
+            .field("id", id)
+            .field("name", name)
+            .field("server", server)
+            .field("last_address", last_address)
+            .field("psk", &idn_common::secret::hidden(&self.psk))
+            .field("last_active", last_active)
+            .field("revoked", revoked)
+            .field("pushed", &self.pushed.keys().collect::<Vec<_>>())
+            .field("damaged", damaged)
+            .field("unread", unread)
+            .finish()
+    }
 }
 
 impl SiteRecord {
-    /// The record in the slot folder `dir`; the default (no site yet) when there is
-    /// none; one that can't be read is logged, and an empty one marked [`Self::damaged`]
-    /// takes its place. Read through [`NodeCore::record`], which keeps it.
+    /// The record in the slot folder `dir` ([`Self::read`]); one that can't be read is
+    /// logged and an empty one, marked [`Self::unread`].
     pub(in crate::server) fn load(dir: &Path) -> SiteRecord {
+        SiteRecord::read(dir).unwrap_or_else(|why| {
+            log_unread(&why);
+            SiteRecord {
+                unread: true,
+                ..Default::default()
+            }
+        })
+    }
+
+    /// The record in the slot folder `dir`; the default (no site yet) when there is none.
+    /// A damaged one is set aside and logged, and an empty one marked [`Self::damaged`]
+    /// takes its place. `Err`: it is there but can't be read now, and stays as it is (it was
+    /// replaced by an empty one on a passing read error, and the site's address, passphrase
+    /// and settings were gone). Read through [`NodeCore::record`], which keeps it.
+    fn read(dir: &Path) -> Result<SiteRecord, String> {
         let file = dir.join(RECORD);
-        let e = match idn_common::fsutil::load_saved(&file, |b| {
+        let e = match read_saved(&file, |b| {
             idn_open_protocol::xml::parse(std::str::from_utf8(b).ok()?)
         }) {
-            Ok(Some(e)) => e,
-            Ok(None) => return SiteRecord::default(),
-            Err(why) => {
-                idn_open_protocol::log::log(&format!("sites: a remembered site's record: {why}"));
+            Saved::Read(Some(e)) => e,
+            Saved::Read(None) => return Ok(SiteRecord::default()),
+            Saved::Unread(why) => return Err(why),
+            Saved::Damaged(why) => {
+                log_unread(&why);
                 let empty = SiteRecord {
                     damaged: true,
                     ..Default::default()
                 };
-                // (In its place at once: a slot without a record is swept away, with its
-                // certificate. Not over one written meanwhile.)
-                if !file.exists()
-                    && let Err(e) = empty.save(dir)
-                {
+                // (In its place at once: a slot without a record is swept away.)
+                if let Err(e) = empty.save(dir) {
                     idn_open_protocol::log::log(&format!("sites: {}: {e}", file.display()));
                 }
-                return empty;
+                return Ok(empty);
             }
         };
         let a = |k: &str| e.attr(k).unwrap_or("").trim().to_owned();
-        SiteRecord {
+        Ok(SiteRecord {
             id: a("id"),
             name: a("name"),
             server: a("server"),
@@ -73,12 +120,18 @@ impl SiteRecord {
                 .children_named("set")
                 .filter_map(|c| Some((c.attr("k")?.to_owned(), c.attr("v")?.to_owned())))
                 .collect(),
-        }
+            unread: false,
+        })
     }
 
     /// Writes it into the slot folder `dir`. Written through [`NodeCore::keep_record`],
-    /// which has it read again.
+    /// which has it read again. Refused for one that is [`Self::unread`]: the good file
+    /// would be written over.
     pub(in crate::server) fn save(&self, dir: &Path) -> io::Result<()> {
+        if self.unread {
+            return Err(Code::Busy
+                .io("what this machine kept of the site can't be read now: not written over"));
+        }
         let mut e = Element::new("idn_site")
             .with_attr("id", &self.id)
             .with_attr("name", &self.name)
@@ -112,6 +165,11 @@ impl SiteRecord {
     }
 }
 
+/// A record that was set aside, or can't be read, in the log.
+fn log_unread(why: &str) {
+    idn_open_protocol::log::log(&format!("sites: a remembered site's record: {why}"));
+}
+
 /// What a file looked like when it was read: its modified time, its size, and what a
 /// rewrite changes besides (every write is a new file renamed over the old one: on Unix
 /// its file number, on Windows its creation time). `None`: no such file.
@@ -139,11 +197,24 @@ fn unchanged(then: &Stamp, now: &Stamp) -> bool {
 /// panel was open, every slot every 2 s in the site loop). An entry is used while its
 /// files look as they did when they were read ([`stamp`], taken before the read): a
 /// change by another process (the `idn-node` command) is seen at the next look. This
-/// process's own writes and a slot's removal drop its entry.
+/// process's own writes have it read again; a slot's removal drops its entry. A file that
+/// can't be read leaves the entry as it is, for the looks until it can.
 #[derive(Default)]
-pub(in crate::server) struct RecordCache(Mutex<BTreeMap<String, CachedRecord>>);
+pub(in crate::server) struct RecordCache {
+    records: Mutex<BTreeMap<String, CachedRecord>>,
+    /// The slots whose `site.xml` couldn't be read (said once): how it looked then, and
+    /// when.
+    unread: Mutex<BTreeMap<String, (Stamp, Instant)>>,
+}
 
-#[derive(Clone)]
+/// How long a record that couldn't be read is left before it is tried again, unless its
+/// file changed (each try takes a tenth of a second).
+const UNREAD_AGAIN: Duration = Duration::from_secs(1);
+
+/// The stamp of no file: a record kept with it is read again at the next look.
+const READ_AGAIN: Stamp = Some((None, 0, 0));
+
+#[derive(Clone, Default)]
 struct CachedRecord {
     /// `site.xml` as it was when read, and what it held.
     stamp: Stamp,
@@ -158,18 +229,25 @@ impl RecordCache {
     /// its CA when the record has none yet.
     fn get(&self, slot: &str, dir: &Path, with_ca: bool) -> SiteRecord {
         let now = stamp(&dir.join(RECORD));
-        let kept = self
-            .0
-            .lock_ok()
-            .get(slot)
-            .filter(|c| unchanged(&c.stamp, &now))
-            .cloned();
-        // (Read outside the hold: a slow disk doesn't hold up the other slots' looks.)
-        let mut c = kept.unwrap_or_else(|| CachedRecord {
-            stamp: now,
-            record: SiteRecord::load(dir),
-            ca: None,
-        });
+        let held = self.records.lock_ok().get(slot).cloned();
+        let mut c = match held {
+            Some(c) if unchanged(&c.stamp, &now) => c,
+            // (Read outside the hold: a slow disk doesn't hold up the other slots' looks.)
+            held => match self.read(slot, dir, &now) {
+                Some(record) => CachedRecord {
+                    stamp: now,
+                    record,
+                    ca: None,
+                },
+                // Can't be read now: as last read, and read again at a later look.
+                None => {
+                    let mut c = held.unwrap_or_default();
+                    c.stamp = READ_AGAIN;
+                    c.record.unread = true;
+                    c
+                }
+            },
+        };
         let mut r = c.record.clone();
         if with_ca && r.id.is_empty() {
             let ca_now = stamp(&dir.join("ca.crt"));
@@ -191,13 +269,54 @@ impl RecordCache {
         }
         // (Another look may have put a newer one meanwhile: either is checked against the
         // files at the next look.)
-        self.0.lock_ok().insert(slot.to_owned(), c);
+        self.records.lock_ok().insert(slot.to_owned(), c);
         r
     }
 
-    /// Reads `slot`'s files again at the next look.
+    /// `slot`'s record from its file, which looks like `now`; `None` while it can't be read
+    /// (logged once until it can).
+    fn read(&self, slot: &str, dir: &Path, now: &Stamp) -> Option<SiteRecord> {
+        let tried = self.unread.lock_ok().get(slot).copied();
+        if tried
+            .as_ref()
+            .is_some_and(|(then, at)| then == now && at.elapsed() < UNREAD_AGAIN)
+        {
+            return None;
+        }
+        match SiteRecord::read(dir) {
+            Ok(r) => {
+                if tried.is_some() {
+                    self.unread.lock_ok().remove(slot);
+                }
+                Some(r)
+            }
+            Err(why) => {
+                if tried.is_none() {
+                    log_unread(&why);
+                }
+                let at = (*now, Instant::now());
+                self.unread.lock_ok().insert(slot.to_owned(), at);
+                None
+            }
+        }
+    }
+
+    /// Reads `slot`'s files again at the next look, which has `written` (what was just
+    /// saved) to go by should they not be readable then.
+    fn read_again(&self, slot: &str, written: Option<&SiteRecord>) {
+        let mut records = self.records.lock_ok();
+        if let Some(r) = written {
+            records.entry(slot.to_owned()).or_default().record = r.clone();
+        }
+        if let Some(c) = records.get_mut(slot) {
+            c.stamp = READ_AGAIN;
+        }
+    }
+
+    /// Drops what is kept of `slot`.
     fn forget(&self, slot: &str) {
-        self.0.lock_ok().remove(slot);
+        self.records.lock_ok().remove(slot);
+        self.unread.lock_ok().remove(slot);
     }
 }
 
@@ -278,12 +397,16 @@ impl NodeCore {
     pub(in crate::server) fn keep_record(&self, slot: &str, r: &SiteRecord) -> io::Result<()> {
         let saved = r.save(&self.slot_dir(slot));
         // (Read again at the next look: as written, or as a failed write left it.)
-        self.records.forget(slot);
+        self.records.read_again(slot, saved.is_ok().then_some(r));
         saved
     }
 
-    /// [`Self::keep_record`], a failure logged.
+    /// [`Self::keep_record`], a failure logged. A record whose file can't be read now stays
+    /// as it is (logged once, by the look that found it so).
     pub(in crate::server) fn save_record(&self, slot: &str, r: &SiteRecord) {
+        if r.unread {
+            return;
+        }
         if let Err(e) = self.keep_record(slot, r) {
             self.log(&format!("sites: keeping {slot}'s record: {e}"));
         }
@@ -308,7 +431,8 @@ impl NodeCore {
         d.join("ca.crt").exists() && d.join("device.crt").exists()
     }
 
-    /// Deletes a slot and everything in it.
+    /// Deletes a slot and everything in it, its certificate first: what is left of a slot
+    /// that still has one isn't swept ([`Self::sweep_slots`]).
     pub(in crate::server) fn drop_slot(&self, slot: &str) {
         if !valid_slot(slot) {
             return;
@@ -319,6 +443,7 @@ impl NodeCore {
         let d = self.slot_dir(slot);
         self.records.forget(slot);
         for _ in 0..5 {
+            let _ = std::fs::remove_file(d.join("device.crt"));
             if std::fs::remove_dir_all(&d).is_ok() || !d.exists() {
                 return;
             }
@@ -327,7 +452,8 @@ impl NodeCore {
     }
 
     /// Slots left with no record (one removed while its membership still wrote) and
-    /// neither active nor being joined: deleted.
+    /// neither active nor being joined: deleted. Not one with a certificate, nor one where
+    /// it can't be told (a record out of reach for a moment took the membership with it).
     pub(in crate::server) fn sweep_slots(&self) {
         let _making = self.making_slot.lock_ok();
         let s = self.settings();
@@ -336,7 +462,8 @@ impl NodeCore {
             if s.site.as_deref() == Some(slot.as_str()) || trial.as_deref() == Some(slot.as_str()) {
                 continue;
             }
-            if !self.slot_dir(&slot).join(RECORD).exists() {
+            let d = self.slot_dir(&slot);
+            if !still_there(&d.join(RECORD)) && !still_there(&d.join("device.crt")) {
                 self.drop_slot(&slot);
             }
         }
@@ -350,7 +477,7 @@ impl NodeCore {
             && !self.slot_joined(slot)
         {
             let r = self.record(slot);
-            if r.revoked || !r.id.is_empty() {
+            if r.revoked || r.unread || !r.id.is_empty() {
                 return;
             }
             self.drop_slot(slot);
@@ -428,6 +555,62 @@ mod tests {
         assert!(!cache.get("site-1", &dir, true).damaged);
     }
 
+    /// A record that can't be read (a folder where the file is) is as last read, is never
+    /// written over, and is read again once it can be.
+    #[test]
+    fn a_record_that_cant_be_read_is_kept() {
+        let dir = idn_common::testing::TempDir::new("idn-node-record-unread");
+        let (file, away) = (dir.join(RECORD), dir.join("away"));
+        named("Church").save(&dir).unwrap();
+        let text = std::fs::read(&file).unwrap();
+        let cache = RecordCache::default();
+        assert_eq!(cache.get("site-1", &dir, true).name, "Church");
+        std::fs::rename(&file, &away).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        for _ in 0..2 {
+            let r = cache.get("site-1", &dir, true);
+            assert!(r.unread && !r.damaged && r.name == "Church", "{r:?}");
+            assert!(r.save(&dir).is_err());
+        }
+        // After a restart: nothing to go by, and nothing written either.
+        let r = RecordCache::default().get("site-1", &dir, true);
+        assert!(r.unread && !r.damaged && r.server.is_empty(), "{r:?}");
+        assert!(r.save(&dir).is_err());
+        assert!(file.is_dir(), "left where it is");
+        assert!(idn_common::fsutil::set_aside_copies(&file).is_empty());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&away, &file).unwrap();
+        assert_eq!(cache.get("site-1", &dir, true), named("Church"));
+        assert_eq!(std::fs::read(&file).unwrap(), text);
+    }
+
+    /// A slot with no record is swept away, but not one that holds a certificate.
+    #[test]
+    fn a_slot_with_a_certificate_is_not_swept() {
+        let dir = idn_common::testing::TempDir::new("idn-node-sweep");
+        let core = NodeCore::start(dir.path()).unwrap();
+        let (member, left) = (core.new_slot().unwrap(), core.new_slot().unwrap());
+        std::fs::write(core.slot_dir(&member).join("device.crt"), b"x").unwrap();
+        for slot in [&member, &left] {
+            std::fs::remove_file(core.slot_dir(slot).join(RECORD)).unwrap();
+        }
+        core.sweep_slots();
+        assert_eq!(core.slots(), std::slice::from_ref(&member));
+        core.drop_slot(&member);
+        assert!(core.slots().is_empty());
+    }
+
+    /// Just written and not readable at the next look: as written.
+    #[test]
+    fn a_record_just_written_is_known_while_it_cant_be_read() {
+        let dir = idn_common::testing::TempDir::new("idn-node-record-written");
+        let cache = RecordCache::default();
+        cache.read_again("site-1", Some(&named("Church")));
+        std::fs::create_dir(dir.join(RECORD)).unwrap();
+        let r = cache.get("site-1", &dir, true);
+        assert!(r.unread && r.name == "Church", "{r:?}");
+    }
+
     /// Two slots are kept apart; with no CA, a record without an id stays without one.
     #[test]
     fn each_slot_has_its_own_record() {
@@ -442,5 +625,21 @@ mod tests {
         assert_eq!(cache.get("site-2", &b, true).name, "Hall");
         assert_eq!(cache.get("site-1", &a, true).name, "Church");
         assert!(cache.get("site-1", &a, true).id.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn a_debug_line_has_no_secret() {
+        let record = SiteRecord {
+            psk: Some([213; 32]),
+            pushed: BTreeMap::from([("panel_pin_hash".to_owned(), "hunter2".to_owned())]),
+            ..Default::default()
+        };
+        let line = format!("{record:?}");
+        assert!(!line.contains("hunter2") && !line.contains("213"), "{line}");
     }
 }

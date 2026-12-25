@@ -13,6 +13,14 @@ impl Hub {
         let c = self.store.put_channel(c)?;
         let mut st = self.st.lock_ok();
         let before = st.channels.insert(c.id, c.clone());
+        // Recording switched on or off: its feed follows at once, however long it waited.
+        if before.as_ref().is_some_and(|b| b.record != c.record) {
+            for s in st.sessions.values_mut() {
+                if s.who.feed == Some(c.id) {
+                    s.feed_wait = FEED_FOLLOWS;
+                }
+            }
+        }
         // A password channel keeps who came in with its password while that password
         // stays; a password set or changed, or access changed away from it, takes out
         // whoever isn't let in otherwise.
@@ -272,12 +280,14 @@ impl Hub {
                 Code::NotAllowed.why("not allowed in this channel")
             });
         };
+        // (One in it already takes no more room.)
+        let inside = s.channels.contains_key(&channel);
         let members = st
             .sessions
             .values()
             .filter(|x| x.channels.contains_key(&channel))
             .count();
-        if members >= MAX_MEMBERS {
+        if !inside && members >= MAX_MEMBERS {
             return Err(Code::TooMany.why("the channel is full"));
         }
         if let Some(s) = st.sessions.get_mut(&id) {
@@ -629,9 +639,10 @@ fn held(s: &Session) -> Option<Held> {
 
 #[cfg(test)]
 mod tests {
-    use crate::hub::Hub;
+    use crate::hub::{Hub, MAX_MEMBERS, Who};
     use crate::store::Store;
     use crate::{Host, LoginRefused, User};
+    use idn_common::code::Code;
     use idn_common::sync::LockOk as _;
     use std::sync::Arc;
     use std::time::Duration;
@@ -649,6 +660,32 @@ mod tests {
             Vec::new()
         }
         fn audit(&self, _: &str, _: &str, _: serde_json::Value) {}
+    }
+
+    /// A full channel takes no one more, and a member that joins it again stays in it.
+    #[test]
+    fn a_member_of_a_full_channel_may_join_it_again() {
+        let d = idn_common::testing::TempDir::new("voice-full");
+        let store = Store::open(d.path(), None).unwrap();
+        let hub = Hub::new(store, d.path().to_path_buf(), Arc::new(NoHost), None).unwrap();
+        let crew = serde_json::from_value(serde_json::json!({
+            "id": 0, "name": "Crew", "kind": "walkie", "access": "guest",
+        }))
+        .unwrap();
+        let crew = hub.put_channel(crew).unwrap().id;
+        let mut kept = Vec::new();
+        let mut someone = || {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            kept.push(rx);
+            hub.connect(Who::default(), tx).unwrap().0
+        };
+        let members: Vec<_> = (0..MAX_MEMBERS).map(|_| someone()).collect();
+        for m in &members {
+            hub.join(*m, crew, None).unwrap();
+        }
+        hub.join(members[0], crew, None).unwrap();
+        let e = hub.join(someone(), crew, None).unwrap_err();
+        assert_eq!(e.code, Code::TooMany);
     }
 
     /// A settings save writes the store only once a change under way is done, so two at

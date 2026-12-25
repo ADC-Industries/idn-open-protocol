@@ -13,12 +13,12 @@ fn an_unknown_name_takes_as_long_as_a_wrong_password() {
     u.set("sam", Some("password1"), Some(Role::Operator))
         .unwrap();
     // (The first unknown name makes the hash it is checked against.)
-    assert_eq!(u.verify("nosuchuser", "password1", None), None);
+    assert_eq!(u.verify("nosuchuser", "password1", None).unwrap(), None);
     let fastest = |name: &str| {
         (0..3)
             .map(|_| {
                 let t = std::time::Instant::now();
-                assert_eq!(u.verify(name, "wrong-password", None), None);
+                assert_eq!(u.verify(name, "wrong-password", None).unwrap(), None);
                 t.elapsed()
             })
             .min()
@@ -37,15 +37,15 @@ fn users_log_in_with_their_role_and_the_site_password_is_the_admin() {
         .unwrap();
     u.set("viv", Some("password2"), Some(Role::Viewer)).unwrap();
     assert_eq!(
-        u.verify("sam", "password1", Some(&site)),
+        u.verify("sam", "password1", Some(&site)).unwrap(),
         Some(("sam".into(), Role::Operator))
     );
-    assert_eq!(u.verify("sam", "password2", Some(&site)), None);
+    assert_eq!(u.verify("sam", "password2", Some(&site)).unwrap(), None);
     assert_eq!(
-        u.verify("", "site-pass", Some(&site)),
+        u.verify("", "site-pass", Some(&site)).unwrap(),
         Some((ADMIN.into(), Role::Admin))
     );
-    assert_eq!(u.verify("admin", "site-pass", None), None);
+    assert_eq!(u.verify("admin", "site-pass", None).unwrap(), None);
     assert!(u.set("tim", Some("short"), Some(Role::Viewer)).is_err());
     assert!(
         u.set("admin", Some("password3"), Some(Role::Viewer))
@@ -58,7 +58,7 @@ fn users_log_in_with_their_role_and_the_site_password_is_the_admin() {
     // A role change keeps the password.
     u.set("viv", None, Some(Role::Admin)).unwrap();
     assert_eq!(u.role("viv"), Some(Role::Admin));
-    assert!(u.verify("viv", "password2", None).is_some());
+    assert!(u.verify("viv", "password2", None).unwrap().is_some());
     // A password reset with no role keeps the role; a new user: a viewer.
     u.set("viv", Some("password4"), None).unwrap();
     assert_eq!(u.role("viv"), Some(Role::Admin));
@@ -70,7 +70,7 @@ fn users_log_in_with_their_role_and_the_site_password_is_the_admin() {
         vec![("sam".into(), Role::Operator), ("viv".into(), Role::Admin)]
     );
     assert!(u.remove("sam").unwrap());
-    assert_eq!(u.verify("sam", "password1", None), None);
+    assert_eq!(u.verify("sam", "password1", None).unwrap(), None);
     assert_eq!(u.role("sam"), None);
     assert_eq!(u.try_role("sam").unwrap(), None);
 }
@@ -90,7 +90,78 @@ fn unreadable_users_fail_the_change() {
     // Told apart from "no such user" where that matters (a token's caller).
     assert!(u.try_role("sam").is_err());
     assert_eq!(u.try_role(ADMIN).unwrap(), Some(Role::Admin));
+    // A sign-in isn't checked, so it isn't a wrong one.
+    assert!(u.verify("sam", "password1", None).is_err());
+    assert!(u.password_hash("sam").is_err());
+    assert_eq!(
+        u.check_login("sam", "password1", || Ok(None)),
+        Err(web::LoginRefused::Busy)
+    );
     assert!(d.join(USERS_FILE).is_dir(), "left where it is");
+}
+
+/// A site password file that can't be read is neither "no password" nor "another one":
+/// the administrator's sign-in is busy, nothing is set over it, nothing is followed and
+/// a "keep" choice stays.
+#[test]
+fn an_unreadable_site_password_is_not_no_password() {
+    let d = dir("site-unreadable");
+    let u = Users::new(&d, None);
+    let store = idn_store::Store::open_redb(&d.join("site.redb")).unwrap();
+    let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: d.join("authority"),
+        passphrase: Some("users".into()),
+    })
+    .unwrap();
+    std::fs::create_dir(d.join(crate::PASSWORD_FILE)).unwrap();
+    std::fs::write(d.join(crate::ADMIN_TOKENS_CHOICE), "keep x").unwrap();
+    let site = || crate::read_site_password_hash(&d);
+    assert_eq!(
+        u.check_login("admin", "password-one", site),
+        Err(web::LoginRefused::Busy)
+    );
+    assert!(set_site_password(&a, &d, &store, "password-one", None).is_err());
+    assert!(!replaces_another(&d, "password-one"));
+    assert!(follow_site_password(&a, &d, &store, None).is_err());
+    assert!(d.join(crate::ADMIN_TOKENS_CHOICE).exists(), "not used up");
+    assert!(d.join(crate::PASSWORD_FILE).is_dir());
+    // No file at all is "no password".
+    std::fs::remove_dir(d.join(crate::PASSWORD_FILE)).unwrap();
+    assert_eq!(
+        u.check_login("admin", "password-one", site),
+        Err(web::LoginRefused::Wrong)
+    );
+}
+
+/// Given at the start, the site password goes over a file that can't be read and withdraws
+/// the administrator's tokens, once; one that is too short is refused all the same.
+#[cfg(unix)]
+#[test]
+fn a_reset_goes_over_an_unreadable_site_password() {
+    use idn_open_protocol::trust::token;
+    let d = dir("site-reset");
+    let store = idn_store::Store::open_redb(&d.join("site.redb")).unwrap();
+    let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: d.join("authority"),
+        passphrase: Some("reset".into()),
+    })
+    .unwrap();
+    let nb = || token::not_before(&a.options(), "", ADMIN);
+    let file = d.join(crate::PASSWORD_FILE);
+    // (A link to itself: there, and read by nobody, whoever runs the test.)
+    std::os::unix::fs::symlink(crate::PASSWORD_FILE, &file).unwrap();
+    assert!(set_site_password(&a, &d, &store, "password-one", None).is_err());
+    assert!(reset_site_password(&a, &d, &store, "short", None).is_err());
+    assert!(crate::read_site_password_hash(&d).is_err(), "left as it is");
+    assert_eq!(nb(), None, "nothing withdrawn");
+    reset_site_password(&a, &d, &store, "password-one", None).unwrap();
+    let hash = crate::site_password_hash(&d).unwrap();
+    assert!(web::verify_password(&hash, "password-one"));
+    assert!(nb().is_some(), "withdrawn");
+    assert!(
+        !follow_site_password(&a, &d, &store, None).unwrap(),
+        "not a change at the next start"
+    );
 }
 
 /// A new user's name: letters, digits and `. _ - @`; the site password 8 characters,
@@ -134,10 +205,10 @@ fn a_refused_user_change_withdraws_no_tokens() {
     }
     assert!(set_user(&a, &d, &u, "new", None, None).is_err());
     assert_eq!(nb("new"), None, "a new user without a password");
-    assert!(u.verify("sam", "password1", None).is_some());
+    assert!(u.verify("sam", "password1", None).unwrap().is_some());
     assert!(set_user(&a, &d, &u, "sam", Some("password2"), None).unwrap());
     assert!(nb("sam").is_some(), "taken: sam's tokens withdrawn");
-    assert!(u.verify("sam", "password2", None).is_some());
+    assert!(u.verify("sam", "password2", None).unwrap().is_some());
 }
 
 /// The site password set again unchanged withdraws nothing; changed, the
@@ -385,7 +456,7 @@ fn request_costs() {
         t.elapsed().as_secs_f64() * 1e3
     );
     let t = std::time::Instant::now();
-    assert!(u.verify("sam", "password1", None).is_some());
+    assert!(u.verify("sam", "password1", None).unwrap().is_some());
     eprintln!(
         "login (Argon2id): {:.0} ms",
         t.elapsed().as_secs_f64() * 1e3

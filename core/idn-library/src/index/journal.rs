@@ -36,6 +36,11 @@
 //! What was written is kept beside the index ([`Written`]): a write compares the index
 //! with it and writes only what differs. (Not an embedded database: those aren't safe on
 //! a network share, where a library may live.)
+//!
+//! What the library's own files looked like when last read or written is kept too
+//! ([`FilesSeen`]): a write looks at them first, and writes nothing when they are others now,
+//! or gone (a disk mounted over the library's folder since, or taken away). (An index begun
+//! in an empty folder was written over the real one once its disk came.)
 
 use super::{
     Entry, Index, META_DIR, Replaced, Rights, Set, SetEntry, SetFolder, Sets, Touch, Trashed,
@@ -43,8 +48,8 @@ use super::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{self, Write as _};
-use std::path::PathBuf;
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
 
 /// The journal's file in the library's [`META_DIR`].
 pub const JOURNAL_FILE: &str = "index.log";
@@ -112,9 +117,98 @@ pub(super) fn read_snapshot(b: &[u8]) -> Option<Value> {
     (vs.len() == 1 && end == rest.len()).then(|| vs.remove(0))
 }
 
+/// The bytes a snapshot's and a journal's file start with: their own 8, then the length and
+/// CRC-32 of the first record.
+const HEADER: usize = 16;
+
+/// What an index's files look like: the snapshot, the journal, and both as JSON (`None`: no
+/// such file), each by its length and its first [`HEADER`] bytes, which say what a snapshot
+/// holds. (Not by their times: some disks round these, or set them later.)
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct FilesSeen([Option<(u64, Vec<u8>)>; 4]);
+
+impl FilesSeen {
+    /// Those of the library at `dir` now; an error when one can't be looked at.
+    pub(super) fn now(dir: &Path) -> io::Result<FilesSeen> {
+        let look = |name: &str| -> io::Result<Option<(u64, Vec<u8>)>> {
+            let path = dir.join(META_DIR).join(name);
+            let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+            let f = match std::fs::File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(named(e)),
+            };
+            let len = f.metadata().map_err(named)?.len();
+            let mut start = Vec::with_capacity(HEADER);
+            f.take(HEADER as u64)
+                .read_to_end(&mut start)
+                .map_err(named)?;
+            Ok(Some((len, start)))
+        };
+        Ok(FilesSeen([
+            look(super::INDEX_FILE)?,
+            look(JOURNAL_FILE)?,
+            look(super::OLD_INDEX_FILE)?,
+            look(OLD_JOURNAL_FILE)?,
+        ]))
+    }
+
+    /// Whether there is an index (a snapshot, in either form).
+    fn any(&self) -> bool {
+        self.0[0].is_some() || self.0[2].is_some()
+    }
+
+    /// The library's folder, its files looking so when last seen, as it is with them `now`.
+    fn folder(&self, now: &FilesSeen) -> FolderNow {
+        if self == now {
+            FolderNow::Same
+        } else if self.any() && !now.any() {
+            FolderNow::Gone
+        } else {
+            FolderNow::Another
+        }
+    }
+}
+
+/// The library's folder, by the index files in it ([`Index::folder_now`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FolderNow {
+    /// Those this index was read from or written to.
+    Same,
+    /// None any more: its disk is not there.
+    Gone,
+    /// Others: another disk is mounted there, or a copy was put in their place.
+    Another,
+}
+
+impl FolderNow {
+    /// Why nothing is written to the folder `dir`; `None`: it may be.
+    pub(crate) fn refusal(self, dir: &Path) -> Option<String> {
+        let dir = dir.display();
+        match self {
+            FolderNow::Same => None,
+            FolderNow::Gone => Some(format!(
+                "{dir}: the library's index isn't there now (its disk not mounted?): its items \
+                 are kept as they were, and nothing is written there until it is back (or the library is opened again, to \
+                 begin a new one there)"
+            )),
+            FolderNow::Another => Some(format!(
+                "{dir}: another index is in the library's folder now (a disk mounted there \
+                 since?): nothing is written over it"
+            )),
+        }
+    }
+}
+
 /// The index as its files hold it now.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Written {
+    /// The files as last read or written; `None`: not looked at (a share's, which has a look
+    /// of its own, [`super::shared`]).
+    seen: Option<FilesSeen>,
+    /// `seen` is from before this index's last write, the files not looked at since (the
+    /// look failed): others there now are its own.
+    unseen: bool,
     /// Whether the files hold the index as below (`false`: the next write is whole).
     known: bool,
     /// The files as read held something that couldn't be read (a record cut short or
@@ -144,6 +238,8 @@ impl Written {
     /// What the files hold once `ix` is written whole, with `sets` as its sets.
     pub(super) fn of(ix: &Index, sets: &Sets) -> Written {
         Written {
+            seen: None,
+            unseen: false,
             known: true,
             items: ix.items.clone(),
             trash: ix.trash.clone(),
@@ -167,7 +263,68 @@ impl Written {
     pub(super) fn as_read(ix: &Index) -> Written {
         let mut w = ix.written.borrow().clone();
         w.known = !w.unreadable;
+        w.seen = None;
+        w.unseen = false;
         w
+    }
+
+    /// This index just wrote its files, or tried to: as they look now (`dir`: the library's
+    /// folder). As before when the snapshot is gone: no write takes it away, its disk went.
+    /// When they can't be looked at, what was seen is marked old, and the next write looks.
+    fn see_again(&mut self, dir: &Path) {
+        let Some(was) = &self.seen else {
+            return;
+        };
+        match FilesSeen::now(dir) {
+            Ok(now) if was.folder(&now) != FolderNow::Gone => {
+                self.seen = Some(now);
+                self.unseen = false;
+            }
+            Ok(_) => {}
+            Err(_) => self.unseen = true,
+        }
+    }
+
+    /// The library's folder with its files as `now`, against those last seen. Seen before
+    /// a write of its own only: other files are not another index's.
+    fn folder(&self, now: &FilesSeen) -> FolderNow {
+        match self.seen.as_ref().map(|seen| seen.folder(now)) {
+            None => FolderNow::Same,
+            Some(FolderNow::Another) if self.unseen => FolderNow::Same,
+            Some(at) => at,
+        }
+    }
+}
+
+impl Index {
+    /// Whether the library's folder still has the index files this index was read from or
+    /// last written to; an error when they can't be looked at.
+    pub(crate) fn folder_now(&self) -> io::Result<FolderNow> {
+        let w = self.written.borrow();
+        match w.seen {
+            Some(_) => Ok(w.folder(&FilesSeen::now(&self.dir)?)),
+            None => Ok(FolderNow::Same),
+        }
+    }
+
+    /// Whether the library's folder is known to be this index's ([`folder_now`](Self::folder_now)):
+    /// what is kept there by item may be tidied by it.
+    pub(crate) fn folder_is_same(&self) -> bool {
+        matches!(self.folder_now(), Ok(FolderNow::Same))
+    }
+
+    /// The index that is in the library's folder now, to be held in place of this one. Its
+    /// feed goes on past this one's, with none of either's changes: whoever followed this
+    /// one is told that some were missed, and reads the catalog again.
+    pub(crate) fn read_anew(&self) -> io::Result<Index> {
+        let mut now = Index::load(&self.dir)?;
+        now.gone_kept_s = self.gone_kept_s;
+        // (As at the library's open: what a stop left in the trash unlisted.)
+        now.take_in_aside_note();
+        now.seq = now.seq.max(self.seq) + 1;
+        now.changes.clear();
+        now.set_events_start();
+        Ok(now)
     }
 }
 
@@ -534,37 +691,55 @@ fn diff_sets(
     }
 }
 
+/// `ix` (with `sets` as its sets) written whole: the snapshot, then the journal and an index
+/// kept as JSON taken away.
+fn write_whole(ix: &Index, sets: &Sets) -> io::Result<()> {
+    idn_common::fsutil::write_private(&ix.file(), &snapshot_bytes(&ix.snapshot_with(sets)))?;
+    // (Its records are all in the snapshot now; so is a JSON index brought over, kept
+    // beside once as it was.)
+    for gone in [
+        journal_path(ix),
+        ix.dir.join(META_DIR).join(OLD_JOURNAL_FILE),
+    ] {
+        match std::fs::remove_file(gone) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let old = ix.old_file();
+    if old.is_file() {
+        std::fs::rename(&old, old.with_extension("json.old"))?;
+    }
+    Ok(())
+}
+
 /// Writes `ix` (with `sets` as its sets): its changes as journal lines, or (`whole`, or
 /// the journal long, or nothing known of the files) the whole snapshot with the journal
-/// removed.
+/// removed. Refused, nothing written, when the library's folder has other index files than
+/// those last read or written ([`FolderNow`]).
 pub(super) fn save(ix: &Index, sets: &Sets, whole: bool) -> io::Result<()> {
     let mut w = ix.written.borrow_mut();
     let together = std::mem::take(&mut w.together);
+    if w.seen.is_some()
+        && let Some(why) = w.folder(&FilesSeen::now(&ix.dir)?).refusal(&ix.dir)
+    {
+        return Err(io::Error::other(why));
+    }
     std::fs::create_dir_all(ix.dir.join(META_DIR))?;
     // (What changed in the sets since the last write: what this one looks at. Taken, so
     // a write that fails from here on leaves the files unknown: the next one is whole.)
     let touched = sets.take_touched();
     if whole || !w.known || w.lines >= FOLD_LINES || w.bytes >= FOLD_BYTES {
         w.known = false;
-        idn_common::fsutil::write_private(&ix.file(), &snapshot_bytes(&ix.snapshot_with(sets)))?;
-        // (Its records are all in the snapshot now; so is a JSON index brought over, kept
-        // beside once as it was.)
-        for gone in [
-            journal_path(ix),
-            ix.dir.join(META_DIR).join(OLD_JOURNAL_FILE),
-        ] {
-            match std::fs::remove_file(gone) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
+        let wrote = write_whole(ix, sets);
+        if wrote.is_ok() {
+            let seen = w.seen.take();
+            *w = Written::of(ix, sets);
+            w.seen = seen;
         }
-        let old = ix.old_file();
-        if old.is_file() {
-            std::fs::rename(&old, old.with_extension("json.old"))?;
-        }
-        *w = Written::of(ix, sets);
-        return Ok(());
+        w.see_again(&ix.dir);
+        return wrote;
     }
     let mut undo = Undo::default();
     let mut out: Vec<Value> = Vec::new();
@@ -702,6 +877,7 @@ pub(super) fn save(ix: &Index, sets: &Sets, whole: bool) -> io::Result<()> {
         text.extend_from_slice(&frame(v));
     }
     let wrote = append(&path, &text);
+    w.see_again(&ix.dir);
     if wrote.is_err() {
         // (What the files hold is unknown now: the next write is whole. What they held
         // before is kept: a share read again meanwhile isn't taken as having this. The
@@ -737,8 +913,10 @@ fn append(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
 
 /// The journal taken into `ix`, just read from its snapshot (`old`: a JSON index, whose
 /// JSON-lines journal is read instead). Its next write is whole when there was any
-/// journal (folded in), and always for a JSON index (written in this form).
-pub(super) fn replay(ix: &mut Index, old: bool) -> io::Result<()> {
+/// journal (folded in), and always for a JSON index (written in this form). `seen`: the
+/// files as they looked before the snapshot was read (one put in their place meanwhile is
+/// another index to the next write).
+pub(super) fn replay(ix: &mut Index, old: bool, seen: FilesSeen) -> io::Result<()> {
     let path = if old {
         ix.dir.join(META_DIR).join(OLD_JOURNAL_FILE)
     } else {
@@ -804,6 +982,7 @@ pub(super) fn replay(ix: &mut Index, old: bool) -> io::Result<()> {
     }
     ix.sets.loaded();
     let mut w = Written::of(ix, &ix.sets);
+    w.seen = Some(seen);
     w.unreadable = old || unreadable.get();
     if !old {
         w.lines = lines;

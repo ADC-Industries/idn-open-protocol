@@ -86,11 +86,14 @@ impl Play {
         let Some(end) = duration else {
             return Ok(false);
         };
-        // One picture this pass and no sound: a still, kept from here on.
-        if self.pass_pictures == 1 && self.astream.is_none() {
+        // One picture this pass and no sound: a still, kept from here on. Only of a whole
+        // pass: after a seek to its last picture a video gives one too (it was taken for a
+        // still, and stood on that picture for good).
+        if self.from_start && self.pass_pictures == 1 && self.astream.is_none() {
             self.still = self.last_picture.take();
         }
         self.pass_pictures = 0;
+        self.from_start = true;
         if self.still.is_some() {
             return Ok(true);
         }
@@ -123,6 +126,11 @@ impl Play {
             ));
             return Ok(());
         }
+        // Read from here: a pass of its own, counted anew.
+        self.pass_pictures = 0;
+        self.last_picture = None;
+        self.still = None;
+        self.from_start = pos <= 0;
         for d in [&mut self.vdec, &mut self.adec].into_iter().flatten() {
             d.flush();
         }

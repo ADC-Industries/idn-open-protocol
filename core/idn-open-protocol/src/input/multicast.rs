@@ -12,7 +12,7 @@ impl Worker {
             && self.session.mc_announcement.as_deref() == Some(xml);
         self.session.mc_announcement = Some(xml.to_owned());
         let s = trx::parse_multicast_announcement(xml);
-        let low = self.quality == "low";
+        let low = self.video.quality == "low";
         // Encrypted (§E.17.2): only on the session's link, with its keys.
         let encrypted = parse_element(xml).is_some_and(|e| e.attr("x_idn_mc") == Some("1"));
         let keys = self
@@ -36,7 +36,7 @@ impl Worker {
                 low,
                 self.cfg.interface,
                 Limits::default(),
-                self.sink.clone(),
+                self.intake.sink.clone(),
                 keys.filter(|_| encrypted),
                 self.queue.media_lost.clone(),
             )
@@ -59,7 +59,7 @@ impl Worker {
             // Still in the groups of the quality before: kept.
             Err(e) if rejoin => self.emit(InputEvent::Error(format!(
                 "multicast: joining the {} quality's groups failed ({e}); keeping the current",
-                self.quality
+                self.video.quality
             ))),
             // The sender sends this session's media to the groups only: without them the
             // input stayed connected with nothing. The session ends, and

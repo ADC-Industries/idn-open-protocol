@@ -6,6 +6,7 @@
 //! inputs by it, never by their label (two inputs may have the same one).
 
 use super::media::{NOT_WAITED_FOR, Ready};
+use super::setups::Missing;
 use super::*;
 
 /// A new input's uid.
@@ -71,7 +72,7 @@ impl Service {
     /// Keeps the scenes in the state directory (`scenes.json`), each item's input named by
     /// its uid so they come back after a restart (§S.12).
     pub(super) fn save_scenes(&self) {
-        let _saving = self.saving.lock_ok();
+        let saving = self.store.saving();
         // (Read by type, each layer written as the state writes it:.)
         let inputs = self.sw.input_names();
         let uid = |id: u64| {
@@ -104,14 +105,14 @@ impl Service {
                 json!({"uid": i.uid, "label": i.label, "items": items})
             })
             .collect();
-        let _ = Self::write_state_file(SCENES_FILE, &Value::Array(scenes));
+        saving.keep(SCENES_FILE, &Value::Array(scenes));
     }
 
     /// Keeps the global layers' definitions in the state directory (`global-layers.json`,
     /// §S.5), each one's input by its uid (one that wasn't here at the start as it was
     /// saved, until the layer is set again).
     pub(super) fn save_globals(&self) {
-        let _saving = self.saving.lock_ok();
+        let saving = self.store.saving();
         let uid = |id: u64| u32::try_from(id).ok().and_then(|id| self.sw.uid_of(id));
         let unplaced = self.unplaced_globals.lock_ok().clone();
         // (Read by type, each written as the state writes it:.)
@@ -130,18 +131,20 @@ impl Service {
                 Some(g)
             })
             .collect();
-        let _ = Self::write_state_file(GLOBALS_FILE, &Value::Array(list));
+        saving.keep(GLOBALS_FILE, &Value::Array(list));
     }
 
     /// Brings the `saved` global layers back (before the scenes, whose copies name them),
     /// their inputs by uid, under their ids; the ones there are now go first. One whose
-    /// input isn't here shows nothing (kept as saved for the next save).
-    pub(super) fn restore_globals(&self, saved: Vec<Value>) {
+    /// input isn't here shows nothing (kept as saved for the next save). What isn't as saved
+    /// is said in the log and in `not_here`.
+    pub(super) fn restore_globals(&self, saved: Vec<Value>, not_here: &mut Missing) {
         for g in self.sw.global_layers() {
             let _ = self.sw.remove_global_layer(g.id);
         }
         self.unplaced_globals.lock_ok().clear();
         for g in saved {
+            let name = g["name"].as_str().unwrap_or("").to_owned();
             let mut v = g.clone();
             let mut missing = false;
             if let Some(l) = g["source"]["input"].as_str() {
@@ -161,14 +164,15 @@ impl Service {
                 Ok(id) => {
                     if missing {
                         idn_open_protocol::log::log(&format!(
-                            "switcher: global layer {id} ({}): its input isn't here; it shows nothing",
-                            g["name"].as_str().unwrap_or("")
+                            "switcher: global layer {id} ({name}): its input isn't here; it shows nothing"
                         ));
+                        not_here.waits("global_layer", &name, "its input isn't here");
                         self.unplaced_globals.lock_ok().insert(u64::from(id), g);
                     }
                 }
                 Err(e) => {
-                    idn_open_protocol::log::log(&format!("switcher: a saved global layer: {e}"))
+                    idn_open_protocol::log::log(&format!("switcher: a saved global layer: {e}"));
+                    not_here.gone("global_layer", &name, &e);
                 }
             }
         }
@@ -177,7 +181,7 @@ impl Service {
     /// Keeps the multiview's layout and whether it is sent (`multiview.json`, §S.7): its
     /// tiles' inputs and scenes by uid, mixes by name (`null`: the default layout).
     pub(super) fn save_multiview(&self) {
-        let _saving = self.saving.lock_ok();
+        let saving = self.store.saving();
         let st = self.sw.state_to_keep();
         let mv = &st["multiview"];
         let tiles = if mv["custom"] == true {
@@ -216,19 +220,17 @@ impl Service {
         } else {
             Value::Null
         };
-        let _ = Self::write_state_file(
+        saving.keep(
             MULTIVIEW_FILE,
             &json!({"output": mv["output"], "tiles": tiles}),
         );
     }
 
-    /// Brings the multiview back as kept (after the mixes): its layout (tiles whose input,
-    /// scene or mix isn't here left out) and, if kept, whether it is sent (`at_start`: only
-    /// turned on, so a program started with its multiview sent keeps it).
-    pub(super) fn restore_multiview(&self, at_start: bool) {
-        let Some(saved) = load_saved_value(MULTIVIEW_FILE) else {
-            return;
-        };
+    /// Brings the multiview back as `saved` (after the mixes): its layout (tiles whose
+    /// input, scene or mix isn't here left out, said in `not_here`) and, if kept, whether it
+    /// is sent (`at_start`: only turned on, so a program started with its multiview sent
+    /// keeps it).
+    pub(super) fn restore_multiview(&self, saved: &Value, at_start: bool, not_here: &mut Missing) {
         let mixes = self.sw.mix_names();
         let tiles = match &saved["tiles"] {
             Value::Array(list) => {
@@ -250,16 +252,23 @@ impl Service {
                             t["id"] = id;
                             match crate::multiview::TileSpec::from_json(&t) {
                                 Ok(tile) => out.push(tile),
-                                Err(e) => idn_open_protocol::log::log(&format!(
-                                    "switcher: a saved multiview tile: {e}"
-                                )),
+                                Err(e) => {
+                                    idn_open_protocol::log::log(&format!(
+                                        "switcher: a saved multiview tile: {e}"
+                                    ));
+                                    not_here.gone("multiview", "", &format!("a tile: {e}"));
+                                }
                             }
                         }
-                        None => idn_open_protocol::log::log(&format!(
-                            "switcher: the multiview's tile {} left out: its {} isn't here",
-                            t["rect"],
-                            t["kind"].as_str().unwrap_or("input")
-                        )),
+                        None => {
+                            let why = format!(
+                                "the tile {} left out: its {} isn't here",
+                                t["rect"],
+                                t["kind"].as_str().unwrap_or("input")
+                            );
+                            idn_open_protocol::log::log(&format!("switcher: the multiview: {why}"));
+                            not_here.gone("multiview", "", &why);
+                        }
                     }
                 }
                 Some(out)
@@ -268,24 +277,27 @@ impl Service {
         };
         if let Err(e) = self.sw.set_multiview_layout(tiles) {
             idn_open_protocol::log::log(&format!("switcher: the saved multiview: {e}"));
+            not_here.gone("multiview", "", &e);
         }
         if let Some(on) = saved["output"].as_bool().filter(|on| *on || !at_start)
             && let Err(e) = self.sw.multiview_output(on)
         {
             idn_open_protocol::log::log(&format!("switcher: the multiview's output: {e}"));
+            not_here.gone("multiview", "", &format!("its output: {e}"));
         }
     }
 
     /// Keeps the mixes' names and formats in the state directory (`mixes.json`).
     pub(super) fn save_mixes(&self) {
-        let _saving = self.saving.lock_ok();
+        let saving = self.store.saving();
         let mixes = saved_mixes(&self.sw.state_to_keep());
-        let _ = Self::write_state_file(MIXES_FILE, &mixes);
+        saving.keep(MIXES_FILE, &mixes);
     }
 
     /// Brings the `saved` mixes back, their buses' inputs found by uid, and their transition
     /// (a luma wipe's pattern by uid too: one whose pattern isn't here comes back as a mix).
-    pub(super) fn restore_mixes(&self, saved: Vec<Value>) {
+    /// What isn't as saved is said in `not_here`.
+    pub(super) fn restore_mixes(&self, saved: Vec<Value>, not_here: &mut Missing) {
         for m in saved {
             let (w, h) = (
                 m["width"].as_u64().unwrap_or(0),
@@ -301,6 +313,7 @@ impl Service {
                 // (Its buses are the program's: nothing else of it kept.)
                 if let Err(e) = made {
                     idn_open_protocol::log::log(&format!("switcher: a saved mix: {e}"));
+                    not_here.gone("mix", name, &e.to_string());
                 }
                 continue;
             }
@@ -308,6 +321,7 @@ impl Service {
                 Ok(id) => id,
                 Err(e) => {
                     idn_open_protocol::log::log(&format!("switcher: a saved mix: {e}"));
+                    not_here.gone("mix", name, &e.to_string());
                     continue;
                 }
             };
@@ -322,7 +336,15 @@ impl Service {
             if let Some(p) = by_uid(&m["preview"]) {
                 let _ = self.sw.mix_preview(id, p as u32);
             }
+            for bus in ["program", "preview"] {
+                if m[bus].is_string() && by_uid(&m[bus]).is_none() {
+                    not_here.gone("mix", name, &format!("the scene on its {bus} isn't here"));
+                }
+            }
             let kind = setups::transition_kind(&m, &by_uid);
+            if m["kind"] == "luma" && !matches!(kind, Kind::Luma { .. }) {
+                not_here.gone("mix", name, "its luma wipe's pattern isn't here: a mix");
+            }
             let duration = m["duration"].as_f64().unwrap_or(1.0) as f32;
             let _ = self.sw.mix_transition(id, kind, duration);
         }
@@ -444,7 +466,7 @@ impl Service {
     /// Keeps the inputs but the scenes in the state directory (`sources.json`), their
     /// addresses whole.
     pub(super) fn save_sources(&self) {
-        let _saving = self.saving.lock_ok();
+        let saving = self.store.saving();
         let st = self.sw.state_to_keep();
         // (Those still to be made are among them, in their places.)
         let mut kept: Vec<Value> = st["inputs"]
@@ -463,15 +485,15 @@ impl Service {
                 .collect()
         };
         kept.extend(shots);
-        let _ = Self::write_state_file(SOURCES_FILE, &Value::Array(kept));
+        saving.keep(SOURCES_FILE, &Value::Array(kept));
     }
 
     /// Makes the saved inputs `list`, in their order (`whose`, for the log: a setup's, or the
     /// "saved" ones). One that can't be made holds its place and is tried again; so does one
     /// whose making waits on the network, made by the retry thread from now on: neither the
     /// start nor a setup's load waits for a server. (The start did, with the API not served
-    /// yet.)
-    pub(super) fn restore_inputs(&self, whose: &str, list: Vec<Value>) {
+    /// yet.) One no place can be held for is said in `not_here`.
+    pub(super) fn restore_inputs(&self, whose: &str, list: Vec<Value>, not_here: &mut Missing) {
         let mut later = false;
         for x in list {
             let error = if MediaFiles::opens_address(&x) || self.media.files.asks_library(&x) {
@@ -487,7 +509,10 @@ impl Service {
                 ));
                 e
             };
-            self.hold_place(x, error);
+            let label = hide_in_text(x["label"].as_str().unwrap_or("Input"), &x);
+            if self.hold_place(x, error.clone()).is_none() {
+                not_here.gone("input", &label, &error);
+            }
         }
         if later {
             self.ask_retry();
@@ -710,24 +735,6 @@ impl Service {
         true
     }
 
-    /// The saved inputs still to be made, as problems (§S.37).
-    pub(super) fn unrestored_problems(&self) -> Vec<Value> {
-        let waiting = self.unrestored.lock_ok().clone();
-        waiting
-            .iter()
-            .filter_map(|u| {
-                let label = hide_in_text(&self.sw.label_of(u.id)?, &u.saved);
-                Some(idn_web::problems::problem(
-                    "input_not_restored",
-                    "warning",
-                    &format!("the saved input {label} isn't here yet: {}", u.error),
-                    json!({"input": u.id, "label": label, "uid": self.sw.uid_of(u.id),
-                        "error": u.error}),
-                ))
-            })
-            .collect()
-    }
-
     /// The global layers whose input wasn't here, shown as saved now that it is.
     fn place_globals(&self) {
         let waiting = self.unplaced_globals.lock_ok().clone();
@@ -810,7 +817,8 @@ impl Service {
 
     /// The title templates saved by name (`templates.json`).
     pub(super) fn saved_templates(&self) -> serde_json::Map<String, Value> {
-        load_saved_value(TEMPLATES_FILE)
+        self.store
+            .value(TEMPLATES_FILE)
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default()
     }
@@ -820,36 +828,23 @@ impl Service {
         self.sw.label_of(id).unwrap_or_else(|| id.to_string())
     }
 
-    /// Writes a file of the state directory, readable by this account only (inputs' and
-    /// titles' addresses hold passwords, a show's cues stream keys).
-    pub(super) fn write_state_file(name: &str, v: &Value) -> Result<(), String> {
-        // Whole or not at all: written in place, a crash mid-write lost the inputs.
-        idn_common::fsutil::write_private(&state_dir().join(name), v.to_string().as_bytes())
-            .map_err(|e| format!("saving {name}: {e}"))
-    }
-
     /// Keeps what the screens show in the state directory (`screens.json`).
     pub(super) fn save_screens(&self) {
-        let _saving = self.saving.lock_ok();
+        let saving = self.store.saving();
         let list: Vec<Value> = self
             .displays
             .screens()
             .iter()
             .map(|s| s.to_json())
             .collect();
-        let _ = std::fs::create_dir_all(state_dir()).and_then(|()| {
-            idn_common::fsutil::write(
-                state_dir().join(SCREENS_FILE),
-                Value::Array(list).to_string(),
-            )
-        });
+        saving.keep(SCREENS_FILE, &Value::Array(list));
     }
 
     /// Puts the screens back as they were.
     pub(super) fn restore_screens(&self) {
         // A file that can't be read or parsed is set aside and said so, not saved over
         // at the next change.
-        let list = match load_saved_list(SCREENS_FILE) {
+        let list = match self.store.list(SCREENS_FILE) {
             Some(v) => v,
             None => return,
         };
@@ -862,20 +857,18 @@ impl Service {
 
     /// Keeps the monitor's settings but its solos in the state directory (`monitor.json`).
     pub(super) fn save_monitor(&self) {
-        let _saving = self.saving.lock_ok();
+        let saving = self.store.saving();
         let mut m = self.sw.state()["monitor"].clone();
         if let Some(o) = m.as_object_mut() {
             o.remove("solo");
             o.remove("card_status");
         }
-        let _ = std::fs::create_dir_all(state_dir()).and_then(|()| {
-            idn_common::fsutil::write(state_dir().join(MONITOR_FILE), m.to_string())
-        });
+        saving.keep(MONITOR_FILE, &m);
     }
 
     /// Brings the monitor's settings back (a sound card that can't be opened is left off).
     pub(super) fn restore_monitor(&self) {
-        let Some(m) = load_saved_value(MONITOR_FILE) else {
+        let Some(m) = self.store.value(MONITOR_FILE) else {
             return;
         };
         let card = m["card"].as_str().map(str::to_owned);
@@ -893,20 +886,19 @@ impl Service {
 
     /// Keeps the compositor's chroma setting in the state directory (`chroma.json`).
     pub(super) fn save_chroma(&self) {
-        let _saving = self.saving.lock_ok();
+        let saving = self.store.saving();
         let p = self.sw.compositor_chroma();
         let v = json!({
             "setting": p.setting.name(),
             "graphics_422": p.graphics_422,
             "hold_s": p.hold_s,
         });
-        let _ = std::fs::create_dir_all(state_dir())
-            .and_then(|()| idn_common::fsutil::write(state_dir().join(CHROMA_FILE), v.to_string()));
+        saving.keep(CHROMA_FILE, &v);
     }
 
     /// Brings the compositor's chroma setting back (§S.2a).
     pub(super) fn restore_chroma(&self) {
-        let Some(v) = load_saved_value(CHROMA_FILE) else {
+        let Some(v) = self.store.value(CHROMA_FILE) else {
             return;
         };
         let setting = v["setting"]
@@ -924,18 +916,17 @@ impl Service {
 
     /// Keeps the frame clock's setting in the state directory (`clock.json`).
     pub(super) fn save_clock(&self) {
-        let _saving = self.saving.lock_ok();
+        let saving = self.store.saving();
         let v = json!({
             "follow": if self.sw.frame_clock_own() { "own" } else { "auto" },
             "frame_sync": self.sw.frame_sync(),
         });
-        let _ = std::fs::create_dir_all(state_dir())
-            .and_then(|()| idn_common::fsutil::write(state_dir().join(CLOCK_FILE), v.to_string()));
+        saving.keep(CLOCK_FILE, &v);
     }
 
     /// Brings the frame clock's setting back.
     pub(super) fn restore_clock(&self) {
-        if let Some(v) = load_saved_value(CLOCK_FILE) {
+        if let Some(v) = self.store.value(CLOCK_FILE) {
             let _ = self.sw.set_frame_clock(v["follow"].as_str() == Some("own"));
             // (A file from before the setting: on.)
             let _ = self
@@ -946,29 +937,19 @@ impl Service {
 
     /// Keeps the timers' names and modes in the state directory (`timers.json`).
     pub(super) fn save_timers(&self) {
-        let _saving = self.saving.lock_ok();
+        let saving = self.store.saving();
         let timers: Vec<Value> = self.sw.state()["timers"]
             .as_array()
             .into_iter()
             .flatten()
             .map(|t| json!({"name": t["name"], "mode": t["mode"]}))
             .collect();
-        let _ = std::fs::create_dir_all(state_dir()).and_then(|()| {
-            idn_common::fsutil::write(
-                state_dir().join(TIMERS_FILE),
-                Value::Array(timers).to_string(),
-            )
-        });
+        saving.keep(TIMERS_FILE, &Value::Array(timers));
     }
 
-    /// Brings the saved timers back, stopped at their start.
-    pub(super) fn restore_timers(&self) {
-        // A file that can't be read or parsed is set aside and said so, not saved over
-        // at the next change.
-        let saved = match load_saved_list(TIMERS_FILE) {
-            Some(v) => v,
-            None => return,
-        };
+    /// Brings the `saved` timers back, stopped at their start; one that can't be is said in
+    /// `not_here`.
+    pub(super) fn restore_timers(&self, saved: Vec<Value>, not_here: &mut Missing) {
         for t in saved {
             let m = &t["mode"];
             let v = if m == "up" {
@@ -983,6 +964,7 @@ impl Service {
                     .timer(t["name"].as_str().unwrap_or(""), TimerAction::Set(mode))
             }) {
                 idn_open_protocol::log::log(&format!("switcher: a saved timer: {e}"));
+                not_here.gone("timer", t["name"].as_str().unwrap_or(""), &e);
             }
         }
     }
@@ -992,7 +974,7 @@ impl Service {
     pub(super) fn restore_sources(&self) -> bool {
         // A file that can't be read or parsed is set aside and said so, not saved over
         // at the next change.
-        let Some(saved) = load_saved_list(SOURCES_FILE) else {
+        let Some(saved) = self.store.list(SOURCES_FILE) else {
             return false;
         };
         // The network sources given at this start (the only inputs yet): each is the first
@@ -1022,7 +1004,7 @@ impl Service {
             }
             left.push(x);
         }
-        self.restore_inputs("saved", left);
+        self.restore_inputs("saved", left, &mut Missing::default());
         true
     }
 
@@ -1041,7 +1023,8 @@ impl Service {
                 .map(str::to_owned),
         );
         for file in SETTING_FILES {
-            let Some(Value::Object(mut kept)) = load_saved_value(file) else {
+            let saving = self.store.saving();
+            let Some(Value::Object(mut kept)) = self.store.value(file) else {
                 continue;
             };
             let had = kept.len();
@@ -1049,21 +1032,28 @@ impl Service {
                 here.contains(uid) || uid.starts_with(crate::engine::UID_OF_LABEL)
             });
             if kept.len() < had {
-                let _ = Self::write_state_file(file, &Value::Object(kept));
+                saving.keep(file, &Value::Object(kept));
             }
         }
     }
 
     /// Brings the `saved` scenes back: each made again under its uid and label, then its
-    /// items, their inputs found by uid (an item whose input isn't there is left out).
-    pub(super) fn restore_scenes(&self, saved: Vec<Value>) {
+    /// items, their inputs found by uid (an item whose input isn't there is left out). What
+    /// isn't as saved is said in `not_here`.
+    pub(super) fn restore_scenes(&self, saved: Vec<Value>, not_here: &mut Missing) {
         let made: Vec<(u32, &Value)> = saved
             .iter()
             .filter_map(|sc| {
                 let label = sc["label"].as_str().unwrap_or("Scene");
                 let uid = uid_in(sc).map_or_else(new_uid, str::to_owned);
-                let id = self.sw.add_input_as(label, Source::Scene, &uid).ok()?;
-                Some((id, &sc["items"]))
+                match self.sw.add_input_as(label, Source::Scene, &uid) {
+                    Ok(id) => Some((id, &sc["items"])),
+                    Err(e) => {
+                        idn_open_protocol::log::log(&format!("switcher: a saved scene: {e}"));
+                        not_here.gone("scene", label, &e.to_string());
+                        None
+                    }
+                }
             })
             .collect();
         let inputs = self.sw.input_names();
@@ -1114,13 +1104,18 @@ impl Service {
                     "switcher: scene {scene_label}: {} item(s) whose input isn't here, kept in the saved scenes",
                     unplaced.len()
                 ));
+                let why = format!("{} layer(s) whose input isn't here", unplaced.len());
+                not_here.waits("scene", &scene_label, &why);
                 self.unplaced_items.lock_ok().insert(scene_uid, unplaced);
             }
             match crate::scene::items_from_json(&Value::Array(items))
                 .and_then(|items| self.sw.scene_items(id, items))
             {
                 Ok(()) => {}
-                Err(e) => idn_open_protocol::log::log(&format!("switcher: a saved scene: {e}")),
+                Err(e) => {
+                    idn_open_protocol::log::log(&format!("switcher: a saved scene: {e}"));
+                    not_here.gone("scene", &scene_label, &e);
+                }
             }
         }
     }
@@ -1203,24 +1198,4 @@ impl Service {
             })
             .expect("a thread");
     }
-}
-
-/// A saved file of the switcher's state: `None` when there is none, or (said in the log,
-/// the file set aside) when it can't be read or parsed.
-pub(super) fn load_saved_value(file: &str) -> Option<Value> {
-    load_state(&state_dir().join(file))
-}
-
-/// As [`load_saved_value`], for a file that holds a list.
-pub(super) fn load_saved_list(file: &str) -> Option<Vec<Value>> {
-    load_state(&state_dir().join(file))
-}
-
-/// A saved file read back as `T`: `None` when there is none, or (said in the log, the
-/// file set aside, so the next save can't write over it) when it can't be read.
-pub(crate) fn load_state<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
-    idn_common::fsutil::load_json(path).unwrap_or_else(|e| {
-        idn_open_protocol::log::log(&format!("switcher: {e}"));
-        None
-    })
 }

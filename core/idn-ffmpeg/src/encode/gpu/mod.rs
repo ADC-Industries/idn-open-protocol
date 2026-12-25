@@ -10,7 +10,7 @@ use std::io;
 mod cuda;
 #[cfg(windows)]
 mod d3d12;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod nv12;
 #[cfg(target_os = "linux")]
 mod vaapi;
@@ -20,8 +20,11 @@ mod vulkan;
 /// The sampling every writer's shader shares (nv12.rs's is tested against the CPU's
 /// scaler): `at`, one byte of a plane in the picture's buffer (`src`, which each shader
 /// declares: a storage array of words), `off` its offset and `row` its row bytes;
-/// `sample`, a plane of `w` × `h` sampled bilinear at (`fx`, `fy`), 0–255; `byte`, that
-/// rounded into a byte. Each shader's parameter block starts with [`sample_params`]'s
+/// `sample`, a plane of `w` × `h` sampled at (`fx`, `fy`), one sample covering `sx` × `sy` of
+/// its own, 0–255: bilinear, averaged below half size (fine detail shimmered in a small
+/// stream of a large picture) with the CPU's taps
+/// ([`TAPS_WGSL`](idn_open_protocol::scale::TAPS_WGSL)); `byte`, that rounded into a byte.
+/// Each shader's parameter block starts with [`sample_params`]'s
 /// words: `yoff, yrow, sw, sh, cboff, croff, crow, scw, sch, dw, dh`.
 pub(super) const SAMPLE_WGSL: &str = r#"
 fn at(off: u32, row: u32, x: u32, y: u32) -> f32 {
@@ -29,8 +32,33 @@ fn at(off: u32, row: u32, x: u32, y: u32) -> f32 {
     return f32((src[i >> 2u] >> ((i & 3u) * 8u)) & 255u);
 }
 
-// Bilinear at (fx, fy) in a plane of w × h.
-fn sample(off: u32, row: u32, w: u32, h: u32, fx: f32, fy: f32) -> f32 {
+// The mean of the sx × sy samples covered at (fx, fy) in a plane of w × h.
+fn mean(off: u32, row: u32, w: u32, h: u32, fx: f32, fy: f32, sx: f32, sy: f32) -> f32 {
+    let tx = taps(fx, sx, w);
+    let ty = taps(fy, sy, h);
+    var sum = 0.0;
+    var total = 0.0;
+    for (var j = 0u; j < ty.count; j++) {
+        let y = tap_index(ty, j);
+        var across = 0.0;
+        var weights = 0.0;
+        for (var i = 0u; i < tx.count; i++) {
+            let k = tap_weight(tx, i);
+            across += at(off, row, tap_index(tx, i), y) * k;
+            weights += k;
+        }
+        let k = tap_weight(ty, j);
+        sum += across * k;
+        total += weights * k;
+    }
+    return sum / total;
+}
+
+// At (fx, fy) in a plane of w × h: bilinear, averaged below half size.
+fn sample(off: u32, row: u32, w: u32, h: u32, fx: f32, fy: f32, sx: f32, sy: f32) -> f32 {
+    if averaged(sx) || averaged(sy) {
+        return mean(off, row, w, h, fx, fy, sx, sy);
+    }
     let x = clamp(fx, 0.0, f32(w - 1u));
     let y = clamp(fy, 0.0, f32(h - 1u));
     let x0 = u32(floor(x));
@@ -48,9 +76,10 @@ fn byte(v: f32) -> u32 { return u32(round(clamp(v, 0.0, 255.0))); }
 "#;
 
 /// A writer's shader: its own parameter block, bindings and entry points, with
-/// [`SAMPLE_WGSL`].
+/// [`SAMPLE_WGSL`] and the taps it takes.
 pub(super) fn shader(own: &str) -> String {
-    format!("{own}\n{SAMPLE_WGSL}")
+    let taps = idn_open_protocol::scale::TAPS_WGSL;
+    format!("{own}\n{taps}\n{SAMPLE_WGSL}")
 }
 
 /// The first words of every writer's parameter block for `pic` drawn at `dw` × `dh`: Y's

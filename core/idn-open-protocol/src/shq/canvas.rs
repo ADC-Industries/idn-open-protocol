@@ -47,14 +47,13 @@ impl Canvas {
         shift: usize,
         overwritten: bool,
     ) -> Self {
-        let (cols, rows) = (w.div_ceil(16), h.div_ceil(16));
-        let (cmw, cmh) = fourcc.chroma_mb();
-        let luma = ((16 * cols) >> shift, (16 * rows) >> shift);
-        let chroma = ((cmw * cols) >> shift, (cmh * rows) >> shift);
-        let mut dims = vec![luma, chroma, chroma];
-        if fourcc.has_alpha() {
-            dims.push(luma);
-        }
+        let (cols, rows) = mb_counts(w, h);
+        let mut dims: Vec<(usize, usize)> = (0..fourcc.plane_count())
+            .map(|pl| {
+                let (x, y) = fourcc.mb_origin(pl, cols, rows);
+                (x >> shift, y >> shift)
+            })
+            .collect();
         let crop = Self::crop_dims(fourcc, w.div_ceil(1 << shift), h.div_ceil(1 << shift));
         // An overwritten canvas (the new format) is as wide as the picture: the blocks
         // of the last MB column write only their visible samples, so the planes are the
@@ -94,16 +93,6 @@ impl Canvas {
             ac,
             hi,
             shift,
-        }
-    }
-
-    /// Origin of MB (m, r) in plane `pl`.
-    pub(super) fn mb_origin(&self, pl: usize, m: usize, r: usize) -> (usize, usize) {
-        if pl == 1 || pl == 2 {
-            let (cw, ch) = self.fourcc.chroma_mb();
-            (cw * m, ch * r)
-        } else {
-            (16 * m, 16 * r)
         }
     }
 
@@ -180,11 +169,7 @@ impl Canvas {
 
     /// Sample lines per MB row in plane `pl`.
     pub(super) fn mb_height(&self, pl: usize) -> usize {
-        (if pl == 1 || pl == 2 {
-            self.fourcc.chroma_mb().1
-        } else {
-            16
-        }) >> self.shift
+        self.fourcc.mb_size(pl).1 >> self.shift
     }
 
     /// Copies `n` MB rows of `src`, starting at its MB row `src_row`, to MB row `dst_row`.
@@ -207,8 +192,8 @@ impl Canvas {
     /// Copies MB column `col`, over all MB rows, from `src` (same geometry).
     pub(super) fn blit_col(&mut self, src: &Canvas, col: usize) {
         for pl in 0..self.planes.len() {
-            let (x0, _) = self.mb_origin(pl, col, 0);
-            let mw = self.mb_origin(pl, 1, 0).0;
+            let (x0, _) = self.fourcc.mb_origin(pl, col, 0);
+            let (mw, _) = self.fourcc.mb_size(pl);
             let w = self.planes[pl].width;
             for y in 0..self.planes[pl].height {
                 let o = y * w + x0;
@@ -432,15 +417,6 @@ impl Band<'_> {
             let lines = d.len() / widths[pl].max(1) / n.max(1);
             let a = i * lines * widths[pl];
             d[a..a + lines * widths[pl]].fill(0);
-        }
-    }
-
-    pub(super) fn mb_origin(&self, pl: usize, m: usize, r: usize) -> (usize, usize) {
-        if pl == 1 || pl == 2 {
-            let (cw, ch) = self.fourcc.chroma_mb();
-            (cw * m, ch * r)
-        } else {
-            (16 * m, 16 * r)
         }
     }
 

@@ -160,7 +160,7 @@ impl Transport {
 }
 
 /// What to connect to, and how.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     /// The desk: `HOST[:PORT]` (no port: 29214 plain, the desk's own machine; 29215 with
     /// `trust`, the network).
@@ -187,6 +187,41 @@ pub struct Config {
     pub udp_port: Option<u16>,
     /// How long [`Receiver::connect`] waits for the desk.
     pub connect_timeout: Duration,
+}
+
+impl std::fmt::Debug for Config {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            desk,
+            token: _,
+            mix,
+            trust,
+            transport,
+            multicast_wait,
+            multicast_interface,
+            buffer_ms,
+            min_buffer_ms,
+            max_buffer_ms,
+            udp_port,
+            connect_timeout,
+        } = self;
+        f.debug_struct("Config")
+            .field("desk", desk)
+            .field("token", &format_args!("…"))
+            .field("mix", mix)
+            .field("trust", trust)
+            .field("transport", transport)
+            .field("multicast_wait", multicast_wait)
+            .field("multicast_interface", multicast_interface)
+            .field("buffer_ms", buffer_ms)
+            .field("min_buffer_ms", min_buffer_ms)
+            .field("max_buffer_ms", max_buffer_ms)
+            .field("udp_port", udp_port)
+            .field("connect_timeout", connect_timeout)
+            .finish()
+    }
 }
 
 impl Default for Config {
@@ -482,5 +517,20 @@ impl Meters {
             "output": [self.output[0].to_json(), self.output[1].to_json()],
             "refused": self.refused,
         })
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn a_debug_line_has_no_secret() {
+        let config = Config {
+            token: "hunter2".into(),
+            ..Default::default()
+        };
+        let line = format!("{:?}", config);
+        assert!(!line.contains("hunter2"), "{line}");
     }
 }

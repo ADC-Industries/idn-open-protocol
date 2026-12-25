@@ -1,6 +1,7 @@
 //! A thumbnail from a decoded picture's 4:2:0 planes: turned as the screen shows it,
-//! scaled to the width asked (its aspect kept) and made a 4:2:0 JPEG (limited range, as
-//! video is).
+//! scaled to the width asked (its aspect kept) and made a 4:2:0 JPEG in its own colours.
+
+use idn_common::jpeg::Matrix;
 
 /// A decoded picture's 4:2:0 planes: width, height, Y, Cb, Cr.
 pub type Planes420 = (usize, usize, Vec<u8>, Vec<u8>, Vec<u8>);
@@ -47,8 +48,27 @@ fn turn_plane(p: &[u8], w: usize, h: usize, rotation: u16) -> Vec<u8> {
     out
 }
 
-/// A JPEG `width` pixels wide (at most the picture's) of a `w` × `h` 4:2:0 picture.
-pub fn jpeg_420(w: usize, h: usize, y: &[u8], u: &[u8], v: &[u8], width: u32) -> Vec<u8> {
+/// The matrix of a decoder's pictures, and whether they are limited range, from its output
+/// format's `color-standard` and `color-range` (`MediaFormat`'s numbers); what it doesn't
+/// say is as IDN video is by default: BT.709, limited.
+pub fn colours_of(standard: Option<i32>, range: Option<i32>) -> (Matrix, bool) {
+    let matrix = match standard {
+        // (COLOR_STANDARD_BT601_PAL, COLOR_STANDARD_BT601_NTSC.)
+        Some(2 | 4) => Matrix::Bt601,
+        // (COLOR_STANDARD_BT2020.)
+        Some(6) => Matrix::Bt2020,
+        _ => Matrix::Bt709,
+    };
+    // (COLOR_RANGE_FULL.)
+    (matrix, range != Some(1))
+}
+
+/// A JPEG `width` pixels wide (at most the picture's) of a 4:2:0 picture whose colours are
+/// `colours` ([`colours_of`]).
+pub fn jpeg_420(picture: &Planes420, colours: (Matrix, bool), width: u32) -> Vec<u8> {
+    let (w, h, y, u, v) = picture;
+    let (w, h) = (*w, *h);
+    let (matrix, limited) = colours;
     let tw = (width as usize).clamp(16, w.max(16)).min(w.max(1));
     let th = ((h * tw) / w.max(1)).max(1);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
@@ -76,7 +96,8 @@ pub fn jpeg_420(w: usize, h: usize, y: &[u8], u: &[u8], v: &[u8], width: u32) ->
             y: &ty,
             cb: &tu,
             cr: &tv,
-            limited: true,
+            limited,
+            matrix,
             sampling: idn_common::jpeg::Sampling::S420,
         },
         80,
@@ -92,10 +113,21 @@ mod tests {
         let (w, h) = (64, 36);
         let y = vec![128u8; w * h];
         let c = vec![128u8; (w / 2) * (h / 2)];
-        let j = jpeg_420(w, h, &y, &c, &c, 32);
+        let p = (w, h, y, c.clone(), c);
+        let sdr = colours_of(None, None);
+        let j = jpeg_420(&p, sdr, 32);
         assert_eq!(&j[..2], &[0xFF, 0xD8], "a JPEG");
         // Never wider than the picture.
-        assert!(!jpeg_420(w, h, &y, &c, &c, 4000).is_empty());
+        assert!(!jpeg_420(&p, sdr, 4000).is_empty());
+    }
+
+    #[test]
+    fn a_decoders_colours_are_as_it_says() {
+        assert_eq!(colours_of(None, None), (Matrix::Bt709, true));
+        assert_eq!(colours_of(Some(1), Some(2)), (Matrix::Bt709, true));
+        assert_eq!(colours_of(Some(2), Some(1)), (Matrix::Bt601, false));
+        assert_eq!(colours_of(Some(4), None), (Matrix::Bt601, true));
+        assert_eq!(colours_of(Some(6), Some(2)), (Matrix::Bt2020, true));
     }
 
     #[test]

@@ -294,6 +294,10 @@ impl Channel {
 
     /// Fetches file `id` from device `from` into `sink`, resuming after what the sink
     /// already holds (§E.12.5). `progress` gets (bytes held, total) as data arrives.
+    ///
+    /// An error that is the holder's last word ([`is_final_answer`](crate::fetch::is_final_answer))
+    /// is "no such file" (`NotFound`: none of the device's endpoints has it) or "refused"
+    /// (`PermissionDenied`). Any other, of whatever kind, is worth another try later.
     pub fn fetch(
         &self,
         from: &str,
@@ -359,7 +363,7 @@ impl Channel {
                 match r {
                     // (Not there: the next endpoint; a cut: the next, saying the cut if none
                     // has it.)
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && fetch::is_final_answer(&e) => {
                         last.get_or_insert(e);
                     }
                     Err(e) if is_closed(&e) => last = Some(e),
@@ -384,7 +388,7 @@ impl Channel {
         offers.retain(|_, (_, at, _)| at.elapsed() < OFFER_LIFE);
         offers.insert(id.to_owned(), (path.to_owned(), Instant::now(), ident));
         drop(offers);
-        let xml = file_element(&info).to_xml();
+        let xml = description(&info);
         // A device's endpoints in turn until one takes it (the Node's
         // refusal ended it, and a program beside it was never offered the file).
         self.request_any(to, "idn.file.push", xml.as_bytes(), timeout, true)

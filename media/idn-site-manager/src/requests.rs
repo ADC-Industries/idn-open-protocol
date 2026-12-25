@@ -238,7 +238,8 @@ impl State {
                 "service": "IDN Site Manager",
                 "api": "/api/v1/",
                 "events": "/api/v1/events",
-                "password_set": self.password().is_some(),
+                // (One that can't be read now is there all the same.)
+                "password_set": !matches!(crate::read_site_password_hash(&self.dir), Ok(None)),
                 "logged_in": logged_in,
             })
             .to_string(),
@@ -260,14 +261,17 @@ impl State {
         // its own limit only), as Voice's logins and the MQTT broker's count.
         // (Argon2: a few at once, so logins sent
         // together can't take the memory.)
-        let found = self.logins.check_as(r.peer, &name, || {
-            self.checks
-                .run_blocking(|| self.users.verify(&name, &pw, self.password().as_deref()))
-        });
+        let found = self
+            .logins
+            .check_in_turn(r.peer, Some(&name), &self.checks, || {
+                self.users
+                    .check_login(&name, &pw, || crate::read_site_password_hash(&self.dir))
+            });
         match found {
             Err(web::LoginRefused::TooMany) => {
                 Response::json_err("429 Too Many Requests", "too many tries; wait a minute")
             }
+            Err(web::LoginRefused::Busy) => Response::login_busy(),
             Ok((name, role)) => {
                 let sid = self.sessions.create_for(&name);
                 self.log(&format!(

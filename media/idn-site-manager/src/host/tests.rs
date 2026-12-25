@@ -62,7 +62,7 @@ fn a_site_manager_hosted_in_this_process() {
         pin: None,
     };
     let e = site.run("admin", &copy).unwrap_err();
-    assert!(e.text.contains("isn't reporting"), "{e}");
+    assert!(e.text.contains("no such machine"), "{e}");
     let tpl = SiteCommand::ApplyTemplate {
         name: "Booth".into(),
         to: vec!["cd".into()],
@@ -1708,6 +1708,64 @@ fn one_audit_with_the_link_component() {
     site.stop();
 }
 
+/// A link that can't start (its UDP port taken) takes nothing with it: the site's MQTT runs
+/// with the API, and the audit, the update manager's lines too, goes into the store's table.
+#[test]
+fn a_link_that_fails_to_start_leaves_mqtt_and_the_audit() {
+    let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dir = idn_common::testing::TempDir::new("idn-sm-link-failed");
+    let site = start(
+        Config {
+            dir: dir.to_path_buf(),
+            passphrase: None,
+            discovery_port: idn_common::testing::test_port(),
+            api_port: Some(0),
+            announce: false,
+            open_new_site: None,
+            password: None,
+            restored: false,
+            host: None,
+            node: None,
+            voice: false,
+            messaging: None,
+            programs_dir: None,
+            log_name: None,
+            link: Some(LinkComponent {
+                http: "127.0.0.1:0".parse().unwrap(),
+                api_key: "test-key-0123456789abcdef0123456789".into(),
+                server: crate::link::server::Config {
+                    door: crate::link::server::Door::Own(taken.local_addr().unwrap()),
+                    ..Default::default()
+                },
+            }),
+        },
+        |_| {},
+    )
+    .expect("the site starts without its link");
+    assert!(site.link_error().is_some() && site.link().is_none());
+    use crate::typed::SiteCommand;
+    let mqtt = SiteCommand::Mqtt {
+        on: Some(false),
+        listen: None,
+    };
+    site.run("admin", &mqtt).expect("the broker is there");
+    let state = site.state_of_tests();
+    state.updates.set_release_keys(&[], "admin").unwrap();
+    let audit = state.users.audit_log(50);
+    for action in ["mqtt", "release.keys"] {
+        let line = audit.iter().find(|e| {
+            e["action"]
+                .as_str()
+                .is_some_and(|a| a.rsplit('/').next() == Some(action))
+        });
+        let line = line.unwrap_or_else(|| panic!("{action} is audited: {audit:?}"));
+        assert!(line["seq"].as_u64().is_some(), "in the table: {line}");
+    }
+    assert!(!dir.join(crate::users::AUDIT_FILE).exists());
+    drop(state);
+    site.stop();
+}
+
 /// A Site Manager with the link component and the LAN API, for the tests below.
 fn with_link(name: &str) -> (idn_common::testing::TempDir, Handle) {
     let dir = idn_common::testing::TempDir::new(name);
@@ -2607,6 +2665,18 @@ fn a_changed_start_password_withdraws_the_admins_tokens() {
     );
     let hash = crate::site_password_hash(&dir).expect("set");
     assert!(idn_web::verify_password(&hash, "second-password"));
+    // One stored that can't be read (a link to itself) is replaced, the tokens withdrawn.
+    #[cfg(unix)]
+    {
+        clear();
+        let file = dir.join(idn_web::SITE_PASSWORD_FILE);
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(idn_web::SITE_PASSWORD_FILE, &file).unwrap();
+        start_settings(&cfg("second-password"), &a, &store, &say);
+        let hash = crate::site_password_hash(&dir).expect("set again");
+        assert!(idn_web::verify_password(&hash, "second-password"));
+        assert!(admin_nb().is_some(), "the tokens withdrawn");
+    }
 }
 
 /// The site password reset while the Site Manager is stopped (the `admin-password`
@@ -2791,6 +2861,57 @@ impl idn_open_protocol::trust::OptionsStore for RefusingOptions {
         *self.kept.lock_ok() = Some(doc.clone());
         Ok(())
     }
+}
+
+/// One look at a password file that can't be read changes nothing: nobody signed out, no
+/// token withdrawn, then or when it reads again.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_password_file_signs_nobody_out() {
+    use idn_open_protocol::trust::token;
+    let dir = idn_common::testing::TempDir::new("idn-sm-host-password-unreadable");
+    std::fs::create_dir_all(dir.path()).unwrap();
+    crate::set_password(&dir, "first-password").unwrap();
+    let site = start(
+        Config {
+            dir: dir.to_path_buf(),
+            passphrase: None,
+            discovery_port: idn_common::testing::test_port(),
+            api_port: Some(idn_common::testing::test_port()),
+            announce: false,
+            open_new_site: None,
+            password: None,
+            restored: false,
+            host: None,
+            node: None,
+            voice: false,
+            messaging: None,
+            programs_dir: None,
+            log_name: None,
+            link: None,
+        },
+        |_| {},
+    )
+    .expect("it starts");
+    let nb = || token::not_before(&site.authority().options(), "", crate::users::ADMIN);
+    let state = &site.api.as_ref().expect("its API serves").state;
+    let session = state.sessions.create_for(crate::users::ADMIN);
+    // Each put in place in one step (the panel's own look never finds no file): a link
+    // to itself, which can't be read; then the file again.
+    let file = dir.join(crate::PASSWORD_FILE);
+    let (copy, link) = (dir.join("password-copy"), dir.join("password-link"));
+    std::fs::copy(&file, &copy).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    std::fs::rename(&link, &file).unwrap();
+    state.sessions_follow_password();
+    state.follow_command_line();
+    assert!(state.sessions.valid(Some(&session)));
+    assert_eq!(nb(), None);
+    std::fs::rename(&copy, &file).unwrap();
+    state.sessions_follow_password();
+    state.follow_command_line();
+    assert!(state.sessions.valid(Some(&session)));
+    assert_eq!(nb(), None);
 }
 
 /// A password reset while the panel runs whose withdrawal of the administrator's tokens

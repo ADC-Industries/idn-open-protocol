@@ -27,11 +27,12 @@
 //! decides what it accepts ([`Peer`] says who sent it). Received files go wherever the
 //! application decides ([`FileSink`]; [`PathSink`] keeps them as plain files).
 
+// (The statuses are a request's too, §E.12.4.)
+use crate::fetch::{self, ST_CHANGED, ST_ERROR, ST_OK, ST_REFUSED, ST_UNKNOWN};
 use crate::trust::{DirEntry, Enrollment};
 use crate::xml::Element;
 use idn_common::sync::LockOk as _;
 use quinn::congestion::{Controller, ControllerFactory};
-use sha2::Digest;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, Write};
 use std::net::Ipv4Addr;
@@ -66,12 +67,6 @@ const MAX_TRANSFERS: usize = 16;
 const OP_MESSAGE: u8 = 1;
 const OP_REQUEST: u8 = 2;
 const OP_FETCH: u8 = 3;
-/// Reply status (§E.12.4–E.12.5).
-const ST_OK: u8 = 0;
-const ST_ERROR: u8 = 1;
-const ST_UNKNOWN: u8 = 2;
-const ST_REFUSED: u8 = 3;
-const ST_CHANGED: u8 = 4;
 /// Connections with no stream for this long are closed (§E.12.3).
 const IDLE_CLOSE: Duration = Duration::from_secs(300);
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
@@ -140,8 +135,9 @@ pub trait FileSink: Send {
     }
     /// The next bytes, following what is held.
     fn write(&mut self, data: &[u8]) -> io::Result<()>;
-    /// All bytes are there. Check `info.version` (SHA-256 of the whole file) and make the
-    /// file available; an error means the transfer failed.
+    /// All bytes are there (none were written for an empty file). Check `info.version`
+    /// (SHA-256 of the whole file) and make the file available; an error means the transfer
+    /// failed. The holder hears that the file was taken only after this returned `Ok`.
     fn finish(&mut self, info: &FileInfo) -> io::Result<()>;
 }
 
@@ -214,7 +210,9 @@ pub enum Served {
         /// The file's size.
         size: u64,
     },
-    /// The peer read the whole file (`size` bytes) to its end, acknowledged.
+    /// The peer took the whole file (`size` bytes): it checked the file and has it in its
+    /// place. (One of an earlier version says less: over QUIC only that every byte and the
+    /// end arrived there, over TCP that it read them.)
     Done {
         /// The file's size.
         size: u64,
@@ -276,8 +274,9 @@ pub struct ChannelConfig {
 
 /// [`ChannelConfig::stall`] by default.
 pub const STALL_DEFAULT: Duration = Duration::from_secs(60);
-/// How long a fetcher waits for the holder's answer: longer than a stall, as the holder
-/// may first hash a large file it hasn't served before (§E.12.8).
+/// How long a fetcher waits for the holder's answer, and a holder for the word that the
+/// file was taken: longer than a stall, as the other side may first hash a large file
+/// (one it hasn't served before; the one it just got) (§E.12.8).
 const FETCH_ANSWER_WAIT: Duration = Duration::from_secs(600);
 
 /// The shortest and longest [`ChannelConfig::tcp_retry`].

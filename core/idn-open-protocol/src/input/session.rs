@@ -216,7 +216,7 @@ impl Worker {
         }
         // Said to the next one, for its resume (§E.4).
         if let Some(i) = self.session.peer_instance.take() {
-            self.resume_from = Some(i);
+            self.finding.resume_from = Some(i);
         }
         if same_source {
             std::mem::swap(&mut next.source, &mut self.session.source);

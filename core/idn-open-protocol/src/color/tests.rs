@@ -847,3 +847,180 @@ fn the_cpu_tone_map_is_near_the_exact_sums() {
         }
     }
 }
+
+/// Planes made in memory other, larger pictures left are the same whatever was there:
+/// every layout, odd sizes, with and without the source's alpha.
+#[test]
+fn planes_in_memory_used_again_leave_no_trace() {
+    for (w, h) in [(640usize, 480usize), (643, 449)] {
+        let rgba: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+        for fourcc in [
+            Fourcc::Shq0,
+            Fourcc::Shq2,
+            Fourcc::Shq4,
+            Fourcc::Shq7,
+            Fourcc::Shq9,
+        ] {
+            for alpha in [
+                AlphaMode::Opaque,
+                AlphaMode::Straight,
+                AlphaMode::Premultiplied,
+            ] {
+                let planes = |left: u8| {
+                    // (What was kept before is taken out first.)
+                    (0..8).for_each(|_| drop(Plane::buffer(1)));
+                    for _ in 0..4 {
+                        Plane {
+                            width: 1 << 20,
+                            height: 1,
+                            data: vec![left; 1 << 20],
+                        }
+                        .recycle();
+                    }
+                    rgba_to_planes(&rgba, w, h, w * 4, fourcc, alpha, &ColorConfig::default())
+                };
+                assert!(
+                    planes(0x5a) == planes(0xa5),
+                    "{fourcc:?} {w}x{h} {alpha:?}: a sample left unwritten"
+                );
+            }
+        }
+    }
+}
+
+/// The HDR conversion written out in one piece, a pixel at a time: what the shared rows
+/// must give, to the bit, for every way alpha goes.
+fn hdr_reference(
+    planes: &[Plane],
+    width: usize,
+    height: usize,
+    out_alpha: AlphaMode,
+    cfg: &ColorConfig,
+) -> Vec<u8> {
+    let tm = ToneMap::get(cfg.transfer, cfg.sdr_white_nits);
+    let (kr, kb) = cfg.matrix.kr_kb();
+    let kg = 1.0 - kr - kb;
+    let (ys, cs, yo) = if cfg.limited {
+        (1.0 / 219.0, 1.0 / 224.0, 16)
+    } else {
+        (1.0 / 255.0, 1.0 / 255.0, 0)
+    };
+    let f = |v: f64| (v * (1u32 << 24) as f64).round() as i32;
+    let (ky, kcr_r, kcb_g, kcr_g, kcb_b) = (
+        f(ys),
+        f(2.0 * (1.0 - kr) * cs),
+        f(-2.0 * (1.0 - kb) * kb / kg * cs),
+        f(-2.0 * (1.0 - kr) * kr / kg * cs),
+        f(2.0 * (1.0 - kb) * cs),
+    );
+    let (yp, cbp, crp) = (&planes[0], &planes[1], &planes[2]);
+    let (sx, sy) = (width.div_ceil(cbp.width), height.div_ceil(cbp.height));
+    let wire_premultiplied = cfg.wire_alpha == AlphaMode::Premultiplied;
+    let mut out = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let c = (y / sy).min(cbp.height - 1) * cbp.width + (x / sx).min(cbp.width - 1);
+            let yv = (yp.data[y * yp.width + x] as i32 - yo) * ky;
+            let (cb, cr) = (cbp.data[c] as i32 - 128, crp.data[c] as i32 - 128);
+            let mut l = [
+                yv + kcr_r * cr,
+                yv + kcb_g * cb + kcr_g * cr,
+                yv + kcb_b * cb,
+            ]
+            .map(|v| tm.linear(v));
+            if cfg.transfer == Transfer::Hlg {
+                let gain = tm.gain((67 * l[0] + 174 * l[1] + 15 * l[2]) >> 8) as i64;
+                l = l.map(|v| ((v as i64 * gain) >> 8).min(8 << 16) as i32);
+            }
+            if cfg.primaries == Primaries::Bt2020 {
+                l = BT2020_TO_709.map(|m| (m[0] * l[0] + m[1] * l[1] + m[2] * l[2]) >> 11);
+            }
+            let mut px = l.map(|v| tm.encode(v) as u32);
+            let mut a = 255;
+            if let Some(ap) = planes.get(3).filter(|_| out_alpha != AlphaMode::Opaque) {
+                a = ap.data[y * ap.width + x] as u32;
+                px = match (wire_premultiplied, out_alpha) {
+                    (false, AlphaMode::Premultiplied) => px.map(|v| (v * a + 127) / 255),
+                    (true, AlphaMode::Straight) => {
+                        px.map(|v| (v * 255 + a / 2).checked_div(a).map_or(0, |v| v.min(255)))
+                    }
+                    _ => px,
+                };
+            }
+            out.extend(px.into_iter().chain([a]).map(|v| v as u8));
+        }
+    }
+    out
+}
+
+/// HDR pictures with an alpha plane: every way alpha travels and is asked for, every
+/// transfer, range and shape, against the conversion written out; then a few pixels worked
+/// out by hand.
+#[test]
+fn hdr_pictures_keep_their_alpha() {
+    for (w, h, cw, ch) in HDR_TEST_SHAPES {
+        let mut planes = hdr_test_picture(w, h, cw, ch);
+        planes.push(Plane {
+            width: w,
+            height: h,
+            data: (0..w * h).map(|i| (i * 31 % 256) as u8).collect(),
+        });
+        for cfg in hdr_test_configs() {
+            for wire_alpha in [AlphaMode::Straight, AlphaMode::Premultiplied] {
+                let cfg = ColorConfig { wire_alpha, ..cfg };
+                for out in [
+                    AlphaMode::Opaque,
+                    AlphaMode::Straight,
+                    AlphaMode::Premultiplied,
+                ] {
+                    assert!(
+                        planes_to_rgba(&planes, w, h, out, &cfg)
+                            == hdr_reference(&planes, w, h, out, &cfg),
+                        "{cfg:?} to {out:?}, {w}×{h}"
+                    );
+                }
+            }
+        }
+    }
+    // PQ's brightest (10 000 nits: clipped to white) and black, each half and not covered.
+    let plane = |width, data: &[u8]| Plane {
+        width,
+        height: 1,
+        data: data.to_vec(),
+    };
+    let planes = [
+        plane(4, &[235, 16, 235, 235]),
+        plane(2, &[128, 128]),
+        plane(2, &[128, 128]),
+        plane(4, &[128, 128, 0, 255]),
+    ];
+    let shown = |wire_alpha, out| {
+        let cfg = ColorConfig {
+            matrix: Matrix::Bt2020,
+            transfer: Transfer::Pq,
+            wire_alpha,
+            ..Default::default()
+        };
+        let rgba = planes_to_rgba(&planes, 4, 1, out, &cfg);
+        [0, 1, 2, 3].map(|i| (rgba[4 * i], rgba[4 * i + 3]))
+    };
+    use AlphaMode::{Opaque, Premultiplied, Straight};
+    assert_eq!(
+        shown(Straight, Opaque),
+        [(255, 255), (0, 255), (255, 255), (255, 255)]
+    );
+    assert_eq!(
+        shown(Straight, Straight),
+        [(255, 128), (0, 128), (255, 0), (255, 255)]
+    );
+    // (255 · 128 + 127) / 255 = 128.
+    assert_eq!(
+        shown(Straight, Premultiplied),
+        [(128, 128), (0, 128), (0, 0), (255, 255)]
+    );
+    // 255 · 255 / 128, at most 255; nothing to recover where nothing is covered.
+    assert_eq!(
+        shown(Premultiplied, Straight),
+        [(255, 128), (0, 128), (0, 0), (255, 255)]
+    );
+}

@@ -50,8 +50,8 @@ fn rd(i: u32) -> f32 {
     return f32((src[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu);
 }
 
-// (PQ_*, HLG_*, KR, KB come first, from idn_open_protocol::color::transfer::wgsl(): the
-// CPU's constants.)
+// (PQ_*, HLG_*, LIGHT_MOST, KR, KB come first, from
+// idn_open_protocol::color::transfer::wgsl(): the CPU's constants.)
 
 // x^y for x ≥ 0 (0 for 0: pow's own result there is undefined).
 fn pw(x: f32, y: f32) -> f32 {
@@ -68,10 +68,10 @@ fn linear(v: f32) -> f32 {
         }
         return (exp((s - HLG_C) / HLG_A) + HLG_B) / 12.0;
     }
-    // ST 2084 EOTF: nits, over the SDR white, capped at 8.0 as the CPU's table is.
+    // ST 2084 EOTF: nits, over the SDR white, capped as the CPU's table is.
     let p = pw(s, 1.0 / PQ_M2);
     let nits = pw(max(p - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * p), 1.0 / PQ_M1) * 10000.0;
-    return min(nits / job.kb.z, 8.0);
+    return min(nits / job.kb.z, LIGHT_MOST);
 }
 
 // Linear 0–1 → sRGB-encoded 8 bits, clipped.
@@ -101,8 +101,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if job.more.y == 1u {
         // Scene → display: L_w · Y_s^(γ−1) over the SDR white, Y_s on BT.2020's weights.
         let ys = clamp(KR * l.x + (1.0 - KR - KB) * l.y + KB * l.z, 0.0, 1.0);
-        let gain = 1000.0 * pw(ys, 0.2) / job.kb.z;
-        l = min(l * gain, vec3<f32>(8.0));
+        let gain = HLG_PEAK * pw(ys, HLG_OOTF_POWER) / job.kb.z;
+        l = min(l * gain, vec3<f32>(LIGHT_MOST));
     }
     if job.more.z == 1u {
         l = vec3<f32>(dot(job.m0.xyz, l), dot(job.m1.xyz, l), dot(job.m2.xyz, l));
@@ -179,13 +179,7 @@ fn job_bytes(planes: &[PlaneAt], (w, h): (u32, u32), out_row: u32, cfg: &ColorCo
     let (cw, ch) = (cbp.width.max(1), cbp.height.max(1));
     let (sx, sy) = (w.div_ceil(cw), h.div_ceil(ch));
     // The CPU's terms (`planes_to_rgba_hdr`): R′G′B′ 0–1 from 8-bit levels.
-    let (kr, kb) = cfg.matrix.kr_kb();
-    let kg = 1.0 - kr - kb;
-    let (ys, cs, yo) = if cfg.limited {
-        (1.0 / 219.0, 1.0 / 224.0, 16.0)
-    } else {
-        (1.0 / 255.0, 1.0 / 255.0, 0.0)
-    };
+    let t = cfg.rgb_terms(1.0);
     let mut u: Vec<u8> = Vec::with_capacity(144);
     let words = [
         yp.offset as u32,
@@ -208,14 +202,14 @@ fn job_bytes(planes: &[PlaneAt], (w, h): (u32, u32), out_row: u32, cfg: &ColorCo
     for x in words {
         u.extend_from_slice(&x.to_le_bytes());
     }
-    let m = crate::color::BT2020_TO_709.map(|r| r.map(|v| v as f64 / 2048.0));
+    let m = crate::color::transfer::m2020_709();
     let floats = [
-        ys,
-        yo,
-        2.0 * (1.0 - kr) * cs,
-        -2.0 * (1.0 - kb) * kb / kg * cs,
-        -2.0 * (1.0 - kr) * kr / kg * cs,
-        2.0 * (1.0 - kb) * cs,
+        t.y,
+        t.black,
+        t.cr_r,
+        t.cb_g,
+        t.cr_g,
+        t.cb_b,
         cfg.sdr_white_nits.max(1.0) as f64,
         0.0,
         m[0][0],

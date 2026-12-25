@@ -1,15 +1,43 @@
 //! Each message from the server: what the session learns from it (the token, the
 //! timings, the channels and their modes, the joins answered) and what it tells the app.
 
-use super::state::{Joining, Shared, State};
+use super::state::{Joining, Rejoin, Shared, State};
 use crate::LockOk as _;
 use crate::config::Latency;
 use crate::event::{Event, Talker};
 use crate::framing::AudioFrame;
-use crate::outbox::TalkId;
+use crate::outbox::{Cmd, TalkId};
+use idn_common::code::Code;
 use idn_voice_audio::reason;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// How often a channel's joining again on a fresh session is tried once more where the
+/// server refused it only for now ([`rejoin_wait`]); then it is forgotten.
+const REJOIN_TRIES: u32 = 4;
+/// The least wait before the first of these tries, the server being too busy to check the
+/// password (`busy`), and too many tries from this address or a full channel (`too_many`:
+/// the tries are counted over a minute). Each next wait is twice as long.
+const REJOIN_BUSY: Duration = Duration::from_secs(1);
+const REJOIN_TOO_MANY: Duration = Duration::from_secs(30);
+
+/// How long to wait before joining a channel again whose joining again was refused with
+/// `code`, for the `refused`th time (from 1): up to twice the least, so clients that all
+/// came back at once don't try at once again. None: not tried again.
+fn rejoin_wait(code: Option<&str>, refused: u32) -> Option<Duration> {
+    let first = match code? {
+        c if c == Code::Busy.as_str() => REJOIN_BUSY,
+        c if c == Code::TooMany.as_str() => REJOIN_TOO_MANY,
+        _ => return None,
+    };
+    if !(1..=REJOIN_TRIES).contains(&refused) {
+        return None;
+    }
+    let least = first * 2u32.pow(refused - 1);
+    Some(idn_nat::upgrade::spread(least, least))
+}
 
 impl Shared {
     /// `latency` and `frame_ms` of a `hello` or `settings` message, where given: the
@@ -58,7 +86,64 @@ impl Shared {
             && !j.cancelled
         {
             st.joined.insert(channel, j.cmd);
+            st.rejoining.retain(|r| r.channel != channel);
         }
+    }
+
+    /// The server refused a join of `channel` (no such channel, a wrong password, no
+    /// right, no room now): the oldest pending of it taken out, not remembered. One the
+    /// library joined again on a fresh session, refused only for now, is tried again
+    /// after a wait. (Every client of a site coming back at once, some were refused as
+    /// busy and stayed out of their channel for good.)
+    fn join_refused(&self, channel: u32, code: Option<&str>) {
+        let mut st = self.state.lock_ok();
+        let Some(j) = Self::answered(&mut st, channel) else {
+            return;
+        };
+        // (Left since, or in it by another join meanwhile.)
+        if j.cancelled || st.joined.contains_key(&channel) {
+            return;
+        }
+        let Some(refused) = j.again.map(|n| n + 1) else {
+            return;
+        };
+        if let Some(wait) = rejoin_wait(code, refused) {
+            st.rejoining.retain(|r| r.channel != channel);
+            st.rejoining.push(Rejoin {
+                channel,
+                cmd: j.cmd,
+                refused,
+                at: Instant::now() + wait,
+            });
+        }
+    }
+
+    /// When the next channel refused for now is to be joined again.
+    pub(super) fn rejoin_at(&self) -> Option<Instant> {
+        self.state.lock_ok().rejoining.iter().map(|r| r.at).min()
+    }
+
+    /// The channels whose wait is over at `now` joined again.
+    pub(super) fn rejoin_due(&self, now: Instant) {
+        // (The outbox's lock first, as everywhere.)
+        let mut ob = self.outbox.lock_ok();
+        let mut st = self.state.lock_ok();
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut st.rejoining)
+            .into_iter()
+            .partition(|r| r.at <= now);
+        st.rejoining = later;
+        for r in due {
+            ob.push_cmd(Cmd::new(r.cmd.clone()));
+            st.joining.push_back(Joining {
+                channel: r.channel,
+                cmd: r.cmd,
+                cancelled: false,
+                again: Some(r.refused),
+            });
+        }
+        drop(st);
+        drop(ob);
+        self.out_ready.notify_one();
     }
 
     /// The oldest join of `channel` not yet answered, taken out: the one an answer naming
@@ -76,13 +161,15 @@ impl Shared {
         };
         let listed: BTreeSet<u64> = list.iter().filter_map(|c| c["id"].as_u64()).collect();
         st.joined.retain(|c, _| listed.contains(&u64::from(*c)));
+        st.rejoining
+            .retain(|r| listed.contains(&u64::from(r.channel)));
     }
 
     /// The joins a session's `hello` asks for, put in front of the outbox (`fresh`: a new
-    /// session, in no channel). A fresh session joins again every channel remembered and
-    /// every join pending that no longer waits in the outbox (sent, its answer lost with
-    /// the connection), each once, all pending again until answered; one waiting is sent
-    /// in its turn. A resumed one kept its channels (`hello`'s `joined`): those it no
+    /// session, in no channel). A fresh session joins again every channel remembered (one
+    /// refused for now and waiting for its next try too) and every join pending that no
+    /// longer waits in the outbox (sent, its answer lost with the connection), each once,
+    /// all pending again until answered; one waiting is sent in its turn. A resumed one kept its channels (`hello`'s `joined`): those it no
     /// longer has are forgotten, and a join pending that it has and that no longer
     /// waits is remembered.
     fn rejoin(&self, v: &Value, fresh: bool) {
@@ -98,19 +185,27 @@ impl Shared {
             // among them) taken out: the channels still meant are joined again once each,
             // in front of the held talk; a join the server refused meanwhile is not.
             ob.take_cmds(|c| serde_json::from_str::<Value>(c).is_ok_and(|v| v["t"] == "join"));
-            let joined = std::mem::take(&mut st.joined);
+            // (Each counted afresh: how often it was refused for now on this session. The
+            // app's own join not yet answered stays its own.)
+            let joined = std::mem::take(&mut st.joined)
+                .into_iter()
+                .map(|(channel, cmd)| (channel, cmd, Some(0)));
+            let waiting = std::mem::take(&mut st.rejoining)
+                .into_iter()
+                .map(|r| (r.channel, r.cmd, Some(0)));
             // (A join the app left since: not joined again.)
             let joining = std::mem::take(&mut st.joining)
                 .into_iter()
                 .filter(|j| !j.cancelled)
-                .map(|j| (j.channel, j.cmd));
+                .map(|j| (j.channel, j.cmd, j.again.map(|_| 0)));
             let mut again: VecDeque<Joining> = VecDeque::new();
-            for (channel, cmd) in joined.into_iter().chain(joining) {
+            for (channel, cmd, tries) in joined.chain(waiting).chain(joining) {
                 if shown(channel) && !again.iter().any(|a| a.channel == channel) {
                     again.push_back(Joining {
                         channel,
                         cmd,
                         cancelled: false,
+                        again: tries,
                     });
                 }
             }
@@ -134,6 +229,13 @@ impl Shared {
         } else if let Some(list) = v["joined"].as_array() {
             let has: BTreeSet<u64> = list.iter().filter_map(|j| j["channel"].as_u64()).collect();
             st.joined.retain(|c, _| has.contains(&u64::from(*c)));
+            for r in std::mem::take(&mut st.rejoining) {
+                if has.contains(&u64::from(r.channel)) {
+                    st.joined.insert(r.channel, r.cmd);
+                } else {
+                    st.rejoining.push(r);
+                }
+            }
             let joining = std::mem::take(&mut st.joining);
             for j in joining {
                 // (Still waiting to go: its answer comes in its turn.)
@@ -467,16 +569,18 @@ impl Shared {
                         self.talk_ended(t);
                     }
                 }
-                // A join refused (no such channel, a wrong password, no right): the
-                // oldest pending of the channel it names, not joined again.
+                let code = v["code"].as_str().map(str::to_owned);
+                let channel = v["channel"].as_u64().and_then(|c| u32::try_from(c).ok());
                 if what.as_deref() == Some("join")
-                    && let Some(c) = v["channel"].as_u64().and_then(|c| u32::try_from(c).ok())
+                    && let Some(c) = channel
                 {
-                    Self::answered(&mut self.state.lock_ok(), c);
+                    self.join_refused(c, code.as_deref());
                 }
                 self.emit(Event::Error {
                     what,
                     error: v["error"].as_str().unwrap_or_default().to_owned(),
+                    code,
+                    channel,
                 });
             }
             "channels" => {

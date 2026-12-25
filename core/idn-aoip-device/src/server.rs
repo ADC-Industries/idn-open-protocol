@@ -580,7 +580,9 @@ impl Server {
         self.mdns.lock_ok().take();
         // Each wakes within its read timeout (the heartbeat's second at most).
         let me = std::thread::current().id();
-        for t in std::mem::take(&mut *self.threads.lock_ok()) {
+        // (Taken out first: the lock is free while they are waited for.)
+        let threads = std::mem::take(&mut *self.threads.lock_ok());
+        for t in threads {
             if t.thread().id() != me {
                 let _ = t.join();
             }

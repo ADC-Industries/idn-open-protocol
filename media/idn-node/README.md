@@ -256,7 +256,7 @@ one line (docs/WINDOWS-COMPONENTS.md section 12):
 
 ```
 idn-node service install
-idn-node join --token IDNJ1-…          (an enrolment token; or join CODE)
+idn-node join --token IDNJ1-…          (an enrolment token, or - or @FILE; or join CODE)
 idn-node secret set sql_password --stdin
 idn-node module set plc plc.toml       (modules/plc.toml, checked first)
 idn-node module on plc

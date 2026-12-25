@@ -67,8 +67,9 @@ use support::make_gpu;
 use support::{
     EXTRA_OUTPUTS, MONITOR_OUTPUT, MULTIVIEW_OUTPUT, PREVIEW_OUTPUT, bump, complete, complete_mix,
     data_row, effective_scenes, fed_output_config, filter_time, filtered, gpu_pictures,
-    heard_lately, multiview_every, multiview_rate, output_config, redraw_title, resolve_bus,
-    resolve_with, row_value, run_event, shown, slide_action_name, stinger_of, to_planes,
+    heard_lately, multiview_every, multiview_rate, output_config, put_on_preview, put_on_program,
+    redraw_title, resolve_bus, resolve_with, row_value, run_event, set_ftb, shown,
+    slide_action_name, stinger_of, to_planes,
 };
 pub use types::{
     AudioSource, FileStamp, InputName, PictureLoader, SlideAction, Slideshow, Source, Stinger,
@@ -164,6 +165,11 @@ pub struct SwitcherConfig {
     /// on program and preview comes back if the next start comes within this; after any
     /// other start the program is black. Default 60 s.
     pub restart_within: Duration,
+    /// For the switcher service: a cue's web request or OSC message may go to this machine
+    /// itself (`idn-switcher --local-cue-web`: a presentation program on the same PC). Off
+    /// by default: any API client that may change the show could otherwise send requests to
+    /// this machine's own services.
+    pub local_cue_web: bool,
 }
 
 /// A virtual shot's move under way.
@@ -1102,10 +1108,7 @@ impl Drop for Switcher {
             s.wake_unused();
         }
         for s in slots {
-            let t = s.link.thread.lock_ok().take();
-            if let Some(t) = t {
-                let _ = t.join();
-            }
+            idn_common::worker::join_taken(&s.link.thread);
         }
     }
 }

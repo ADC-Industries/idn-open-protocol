@@ -212,8 +212,7 @@ impl Sink {
                 let seconds = plan.samples as f64 / f64::from(RATE) + 1.0;
                 let comments = chapter_comments(&plan.chapters(), seconds);
                 let serial = (crate::hub::now_ms() as u64 & 0xffff_ffff) as u32;
-                let (ogg, head) =
-                    crate::ogg::Writer::with_tags(serial, 1, crate::ogg::VENDOR, &comments);
+                let (ogg, head) = crate::ogg::writer(serial, 1, &comments);
                 let mut file = BufWriter::with_capacity(1 << 16, File::create(path)?);
                 file.write_all(&head)?;
                 Ok(Sink::Opus {

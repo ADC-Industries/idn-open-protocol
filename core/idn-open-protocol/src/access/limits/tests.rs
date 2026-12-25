@@ -145,20 +145,27 @@ fn a_login_whole_counts_checks_and_takes_back() {
     assert_eq!(t.check_as(a(9), "kit", || true), Err(LoginRefused::TooMany));
     // From async code: the same.
     let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .unwrap();
+    let checks = PasswordChecks::new(1);
     let l = Logins::new(LoginLimits {
         per_address: 1,
         ..LoginLimits::default()
     });
     rt.block_on(async {
-        assert_eq!(l.check_async(a(7), async { Some(1) }).await, Ok(1));
         assert_eq!(
-            l.check_as_async(a(7), "lee", async { false }).await,
+            l.check_in_turn_async(a(7), None, &checks, || Some(1)).await,
+            Ok(1)
+        );
+        assert_eq!(
+            l.check_in_turn_async(a(7), Some("lee"), &checks, || false)
+                .await,
             Err(LoginRefused::Wrong)
         );
         assert_eq!(
-            l.check_as_async(a(7), "lee", async { true }).await,
+            l.check_in_turn_async(a(7), Some("lee"), &checks, || true)
+                .await,
             Err(LoginRefused::TooMany)
         );
     });
@@ -435,13 +442,11 @@ fn a_full_queue_refuses_after_the_wait_and_counts_nothing() {
     // More tries than either limit: each refused unchecked, and taken back.
     for _ in 0..2 {
         let mut checked = false;
-        let r = l.check_as(ip, "sam", || {
-            checks.run_blocking(|| {
-                checked = true;
-                true
-            })
+        let r = l.check_in_turn(ip, Some("sam"), &checks, || {
+            checked = true;
+            true
         });
-        assert_eq!(r, Err(LoginRefused::TooMany));
+        assert_eq!(r, Err(LoginRefused::Busy));
         assert!(!checked, "checked without a turn");
     }
     assert!(since.elapsed() >= wait * 2, "each waited for a turn");
@@ -451,19 +456,16 @@ fn a_full_queue_refuses_after_the_wait_and_counts_nothing() {
         .enable_time()
         .build()
         .unwrap();
-    let r = rt.block_on(l.check_as_async(ip, "sam", checks.run(|| true)));
-    assert_eq!(r, Err(LoginRefused::TooMany));
+    let r = rt.block_on(l.check_in_turn_async(ip, Some("sam"), &checks, || true));
+    assert_eq!(r, Err(LoginRefused::Busy));
     assert_eq!(rt.block_on(checks.run(|| 1)), Err(NoCheck::Busy));
     assert!(l.failures.lock_ok().is_empty());
     // A turn free again: checked, and a wrong one counted.
     go.send(()).unwrap();
     held.join().unwrap();
+    assert_eq!(l.check_in_turn(ip, Some("sam"), &checks, || true), Ok(()));
     assert_eq!(
-        l.check_as(ip, "sam", || checks.run_blocking(|| true)),
-        Ok(())
-    );
-    assert_eq!(
-        l.check_as(ip, "sam", || checks.run_blocking(|| false)),
+        l.check_in_turn(ip, Some("sam"), &checks, || false),
         Err(LoginRefused::Wrong)
     );
     assert!(!l.allowed(ip));
@@ -489,12 +491,12 @@ fn a_check_that_fails_to_run_counts_nothing() {
         .build()
         .unwrap();
     for _ in 0..2 {
-        let r = l.check_as(ip, "sam", || checks.run_blocking(broken));
-        assert_eq!(r, Err(LoginRefused::TooMany));
-        let r = rt.block_on(l.check_as_async(ip, "sam", checks.run(broken)));
-        assert_eq!(r, Err(LoginRefused::TooMany));
-        let r = rt.block_on(l.check_async(ip, checks.run(broken)));
-        assert_eq!(r, Err(LoginRefused::TooMany));
+        let r = l.check_in_turn(ip, Some("sam"), &checks, broken);
+        assert_eq!(r, Err(LoginRefused::Busy));
+        let r = rt.block_on(l.check_in_turn_async(ip, Some("sam"), &checks, broken));
+        assert_eq!(r, Err(LoginRefused::Busy));
+        let r = rt.block_on(l.check_in_turn_async(ip, None, &checks, broken));
+        assert_eq!(r, Err(LoginRefused::Busy));
     }
     assert!(l.failures.lock_ok().is_empty(), "nothing stays counted");
     assert_eq!(checks.run_blocking(|| 1), Ok(1));
@@ -511,4 +513,175 @@ fn two_parts_do_not_wait_for_each_other() {
     go.send(()).unwrap();
     held.join().unwrap();
     assert_eq!(busy.run_blocking(|| 3), Ok(3));
+}
+
+/// More right logins at once from one address than its limit all get in: those over it wait
+/// for the others' checks. (They were refused as too many tries.)
+#[test]
+fn right_logins_at_once_wait_for_each_other() {
+    let l = Logins::new(LoginLimits {
+        per_address: 2,
+        ..LoginLimits::default()
+    });
+    let checks = PasswordChecks::new(4);
+    let ip = IpAddr::from([10, 0, 0, 1]);
+    let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let right = || {
+        let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+        most.fetch_max(n, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(20));
+        now.fetch_sub(1, Ordering::SeqCst);
+        true
+    };
+    std::thread::scope(|s| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| s.spawn(|| l.check_in_turn(ip, Some("sam"), &checks, right)))
+            .collect();
+        for t in threads {
+            assert_eq!(t.join().unwrap(), Ok(()));
+        }
+    });
+    assert!(most.load(Ordering::SeqCst) <= 2, "past the address's limit");
+    assert!(l.failures.lock_ok().is_empty(), "nothing stays counted");
+    assert_eq!(l.line.held(), 0);
+    // From async code the same.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let one = || {
+            l.check_in_turn_async(ip, Some("sam"), &checks, || {
+                std::thread::sleep(Duration::from_millis(20));
+                true
+            })
+        };
+        let got = tokio::join!(one(), one(), one(), one());
+        assert_eq!(got, (Ok(()), Ok(()), Ok(()), Ok(())));
+    });
+    assert!(l.failures.lock_ok().is_empty());
+}
+
+/// Wrong tries sent at once, more than the limit: those that waited are refused unchecked
+/// once the checked ones have filled it.
+#[test]
+fn wrong_logins_at_once_still_lock_out() {
+    let l = Logins::new(LoginLimits {
+        per_address: 3,
+        ..LoginLimits::default()
+    });
+    let checks = PasswordChecks::new(4);
+    let ip = IpAddr::from([10, 0, 0, 1]);
+    let checked = AtomicUsize::new(0);
+    let wrong = || {
+        checked.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(20));
+        false
+    };
+    let got: Vec<_> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| s.spawn(|| l.check_in_turn(ip, None, &checks, wrong)))
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let many = got
+        .iter()
+        .filter(|r| **r == Err(LoginRefused::TooMany))
+        .count();
+    assert_eq!((checked.load(Ordering::SeqCst), many), (3, 5));
+    // Locked out: the right one too, at once.
+    assert_eq!(
+        l.check_in_turn(ip, None, &checks, || true),
+        Err(LoginRefused::TooMany)
+    );
+}
+
+/// The wait for another try's check is bounded in time and in number, and another part's
+/// sign-ins go on meanwhile.
+#[test]
+fn waiting_logins_are_bounded() {
+    let wait = Duration::from_millis(500);
+    let l = Logins::new(LoginLimits {
+        per_address: 1,
+        waiting: 1,
+        ..LoginLimits::default()
+    });
+    let checks = PasswordChecks::new(4).with_wait(wait);
+    let ip = IpAddr::from([10, 0, 0, 1]);
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (l, checks) = (&l, &checks);
+    // (`move`: a failed assertion drops the sender, so the held check ends.)
+    std::thread::scope(move |s| {
+        let first = s.spawn(move || {
+            l.check_in_turn(ip, None, checks, || {
+                started_tx.send(()).unwrap();
+                go_rx.recv().ok();
+                true
+            })
+        });
+        started_rx.recv().unwrap();
+        let since = Instant::now();
+        let second = s.spawn(move || l.check_in_turn(ip, None, checks, || true));
+        while l.line.held() == 0 && !second.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // One waits: another is refused without a wait, as one that may not wait is.
+        assert_eq!(
+            l.check_in_turn(ip, None, checks, || true),
+            Err(LoginRefused::Busy)
+        );
+        assert_eq!(l.check(ip, || true), Err(LoginRefused::Busy));
+        // Another address, and another part, aren't held up.
+        assert_eq!(
+            l.check_in_turn(IpAddr::from([10, 0, 0, 2]), None, checks, || true),
+            Ok(())
+        );
+        let part = Logins::default();
+        assert_eq!(
+            part.check_in_turn(ip, None, &PasswordChecks::new(1), || true),
+            Ok(())
+        );
+        // The one waiting is refused once its time is over.
+        assert_eq!(second.join().unwrap(), Err(LoginRefused::Busy));
+        assert!(since.elapsed() >= wait);
+        assert_eq!(l.line.held(), 0);
+        go_tx.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), Ok(()));
+    });
+    assert!(l.failures.lock_ok().is_empty(), "nothing stays counted");
+}
+
+/// A client gone before its turn came leaves nothing counted, nor a place in the line; one
+/// gone during its check counts as a failure.
+#[test]
+fn a_login_given_up_counts_only_once_checked() {
+    let checks = Arc::new(PasswordChecks::new(1));
+    let l = Logins::default();
+    let ip = IpAddr::from([10, 0, 0, 1]);
+    let short = Duration::from_millis(20);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let (go, held) = hold_a_turn(&checks);
+    rt.block_on(async {
+        let login = l.check_in_turn_async(ip, None, &checks, || true);
+        assert!(tokio::time::timeout(short, login).await.is_err());
+    });
+    assert!(l.failures.lock_ok().is_empty());
+    go.send(()).unwrap();
+    held.join().unwrap();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    rt.block_on(async {
+        let login = l.check_in_turn_async(ip, None, &checks, move || {
+            go_rx.recv().ok();
+            true
+        });
+        assert!(tokio::time::timeout(short, login).await.is_err());
+    });
+    go_tx.send(()).unwrap();
+    let f = l.failures.lock_ok();
+    let t = &f[&Key::Addr(ip)];
+    assert_eq!((t.failed.len(), t.checking), (1, 0));
 }

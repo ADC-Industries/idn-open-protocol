@@ -23,6 +23,8 @@ set -euo pipefail
 TAG="${1:?usage: scripts/release.sh TAG}"
 IMPL="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT="$(cd "$IMPL/.." && pwd)"
+# shellcheck source=sums.sh
+source "$IMPL/scripts/sums.sh"
 VER="$("$IMPL/scripts/workspace-version.sh" --check)"
 VT="$VER-$TAG"
 OUT="$ROOT/Releases/$VT"
@@ -57,7 +59,7 @@ else
   echo "release: no napi tarball for $VER ($NAPI): IDN_BUILD=$TAG scripts/build-napi.sh makes it" >&2
 fi
 rm -rf "$OUT/release"
-(cd "$OUT" && sha256sum -- * | grep -v ' SHA256SUMS$' > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS)
+sums "$OUT"
 # The assets alone: the napi tarball, the browser Voice library and the Android libraries, never the programs' zips.
 REL="$OUT/release"
 mkdir -p "$REL"
@@ -68,7 +70,7 @@ for f in "$OUT/$NAPI_NAME" "$OUT/$WEB_NAME" "$OUT/idn-android-$VT.aar" "$OUT/idn
   [ -f "$f" ] || { echo "release: no $f (scripts/package.sh --napi --android $TAG makes it)" >&2; exit 1; }
   cp "$f" "$REL/"
 done
-(cd "$REL" && sha256sum -- * > SHA256SUMS)
+sums "$REL"
 echo "release assets for v$VT in $REL:"
 (cd "$REL" && cut -c1-16,65- SHA256SUMS)
 echo

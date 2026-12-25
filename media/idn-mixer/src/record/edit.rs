@@ -13,7 +13,7 @@
 //! operations and the overlap rule ([`ops`]), and the history ([`history`]). [`Edit`]
 //! is a list open with its history, kept on the disk at each step.
 
-use super::moves::Store;
+use idn_library::recording::{NamedFiles, file_name_ok};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -31,21 +31,15 @@ pub mod warp;
 pub use history::{Delta, History, Step, Taken, Turn};
 pub use ops::{Op, Outcome, Refused, Ripple};
 
-/// A list's file: `edit.<name>.json` (the library's names for it, so it knows which of a
-/// recording's files a desk may put into it and which never leave their machine).
-const PREFIX: &str = idn_library::recording::EDIT_PREFIX;
-const SUFFIX: &str = idn_library::recording::EDIT_SUFFIX;
-/// Its history's file: `edit.<name>.undo.jsonl`.
-const UNDO_SUFFIX: &str = idn_library::recording::EDIT_UNDO_SUFFIX;
-/// Its lock's file, held by the desk that has it open: `edit.<name>.lock`.
-const LOCK_SUFFIX: &str = idn_library::recording::EDIT_LOCK_SUFFIX;
 /// Regions in one list, at most.
 pub const REGIONS_MAX: usize = 20_000;
-/// Markers in one list (the timeline's and the regions' together), at most.
-pub const MARKERS_MAX: usize = 2_000;
+/// Markers in one list (the timeline's and the regions' together), at most: as many as in
+/// a recording.
+pub const MARKERS_MAX: usize = super::markers::MARKERS_MAX;
 /// Lists of one recording, at most.
 pub const LISTS_MAX: usize = 32;
-/// A region's or a marker's name, at most (characters).
+/// A region's name, at most (characters); a marker's is as long as a recording's marker
+/// takes ([`super::markers::NAME_MAX`]).
 pub const NAME_MAX: usize = 80;
 /// A fade, at most (seconds).
 pub const FADE_MAX_SECS: u64 = 60;
@@ -54,9 +48,6 @@ pub const GAIN_MIN: f64 = -60.0;
 pub const GAIN_MAX: f64 = 24.0;
 /// A stretched region, at least (milliseconds): four of the stretcher's hops.
 pub const STRETCH_MIN_MS: u64 = 43;
-/// A list's file read, at most (bytes).
-const FILE_MAX: u64 = 64 << 20;
-
 /// A lane of a list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Lane {
@@ -174,8 +165,9 @@ pub struct Marker {
     pub at: u64,
     #[serde(default)]
     pub name: String,
+    /// Its colour (`#RGB` or `#RRGGBB`), by the name a recording's marker has it.
     #[serde(default)]
-    pub colour: Option<String>,
+    pub color: Option<String>,
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -424,31 +416,20 @@ impl EditList {
 
     /// The list `name` kept in folder `dir`: `None` when it has none of that name.
     pub fn load(dir: &Path, name: &str) -> io::Result<Option<EditList>> {
-        let file = list_file(name).ok_or_else(not_a_name)?;
-        match idn_common::fsutil::read_capped(&dir.join(file), FILE_MAX) {
-            Ok(b) => {
-                let mut l = EditList::parse(&String::from_utf8_lossy(&b))
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                // (The file's name is the list's: a copy made by hand keeps no old one.)
-                name.clone_into(&mut l.edit);
-                Ok(Some(l))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+        let Some(b) = NamedFiles::Edit.read(dir, name)? else {
+            return Ok(None);
+        };
+        let mut l = EditList::parse(&String::from_utf8_lossy(&b))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // (The file's name is the list's: a copy made by hand keeps no old one.)
+        name.clone_into(&mut l.edit);
+        Ok(Some(l))
     }
 
     /// Written whole into folder `dir` (made when it isn't there; through a temporary
     /// file), the file it replaces kept beside it as `.bak`.
     pub fn save(&self, dir: &Path) -> io::Result<()> {
-        let file = list_file(&self.edit).ok_or_else(not_a_name)?;
-        let path = dir.join(&file);
-        match std::fs::read(&path) {
-            Ok(old) => idn_common::fsutil::write_atomic(&dir.join(format!("{file}.bak")), &old)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir_all(dir)?,
-            Err(e) => return Err(e),
-        }
-        idn_common::fsutil::write_atomic(&path, self.text().as_bytes())
+        NamedFiles::Edit.save(dir, &self.edit, self.text().as_bytes())
     }
 
     /// The region `id`.
@@ -533,94 +514,46 @@ impl EditList {
     }
 }
 
-fn not_a_name() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, "not an edit list's name")
-}
-
-/// Whether `name` names a list: as a mix version's, 1–40 of `A–Z a–z 0–9 - _`.
-pub fn list_name_ok(name: &str) -> bool {
-    super::moves::version_name_ok(name)
-}
-
-/// The file of the list `name` in the folder that keeps it (`None`: not a name).
-pub fn list_file(name: &str) -> Option<String> {
-    list_name_ok(name).then(|| format!("{PREFIX}{name}{SUFFIX}"))
-}
-
-/// The file of the list `name`'s history.
-pub fn undo_file(name: &str) -> Option<String> {
-    list_name_ok(name).then(|| format!("{PREFIX}{name}{UNDO_SUFFIX}"))
-}
-
 /// The file of the list `name`'s lock, beside it: held by the desk that has it open.
 pub fn lock_file(name: &str) -> Option<String> {
-    list_name_ok(name).then(|| format!("{PREFIX}{name}{LOCK_SUFFIX}"))
+    use idn_library::recording::{EDIT_LOCK_SUFFIX, EDIT_PREFIX};
+    file_name_ok(name).then(|| format!("{EDIT_PREFIX}{name}{EDIT_LOCK_SUFFIX}"))
 }
 
-/// The lists kept in folder `dir` (a recording's, or a desk's local folder for one), by
-/// name.
-pub fn lists(dir: &Path) -> Vec<String> {
-    let mut out: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            let name = n.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
-            list_name_ok(name).then(|| name.to_owned())
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-/// A recording's lists as they are listed: `{"name", "store"}` each, those with the
-/// recording (in `dir`) and those in `local` (this desk's folder for it), by name.
-pub fn listing(dir: &Path, local: Option<&Path>) -> Vec<Value> {
-    let mut all: Vec<(String, Store)> = lists(dir)
-        .into_iter()
-        .map(|n| (n, Store::Library))
-        .collect();
-    if let Some(l) = local {
-        all.extend(lists(l).into_iter().map(|n| (n, Store::Local)));
+/// One list more in folder `dir`, refused with [`LISTS_MAX`] there already.
+fn room_for_one(dir: &Path) -> io::Result<()> {
+    if NamedFiles::Edit.names(dir).len() >= LISTS_MAX {
+        return Err(io::Error::other(format!(
+            "at most {LISTS_MAX} lists a recording"
+        )));
     }
-    all.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.name().cmp(b.1.name())));
-    all.into_iter()
-        .map(|(n, s)| json!({"name": n, "store": s.name()}))
-        .collect()
+    Ok(())
 }
 
-/// A list's files in a folder: the list, the one before it, its history.
-fn files_of(name: &str) -> Option<[String; 3]> {
-    let (file, undo) = (list_file(name)?, undo_file(name)?);
-    Some([file.clone(), format!("{file}.bak"), undo])
-}
-
-fn there(dir: &Path, name: &str) -> bool {
-    list_file(name).is_some_and(|f| dir.join(f).is_file())
-}
-
-fn taken() -> io::Error {
-    io::Error::new(io::ErrorKind::AlreadyExists, "a list of that name is there")
+/// The list `name` of folder `dir`, refused when it has none of that name.
+fn needed(dir: &Path, name: &str) -> io::Result<EditList> {
+    EditList::load(dir, name)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no list of that name"))
 }
 
 /// The list `from` in folder `dir` copied as `to` in folder `into` (its history is not:
 /// a copy starts its own). Refused (`AlreadyExists`) over a list of that name, and with
 /// [`LISTS_MAX`] lists there already.
 pub fn copy_list(dir: &Path, from: &str, into: &Path, to: &str) -> io::Result<()> {
-    let mut l = EditList::load(dir, from)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no list of that name"))?;
-    if list_file(to).is_none() {
-        return Err(not_a_name());
+    let mut l = needed(dir, from)?;
+    if !file_name_ok(to) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not an edit list's name",
+        ));
     }
-    if there(into, to) {
-        return Err(taken());
+    if NamedFiles::Edit.there(into, to) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "a list of that name is there",
+        ));
     }
-    if lists(into).len() >= LISTS_MAX {
-        return Err(io::Error::other(format!(
-            "at most {LISTS_MAX} lists a recording"
-        )));
-    }
+    room_for_one(into)?;
     to.clone_into(&mut l.edit);
     l.save(into)
 }
@@ -628,77 +561,9 @@ pub fn copy_list(dir: &Path, from: &str, into: &Path, to: &str) -> io::Result<()
 /// The list `from` in folder `dir` renamed `to`, its history with it. Refused
 /// (`AlreadyExists`) over a list of that name.
 pub fn rename_list(dir: &Path, from: &str, to: &str) -> io::Result<()> {
-    let (old, new) = (
-        files_of(from).ok_or_else(not_a_name)?,
-        files_of(to).ok_or_else(not_a_name)?,
-    );
-    let mut l = EditList::load(dir, from)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no list of that name"))?;
-    if there(dir, to) {
-        return Err(taken());
-    }
+    let mut l = needed(dir, from)?;
     to.clone_into(&mut l.edit);
-    idn_common::fsutil::write_atomic(&dir.join(&new[0]), l.text().as_bytes())?;
-    let _ = std::fs::remove_file(dir.join(&new[1]));
-    match std::fs::rename(dir.join(&old[2]), dir.join(&new[2])) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            let _ = std::fs::remove_file(dir.join(&new[0]));
-            return Err(e);
-        }
-        _ => {}
-    }
-    std::fs::remove_file(dir.join(&old[0]))?;
-    let _ = std::fs::remove_file(dir.join(&old[1]));
-    Ok(())
-}
-
-/// The list `name` removed from folder `dir`, its history and the one before it too.
-pub fn delete_list(dir: &Path, name: &str) -> io::Result<()> {
-    let files = files_of(name).ok_or_else(not_a_name)?;
-    std::fs::remove_file(dir.join(&files[0]))?;
-    for f in &files[1..] {
-        let _ = std::fs::remove_file(dir.join(f));
-    }
-    Ok(())
-}
-
-/// The list `name` moved with its history from folder `from` to folder `to` (between a
-/// recording's folder and a desk's local one). Refused (`AlreadyExists`) when `to` has
-/// a list of that name, unless `replace`: then the one replaced is kept there as
-/// `.bak`. An error leaves the list where it was.
-pub fn move_list(name: &str, from: &Path, to: &Path, replace: bool) -> io::Result<()> {
-    let files = files_of(name).ok_or_else(not_a_name)?;
-    let bytes = std::fs::read(from.join(&files[0]))?;
-    let replaced = match std::fs::read(to.join(&files[0])) {
-        Ok(_) if !replace => return Err(taken()),
-        Ok(old) => Some(old),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    std::fs::create_dir_all(to)?;
-    if let Some(old) = &replaced {
-        idn_common::fsutil::write_atomic(&to.join(&files[1]), old)?;
-    }
-    let undo = std::fs::read(from.join(&files[2])).ok();
-    match &undo {
-        Some(u) => idn_common::fsutil::write_atomic(&to.join(&files[2]), u)?,
-        None => {
-            let _ = std::fs::remove_file(to.join(&files[2]));
-        }
-    }
-    idn_common::fsutil::write_atomic(&to.join(&files[0]), &bytes)?;
-    if let Err(e) = std::fs::remove_file(from.join(&files[0])) {
-        // (Not in two places: the new copy taken back, the one replaced put back.)
-        let _ = match &replaced {
-            Some(old) => idn_common::fsutil::write_atomic(&to.join(&files[0]), old),
-            None => std::fs::remove_file(to.join(&files[0])),
-        };
-        return Err(e);
-    }
-    for f in &files[1..] {
-        let _ = std::fs::remove_file(from.join(f));
-    }
-    Ok(())
+    NamedFiles::Edit.rename(dir, from, to, l.text().as_bytes())
 }
 
 /// A list open with its history, in the folder that keeps it: each step is on the disk
@@ -758,11 +623,7 @@ impl Edit {
         let (list, new) = match EditList::load(dir, name)? {
             Some(l) => (l, false),
             None => {
-                if lists(dir).len() >= LISTS_MAX {
-                    return Err(io::Error::other(format!(
-                        "at most {LISTS_MAX} lists a recording"
-                    )));
-                }
+                room_for_one(dir)?;
                 (EditList::new(name, rate, g), true)
             }
         };
@@ -878,10 +739,7 @@ impl Edit {
         if let Err(e) = history.save(&self.dir, &work.edit) {
             // (The list's file before is the one its save kept beside it: given its name
             // again, which takes no room on the disk.)
-            let back = files_of(&work.edit).map_or_else(
-                || Err(not_a_name()),
-                |f| std::fs::rename(self.dir.join(&f[1]), self.dir.join(&f[0])),
-            );
+            let back = NamedFiles::Edit.unsave(&self.dir, &work.edit);
             return Err(Refused::io(match back {
                 Ok(()) => e,
                 Err(b) => {

@@ -20,16 +20,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+mod background;
 mod check;
 mod coming;
 mod from_copy;
+mod hashing;
 mod items;
 mod parts;
 mod previews;
 mod requests;
 mod uploads;
 
-pub use coming::{COMING, ComingCounts};
+pub use coming::{COMING, ComingCounts, NO_SUCH_ITEM};
 pub(crate) use items::entry_item;
 pub use items::read_catalog;
 use items::*;
@@ -114,7 +116,7 @@ pub struct LibraryServer {
     inbound: Inbound,
     /// The prober, its facts, the meta file's facts.
     pub(crate) known: Known,
-    /// The background thread, its stop, and its unwritten changes.
+    /// The background threads, their stop, and their unwritten changes.
     pub(crate) work: Work,
     /// Its folder as held in [`OPEN_DIRS`] (let go at the end of its `Drop`).
     held: PathBuf,
@@ -291,11 +293,18 @@ impl Drop for LibraryServer {
             &self.play.links_worker,
             &self.archive.worker,
         ] {
-            if let Some(w) = w.lock_ok().take()
-                && w.thread().id() != std::thread::current().id()
-            {
-                let _ = w.join();
-            }
+            idn_common::worker::join_taken(w);
+        }
+        // (The thread that reads the files too, but not for as long as a read of a share that
+        // is gone hangs: it only reads, and ends by itself once it can.)
+        let hasher = self.work.hasher.lock_ok().take();
+        if let Some(w) = hasher
+            && w.thread().id() != std::thread::current().id()
+            && !hashing::join_within(w, OPEN_WAIT)
+        {
+            idn_open_protocol::log::log(
+                "library: closed while a file was still being read (its disk doesn't answer)",
+            );
         }
         // What the background changed and hadn't written yet, and the journal folded
         // into the index's file.
@@ -311,6 +320,16 @@ impl Drop for LibraryServer {
         OPEN_DIRS.lock_ok().remove(&self.held);
         OPEN_DIRS_CHANGED.notify_all();
     }
+}
+
+/// `why` something of the library fails now (`None`: it doesn't), kept in `last`, and said in
+/// the log after `what` when it is news.
+fn say_once(last: &Mutex<Option<String>>, what: &str, why: Option<String>) {
+    let mut last = last.lock_ok();
+    if let Some(w) = why.as_ref().filter(|w| last.as_ref() != Some(*w)) {
+        idn_open_protocol::log::log(&format!("library: {what}{w}"));
+    }
+    *last = why;
 }
 
 /// A file name made safe for the library: [`super::safe_file_name`], and one the library
@@ -394,7 +413,9 @@ impl LibraryServer {
             ));
             ix.save_whole()?;
         }
-        let mut changed = ix.rescan();
+        // (Before the look: what a stop left in the trash unlisted.)
+        let mut changed = ix.take_in_aside_note();
+        changed |= ix.rescan();
         // Items a restore this program ended under was bringing back: listed as coming
         // then, not any more (told, for those that go by the changes).
         let ended: Vec<String> = ix
@@ -410,6 +431,7 @@ impl LibraryServer {
         if changed {
             ix.save()?;
         }
+        ix.forget_aside_note();
         let archive = crate::archive::Archive::new();
         let playback = Arc::new(crate::play::Playback::new(dir, archive.reads.clone()));
         let s = Arc::new(LibraryServer {
@@ -431,9 +453,16 @@ impl LibraryServer {
             work: Work {
                 stop: Arc::new(AtomicBool::new(false)),
                 worker: Mutex::new(None),
+                hasher: Mutex::new(None),
+                hashing: AtomicBool::new(true),
+                hash_failed: Mutex::new(BTreeMap::new()),
                 index_dirty: AtomicBool::new(false),
                 facts_dirty: AtomicBool::new(false),
                 saved_at: Mutex::new(Instant::now()),
+                save_error: Mutex::new(None),
+                folder_error: Mutex::new(None),
+                #[cfg(test)]
+                no_programs: AtomicBool::new(false),
             },
             held,
             admins: Mutex::new(None),
@@ -469,8 +498,14 @@ impl LibraryServer {
         let stop = s.work.stop.clone();
         let w = std::thread::Builder::new()
             .name("idn-library".into())
-            .spawn(move || background(weak, stop))?;
+            .spawn(move || background::run(weak, stop))?;
         *s.work.worker.lock_ok() = Some(w);
+        let weak = Arc::downgrade(&s);
+        let stop = s.work.stop.clone();
+        let w = std::thread::Builder::new()
+            .name("idn-library-hash".into())
+            .spawn(move || hashing::run(weak, stop))?;
+        *s.work.hasher.lock_ok() = Some(w);
         Ok(s)
     }
 
@@ -538,12 +573,28 @@ impl LibraryServer {
     }
 
     pub(crate) fn saved(&self, ix: &Index) {
+        self.saved_whether(ix);
+    }
+
+    /// [`saved`](Self::saved): whether it was written. When not, said in the log (once while
+    /// it stays so), and the background tries again every [`SAVE_EVERY`]. (It was left until
+    /// something else changed, and lost when nothing did.)
+    pub(crate) fn saved_whether(&self, ix: &Index) -> bool {
         self.work.index_dirty.store(false, Ordering::Relaxed);
         *self.work.saved_at.lock_ok() = Instant::now();
-        if let Err(e) = ix.save() {
-            idn_open_protocol::log::log(&format!("library: saving its index: {e}"));
+        let why = ix.save().err().map(|e| e.to_string());
+        let wrote = why.is_none();
+        if !wrote {
+            self.work.index_dirty.store(true, Ordering::Relaxed);
         }
+        say_once(&self.work.save_error, "saving its index: ", why);
         self.changed.notify_all();
+        wrote
+    }
+
+    /// Whether the index's last write failed: its files don't have what it says.
+    pub(crate) fn index_unsaved(&self) -> bool {
+        self.work.save_error.lock_ok().is_some()
     }
 
     /// A background change (a hash): told to waiters at once, written at most every
@@ -559,9 +610,15 @@ impl LibraryServer {
 
     /// The prober's facts written, if changed since.
     fn save_facts(&self) {
-        if !self.work.facts_dirty.swap(false, Ordering::Relaxed) {
+        if !self.work.facts_dirty.load(Ordering::Relaxed) {
             return;
         }
+        // (Not over those of another library, whose disk is mounted there now: kept until
+        // the folder is this one's again, or that library is taken in.)
+        if !self.index.lock_ok().folder_is_same() {
+            return;
+        }
+        self.work.facts_dirty.store(false, Ordering::Relaxed);
         let v: serde_json::Map<String, Value> = self
             .known
             .facts
@@ -578,7 +635,86 @@ impl LibraryServer {
     }
 
     /// The folder looked at again now (a file copied in by hand): whether anything changed.
+    ///
+    /// When the folder has another index than the one held (the library's disk was mounted
+    /// there after this opened), that library is taken in, in place of the one held; while
+    /// the index is gone from it (its disk is away), nothing changes.
     pub fn rescan(&self) -> bool {
+        let Some(another) = self.follow_folder() else {
+            return false;
+        };
+        let changed = self.look_again(another);
+        if another {
+            // What is kept beside the index is the other library's: read again.
+            self.thumbs.thumbs_recheck.store(true, Ordering::Relaxed);
+            if let Some(c) = self.previews.copies.get() {
+                self.previews.previews_replan.store(true, Ordering::Relaxed);
+                c.wake();
+            }
+            self.transcripts_tidy();
+        }
+        changed || another
+    }
+
+    /// The index and the facts read again when the folder has another library's now
+    /// ([`Index::folder_now`]): whether it had. `None`: the folder is out of reach, or its
+    /// index can't be read (said in the log once): not to be looked at.
+    fn follow_folder(&self) -> Option<bool> {
+        let out = |why: String| {
+            say_once(&self.work.folder_error, "", Some(why));
+            None
+        };
+        let is_another = |ix: &Index| match ix.folder_now() {
+            Ok(index::FolderNow::Same) => Ok(false),
+            Ok(index::FolderNow::Another) => Ok(true),
+            Ok(gone @ index::FolderNow::Gone) => Err(gone.refusal(&self.dir).unwrap_or_default()),
+            Err(e) => Err(e.to_string()),
+        };
+        match is_another(&self.index.lock_ok()) {
+            Ok(false) => {
+                *self.work.folder_error.lock_ok() = None;
+                return Some(false);
+            }
+            Ok(true) => {}
+            Err(why) => return out(why),
+        }
+        // (The facts locked before the index, as everywhere.)
+        let mut facts = self.known.facts.lock_ok();
+        let mut ix = self.index.lock_ok();
+        match is_another(&ix) {
+            Ok(true) => {}
+            // (Taken in meanwhile, by another look.)
+            Ok(false) => return Some(false),
+            Err(why) => return out(why),
+        }
+        let mut now = match ix.read_anew() {
+            Ok(now) => now,
+            Err(e) => {
+                return out(format!(
+                    "another index is in the library's folder now, and it can't be taken in: {e}"
+                ));
+            }
+        };
+        if let Some(place) = self.archive.place() {
+            now.place_unneeded(&place);
+        }
+        idn_open_protocol::log::log(&format!(
+            "library: {}: another index is in the library's folder now (a disk mounted there \
+             since the start?): taken in, {} items, in place of the one held, {} items",
+            self.dir.display(),
+            now.items.len(),
+            ix.items.len()
+        ));
+        *ix = now;
+        *facts = load_facts(&self.dir);
+        self.work.facts_dirty.store(false, Ordering::Relaxed);
+        *self.work.folder_error.lock_ok() = None;
+        Some(true)
+    }
+
+    /// [`rescan`](Self::rescan)'s look. `write`: the index is written though the look
+    /// changes nothing (one just taken in).
+    fn look_again(&self, write: bool) -> bool {
         // (The folders walked without the index held: a big library or a slow share
         // takes a while, and every request waits on the index.)
         let (dir, roots) = self.index.lock_ok().look_at();
@@ -592,6 +728,11 @@ impl LibraryServer {
         look.read_ends(ends);
         let back = self.read_at_archived(at_archived, &mut look);
         let mut ix = self.index.lock_ok();
+        // (Another disk there since the folder was looked at, or none: what was found says
+        // nothing of these items.)
+        if !ix.folder_is_same() {
+            return false;
+        }
         // (An archived item's own file put back by hand: the item is here again.)
         let back: Vec<_> = back
             .iter()
@@ -611,8 +752,8 @@ impl LibraryServer {
                 self.archive.jobs.lock_ok().tidy_at = None;
             }
         }
-        if changed {
-            self.saved(&ix);
+        if (changed || write) && self.saved_whether(&ix) && write {
+            ix.forget_aside_note();
         }
         changed
     }
@@ -863,286 +1004,6 @@ impl LibraryServer {
         e.used = now;
         // (Written with the background's changes, at most every few seconds.)
         self.touched(&ix);
-    }
-}
-
-/// The background work: the folder looked at again every [`RESCAN_EVERY`], new files
-/// hashed (at [`HASH_RATE`]), the trash emptied of what is past its days (hourly).
-fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
-    let mut last_scan = Instant::now();
-    let mut last_follow = Instant::now();
-    let mut last_purge: Option<Instant> = None;
-    let mut failed: BTreeMap<String, Instant> = BTreeMap::new();
-    // (Files whose ends couldn't be read, each as it was then: its size and time.)
-    let mut no_ends: BTreeMap<String, ((u64, u64), Instant)> = BTreeMap::new();
-    let mut no_names: std::collections::BTreeSet<String> = Default::default();
-    // (Files probed since the preview copies were last told: told once all are.)
-    let mut probed = false;
-    let mut probe_waits = make::ProbeWaits::default();
-    // (When the programs thumbnails need were last looked for.)
-    let mut thumbs_looked: Option<Instant> = None;
-    while !stop.load(Ordering::Relaxed) {
-        let Some(s) = lib.upgrade() else { return };
-        if last_scan.elapsed() >= RESCAN_EVERY {
-            // Recordings a killed desk left: their headers put right first, so the look
-            // takes in their whole length.
-            for line in crate::recording::finish_abandoned_in(&s.dir) {
-                idn_open_protocol::log::log(&format!("library: {line}"));
-            }
-            s.rescan();
-            last_scan = Instant::now();
-        }
-        // Other servers' changes on shares whose index is kept there.
-        if last_follow.elapsed() >= SHARES_FOLLOW_EVERY {
-            let mut ix = s.index.lock_ok();
-            if ix.follow_shares() {
-                s.saved(&ix);
-            }
-            drop(ix);
-            last_follow = Instant::now();
-        }
-        if last_purge.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) {
-            let mut ix = s.index.lock_ok();
-            let before = ix.trash().len();
-            ix.purge_trash();
-            if ix.trash().len() != before {
-                s.saved(&ix);
-            }
-            probe_waits.retain(|id| ix.known(id));
-            drop(ix);
-            s.drop_stale_facts();
-            // (Transcripts of items gone for good, or of their old bytes: removed.)
-            s.transcripts_tidy();
-            last_purge = Some(Instant::now());
-        }
-        // The ends of files with no SHA-256 first (outside the lock, at the same rate): a
-        // large library is soon known by them, long before all of it is hashed.
-        no_ends.retain(|_, (_, at)| at.elapsed() < HASH_RETRY);
-        let ends: Vec<_> = {
-            let ix = s.index.lock_ok();
-            ix.without_ends()
-                .filter(|(id, f)| no_ends.get(*id).is_none_or(|(at, _)| *at != f.at))
-                .take(ENDS_AT_ONCE)
-                .map(|(id, f)| (id.to_owned(), f))
-                .collect()
-        };
-        if !ends.is_empty() {
-            drop(s);
-            let mut read = Vec::new();
-            for (id, f) in ends {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                read.push((id, f.at, f.read()));
-                let bytes = f.at.0.min(2 * index::END_BYTES);
-                std::thread::sleep(Duration::from_secs_f64(bytes as f64 / HASH_RATE as f64));
-            }
-            let Some(s) = lib.upgrade() else { return };
-            let mut ix = s.index.lock_ok();
-            for (id, at, ends) in read {
-                match ends {
-                    Some(ends) => ix.set_ends(&id, at, ends),
-                    None => {
-                        no_ends.insert(id, (at, Instant::now()));
-                    }
-                }
-            }
-            s.touched(&ix);
-            continue;
-        }
-        // One file hashed at a time, outside the lock (one that couldn't be read is left
-        // a while, the others hashed meanwhile: no spinning on it).
-        failed.retain(|_, at: &mut Instant| at.elapsed() < HASH_RETRY);
-        // (While the library's files are checked against their items, the SHA-256s to be
-        // checked after a move wait for that: found wrong one at a time, a file is given a
-        // new id before the item it is has been taken from another.)
-        let checking = s.checking();
-        let next = {
-            let ix = s.index.lock_ok();
-            ix.unhashed().into_iter().find(|(id, _)| {
-                !failed.contains_key(id)
-                    && !(checking && ix.items.get(id).is_some_and(|e| e.sha256.is_some()))
-            })
-        };
-        if let Some((id, path)) = next {
-            let file = s.index.lock_ok().full(&path).unwrap_or_default();
-            let at = std::fs::metadata(&file)
-                .ok()
-                .map(|m| (m.len(), index::mtime_of(&m)));
-            let font = s.index.lock_ok().get(&id).is_some_and(|e| e.kind == "font");
-            drop(s);
-            let sha = at.and_then(|_| index::sha256_of_until(&file, HASH_RATE, &stop).ok());
-            // (A font's names read from its file with its hash.)
-            let names = if font && sha.is_some() {
-                crate::filekinds::font_names(&file)
-            } else {
-                None
-            };
-            let Some(s) = lib.upgrade() else { return };
-            match (at, sha) {
-                (Some(at), Some(sha)) => {
-                    let mut ix = s.index.lock_ok();
-                    ix.set_sha(&id, at, sha);
-                    if let Some(n) = names
-                        && let Some(e) = ix.items.get_mut(&id)
-                        && e.font.as_ref() != Some(&n)
-                    {
-                        e.font = Some(n);
-                        ix.note("changed", &id);
-                    }
-                    s.touched(&ix);
-                }
-                // Gone (the next look at the folder removes it), out of reach or
-                // unreadable: tried again later.
-                _ => {
-                    failed.insert(id, Instant::now());
-                }
-            }
-            continue;
-        }
-        // A font that has no names yet (one added before they were read at once): read
-        // from its file, one at a time, outside the lock. One that can't be read is not
-        // tried again while this runs.
-        let nameless = s
-            .index
-            .lock_ok()
-            .items()
-            .find(|e| {
-                e.kind == "font"
-                    && e.font.is_none()
-                    && e.archived.is_none()
-                    && !no_names.contains(&e.id)
-            })
-            .map(|e| (e.id.clone(), e.path.clone(), e.size, e.mtime));
-        if let Some((id, path, size, mtime)) = nameless {
-            let file = s.index.lock_ok().full(&path).unwrap_or_default();
-            match crate::filekinds::font_names(&file) {
-                Some(n) => {
-                    let mut ix = s.index.lock_ok();
-                    if let Some(e) = ix.items.get_mut(&id)
-                        && (e.size, e.mtime) == (size, mtime)
-                        && e.font.is_none()
-                    {
-                        e.font = Some(n);
-                        ix.note("changed", &id);
-                        s.touched(&ix);
-                    }
-                }
-                None => {
-                    no_names.insert(id);
-                }
-            }
-            continue;
-        }
-        // One file probed at a time (a host that reads facts), outside the locks. One whose
-        // `ffprobe` ran out of time (a slow share, a disk spinning up) waits, longer each
-        // time, rather than being kept without details.
-        let prober = s.known.prober.lock_ok().clone();
-        if let Some(p) = prober {
-            let todo = {
-                let facts = s.known.facts.lock_ok();
-                s.index
-                    .lock_ok()
-                    .items()
-                    .find(|e| {
-                        // (Only media is probed, and only what is in the folder.)
-                        matches!(e.kind.as_str(), "video" | "picture" | "sound")
-                            && e.archived.is_none()
-                            && facts
-                                .get(&e.id)
-                                .is_none_or(|(sz, mt, _)| (*sz, *mt) != (e.size, e.mtime))
-                            && !probe_waits.waiting(&e.id, (e.size, e.mtime))
-                    })
-                    .map(|e| (e.id.clone(), e.path.clone(), e.size, e.mtime))
-            };
-            if let Some((id, path, size, mtime)) = todo {
-                let file = s.index.lock_ok().full(&path).unwrap_or_default();
-                drop(s);
-                make::forget_probe_timeout();
-                let got = p(&file);
-                let timed_out = got.is_none() && make::probe_timed_out();
-                let Some(s) = lib.upgrade() else { return };
-                if timed_out {
-                    probe_waits.timed_out(&id, (size, mtime));
-                    continue;
-                }
-                probe_waits.probed(&id);
-                let f = got.unwrap_or(Value::Null);
-                {
-                    let mut facts = s.known.facts.lock_ok();
-                    // A preview copy and a thumbnail of the file as it was: gone (under
-                    // the same hold as a copy made here is put in place).
-                    if let Some((_, _, o)) = facts.insert(id.clone(), (size, mtime, f)) {
-                        forget_made_here(&s.dir, &id, &o);
-                    }
-                }
-                s.work.facts_dirty.store(true, Ordering::Relaxed);
-                // (Written with the index, at most every SAVE_EVERY.)
-                if s.work.saved_at.lock_ok().elapsed() >= SAVE_EVERY {
-                    s.save_facts();
-                }
-                let mut ix = s.index.lock_ok();
-                ix.note_changed(&id);
-                s.touched(&ix);
-                probed = true;
-                continue;
-            }
-        }
-        // One thumbnail made at a time once the files are probed (a host that makes them,
-        // [`LibraryServer::make_thumbnails`]), outside the locks; the programs looked for
-        // again every RESCAN_EVERY.
-        if s.thumbs.thumbs_on.load(Ordering::Relaxed) {
-            if s.thumbs.thumbs_recheck.swap(false, Ordering::Relaxed)
-                || thumbs_looked.is_none_or(|t| t.elapsed() >= RESCAN_EVERY)
-            {
-                thumbs_looked = Some(Instant::now());
-                let _ = s.thumbs_ready();
-            }
-            let next = if s.thumbs.thumbs_waiting.lock_ok().is_none() {
-                s.next_thumb()
-            } else {
-                None
-            };
-            if let Some(j) = next {
-                let to = super::thumb_file(&s.dir, &j.id);
-                let maker = s.thumbs.thumb_maker.lock_ok().clone();
-                drop(s);
-                let made = match maker {
-                    Some(m) => m(j.path.as_path(), j.kind, j.duration, to.as_path(), &stop),
-                    None => make::thumbnail(&j.path, j.kind, j.duration, &to, &stop),
-                };
-                let Some(s) = lib.upgrade() else { return };
-                // (Its program went away meanwhile: not kept as an item without one, but
-                // waited for as when it was missing from the start.)
-                if !made && s.thumbs_ready().is_err() {
-                    continue;
-                }
-                // (Stopped part way: made at the next start.)
-                if !stop.load(Ordering::Relaxed) {
-                    s.thumb_made(&j.id, j.file, made);
-                }
-                continue;
-            }
-        }
-        // Files probed: the preview copies made here planned again now, not at their next
-        // look.
-        if std::mem::take(&mut probed)
-            && let Some(c) = s.previews.copies.get()
-        {
-            s.previews.previews_replan.store(true, Ordering::Relaxed);
-            c.wake();
-        }
-        // Nothing to do: what the background changed written now.
-        if s.work.index_dirty.load(Ordering::Relaxed) {
-            s.saved(&s.index.lock_ok());
-        }
-        s.save_facts();
-        // Then the check of the files, when asked for: one file at a time.
-        let Some(s) = check::step(s, &lib, &stop) else {
-            continue;
-        };
-        drop(s);
-        std::thread::sleep(Duration::from_millis(500));
     }
 }
 

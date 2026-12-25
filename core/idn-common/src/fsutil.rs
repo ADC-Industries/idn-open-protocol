@@ -3,8 +3,11 @@
 //! never half of one (the switcher's inputs and setups were written in place, so a crash
 //! mid-write could lose them all).
 
+use crate::sync::LockOk;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Writes `data` to `path` whole, creating parent folders. A file that already holds
 /// exactly `data` is left alone (each write is a sync to the disk).
@@ -18,12 +21,17 @@ pub fn write(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
 }
 
 /// A saved file read back for a program's state: `Ok(Some(..))` as `parse` makes it,
-/// `Ok(None)` when there is none yet (a fresh start). A file that is there but can't be
-/// read, or that `parse` refuses (a power cut mid-write, a newer build's file, the wrong
-/// access), is set aside as `NAME.bad-SECS-PID-N` so the program's next save can't write
-/// over it — the person's setup kept to look at or put back — and `Err` says so, for the
-/// caller to log. (Each of these files read as "none" on any error before: the program
-/// started fresh and saved that over the setup, with no line anywhere.)
+/// `Ok(None)` when there is none yet (a fresh start). A file that `parse` refuses (a power
+/// cut mid-write, a newer build's file) is set aside as `NAME.bad-SECS-PID-N` so the
+/// program's next save can't write over it — the person's setup kept to look at or put
+/// back — and `Err` says so, for the caller to log. (Each of these files read as "none" on
+/// any error before: the program started fresh and saved that over the setup, with no line
+/// anywhere.)
+///
+/// A file that is there but can't be read (out of file handles, a disk error, the wrong
+/// access) may be a good one: it stays where it is, and `Err` says so. A later load reads
+/// it again; the next write here to that path sets it aside first, and fails when it
+/// can't. (A good file was moved away on a passing read error, and stayed away.)
 ///
 /// Set aside only when it is still the file that was read (its length, modified time and,
 /// on Unix, inode the same just before the move): one another program saved meanwhile is
@@ -36,10 +44,11 @@ pub fn write(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
 /// unreadable: a passing failure (out of file handles, an interrupted read) is not taken
 /// for a damaged file.
 ///
-/// For files the program saves itself. A file only people write (a hand-edited setting
+/// For files the program saves itself, through the writes here ([`write`],
+/// [`write_private`], [`write_quick`]). A file only people write (a hand-edited setting
 /// the program never saves) is read with [`load_json_readonly`], which never moves it. A
-/// caller that fails its request on `Err` (rather than starting without the file and
-/// saving over it) uses [`load_saved_in_place`].
+/// caller that never goes on without a file that can't be read (rather than starting
+/// without it and saving over it) uses [`read_saved`] or [`load_saved_in_place`].
 pub fn load_saved<T>(
     path: &Path,
     parse: impl FnOnce(&[u8]) -> Option<T>,
@@ -58,21 +67,58 @@ pub fn load_saved_keeping<T>(
     keep: usize,
     parse: impl FnOnce(&[u8]) -> Option<T>,
 ) -> Result<Option<T>, String> {
-    load_saved_as(path, keep, true, parse)
+    load_saved_as(path, keep, true, remove, parse).into_result()
 }
 
-/// [`load_saved`] for a caller that fails its request when the file can't be read, and
-/// never starts without it: a file that reads but `parse` refuses is set aside as there;
-/// one that can't be read at all (out of file handles, a disk error, the wrong access) is
-/// left where it is, and `Err` says why. (Set aside on a passing read error, a file read
-/// on every request — the users' — was gone until put back by hand, and the copies
-/// synced from it deleted.)
+/// What a saved file gave ([`read_saved`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Saved<T> {
+    /// As saved; `None`: no such file yet.
+    Read(Option<T>),
+    /// It reads but is damaged, and a copy of it is set aside: there is none now, and a new
+    /// one may be saved. (Also where the original couldn't be removed: the save replaces
+    /// it.) Why, for the log.
+    Damaged(String),
+    /// There, but it can't be read now, or its damaged content couldn't be kept: left in
+    /// place, and nothing may be saved over it, nor may it be taken for none. Why.
+    Unread(String),
+}
+
+impl<T> Saved<T> {
+    fn into_result(self) -> Result<Option<T>, String> {
+        match self {
+            Saved::Read(t) => Ok(t),
+            Saved::Damaged(why) | Saved::Unread(why) => Err(why),
+        }
+    }
+}
+
+/// [`load_saved`] for a caller that never goes on or saves without a file that can't be
+/// read, told apart from a damaged one: a file that reads but `parse` refuses is set aside
+/// as there; one that can't be read at all is left where it is, and the next write isn't
+/// told to keep it: the caller refuses that write. A good read here doesn't undo what
+/// [`load_saved`] noted: whoever went on without the file may still save.
+pub fn read_saved<T>(path: &Path, parse: impl FnOnce(&[u8]) -> Option<T>) -> Saved<T> {
+    load_saved_as(path, KEEP_SET_ASIDE, false, remove, parse)
+}
+
+/// [`read_saved`] for a caller that fails its request on either.
 pub fn load_saved_in_place<T>(
     path: &Path,
     parse: impl FnOnce(&[u8]) -> Option<T>,
 ) -> Result<Option<T>, String> {
-    load_saved_as(path, KEEP_SET_ASIDE, false, parse)
+    read_saved(path, parse).into_result()
 }
+
+/// Whether there is a file at `path`, or no telling.
+pub fn still_there(path: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+/// The files [`load_saved`] found but couldn't read, their callers gone on without them,
+/// and how many set-aside copies of each are kept: [`put`] sets such a file aside before it
+/// replaces it.
+static UNREAD: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 
 /// The file read, tried again twice on an error but "not found" (a passing failure).
 fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
@@ -89,49 +135,74 @@ fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
     Err(last.unwrap_or_else(|| io::Error::from(io::ErrorKind::Other)))
 }
 
-/// [`load_saved_keeping`], and whether a file that can't be read at all (not one that
-/// reads but doesn't parse) is set aside too (`aside_unreadable`).
+/// [`load_saved_keeping`], and whether the caller goes on without a file that can't be read
+/// at all (`goes_on`): it is then set aside before the next write to `path`. `remove`
+/// removes the original of a copy set aside.
 fn load_saved_as<T>(
     path: &Path,
     keep: usize,
-    aside_unreadable: bool,
+    goes_on: bool,
+    remove: fn(&Path) -> io::Result<()>,
     parse: impl FnOnce(&[u8]) -> Option<T>,
-) -> Result<Option<T>, String> {
+) -> Saved<T> {
     let before = stamp(path);
-    let why = match read_retrying(path) {
+    let damaged = match read_retrying(path) {
         Ok(b) => match parse(&b) {
-            Some(t) => return Ok(Some(t)),
-            None => "can't be read as a saved file of this build".to_owned(),
+            Some(t) => {
+                if goes_on {
+                    UNREAD.lock_ok().remove(path);
+                }
+                return Saved::Read(Some(t));
+            }
+            None => b,
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if !aside_unreadable => {
-            return Err(format!("{}: {e}; left in place", path.display()));
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if goes_on {
+                UNREAD.lock_ok().remove(path);
+            }
+            return Saved::Read(None);
         }
-        Err(e) => e.to_string(),
+        Err(e) if goes_on => {
+            UNREAD.lock_ok().insert(path.to_path_buf(), keep);
+            return Saved::Unread(format!(
+                "{}: {e}; left in place (set aside before the next save)",
+                path.display()
+            ));
+        }
+        Err(e) => return Saved::Unread(format!("{}: {e}; left in place", path.display())),
     };
+    let why = "can't be read as a saved file of this build";
     // Still the file that was read? (Saved anew meanwhile, by another program or another
     // thread: that one is good as far as anyone knows, and not moved.)
     if before.is_none() || stamp(path) != before {
-        return Err(format!(
+        return Saved::Unread(format!(
             "{}: {why}; it changed while being read (saved meanwhile?): left in place, not set aside",
             path.display()
         ));
     }
     let mut moved = Err(io::Error::from(io::ErrorKind::AlreadyExists));
-    for _ in 0..8 {
-        let aside = aside_name(path);
-        match move_aside(path, &aside) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            r => {
-                moved = r.map(|left| (aside, left));
-                break;
+    // (Copied aside already, the original not removed then: no second copy of it.)
+    let copied = set_aside_copies(path)
+        .pop()
+        .filter(|c| std::fs::read(c).is_ok_and(|b| b == damaged));
+    if let Some(aside) = copied {
+        moved = Ok((aside, remove(path).err()));
+    } else {
+        for _ in 0..8 {
+            let aside = aside_name(path);
+            match move_aside(path, &aside, remove) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                r => {
+                    moved = r.map(|left| (aside, left));
+                    break;
+                }
             }
         }
     }
-    Err(match moved {
+    match moved {
         Ok((aside, left)) => {
             trim_set_asides(path, &aside, keep);
-            match left {
+            Saved::Damaged(match left {
                 None => format!(
                     "{}: {why}; set aside as {} (started without it)",
                     path.display(),
@@ -142,13 +213,87 @@ fn load_saved_as<T>(
                     path.display(),
                     aside.display()
                 ),
-            }
+            })
         }
-        Err(e) => format!(
-            "{}: {why}; couldn't set it aside ({e}): a save may write over it",
-            path.display()
-        ),
-    })
+        Err(e) => Saved::Unread(format!(
+            "{}: {why}; couldn't set it aside ({e}): {}",
+            path.display(),
+            match goes_on {
+                true => "a save may write over it",
+                false => "left in place",
+            }
+        )),
+    }
+}
+
+/// The original of a set-aside copy removed (as [`load_saved_as`] is given it).
+fn remove(path: &Path) -> io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+/// The file at `path` kept under a set-aside name just before a write replaces it: by a
+/// hard link, so it is never missing in between, else by a rename. The name, and whether
+/// it was renamed; `None` when there is no file.
+fn keep_unread(path: &Path) -> io::Result<Option<(PathBuf, bool)>> {
+    for _ in 0..8 {
+        let aside = aside_name(path);
+        let kept = match std::fs::hard_link(path, &aside) {
+            Ok(()) => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(e),
+            Err(_) if std::fs::symlink_metadata(&aside).is_ok() => continue,
+            Err(_) => std::fs::rename(path, &aside).map(|()| true),
+        };
+        return match kept {
+            Ok(renamed) => Ok(Some((aside, renamed))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        };
+    }
+    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+/// The written temporary file `tmp` renamed over `path`; a file there that a load couldn't
+/// read ([`UNREAD`]) is set aside first. When that or the rename fails, `path` is as it was
+/// and still counts as unread.
+fn replace(tmp: &Path, path: &Path) -> io::Result<()> {
+    let mut unread = UNREAD.lock_ok();
+    let Some(&keep) = unread.get(path) else {
+        drop(unread);
+        return std::fs::rename(tmp, path);
+    };
+    // (The hold kept meanwhile: another write to `path` would find the new file and set
+    // that one aside.)
+    let kept = keep_unread(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{}: couldn't be read before and can't be set aside, not written over: {e}",
+                path.display()
+            ),
+        )
+    })?;
+    if let Err(e) = std::fs::rename(tmp, path) {
+        if let Some((aside, renamed)) = kept {
+            let _ = if renamed {
+                std::fs::rename(&aside, path)
+            } else {
+                std::fs::remove_file(&aside)
+            };
+        }
+        return Err(e);
+    }
+    unread.remove(path);
+    drop(unread);
+    if let Some((aside, _)) = kept {
+        trim_set_asides(path, &aside, keep);
+        crate::log::log_or_stderr(&format!(
+            "{}: couldn't be read before; set aside as {} and saved anew",
+            path.display(),
+            aside.display()
+        ));
+    }
+    Ok(())
 }
 
 /// A set-aside name for `path` no other has had: `NAME.bad-SECS-PID-N`, `N` counting
@@ -214,12 +359,16 @@ fn stamp(path: &Path) -> Option<(u64, Option<std::time::SystemTime>, u64)> {
 }
 
 /// `path` moved to `aside`, never over a file there: a hard link made (refused if the
-/// name is taken) and the original removed (`Ok(Some(e))` when it couldn't be: the copy
-/// is safe all the same, as each save replaces the file rather than writing into it).
-/// Where hard links can't be made (FAT, some shares), a rename to a name checked free.
-fn move_aside(path: &Path, aside: &Path) -> io::Result<Option<io::Error>> {
+/// name is taken) and the original removed by `remove` (`Ok(Some(e))` when it couldn't be:
+/// the copy is safe all the same, as each save replaces the file rather than writing into
+/// it). Where hard links can't be made (FAT, some shares), a rename to a name checked free.
+fn move_aside(
+    path: &Path,
+    aside: &Path,
+    remove: fn(&Path) -> io::Result<()>,
+) -> io::Result<Option<io::Error>> {
     match std::fs::hard_link(path, aside) {
-        Ok(()) => Ok(std::fs::remove_file(path).err()),
+        Ok(()) => Ok(remove(path).err()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
         Err(_) => {
             if std::fs::symlink_metadata(aside).is_ok() {
@@ -273,9 +422,10 @@ pub fn remove_set_asides(path: &Path) -> usize {
 
 /// A saved JSON file read back as `T`: [`load_saved`] with serde_json, so a file that is
 /// there but damaged (or another build's shape) is set aside as `NAME.bad-SECS-PID-N`,
-/// never read as "none" and then saved over. `Ok(None)` when there is none yet; `Err`
-/// (`InvalidData`) says what was set aside, for the caller to log before it starts
-/// without it. Use it for every file a program reads its state from and saves.
+/// never read as "none" and then saved over; one that can't be read stays, set aside only
+/// before the next save. `Ok(None)` when there is none yet; `Err` (`InvalidData`) says
+/// which, for the caller to log before it starts without it. Use it for every file a
+/// program reads its state from and saves.
 pub fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     load_saved(path, |b| serde_json::from_slice(b).ok()).map_err(crate::err::invalid_data)
 }
@@ -521,6 +671,7 @@ fn put(path: &Path, data: &[u8], private: bool, sync: bool) -> io::Result<()> {
         && std::fs::metadata(path).is_ok_and(|m| m.len() == data.len() as u64)
         && std::fs::read(path).is_ok_and(|old| old == data)
     {
+        UNREAD.lock_ok().remove(path);
         return Ok(());
     }
     if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -558,7 +709,7 @@ fn put(path: &Path, data: &[u8], private: bool, sync: bool) -> io::Result<()> {
         if sync { f.sync_all() } else { Ok(()) }
     })();
     drop(f);
-    if let Err(e) = written.and_then(|_| std::fs::rename(&tmp, path)) {
+    if let Err(e) = written.and_then(|_| replace(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }

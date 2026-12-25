@@ -1,7 +1,7 @@
 //! New format (§3.3–§3.10).
 
-use idn_common::sync::LockOk as _;
 use super::*;
+use idn_common::sync::LockOk as _;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decode_new(
@@ -15,13 +15,9 @@ pub(super) fn decode_new(
     shift: usize,
 ) -> Result<(Picture, Vec<Plane>), DecodeError> {
     let precise = precise && shift == 0;
-    let (cols, rows) = (w.div_ceil(16), h.div_ceil(16));
-    if payload.len() < 8 || (payload.len() - 8) / 4 < rows {
-        return Err(DecodeError::Truncated);
-    }
-    let short_dc = payload[6] & 3 != 0;
-    let high_precision = payload[6] & 4 != 0;
+    let (cols, rows) = mb_counts(w, h);
     let chunks = row_chunks(payload, rows)?;
+    let (short_dc, high_precision) = header_flags(payload);
     // Decodes rows `start..` into a band of the canvas starting there.
     let decode_band = |start: usize, band: &mut Band| -> Result<(), DecodeError> {
         let mut ctx = BlockCtx::new(quality, short_dc);
@@ -130,16 +126,6 @@ pub(super) trait RowSink {
     ) -> Result<(), DecodeError>;
 }
 
-/// The MB `m` of row `r`'s origin in plane `pl` (in samples, before any half-size shift).
-pub(super) fn mb_origin(fourcc: Fourcc, pl: usize, m: usize, r: usize) -> (usize, usize) {
-    if pl == 1 || pl == 2 {
-        let (cw, ch) = fourcc.chroma_mb();
-        (cw * m, ch * r)
-    } else {
-        (16 * m, 16 * r)
-    }
-}
-
 impl RowSink for Band<'_> {
     fn fourcc(&self) -> Fourcc {
         self.fourcc
@@ -149,7 +135,7 @@ impl RowSink for Band<'_> {
     fn fill(&mut self, ctx: &BlockCtx, pl: usize, (m, row, dx, dy): (usize, usize, usize, usize)) {
         let buf = [ctx.fill(ctx.pred[pl]); 64];
         let hi = ctx.precise.then(|| [ctx.fill_hi(ctx.pred[pl]); 64]);
-        let (x0, y0) = self.mb_origin(pl, m, row);
+        let (x0, y0) = self.fourcc.mb_origin(pl, m, row);
         self.put_hi(pl, x0 + dx, y0 + dy, &buf, false, hi.as_ref());
     }
 
@@ -164,7 +150,7 @@ impl RowSink for Band<'_> {
     ) -> Result<(), DecodeError> {
         let mut buf = [0u8; 64];
         let ac = ctx.block(r, pl, kind, &mut buf)?;
-        let (x0, y0) = self.mb_origin(pl, m, row);
+        let (x0, y0) = self.fourcc.mb_origin(pl, m, row);
         self.put_hi(
             pl,
             x0 + dx,

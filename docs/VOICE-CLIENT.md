@@ -79,7 +79,10 @@ neither).
   (`POST BASE/api/login {"user", "password"}` → cookie `idn_voice`, 12 hours or
   `IDN_LOGIN_HOURS`; five wrong passwords a minute per address). Voice checks four
   passwords at once, sign-ins' and channels' together; one that gets no turn within 10 s is
-  refused as `too_many` (429) and not counted as wrong, as is one whose check failed to run.
+  refused as `busy` (a sign-in: 503 with `Retry-After: 1`) and not counted as wrong: try
+  again in a moment. So is a sign-in whose check failed to run, or whose password couldn't be
+  checked because the site's users or its password couldn't be read. More right passwords at once
+  from one address than its limit wait for each other within the same 10 s, 32 at most.
 - **A program**: the Site Manager's API key (`IDN_API_KEY`, or a named key, §SM.13.1)
   as `Authorization: Bearer KEY`: an administrator. Its key and name are `key:link`, a named
   key's `key:ID` (its id). Its session is one of a signed-in person for app data (§4.5): it
@@ -374,7 +377,8 @@ site, the channel, you, or the person you call), `not_signed_in` (no session, or
 that isn't good), `not_allowed`, `not_found` (no such channel, person, call, recording or
 SOS), `code_wrong` (a wrong channel password), `too_many` (the channel is full, too many
 tries, texts, talk starts or calls in a minute), `conflict` (someone who isn't on, a call
-you aren't in), `busy` (a recording is playing already), `bad_request`, `not_running`,
+you aren't in), `busy` (a recording is playing already; a channel password that got no turn to be
+checked: join again in a moment), `bad_request`, `not_running`,
 `internal`.
 
 **MESSAGE**: `{"seq", "conv": "c:3" (a channel) or "d:A\nB" (two people's keys,
@@ -397,7 +401,7 @@ exactly one of: `channel` a number, `user` a text, `all` true, `call` a number; 
 | Message | Fields | Answer |
 |---|---|---|
 | `ping` | | `pong` |
-| `join` | `channel`, `password` (password channels; five wrong a minute per address) | `members`, `joined`, `talkers`; or `error` (`wrong password`, `not allowed in this channel`, `the channel is full`, `no such channel`; `turned_off` only where voice and messaging are both off for you there) |
+| `join` | `channel`, `password` (password channels; five wrong a minute per address) | `members`, `joined`, `talkers`; or `error` (`wrong password`, `not allowed in this channel`, `the channel is full`, `no such channel`, `busy: try again in a moment`; `turned_off` only where voice and messaging are both off for you there) |
 | `leave` | `channel` | `left` |
 | `talk` | `on`: true with one target: `channel` (id), `user` (a key: instant talk), `all`: true (dispatch: every channel you may talk in), `call` (id), or `channel` with `user` (one driver of a dispatch line, §4.4); `n`: your number for this start (u32, nonzero, a new one each time you send a start, again after a reconnect too; wrapping past 0 to 1) | `talking`, or `busy`, or `error` (`you can't talk in this channel`: a listen-only channel too; `KEY takes calls only`; `not allowed to talk to them directly`: your assignment's `talk_to`, §5; `turned_off`) |
 | `talk` | `on`: false | `talking` (`released`) |
@@ -415,6 +419,18 @@ exactly one of: `channel` a number, `user` a text, `all` true, `call` a number; 
 | `data` | `id` (a number or a text of at most 64 bytes), `topic`, `payload` (a text) | `data_answer`, or `error` (§4.5) |
 | `data_part` | `n`, `i`, `of`, `s` | on the WebSocket: a piece of a long `data` (§4.5) |
 | `bye` | | the session ends now (a handset's doesn't wait for a resume) |
+
+Each `talk` start is answered once, in the order sent: `talking` on (with its `n`), `busy`
+or `error`. `busy` and `error` carry no `n`: they are about the oldest start not yet
+answered, which may be one the client has replaced since (the newer one then stands).
+
+A refused `join` is about that join only. A channel the session is in already stays
+joined, also when the refused `join` named it again: a client that joins its channels
+again after a reconnect keeps it, with the password it got in with. One refused while
+being joined again is not tried again, unless its `code` is `busy` or `too_many`: join it
+again after a wait, a few times (IDN's client libraries try 4 times more, after 1 to 2 s
+for `busy` and 30 to 60 s for `too_many`, each next wait twice as long), and stop once the
+user leaves the channel. A first join refused is the application's to try again.
 
 Examples:
 
@@ -742,9 +758,10 @@ the handset in `handset`.
   resumed: after a reconnect the session is new, with no channels. Join your channels
   again before you restart a held talk (idn-voice-client does this for you). A talk-only
   app may also ignore incoming sound altogether (idn-voice-client's `listen: false`).
-- **Reconnect** at once after a drop, then back off (1, 2, 4… up to 10 s), always with
-  the latest token while within `resume_s`: QUIC first, then the WebSocket (§12). The
-  token and `have` work across transports. A try begun while the network is gone (a
+- **Reconnect** at once after a drop, then back off (1, 2, 4… up to 10 s, each wait
+  up to 30 % shorter at random, so a site's clients don't all return at once), always
+  with the latest token while within `resume_s`: QUIC first, then the WebSocket (§12).
+  The token and `have` work across transports. A try begun while the network is gone (a
   dead zone) can wait out its whole timeout after the network is back; so while one
   still waits, start another every few seconds (the library: `retry_overlap_ms`, 3000,
   at most three at once) and take the first that connects. Don't overlap tries that
@@ -986,7 +1003,7 @@ so one recording is never two people's. Filter by person (`from_id`), by handset
 same four fields.
 
 **Waveforms and loudness.** Once a talk's recording is written, the server decodes it
-(48 kHz mono) on a thread of its own and keeps two things in its entry: `peaks`
+(48 kHz mono) on a thread of its own and keeps two things with it: `peaks`
 `{"per_s", "pairs"}`, `pairs` base64 of signed bytes, a (lowest, highest) pair for every
 `48000 / per_s` samples (full scale ±127, low values rounded down and high ones up, so a
 quiet talk still shows), `per_s` the site's `peaks_per_s` (50) or fewer for a long talk so
@@ -1088,7 +1105,8 @@ the folder) is removed there. The file set aside goes `keep_days` after that day
 is audited (`voice.recordings.set_aside`); an empty file is deleted.
 
 The Site Manager's `GET /api/health` has the same states in `voice`, without the errors'
-texts, and names what is wrong in `voice.problems` (docs/HOSTING.md).
+texts, and names what is wrong in `voice.problems`, the recordings' disk almost full
+(`disk_low`) among it (docs/HOSTING.md).
 
 **Transcripts.** A recording's speech written out, made only when asked (nothing is
 transcribed by itself), by the transcriber the host program gives Voice: whisper, run in
@@ -1195,6 +1213,8 @@ new one.
 | `plain_handsets` | false | | accept handset credentials, enrolment and provisioning over plain HTTP (people's credentials and site tokens too) |
 | `person_ttl_s` | 43200 | 60 – `person_ttl_max_s` | a person's credential works this long when the program gives no `ttl_s` (§5) |
 | `person_ttl_max_s` | 86400 | 60–2592000 | ... and at most |
+| `guests_per_address` | 10 | 1–1000 | guests connected at once from one address (behind a trusted proxy, the client's) |
+| `guests_all` | 200 | 1–10000 | guests connected at once on the whole site |
 | `auth_waiting` | 64 | 1–10000 | WebSockets (`?auth=first`) waiting for their sign-in at once |
 | `auth_waiting_per_address` | 8 | 1–1000 | ... from one address (IPv6: per /64) |
 | `sos_merge_s` | 5 | 0–60 | SOS presses this close are one |

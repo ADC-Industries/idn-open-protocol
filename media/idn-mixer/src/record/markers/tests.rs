@@ -3,7 +3,7 @@
 //! edits.
 
 use super::*;
-use crate::record::{Format, Recorder, Track, WavIn, recordings, wav_out};
+use crate::record::{Format, Recorder, SESSION, Track, WavIn, recordings, wav_out};
 use serde_json::json;
 
 fn dir(name: &str) -> idn_common::testing::TempDir {
@@ -364,4 +364,46 @@ fn a_finished_recordings_markers_are_edited() {
     let mut out = vec![Vec::new()];
     w.read(1, &mut out).unwrap();
     assert_eq!(out[0], [-ramp(9599)]);
+}
+
+/// What the markers' writer reads of every WAV it may meet: where its sound starts, a
+/// frame's bytes and the sound's true length.
+#[test]
+fn the_layout_of_odd_wavs() {
+    let root = dir("odd-wavs");
+    let want = [
+        ("as written", Some((58, 4, 16))),
+        ("not brought up to date", Some((58, 4, 16))),
+        ("no size known", Some((58, 4, 16))),
+        ("cut short", Some((58, 4, 8))),
+        ("header behind its sound", Some((58, 4, 16))),
+        ("markers after its sound", Some((58, 4, 16))),
+        ("chunks before its sound", Some((68, 4, 8))),
+        ("an extensible format", Some((68, 3, 6))),
+        ("sixty-four chunks first", Some((556, 2, 4))),
+        ("its sound past 64 KB", Some((70_052, 2, 4))),
+        ("a long format", None),
+        ("8-bit samples", Some((44, 1, 4))),
+        ("no channels", None),
+        ("no rate", Some((44, 2, 4))),
+        ("a short format", None),
+        ("sound before its format", None),
+        ("no sound", None),
+        ("cut in its format", None),
+        ("cut in its head", None),
+        ("an RF64", None),
+    ];
+    let files = idn_common::testing::odd_wavs();
+    assert_eq!(files.len(), want.len());
+    for ((name, bytes), (of, want)) in files.into_iter().zip(want) {
+        assert_eq!(name, of);
+        let path = root.join("x.wav");
+        std::fs::write(&path, bytes).unwrap();
+        let got = layout(&mut File::open(&path).unwrap()).ok();
+        assert_eq!(
+            got.map(|l| (l.data_at, l.frame, l.data_len)),
+            want,
+            "{name}"
+        );
+    }
 }

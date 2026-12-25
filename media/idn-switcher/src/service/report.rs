@@ -66,7 +66,6 @@ impl Service {
             );
         }
         s["starters"] = starters_list(STARTERS);
-        s["stream_alerts"] = Value::Array(self.streams.alerts.lock_ok().iter().cloned().collect());
         // (Before the problems: a file that can't be read is one.)
         s["media"] = self.media.state();
         // What is wrong now (§S.37).
@@ -75,8 +74,8 @@ impl Service {
         {
             let log = self.undo.lock_ok();
             s["setups"] = json!({
-                "list": self.setups(),
-                "current": std::fs::read_to_string(state_dir().join(SETUP_CURRENT)).ok().map(|n| n.trim().to_owned()),
+                "list": *self.setups(),
+                "current": *self.setup_current(),
             });
             s["undo"] = json!({
                 "back": log.back.last().map(|x| x.what.clone()),
@@ -84,7 +83,7 @@ impl Service {
             });
         }
         {
-            let r = self.show.lock_ok();
+            let mut r = self.show.lock_ok();
             let mut status = r.status();
             status["error"] = json!(
                 self.show_errors
@@ -99,8 +98,8 @@ impl Service {
                     .collect::<Vec<_>>()
                     .join(" · ")
             );
-            status["saved"] = json!(self.saved_shows().keys().collect::<Vec<_>>());
-            status["planning_center"] = json!(self.pco().is_some());
+            status["saved"] = json!(*self.show_names());
+            status["planning_center"] = json!(*self.has_pco());
             // The desks a cue can recall a scene on, by name (§S.27).
             status["desks"] = self
                 .sw
@@ -124,7 +123,7 @@ impl Service {
                     .collect::<Vec<_>>()
             );
             // The show's version, for `show_set`'s and the cue edits' `if_version`.
-            s["show"]["version"] = json!(rules::show_version(&r.show));
+            s["show"]["version"] = json!(r.version());
         }
         self.state_extras(&mut s);
         s

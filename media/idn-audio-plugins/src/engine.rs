@@ -279,7 +279,9 @@ impl Engine {
 
     /// The host stops processing: the source or receiver goes away.
     pub fn deactivate(&self) {
-        if let Some((stop, threads)) = self.control.lock_ok().take() {
+        // (Taken out first: the lock is free while they are waited for.)
+        let running = self.control.lock_ok().take();
+        if let Some((stop, threads)) = running {
             stop.store(true, Ordering::Relaxed);
             for t in threads {
                 let _ = t.join();

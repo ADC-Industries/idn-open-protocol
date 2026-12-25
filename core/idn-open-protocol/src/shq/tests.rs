@@ -175,7 +175,16 @@ fn every_sample_is_written_over_reused_buffers() {
                 let pic = decode_precise(&p, &bytes, &Limits::default()).unwrap();
                 let (masked, masks) = decode_with_ac_mask(&p, &bytes, &Limits::default()).unwrap();
                 let half = decode_half(&p, &bytes, &Limits::default()).unwrap();
-                out.push((pic.planes, pic.precise, masked.planes, masks, half.planes));
+                let coefs = decode_coefficients(&p, &bytes, &Limits::default()).unwrap();
+                let small = reconstruct_half(&coefs);
+                out.push((
+                    pic.planes,
+                    pic.precise,
+                    masked.planes,
+                    masks,
+                    half.planes,
+                    small.planes,
+                ));
             }
             force_workers(0);
             out

@@ -72,26 +72,41 @@ pub fn is_poll_timeout(e: &std::io::Error) -> bool {
         || (cfg!(windows) && k == std::io::ErrorKind::TimedOut)
 }
 
-/// Sends datagrams to `to`: on Linux in batches of up to 64 per system call
-/// (`sendmmsg`), elsewhere one by one. A 1 MB video message is about 800 packets, so
-/// this is ~13 calls instead of ~800. Partial sends are retried from where they
-/// stopped; the first error is returned after trying the rest.
+/// Sends whole datagrams to `to` (see [`send_pieces`]).
 pub(crate) fn send_batch(
     sock: &std::net::UdpSocket,
     to: std::net::SocketAddr,
     packets: &[Vec<u8>],
 ) -> std::io::Result<()> {
+    send_pieces(sock, to, packets, |p| [&p[..]])
+}
+
+/// Sends one datagram to `to` for each of `packets`, made of the `N` pieces `pieces` gives
+/// for it, one after the other: on Linux in batches of up to 64 per system call
+/// (`sendmmsg`), the pieces gathered by the kernel, elsewhere one by one. A 1 MB video
+/// message is about 800 packets, so this is ~13 calls instead of ~800. Partial sends are
+/// retried from where they stopped; the first error is returned after trying the rest.
+pub(crate) fn send_pieces<'a, P, const N: usize>(
+    sock: &std::net::UdpSocket,
+    to: std::net::SocketAddr,
+    packets: &'a [P],
+    pieces: impl Fn(&'a P) -> [&'a [u8]; N],
+) -> std::io::Result<()> {
+    let mut first_err = None;
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
         let addr = socket2::SockAddr::from(to);
-        let mut first_err = None;
         for chunk in packets.chunks(64) {
-            let mut iov: Vec<libc::iovec> = chunk
+            // `N` iovecs a packet, in packet order; not moved once the headers below point
+            // into them.
+            let mut iov: Vec<[libc::iovec; N]> = chunk
                 .iter()
-                .map(|p| libc::iovec {
-                    iov_base: p.as_ptr() as *mut libc::c_void,
-                    iov_len: p.len(),
+                .map(|p| {
+                    pieces(p).map(|s| libc::iovec {
+                        iov_base: s.as_ptr() as *mut libc::c_void,
+                        iov_len: s.len(),
+                    })
                 })
                 .collect();
             let mut msgs: Vec<libc::mmsghdr> = iov
@@ -102,14 +117,15 @@ pub(crate) fn send_batch(
                     let mut h: libc::mmsghdr = unsafe { std::mem::zeroed() };
                     h.msg_hdr.msg_name = addr.as_ptr() as *mut libc::c_void;
                     h.msg_hdr.msg_namelen = addr.len();
-                    h.msg_hdr.msg_iov = v as *mut libc::iovec;
-                    h.msg_hdr.msg_iovlen = 1;
+                    h.msg_hdr.msg_iov = v.as_mut_ptr();
+                    h.msg_hdr.msg_iovlen = N as _;
                     h
                 })
                 .collect();
             let mut done = 0;
             while done < msgs.len() {
-                // SAFETY: `msgs[done..]` are valid headers (see above).
+                // SAFETY: `msgs[done..]` are valid headers (see above); the pieces they
+                // point to are borrowed for as long as `packets`, past the call.
                 let n = unsafe {
                     libc::sendmmsg(
                         sock.as_raw_fd(),
@@ -131,22 +147,28 @@ pub(crate) fn send_batch(
                 }
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let mut first_err = None;
+        // No gathering send here: a datagram of several pieces is put together in one
+        // reused buffer (no allocation per packet), one of a single piece goes as it is.
+        let mut one = Vec::new();
         for p in packets {
-            if let Err(e) = sock.send_to(p, to) {
+            let parts = pieces(p);
+            let d: &[u8] = if parts.iter().skip(1).all(|s| s.is_empty()) {
+                parts.first().copied().unwrap_or_default()
+            } else {
+                one.clear();
+                parts.iter().for_each(|s| one.extend_from_slice(s));
+                &one
+            };
+            if let Err(e) = sock.send_to(d, to) {
                 first_err.get_or_insert(e);
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }

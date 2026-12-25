@@ -223,6 +223,7 @@ fn a_copy_is_stopped_when_told() {
 #[test]
 fn a_real_copy_with_ffmpeg() {
     let Ok(ff) = Program::Ffmpeg.find() else {
+        idn_common::testing::skip("ffmpeg", "no ffmpeg here");
         return;
     };
     let dir = idn_common::testing::TempDir::new("lib-copy-real");
@@ -247,7 +248,8 @@ fn a_real_copy_with_ffmpeg() {
         .status_within(Duration::from_secs(60))
         .is_ok_and(|s| s.success());
     if !made {
-        // (No H.264 encoder in this ffmpeg: copies can't be made here either.)
+        // (Copies can't be made here either.)
+        idn_common::testing::skip("ffmpeg", "no H.264 encoder in this ffmpeg");
         return;
     }
     let plan = CopyPlan {
@@ -287,6 +289,54 @@ fn a_real_copy_with_ffmpeg() {
         &dir.join("thumbs/bad.jpg"),
         &stop
     ));
+}
+
+/// With ffmpeg here: the thumbnail of a BT.709 video has the video's colours, as a viewer
+/// (BT.601 for every JPEG) shows it.
+#[test]
+fn a_thumbnail_keeps_an_hd_videos_colours() {
+    let Ok(ff) = Program::Ffmpeg.find() else {
+        idn_common::testing::skip("ffmpeg", "no ffmpeg here");
+        return;
+    };
+    let dir = idn_common::testing::TempDir::new("lib-thumb-colour");
+    let run = |c: &mut Command| {
+        c.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status_within(Duration::from_secs(60))
+            .is_ok_and(|s| s.success())
+    };
+    let src = dir.join("in.mp4");
+    let made = run(Command::new(&ff)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("color=c=0xCC2222:s=1280x720:r=25:d=2")
+        .args(["-vf", "scale=out_color_matrix=bt709,format=yuv420p"])
+        .args(["-colorspace", "bt709", "-color_range", "tv"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast"])
+        .arg(&src));
+    if !made {
+        idn_common::testing::skip("ffmpeg", "no H.264 encoder in this ffmpeg");
+        return;
+    }
+    let thumb = dir.join("t.jpg");
+    let stop = AtomicBool::new(false);
+    assert!(thumbnail(&src, "video", Some(2.0), &thumb, &stop));
+    let raw = dir.join("t.rgb");
+    assert!(run(Command::new(&ff)
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&thumb)
+        .args(["-f", "rawvideo", "-pix_fmt", "rgb24"])
+        .arg(&raw)));
+    let rgb = std::fs::read(&raw).unwrap();
+    let mid = (90 * 320 + 160) * 3;
+    let px = &rgb[mid..mid + 3];
+    assert!(
+        px.iter()
+            .zip([204u8, 34, 34])
+            .all(|(a, b)| a.abs_diff(b) <= 5),
+        "{px:?}"
+    );
 }
 
 /// A probe that keeps running out of time waits for the next look, then longer each

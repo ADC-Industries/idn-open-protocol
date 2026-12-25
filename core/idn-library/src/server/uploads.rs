@@ -11,7 +11,9 @@ pub(super) struct Upload {
     pub(super) name: String,
     pub(super) size: u64,
     /// `waiting`, `receiving`, `cut` (stopped part way: what arrived is kept, and a push
-    /// again goes on after it), `done` or `failed`.
+    /// again goes on after it), `done` or `failed`. The uploading program goes by it alone:
+    /// which of `cut` and `failed` an ended push leaves is decided once, by
+    /// [`state_after`].
     pub(super) state: &'static str,
     pub(super) done: Arc<AtomicU64>,
     pub(super) item: Option<String>,
@@ -248,18 +250,22 @@ impl LibraryServer {
             }
         }
         let outcome = result
-            .map_err(|e| (is_cut(&e), e.to_string()))
+            .map_err(|e| (state_after(&e), e.to_string()))
             .and_then(|()| {
                 self.upload_arrived(token, &offer.version)
-                    .map_err(|e| (false, e))
+                    .map_err(|e| ("failed", e))
             });
         match self.inbound.uploads.lock_ok().get_mut(token) {
             Some(u) => match outcome {
                 Ok((id, existing, entry)) => {
                     (u.state, u.item, u.existing, u.entry) = ("done", Some(id), existing, entry)
                 }
-                Err((true, e)) => (u.state, u.error, u.active) = ("cut", e, Instant::now()),
-                Err((false, e)) => (u.state, u.error) = ("failed", e),
+                Err((state, e)) => {
+                    (u.state, u.error) = (state, e);
+                    if state == "cut" {
+                        u.active = Instant::now();
+                    }
+                }
             },
             // Ended meanwhile ([`UPLOAD_IDLE`]): what arrived isn't kept.
             None => self.remove_incoming(token),
@@ -357,18 +363,17 @@ pub(super) fn is_superseded(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|i| i.is::<Superseded>())
 }
 
-/// Whether a push failed because its bytes stopped coming (a connection lost, a stall):
-/// a push again goes on after those that arrived. Not an error of the library's own side,
-/// a file that isn't the one offered, or a refusal.
-pub(super) fn is_cut(e: &io::Error) -> bool {
-    !e.get_ref()
-        .is_some_and(|i| i.is::<OwnSide>() || i.is::<Superseded>())
-        && !matches!(
-            e.kind(),
-            io::ErrorKind::InvalidData
-                | io::ErrorKind::InvalidInput
-                | io::ErrorKind::PermissionDenied
-        )
+/// The [`Upload::state`] a push that ended with `e` leaves. `failed`: the library's own side
+/// failed, the file isn't the one offered, or its machine refused it. `cut`: anything else,
+/// as its bytes stopped coming (a connection lost, a stall, the uploading program gone): a
+/// push again goes on after those that arrived.
+pub(super) fn state_after(e: &io::Error) -> &'static str {
+    let own = e.get_ref().is_some_and(|i| i.is::<OwnSide>());
+    let final_kind = matches!(
+        e.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
+    );
+    if own || final_kind { "failed" } else { "cut" }
 }
 
 impl LibraryServer {

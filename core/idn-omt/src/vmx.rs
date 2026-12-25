@@ -337,7 +337,7 @@ unsafe fn pack_sse2(out: &mut [u8], y: &[u8], cb: &[u8], cr: &[u8]) -> usize {
 /// takes it: 4:2:0 chroma rows doubled, 4:4:4 chroma halved. Through planar 4:2:2 copies
 /// first, collected a byte at a time, the conversions were most of a 1080p30 sender's CPU.
 pub fn to_uyvy(f: Fourcc, planes: &[Plane], a: Option<&Plane>, w: usize, h: usize) -> Vec<u8> {
-    let mut out = vec![0u8; w * h * 2 + a.map_or(0, |_| w * h)];
+    let mut out = room(w * h * 2 + a.map_or(0, |_| w * h), w);
     let (pic, rest) = out.split_at_mut(w * h * 2);
     let (mut cb_half, mut cr_half) = (vec![0u8; w / 2], vec![0u8; w / 2]);
     let halve = |row: &[u8], out: &mut [u8]| {
@@ -377,6 +377,17 @@ pub fn to_uyvy(f: Fourcc, planes: &[Plane], a: Option<&Plane>, w: usize, h: usiz
     out
 }
 
+/// `len` bytes for a picture whose rows are `w` pixels, from the memory pictures hand back
+/// ([`Plane::buffer`]): whole pairs of pixels write every byte. (With an odd width the last
+/// pixel of a row is in no pair and left as it is: zeroed memory then.)
+fn room(len: usize, w: usize) -> Vec<u8> {
+    if w.is_multiple_of(2) {
+        Plane::buffer(len)
+    } else {
+        vec![0; len]
+    }
+}
+
 /// UYVY (and alpha after it) as planar 4:2:2: (Y, Cb, Cr, alpha).
 #[allow(clippy::type_complexity)]
 pub fn uyvy_to_planes(
@@ -385,7 +396,7 @@ pub fn uyvy_to_planes(
     h: usize,
     alpha: bool,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
-    let (mut y, mut cb, mut cr) = (vec![0u8; w * h], vec![0u8; w * h / 2], vec![0u8; w * h / 2]);
+    let (mut y, mut cb, mut cr) = (room(w * h, w), room(w * h / 2, w), room(w * h / 2, w));
     // Pushed a byte at a time it was most of a 1080p30 receiver's CPU; 16 bytes at a
     // time with SSSE3 where there is one.
     let src = &p[..w * h * 2];
@@ -532,6 +543,46 @@ mod tests {
         };
         assert_eq!(row(uyvy_row), row(pack));
         assert_eq!(row(uyvy_row), p[..w * 2]);
+    }
+
+    /// Pictures packed and unpacked in memory other, larger pictures left come out the same
+    /// (nothing of those shows), for every layout and an odd width too.
+    #[test]
+    fn memory_used_again_leaves_no_trace() {
+        let (w, h) = (640usize, 480usize);
+        let leave = |v: u8| {
+            // (What was kept before is taken out first.)
+            (0..8).for_each(|_| drop(Plane::buffer(1)));
+            for _ in 0..6 {
+                Plane {
+                    width: w * 4,
+                    height: h,
+                    data: vec![v; w * 4 * h],
+                }
+                .recycle();
+            }
+        };
+        for w in [w, w - 1] {
+            for f in [Fourcc::Shq0, Fourcc::Shq2, Fourcc::Shq4, Fourcc::Shq7] {
+                let planes: Vec<Plane> = f
+                    .plane_sizes(w, h)
+                    .into_iter()
+                    .map(|(width, height)| Plane {
+                        width,
+                        height,
+                        data: (0..width * height).map(|i| (i * 31 % 253) as u8).collect(),
+                    })
+                    .collect();
+                let both = |v: u8| {
+                    leave(v);
+                    let p = to_uyvy(f, &planes, planes.get(3), w, h);
+                    leave(v);
+                    let q = uyvy_to_planes(&p, w, h, planes.len() > 3);
+                    (p, q)
+                };
+                assert!(both(0x5a) == both(0xa5), "{f:?} {w}");
+            }
+        }
     }
 
     /// [`planes_to_wire`] against the RGBA path it replaced (planes to RGBA as the source

@@ -2,16 +2,16 @@
 //! surface (spec/extensions/idn-extensions.md §E.27): the surface exported as DMA-BUF, its
 //! Y and interleaved CbCr planes imported into the application's Vulkan device as render
 //! targets (once per surface of the encoder's pool), and drawn from the picture's planar
-//! Y'CbCr, scaled to the encoder's size on the way (bilinear; 4:2:2 or 4:2:0 in, NV12
-//! out). Nothing comes to the CPU's memory: a 2160p recording read 17 MB back and wrote
+//! Y'CbCr, scaled to the encoder's size on the way (bilinear, averaged below half size;
+//! 4:2:2 or 4:2:0 in, NV12 out). Nothing comes to the CPU's memory: a 2160p recording read 17 MB back and wrote
 //! 12 MB into the surface each frame before, and converted it to NV12 on the CPU.
 
 use crate::dmabuf::{Shape, import};
 use crate::ffi;
 use crate::gpu_convert::err;
+use crate::surfaces::Surfaces;
 use ffmpeg_sys_next as ff;
 use idn_open_protocol::gpu::{self, Bind, GpuHandIn, GpuPicture};
-use std::collections::HashMap;
 use std::io;
 
 const DRAW_WGSL: &str = r#"
@@ -30,7 +30,9 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 fn fs_y(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let fx = pos.x * f32(p.sw) / f32(p.dw) - 0.5;
     let fy = pos.y * f32(p.sh) / f32(p.dh) - 0.5;
-    return vec4<f32>(sample(p.yoff, p.yrow, p.sw, p.sh, fx, fy) / 255.0, 0.0, 0.0, 1.0);
+    let sx = f32(p.sw) / f32(p.dw);
+    let sy = f32(p.sh) / f32(p.dh);
+    return vec4<f32>(sample(p.yoff, p.yrow, p.sw, p.sh, fx, fy, sx, sy) / 255.0, 0.0, 0.0, 1.0);
 }
 
 @fragment
@@ -39,9 +41,11 @@ fn fs_c(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let ch = f32((p.dh + 1u) / 2u);
     let fx = pos.x * f32(p.scw) / cw - 0.5;
     let fy = pos.y * f32(p.sch) / ch - 0.5;
+    let sx = f32(p.scw) / cw;
+    let sy = f32(p.sch) / ch;
     return vec4<f32>(
-        sample(p.cboff, p.crow, p.scw, p.sch, fx, fy) / 255.0,
-        sample(p.croff, p.crow, p.scw, p.sch, fx, fy) / 255.0,
+        sample(p.cboff, p.crow, p.scw, p.sch, fx, fy, sx, sy) / 255.0,
+        sample(p.croff, p.crow, p.scw, p.sch, fx, fy, sx, sy) / 255.0,
         0.0,
         1.0,
     );
@@ -49,30 +53,19 @@ fn fs_c(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 "#;
 
 pub(crate) struct VaWriter {
+    // (First: let go before the rest.)
+    /// Each surface's Y and CbCr planes as render targets, by surface.
+    surfaces: Surfaces<usize, (wgpu::Texture, wgpu::Texture)>,
     hand: GpuHandIn,
     luma: wgpu::RenderPipeline,
     chroma: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
-    /// Each surface's Y and CbCr planes as render targets, by surface.
-    cache: HashMap<usize, (wgpu::Texture, wgpu::Texture)>,
-    /// The encoder's pool the cache is for, held (as `va_gpu`'s).
-    frames: *mut ff::AVBufferRef,
 }
 
-// SAFETY: wgpu's types are Send and Sync; the frames reference is FFmpeg's refcounted
-// buffer, used only by the writer's owner (the encoder).
+// SAFETY: wgpu's types are Send and Sync; the surfaces' pool's reference is FFmpeg's
+// refcounted buffer (`BufferRef`, Send), used only by the writer's owner (the encoder).
 unsafe impl Send for VaWriter {}
-
-impl Drop for VaWriter {
-    fn drop(&mut self) {
-        self.cache.clear();
-        if !self.frames.is_null() {
-            // SAFETY: our own reference, taken with av_buffer_ref.
-            unsafe { ff::av_buffer_unref(&mut self.frames) };
-        }
-    }
-}
 
 impl VaWriter {
     /// On `hand`'s device, which must import DMA-BUF.
@@ -108,13 +101,12 @@ impl VaWriter {
             mapped_at_creation: false,
         });
         Ok(VaWriter {
+            surfaces: Surfaces::new(),
             hand: hand.clone(),
             luma,
             chroma,
             layout,
             params,
-            cache: HashMap::new(),
-            frames: std::ptr::null_mut(),
         })
     }
 
@@ -137,13 +129,7 @@ impl VaWriter {
             if frames.is_null() {
                 return Err(err("a surface without its frames"));
             }
-            if self.frames.is_null() || (*self.frames).data != (*frames).data {
-                self.cache.clear();
-                if !self.frames.is_null() {
-                    ff::av_buffer_unref(&mut self.frames);
-                }
-                self.frames = ff::av_buffer_ref(frames);
-            }
+            self.surfaces.of_pool(frames);
             // The surface: VA-API's id (`data[3]`), else the frame's image (a Vulkan
             // frame's `AVVkFrame`, `data[0]`): Vulkan Video's frames are written the same way.
             let surface = if (*f).data[3].is_null() {
@@ -157,7 +143,8 @@ impl VaWriter {
             if ff::av_hwframe_map(m.0, f, flags) < 0 {
                 return Err(err("mapping an encoder surface as DMA-BUF"));
             }
-            if !self.cache.contains_key(&surface) {
+            let hand = &self.hand;
+            let (ty, tc) = self.surfaces.get(surface, || {
                 let d = &*((*m.0).data[0] as *const ff::AVDRMFrameDescriptor);
                 let (planes, shape) = crate::dmabuf::planes(d)?;
                 if shape != Shape::SemiPlanar || planes.len() < 2 {
@@ -165,24 +152,21 @@ impl VaWriter {
                 }
                 let (cw, ch) = (dw.div_ceil(2), dh.div_ceil(2));
                 let ty = import(
-                    &self.hand,
+                    hand,
                     &planes[0],
                     wgpu::TextureFormat::R8Unorm,
                     (dw, dh),
                     true,
                 )?;
                 let tc = import(
-                    &self.hand,
+                    hand,
                     &planes[1],
                     wgpu::TextureFormat::Rg8Unorm,
                     (cw, ch),
                     true,
                 )?;
-                if self.cache.len() >= 64 {
-                    self.cache.clear();
-                }
-                self.cache.insert(surface, (ty, tc));
-            }
+                Ok((ty, tc))
+            })?;
             let bytes = super::param_bytes(&words);
             self.hand.queue.write_buffer(&self.params, 0, &bytes);
             let group = self
@@ -202,7 +186,6 @@ impl VaWriter {
                         },
                     ],
                 });
-            let (ty, tc) = &self.cache[&surface];
             let mut enc = self.hand.device.create_command_encoder(&Default::default());
             for (target, pipeline) in [(ty, &self.luma), (tc, &self.chroma)] {
                 let view = target.create_view(&Default::default());

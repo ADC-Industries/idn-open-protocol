@@ -216,6 +216,38 @@ fn a_large_file_each_way_and_a_resumed_fetch() {
     n.stop();
 }
 
+/// The Node stopped and started while the Site Manager fetches a file it offered (the offer
+/// itself taken, and gone from the outbox): its copy is still there, and the file arrives.
+#[test]
+fn an_offered_file_survives_a_restart() {
+    let d = dir("files-restart");
+    let (hub, token) = Hub::start(&d.join("hub"));
+    let state = d.join("press");
+    std::fs::create_dir_all(&state).unwrap();
+    // Slow enough to be stopped part way.
+    std::fs::write(state.join("node.toml"), "[files]\nmax_rate = 4194304\n").unwrap();
+    let n = start_node(&state, "press");
+    n.enrol(&token).unwrap();
+    wait("linked", 20, || n.status().connected);
+    let up = data(4);
+    let id = n.files().offer_bytes(&n, "report.bin", up.clone()).unwrap();
+    wait("the offer taken", 20, || n.status().queued == 0);
+    n.stop();
+    n.close_outbox();
+    drop(n);
+    assert!(hub.sm.file(&id).is_none(), "not whole there yet");
+    let n = start_node(&state, "press");
+    assert!(state.join("files").join("out").join(&id).exists());
+    wait("the Site Manager has the file", 90, || {
+        hub.sm.file(&id).is_some()
+    });
+    assert_eq!(hub.sm.file(&id).unwrap().1.sha256, sha(&up));
+    wait("the machine's copy removed", 10, || {
+        !state.join("files").join("out").join(&id).exists()
+    });
+    n.stop();
+}
+
 /// A machine joining with a waiting token is no machine of the site until an
 /// administrator admits it: no record, no certificate, its link down; admitted, it joins
 /// by itself at its next asking. One refused is told so and the token is spent; a second

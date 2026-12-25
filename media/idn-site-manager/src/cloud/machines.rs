@@ -234,6 +234,10 @@ impl State {
         };
         // (Each machine's folder, given once and kept.)
         let s = self.cloud_settings_with(&online);
+        // (Whether it is on, and where to, can't be read now: looked at again.)
+        if s.unread.is_some() {
+            return;
+        }
         let plan = self.plan_of(&s);
         // What the copies said, looked at (a failure, a copy overdue, one finished again).
         self.cloud_watch(&s, plan.broken());

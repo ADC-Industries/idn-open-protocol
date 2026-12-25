@@ -11,6 +11,7 @@ use super::{
     Curve, EditList, FADE_MAX_SECS, Fade, GAIN_MAX, GAIN_MIN, Ground, Lane, MARKERS_MAX, Marker,
     NAME_MAX, REGIONS_MAX, Region, RegionMarker, STRETCH_MIN_MS,
 };
+use crate::record::markers;
 use crate::stretch::{SPEED_MAX, SPEED_MIN};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -185,13 +186,13 @@ pub enum Op {
     MarkerAdd {
         at: u64,
         name: String,
-        colour: Option<String>,
+        color: Option<String>,
     },
     MarkerSet {
         marker: String,
         at: Option<u64>,
         name: Option<String>,
-        colour: Option<Option<String>>,
+        color: Option<Option<String>>,
     },
     MarkerDelete {
         marker: String,
@@ -316,16 +317,14 @@ fn snap_of(v: &Value, rate: u32) -> Result<Option<Snap>, String> {
     }))
 }
 
-/// A name: trimmed; refused when too long or with control characters.
+/// A region's name: trimmed; refused when too long or with control characters.
 fn name_of(v: &str) -> Result<String, String> {
-    let t = v.trim();
-    if t.chars().count() > NAME_MAX {
-        return Err(format!("name: at most {NAME_MAX} characters"));
-    }
-    if t.chars().any(char::is_control) {
-        return Err("name: no control characters".to_owned());
-    }
-    Ok(t.to_owned())
+    markers::text("name", v, NAME_MAX).map(Option::unwrap_or_default)
+}
+
+/// A marker's name, as [`name_of`]: as long as a recording's marker takes.
+fn marker_name_of(v: &str) -> Result<String, String> {
+    markers::text("name", v, markers::NAME_MAX).map(Option::unwrap_or_default)
 }
 
 /// A colour: `#RGB` or `#RRGGBB`.
@@ -351,12 +350,13 @@ fn text_of(
     }
 }
 
-fn colour_of(v: &Value) -> Result<Option<Option<String>>, String> {
-    text_of(v, "colour", |c| {
+/// The colour in `v` under `key`: a region's `colour`, a marker's `color`.
+fn colour_of(v: &Value, key: &str) -> Result<Option<Option<String>>, String> {
+    text_of(v, key, |c| {
         if c.is_empty() || colour_ok(c) {
             Ok(c.to_owned())
         } else {
-            Err("colour: #RGB or #RRGGBB".to_owned())
+            Err(format!("{key}: #RGB or #RRGGBB"))
         }
     })
 }
@@ -479,7 +479,7 @@ impl Op {
                         gain_db,
                         mute,
                         name: text_of(v, "name", name_of)?,
-                        colour: colour_of(v)?,
+                        colour: colour_of(v, "colour")?,
                         fade_in: fade_of(v, "fade_in", rate)?,
                         fade_out: fade_of(v, "fade_out", rate)?,
                     },
@@ -493,8 +493,8 @@ impl Op {
             },
             "marker_add" => Op::MarkerAdd {
                 at: need(v, "at", rate)?,
-                name: name_of(v["name"].as_str().unwrap_or(""))?,
-                colour: colour_of(v)?.flatten(),
+                name: marker_name_of(v["name"].as_str().unwrap_or(""))?,
+                color: colour_of(v, "color")?.flatten(),
             },
             "marker_set" => Op::MarkerSet {
                 marker: id_of(v, "marker")?,
@@ -502,9 +502,9 @@ impl Op {
                 name: v
                     .get("name")
                     .and_then(Value::as_str)
-                    .map(name_of)
+                    .map(marker_name_of)
                     .transpose()?,
-                colour: colour_of(v)?,
+                color: colour_of(v, "color")?,
             },
             "marker_delete" => Op::MarkerDelete {
                 marker: id_of(v, "marker")?,
@@ -512,7 +512,7 @@ impl Op {
             "region_marker_add" => Op::RegionMarkerAdd {
                 region: id_of(v, "region")?,
                 at: need(v, "at", rate)?,
-                name: name_of(v["name"].as_str().unwrap_or(""))?,
+                name: marker_name_of(v["name"].as_str().unwrap_or(""))?,
             },
             "region_marker_set" => Op::RegionMarkerSet {
                 region: id_of(v, "region")?,
@@ -521,7 +521,7 @@ impl Op {
                 name: v
                     .get("name")
                     .and_then(Value::as_str)
-                    .map(name_of)
+                    .map(marker_name_of)
                     .transpose()?,
             },
             "region_marker_delete" => Op::RegionMarkerDelete {
@@ -1711,7 +1711,7 @@ impl Work<'_> {
                 len,
                 curve,
             } => self.crossfade(left, right, *len, *curve),
-            Op::MarkerAdd { at, name, colour } => {
+            Op::MarkerAdd { at, name, color } => {
                 if self.marker_count() >= MARKERS_MAX {
                     return Err(Refused::Limit("markers"));
                 }
@@ -1721,7 +1721,7 @@ impl Work<'_> {
                     id,
                     at: *at,
                     name: name.clone(),
-                    colour: colour.clone(),
+                    color: color.clone(),
                 });
                 Ok(())
             }
@@ -1729,7 +1729,7 @@ impl Work<'_> {
                 marker,
                 at,
                 name,
-                colour,
+                color,
             } => {
                 let m = self.marker(marker)?;
                 if let Some(at) = at {
@@ -1738,8 +1738,8 @@ impl Work<'_> {
                 if let Some(n) = name {
                     m.name.clone_from(n);
                 }
-                if let Some(c) = colour {
-                    m.colour.clone_from(c);
+                if let Some(c) = color {
+                    m.color.clone_from(c);
                 }
                 Ok(())
             }

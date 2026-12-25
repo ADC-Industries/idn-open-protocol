@@ -28,16 +28,17 @@ pub(super) mod vk_share {
     use wgpu::hal::api::Vulkan;
 
     #[cfg(target_os = "linux")]
-    const HANDLE: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+    pub(in crate::gpu) const HANDLE: vk::ExternalMemoryHandleTypeFlags =
+        vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
     #[cfg(windows)]
-    const HANDLE: vk::ExternalMemoryHandleTypeFlags =
+    pub(in crate::gpu) const HANDLE: vk::ExternalMemoryHandleTypeFlags =
         vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32;
     #[cfg(target_os = "linux")]
     const EXTENSION: &std::ffi::CStr = ash::khr::external_memory_fd::NAME;
     #[cfg(windows)]
     const EXTENSION: &std::ffi::CStr = ash::khr::external_memory_win32::NAME;
 
-    const USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    pub(in crate::gpu) const USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
         vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
             | vk::BufferUsageFlags::TRANSFER_DST.as_raw()
             | vk::BufferUsageFlags::STORAGE_BUFFER.as_raw(),
@@ -100,6 +101,178 @@ pub(super) mod vk_share {
             .unwrap_or(false)
     }
 
+    /// A buffer bound to memory of its own that is shared with something else (exported to
+    /// it, or imported from it), both destroyed when dropped: a failure on the way leaves
+    /// nothing. [`keep`](Self::keep) hands them on.
+    pub(in crate::gpu) struct OnMemory<'d> {
+        dev: &'d ash::Device,
+        buf: vk::Buffer,
+        /// (Null until allocated.)
+        pub(in crate::gpu) mem: vk::DeviceMemory,
+        /// The memory's type and size.
+        pub(in crate::gpu) kind: u32,
+        pub(in crate::gpu) size: u64,
+    }
+
+    impl OnMemory<'_> {
+        /// The buffer, its memory and the memory's size: the caller's to destroy from here.
+        pub(in crate::gpu) fn keep(self) -> (vk::Buffer, vk::DeviceMemory, u64) {
+            let kept = (self.buf, self.mem, self.size);
+            std::mem::forget(self);
+            kept
+        }
+    }
+
+    impl Drop for OnMemory<'_> {
+        fn drop(&mut self) {
+            // SAFETY: made on this device by `on_memory`, not handed on (`keep` forgets
+            // this), and never used by the GPU; null memory is freed as nothing.
+            unsafe {
+                self.dev.destroy_buffer(self.buf, None);
+                self.dev.free_memory(self.mem, None);
+            }
+        }
+    }
+
+    /// The first memory type of `bits` that is the GPU's own.
+    ///
+    /// # Safety
+    /// `phys` is a physical device of `instance`.
+    unsafe fn device_local(
+        instance: &ash::Instance,
+        phys: vk::PhysicalDevice,
+        bits: u32,
+    ) -> Option<u32> {
+        // SAFETY: a plain query, of this fn's contract.
+        let props = unsafe { instance.get_physical_device_memory_properties(phys) };
+        props
+            .memory_types_as_slice()
+            .iter()
+            .zip(0u32..)
+            .find(|(m, i)| {
+                bits & (1 << i) != 0
+                    && m.property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .map(|(_, i)| i)
+    }
+
+    /// Memory of the GPU's own for an exported buffer, as `req` asks: its type and size, for
+    /// [`on_memory`]'s `choose`.
+    ///
+    /// # Safety
+    /// As [`device_local`].
+    pub(in crate::gpu) unsafe fn to_export(
+        instance: &ash::Instance,
+        phys: vk::PhysicalDevice,
+        req: vk::MemoryRequirements,
+    ) -> Option<(u32, u64)> {
+        // SAFETY: this fn's contract.
+        let kind = unsafe { device_local(instance, phys, req.memory_type_bits) }?;
+        Some((kind, req.size))
+    }
+
+    /// A buffer of `bytes` for `usage` on memory shared as `handle`: the one way every
+    /// exported or imported buffer is made. `choose` picks the memory's type and size for
+    /// what the buffer needs (`None`: none fits, and nothing is made); `allocate` allocates
+    /// it, given the buffer and the allocation to add the export's or import's part to.
+    /// `err` names a failure of the other steps.
+    ///
+    /// # Safety
+    /// `handle` is one the device shares buffers as, and `allocate` returns memory of `dev`
+    /// allocated as the info it is given says, of its own (nothing else frees it).
+    pub(in crate::gpu) unsafe fn on_memory<'d>(
+        dev: &'d ash::Device,
+        (bytes, usage, handle): (u64, vk::BufferUsageFlags, vk::ExternalMemoryHandleTypeFlags),
+        err: impl Fn(&'static str, vk::Result) -> io::Error,
+        choose: impl FnOnce(vk::MemoryRequirements) -> io::Result<Option<(u32, u64)>>,
+        allocate: impl FnOnce(vk::Buffer, vk::MemoryAllocateInfo<'_>) -> io::Result<vk::DeviceMemory>,
+    ) -> io::Result<Option<OnMemory<'d>>> {
+        let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
+        let info = vk::BufferCreateInfo::default()
+            .size(bytes)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .push_next(&mut ext);
+        // SAFETY: Vulkan calls on this device, each result checked; from here `made` owns
+        // the buffer, and the memory once there is some.
+        unsafe {
+            let buf = dev
+                .create_buffer(&info, None)
+                .map_err(|e| err("a buffer", e))?;
+            let mut made = OnMemory {
+                dev,
+                buf,
+                mem: vk::DeviceMemory::null(),
+                kind: 0,
+                size: 0,
+            };
+            let Some((kind, size)) = choose(dev.get_buffer_memory_requirements(buf))? else {
+                return Ok(None);
+            };
+            (made.kind, made.size) = (kind, size);
+            let alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(size)
+                .memory_type_index(kind);
+            made.mem = allocate(buf, alloc)?;
+            dev.bind_buffer_memory(buf, made.mem, 0)
+                .map_err(|e| err("binding memory", e))?;
+            Ok(Some(made))
+        }
+    }
+
+    /// `alloc` allocated: exportable, or `given`'s memory imported (the descriptor is
+    /// Vulkan's once that succeeds, else closed here).
+    ///
+    /// # Safety
+    /// `alloc` is valid on `dev`, which has [`EXTENSION`] on.
+    #[cfg(target_os = "linux")]
+    pub(in crate::gpu) unsafe fn allocate(
+        dev: &ash::Device,
+        alloc: vk::MemoryAllocateInfo<'_>,
+        given: Option<std::os::fd::OwnedFd>,
+    ) -> io::Result<vk::DeviceMemory> {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let Some(fd) = given else {
+            let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(HANDLE);
+            // SAFETY: this fn's contract.
+            return unsafe { dev.allocate_memory(&alloc.push_next(&mut export), None) }
+                .map_err(vk_err("memory"));
+        };
+        let mut import = vk::ImportMemoryFdInfoKHR::default()
+            .handle_type(HANDLE)
+            .fd(fd.as_raw_fd());
+        // SAFETY: this fn's contract; the descriptor is open (ours).
+        let mem = unsafe { dev.allocate_memory(&alloc.push_next(&mut import), None) }
+            .map_err(vk_err("memory"))?;
+        // Taken by the import: not ours to close any more.
+        let _ = fd.into_raw_fd();
+        Ok(mem)
+    }
+
+    /// `mem`'s descriptor, for an importer.
+    ///
+    /// # Safety
+    /// `mem` was allocated exportable on `dev`, a device of `instance` with [`EXTENSION`] on.
+    #[cfg(target_os = "linux")]
+    pub(in crate::gpu) unsafe fn export_fd(
+        instance: &ash::Instance,
+        dev: &ash::Device,
+        mem: vk::DeviceMemory,
+    ) -> io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let x = ash::khr::external_memory_fd::Device::new(instance, dev);
+        let info = vk::MemoryGetFdInfoKHR::default()
+            .memory(mem)
+            .handle_type(HANDLE);
+        // SAFETY: this fn's contract; the descriptor given back is a new one, ours.
+        unsafe {
+            x.get_memory_fd(&info)
+                .map(|fd| OwnedFd::from_raw_fd(fd))
+                .map_err(vk_err("exporting memory"))
+        }
+    }
+
     /// Memory to import: its name, the exporter's memory type and allocation size.
     type Import<'a> = (&'a str, u32, u64);
 
@@ -125,176 +298,98 @@ pub(super) mod vk_share {
         #[cfg(windows)]
         let export_name = super::win::fresh_name("idn-gpu");
         let made = with_vk(device, |instance, phys, dev| -> io::Result<_> {
-            let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(HANDLE);
-            let info = vk::BufferCreateInfo::default()
-                .size(bytes)
-                .usage(USAGE)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                .push_next(&mut ext);
-            // SAFETY: Vulkan calls on this device, each result checked; on any failure what
-            // was made is destroyed before returning.
+            // SAFETY: Vulkan calls on this device, whose sharing extension is on (checked
+            // above), each result checked; `made` destroys what was made should a step fail.
             unsafe {
-                let buf = dev.create_buffer(&info, None).map_err(vk_err("a buffer"))?;
-                let req = dev.get_buffer_memory_requirements(buf);
-                let (type_index, size) =
-                    match &import {
-                        Some((_, t, s)) => (*t, *s),
-                        None => {
-                            let props = instance.get_physical_device_memory_properties(phys);
-                            let Some(t) =
-                                props.memory_types_as_slice().iter().enumerate().position(
-                                    |(i, m)| {
-                                        req.memory_type_bits & (1 << i) != 0
-                                            && m.property_flags
-                                                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                                    },
-                                )
-                            else {
-                                dev.destroy_buffer(buf, None);
-                                return Err(unsupported("no device memory to share"));
+                let made = on_memory(
+                    dev,
+                    (bytes, USAGE, HANDLE),
+                    |what, e| vk_err(what)(e),
+                    |req| {
+                        let Some((kind, size)) = (match &import {
+                            Some((_, kind, size)) => Some((*kind, *size)),
+                            None => to_export(instance, phys, req),
+                        }) else {
+                            return Ok(None);
+                        };
+                        if kind >= 32 || req.memory_type_bits & (1 << kind) == 0 || size < req.size
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "gpu/1: the offered memory doesn't fit this GPU's buffer",
+                            ));
+                        }
+                        Ok(Some((kind, size)))
+                    },
+                    |buf, alloc| {
+                        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buf);
+                        let alloc = alloc.push_next(&mut dedicated);
+                        #[cfg(target_os = "linux")]
+                        {
+                            allocate(dev, alloc, given)
+                        }
+                        #[cfg(windows)]
+                        {
+                            // Exported under a name of this session's (`Local\…`); imported by it.
+                            let wide = super::win::wide(match &import {
+                                Some((name, ..)) => name,
+                                None => &export_name,
+                            });
+                            let mut export =
+                                vk::ExportMemoryAllocateInfo::default().handle_types(HANDLE);
+                            let mut export_name_info =
+                                vk::ExportMemoryWin32HandleInfoKHR::default()
+                                    .dw_access(super::win::GENERIC_ALL)
+                                    .name(wide.as_ptr());
+                            let mut import_info = vk::ImportMemoryWin32HandleInfoKHR::default()
+                                .handle_type(HANDLE)
+                                .name(wide.as_ptr());
+                            let alloc = if import.is_some() {
+                                alloc.push_next(&mut import_info)
+                            } else {
+                                alloc
+                                    .push_next(&mut export)
+                                    .push_next(&mut export_name_info)
                             };
-                            (t as u32, req.size)
+                            dev.allocate_memory(&alloc, None).map_err(vk_err("memory"))
                         }
+                    },
+                )?
+                .ok_or_else(|| unsupported("no device memory to share"))?;
+                let exported = if import.is_some() {
+                    None
+                } else {
+                    #[cfg(target_os = "linux")]
+                    let (name, keep) = {
+                        let fd = export_fd(instance, dev, made.mem)?;
+                        let sh = idn_common::shm::SharedFd::new("idn-gpu", fd)?;
+                        (sh.name().to_owned(), Keep::Fd(sh))
                     };
-                if type_index >= 32
-                    || req.memory_type_bits & (1 << type_index) == 0
-                    || size < req.size
-                {
-                    dev.destroy_buffer(buf, None);
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "gpu/1: the offered memory doesn't fit this GPU's buffer",
-                    ));
-                }
-                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buf);
-                let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(HANDLE);
-                let alloc = vk::MemoryAllocateInfo::default()
-                    .allocation_size(size)
-                    .memory_type_index(type_index)
-                    .push_next(&mut dedicated);
-                #[cfg(target_os = "linux")]
-                let (mem, exported) = {
-                    use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-                    // An imported descriptor is Vulkan's once the allocation succeeds.
-                    let fd = given.map_or(-1, |f| f.into_raw_fd());
-                    let mut import_info = vk::ImportMemoryFdInfoKHR::default()
-                        .handle_type(HANDLE)
-                        .fd(fd);
-                    let alloc = if fd >= 0 {
-                        alloc.push_next(&mut import_info)
-                    } else {
-                        alloc.push_next(&mut export)
-                    };
-                    let mem = match dev.allocate_memory(&alloc, None) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            // A descriptor not taken stays ours to close.
-                            if fd >= 0 {
-                                drop(OwnedFd::from_raw_fd(fd));
-                            }
-                            dev.destroy_buffer(buf, None);
-                            return Err(vk_err("memory")(e));
-                        }
-                    };
-                    let exported = if fd < 0 {
-                        let x = ash::khr::external_memory_fd::Device::new(instance, dev);
-                        match x.get_memory_fd(
-                            &vk::MemoryGetFdInfoKHR::default()
-                                .memory(mem)
-                                .handle_type(HANDLE),
-                        ) {
-                            Ok(fd) => {
-                                let shared = idn_common::shm::SharedFd::new(
-                                    "idn-gpu",
-                                    OwnedFd::from_raw_fd(fd),
-                                );
-                                match shared {
-                                    Ok(sh) => Some(Exported {
-                                        name: sh.name().to_owned(),
-                                        keep: Keep::Fd(sh),
-                                        memory_type: type_index,
-                                        alloc_size: size,
-                                    }),
-                                    Err(e) => {
-                                        dev.free_memory(mem, None);
-                                        dev.destroy_buffer(buf, None);
-                                        return Err(e);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                dev.free_memory(mem, None);
-                                dev.destroy_buffer(buf, None);
-                                return Err(vk_err("exporting memory")(e));
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    (mem, exported)
-                };
-                #[cfg(windows)]
-                let (mem, exported) = {
-                    // Exported under a name of this session's (`Local\…`); imported by it.
-                    let wide = super::win::wide(match &import {
-                        Some((name, ..)) => name,
-                        None => &export_name,
-                    });
-                    let mut export_name_info = vk::ExportMemoryWin32HandleInfoKHR::default()
-                        .dw_access(super::win::GENERIC_ALL)
-                        .name(wide.as_ptr());
-                    let mut import_info = vk::ImportMemoryWin32HandleInfoKHR::default()
-                        .handle_type(HANDLE)
-                        .name(wide.as_ptr());
-                    let alloc = if import.is_some() {
-                        alloc.push_next(&mut import_info)
-                    } else {
-                        alloc
-                            .push_next(&mut export)
-                            .push_next(&mut export_name_info)
-                    };
-                    let mem = match dev.allocate_memory(&alloc, None) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            dev.destroy_buffer(buf, None);
-                            return Err(vk_err("memory")(e));
-                        }
-                    };
-                    let exported = if import.is_none() {
+                    #[cfg(windows)]
+                    let (name, keep) = {
                         let x = ash::khr::external_memory_win32::Device::new(instance, dev);
-                        match x.get_memory_win32_handle(
-                            &vk::MemoryGetWin32HandleInfoKHR::default()
-                                .memory(mem)
-                                .handle_type(HANDLE),
-                        ) {
-                            // The handle keeps the name: open while the slot is offered.
-                            Ok(h) => Some(Exported {
-                                name: export_name.clone(),
-                                keep: Keep::Handle(super::win::Named(h)),
-                                memory_type: type_index,
-                                alloc_size: size,
-                            }),
-                            Err(e) => {
-                                dev.free_memory(mem, None);
-                                dev.destroy_buffer(buf, None);
-                                return Err(vk_err("exporting memory")(e));
-                            }
-                        }
-                    } else {
-                        None
+                        let h = x
+                            .get_memory_win32_handle(
+                                &vk::MemoryGetWin32HandleInfoKHR::default()
+                                    .memory(made.mem)
+                                    .handle_type(HANDLE),
+                            )
+                            .map_err(vk_err("exporting memory"))?;
+                        // The handle keeps the name: open while the slot is offered.
+                        (export_name.clone(), Keep::Handle(super::win::Named(h)))
                     };
-                    (mem, exported)
+                    Some(Exported {
+                        name,
+                        keep,
+                        memory_type: made.kind,
+                        alloc_size: made.size,
+                    })
                 };
-                if let Err(e) = dev.bind_buffer_memory(buf, mem, 0) {
-                    dev.free_memory(mem, None);
-                    dev.destroy_buffer(buf, None);
-                    return Err(vk_err("binding memory")(e));
-                }
-                Ok((buf, mem, size, exported))
+                Ok((made.keep(), exported))
             }
         })
         .ok_or_else(|| unsupported("not a Vulkan device"))??;
-        let (buf, mem, size, exported) = made;
+        let ((buf, mem, size), exported) = made;
         // SAFETY: the buffer and its memory are this device's, bound, and from here owned by
         // wgpu, which destroys and frees them when the buffer goes.
         let buffer = unsafe {

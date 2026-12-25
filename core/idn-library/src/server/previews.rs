@@ -108,6 +108,21 @@ impl LibraryServer {
         }
     }
 
+    /// Whether FFmpeg's programs are to be looked for on this machine; else what is said when
+    /// they aren't there (a test's, on any machine).
+    #[cfg(test)]
+    fn programs_looked_for(&self) -> Result<(), String> {
+        if self.work.no_programs.load(Ordering::Relaxed) {
+            return Err(idn_common::ffmpeg::Program::Ffmpeg.missing().into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    fn programs_looked_for(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Whether copies can be made here now: the programs they need there (none for a
     /// stand-in), the `ffprobe` prober given when the host gave none. Why not kept for
     /// [`space`](Self::space).
@@ -116,7 +131,8 @@ impl LibraryServer {
         let r = if copies.stand_in() {
             Ok(())
         } else {
-            make::can_make(!own)
+            self.programs_looked_for()
+                .and_then(|()| make::can_make(!own))
         };
         if r.is_ok() && !own {
             self.set_prober(Arc::new(make::probe));
@@ -240,7 +256,8 @@ impl LibraryServer {
         let r = if self.thumbs.thumb_maker.lock_ok().is_some() {
             Ok(())
         } else {
-            make::can_thumb(!own)
+            self.programs_looked_for()
+                .and_then(|()| make::can_thumb(!own))
         };
         if r.is_ok() && !own {
             self.set_prober(Arc::new(make::probe));
@@ -254,12 +271,13 @@ impl LibraryServer {
     /// ([`make::wants_thumb`]); those IDN Data has looked at left out (their thumbnails
     /// are its own).
     pub(super) fn next_thumb(&self) -> Option<ThumbJob> {
+        let waits = self.hash_waits();
         let meta = self.meta();
         let facts = self.known.facts.lock_ok();
         let ix = self.index.lock_ok();
         ix.items().find_map(|e| {
             // (An archived item's bytes aren't here: its thumbnail stays as it was.)
-            if e.kind == crate::recording::KIND || e.archived.is_some() {
+            if e.kind == crate::recording::KIND || e.archived.is_some() || waits.has(e) {
                 return None;
             }
             let (size, mtime, f) = facts.get(&e.id)?;

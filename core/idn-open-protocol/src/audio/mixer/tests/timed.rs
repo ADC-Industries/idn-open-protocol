@@ -809,6 +809,71 @@ fn stands_still(w: &mut Watch, rate: &mut Rate, off: f64, from: u64, relevel: &m
     }
 }
 
+/// An offset against the clocks in sound without a quiet moment: after 5 s the lane
+/// filters it in, and it still counts as a fix against the clocks; the third the same
+/// way, each within 5 minutes of the last, ends passing through for drift. (Each was a
+/// crossfaded cut at the front: with clocks 10 ppm apart, a dip in a tone every two
+/// minutes or so.) A lane by its fill a block's length off is filtered in the same way;
+/// far more than that is cut as ever.
+#[test]
+fn an_offset_in_steady_sound_is_filtered_in() {
+    let t0 = Instant::now();
+    let s = |secs: u64| t0 + Duration::from_secs(secs);
+    let mut rate = Rate::new(48000, 48000, 2, 96, 0.003).unwrap();
+    rate.allow_through(true);
+    rate.set_through(true);
+    let mut w = Watch::new();
+    let mut from = 0;
+    for nth in 1..=2 {
+        let mut relevel: Relevel = None;
+        stands_still(&mut w, &mut rate, 1.2, from, &mut relevel);
+        let (off, since) = relevel.expect("a fix");
+        assert!(
+            !w.filter_fix(&mut rate, off, since, since + Duration::from_secs(4)),
+            "a quiet moment may come"
+        );
+        assert!(!w.filter_own(&mut rate, off, since, since + Duration::from_secs(9)));
+        assert!(w.filter_fix(&mut rate, off, since, since + Duration::from_secs(5)));
+        assert!(!rate.is_through() && w.ended == "offset" && !w.doubted);
+        assert!(w.fixes == nth && w.fix.is_some(), "fix {nth}: {}", w.fixes);
+        // Brought in by the filter, and steady: through again, the fix remembered.
+        from += 20;
+        let mut n = from;
+        while !rate.is_through() {
+            w.watch(&mut rate, true, 0.0, 0.0, s(n), true, false);
+            n += 1;
+            assert!(n < from + 10, "not through again");
+        }
+        assert!(w.fix.is_some());
+        from = n + 60;
+    }
+    // The third the same way: the clocks are not one.
+    let mut relevel: Relevel = None;
+    for n in 0..8 {
+        w.hold(&mut rate, 1.2, s(from + n), &mut relevel);
+    }
+    assert!(relevel.is_none() && !rate.is_through());
+    assert!(w.ended == "drift" && w.doubted);
+    // A block's length off (a card's callbacks beating against the mixer's blocks): in
+    // by the filter too, either way. Far more is not for the filter.
+    for (off, filtered) in [(5.4, true), (-4.9, true), (25.0, false)] {
+        let mut rate = Rate::new(48000, 48000, 2, 96, 0.003).unwrap();
+        rate.allow_through(true);
+        rate.set_through(true);
+        let mut w = Watch::new();
+        let mut relevel: Relevel = None;
+        stands_still(&mut w, &mut rate, off, 0, &mut relevel);
+        let (off, since) = relevel.expect("a fix");
+        let later = since + Duration::from_secs(9);
+        assert_eq!(
+            w.filter_fix(&mut rate, off, since, later),
+            filtered,
+            "{off} ms"
+        );
+        assert_eq!(rate.is_through(), !filtered, "{off} ms");
+    }
+}
+
 /// An offset still moving is left: a sender that lost 2.4 ms of its capture and brings
 /// its sound back over the next seconds is not set right at once and then four times
 /// more as it comes back. With the lane's level up 2 ms in the same
@@ -1013,8 +1078,9 @@ fn a_level_change_in_steady_sound_is_filtered_in() {
     }
 }
 
-/// An offset that is not the level's own is cut or padded as ever, and so is a change of
-/// the level larger than the filter would bring in soon.
+/// An offset that is not the level's own is not the level's to filter in
+/// ([`Watch::filter_fix`] takes it), and a change of the level larger than the filter
+/// would bring in soon is cut or padded as ever.
 #[test]
 fn only_the_levels_small_changes_are_filtered_in() {
     let t0 = Instant::now();

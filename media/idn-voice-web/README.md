@@ -168,7 +168,8 @@ App data does not depend on voice or messaging being on; it has its own site swi
 
 `connect()` resolves with the first `hello`, or rejects if that first try fails (the
 sign-in refused, the server not reached). Once online, a dropped link is followed by
-reconnecting: at once after a connection that lived 5 s, then after 1, 2, 4, 8, 10, 10… s.
+reconnecting: at once after a connection that lived 5 s, then after 1, 2, 4, 8, 10, 10… s,
+each wait up to 30 % shorter at random (so a site's pages don't all come back at once).
 `state` events say `connecting`, `online`, `reconnecting` (with `attempt`, `delayMs`,
 `why`) and `closed` (with `why`).
 
@@ -210,6 +211,13 @@ pieces are not events.) The library's own:
 | `audio` | `locked`, `running`, `unavailable`, `closed` | the sound output; `locked` needs `unlockAudio()` from a click |
 | `audio_error` | the error | the browser's sound failed |
 | `stats` | `{streams, bufferedMs, targetMs, lost, stalls, late, duplicates, dropped, skipped, spliced}` | about once a second while sound plays |
+
+A refused `join` changes nothing of the channels joined already (also where it names one of
+them again): they stay in `joined`, and are joined again after a reconnect with the password
+that got in. One refused while being joined again is not tried again, unless its `code` is
+`busy` or `too_many`: the library then tries it 4 times more, waiting longer each time. Each
+refusal comes as an `error` event, and `joined` tells when it is in. Your own `join()` is
+never tried again by the library: its promise rejects.
 
 A command the server refuses also rejects its promise, with the server's `code` (`refused`
 where it gave none), its text as `error` and the command as `what`. Each command carries a
@@ -310,7 +318,7 @@ const tl = new RecordingTimeline({
   // GET BASE/api/recordings?since_ms&until_ms&limit&before_id, through the page's backend.
   list: (q) => fetch(`/my-app/recordings?${recordingsQuery(q)}`).then((r) => r.json()),
   // GET BASE/api/recordings/{id}/sound: the Ogg Opus file.
-  sound: (entry) => fetch(`/my-app/recordings/${entry.id}/sound`).then((r) => r.arrayBuffer()),
+  sound: (entry, { signal }) => fetch(`/my-app/recordings/${entry.id}/sound`, { signal }).then((r) => r.arrayBuffer()),
   // GET BASE/api/markers?since_ms&until_ms: SOS alerts, messages, notes; the page's own too.
   markers: (q) => fetch(`/my-app/markers?${markersQuery(q)}`).then((r) => r.json()),
   // The page reports it to its listened-to log.
@@ -348,8 +356,10 @@ liveButton.onclick = () => tl.goLive();
   is fetched only near the playhead (`aheadMs` ahead, `fetchConcurrency` at once),
   decoded with the context's `decodeAudioData`, and let go again when the playhead is
   more than `keepDecodedMs` away or decoded sound passes `maxDecodedMb` (the least
-  recently near first). A clip whose fetch or decode fails is `failed`, an `error` names
-  it (`e.entry`) and playback goes on through it as silence.
+  recently near first). `sound(entry, {signal})` gets a signal that aborts when the sound
+  is no longer wanted (another `load`, `close`) or didn't come within `fetchTimeoutMs`. A
+  clip whose fetch or decode fails, or takes too long, is `failed`, an `error` names it
+  (`e.entry`) and playback goes on through it as silence.
 - **Two modes**, switched at any time, the playhead keeping its real time: `real` (clips
   at their real times, silence kept, clips that overlapped mixed as they were heard) and
   `packed` (every silence shortened to `packedGapMs`; clips that overlapped still overlap
@@ -406,7 +416,7 @@ one is made at the first `load` (it starts suspended) and started by `unlock()` 
 `unlockTimeoutMs`). `destination` routes the output elsewhere (an analyser, a gain).
 
 Settings (`options`; defaults in `TIMELINE_DEFAULTS`): `aheadMs` 30000, `keepDecodedMs`
-120000, `fetchConcurrency` 3, `maxDecodedMb` 64, `packedGapMs` 250,
+120000, `fetchConcurrency` 3, `fetchTimeoutMs` 60000, `maxDecodedMb` 64, `packedGapMs` 250,
 `packedSkipsInaudible` true, `rampMs` 8, `scrubPreviewMs` 0, `levelMatch` true,
 `levelTargetDb` −20, `levelMaxGainDb` 12, `levelCeilingDb` −1, `levelGateDb` −50,
 `levelRelativeGateDb` −15, `followPollMs` 2000, `followLookBackMs` 660000,
@@ -504,7 +514,9 @@ an answer that comes after that is ignored. It resolves to one of:
 One or two channels: a mono track takes a stereo answer averaged, a stereo track a mono
 one on both sides. Whatever the decoder gives is cut or padded to the segment's exact
 length on the grid (`round(ms × rate / 1000)` boundaries), so a decoder a few samples
-long or short never shifts one track against another. A fetch or decode that fails is an
+long or short never shifts one track against another. `sound` gets a signal (`o.signal`)
+that aborts when the segment is no longer wanted (a seek, another `load`, `close`) or
+didn't come within `fetchTimeoutMs`. A fetch or decode that fails, or takes too long, is an
 `error` (with `trackId`, `fromMs`, `toMs`) and plays as silence: the playhead never waits
 for a segment that will not come.
 
@@ -553,7 +565,8 @@ else the widest of all tracks. `markersIn(fromMs, toMs)`; a `marker` event when 
 playhead crosses one while playing. `loadedRanges()`: `{playable, tracks}`.
 
 Settings (`options`; defaults in `RECORDING_DEFAULTS`): `segmentMs` 10000, `aheadMs`
-15000, `behindMs` 3000, `maxDecodedMb` 256, `fetchConcurrency` 6, `fetchInaudible` true,
+15000, `behindMs` 3000, `maxDecodedMb` 256, `fetchConcurrency` 6, `fetchTimeoutMs` 60000
+(0: waited for without end), `fetchInaudible` true,
 `rampMs` 8, `scrubPreviewMs` 0, `positionEveryMs` 100, `reportEveryMs` 20, `waveformPerS`
 100, `stretchFrameMs` 20, `stretchSearchMs` 7, `unlockTimeoutMs` 3000, `speed` 1.
 
@@ -612,7 +625,7 @@ that doesn't may miss its pings and be dropped (it reconnects when it can).
 node --test "tests/*.test.js"     # or: npm test
 ```
 
-Node.js 20 or later, nothing to install. Covered: the sound frame header (built, read,
+Node.js 22 or later, nothing to install. Covered: the sound frame header (built, read,
 and against bytes written out by hand), the client's sound message, Opus packet lengths
 from the TOC byte, the talk number's wrap, the back-off, the talk target and address
 checks; the jitter buffer (start, growth after an underrun, slow shrink, concealment on a
@@ -624,7 +637,8 @@ a clip without a click, mixing, mute and solo with next and previous, level matc
 its ceiling, the server's `loudness_db` used and updated, mute and solo by channel id and
 name, waveforms from both peak forms and from decoded sound, markers crossed and taken in
 both spellings, the queries in the API's names, live
-following, the listened report, failed clips, buffering, a scrub preview) with its player
+following, the listened report, failed clips, sounds given up by a load, a close or the
+time limit, buffering, a scrub preview) with its player
 run block by block in Node; the multi-track player (the mixer's arithmetic, the segment
 grid, loading a window and dropping it behind a seek, the memory cap, fetches cancelled
 by a seek, two tracks kept sample-locked while one waits for the other and through seeks
@@ -640,7 +654,9 @@ link noticed, reconnect and joining again, commands kept until confirmed, a seco
 `busy`, `taken`, a talk held through a drop, the default talk channel, a refused
 microphone, voice and messaging switched on and off, refusals by `ref` and `code`, waking
 after a sleep; app data (answers, refusals, time-out, a dropped link, pushes, pieces both
-ways).
+ways). The back-off, the `bye` and `talking` reasons, the jitter buffer and the answers to
+joins are also checked against `core/idn-voice-client/tests/client-rules.json`, the same
+cases as the native client library's tests.
 
 **Not covered: real microphones and speakers.** The browser's sound (getUserMedia,
 WebCodecs, the AudioWorklet) has no stand-in in these tests and needs a person at a

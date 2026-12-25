@@ -33,6 +33,7 @@
 
 use crate::Ffmpeg;
 use crate::opus_feed::{OpusFeed, source_and_channel};
+use idn_common::backoff::retry_at_once;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::codec::{Codec, bitrate_for};
 use idn_open_protocol::discovery::{Browser, BrowserConfig};
@@ -400,17 +401,10 @@ fn read_shared(udp: &SharedUdp, stop: &AtomicBool) {
                     let _ = tx.try_send(Wake::Datagram { source, data });
                 }
             }
-            // A timeout (to look at `stop`), or one viewer's port gone (Windows tells of an
-            // earlier send's ICMP at the next read): nothing for the others.
-            Err(x)
-                if matches!(
-                    x.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionRefused
-                ) => {}
+            // A timeout (to look at `stop`), one viewer's port gone (Windows tells of an
+            // earlier send's ICMP at the next read), or one datagram larger than the buffer
+            // (an error on Windows: anyone's ended every session): nothing for the others.
+            Err(x) if retry_at_once(&x) || x.kind() == io::ErrorKind::ConnectionRefused => {}
             Err(x) => {
                 log(&format!("the WebRTC socket failed: {x}"));
                 udp.failed.store(true, Ordering::Relaxed);
@@ -492,7 +486,7 @@ impl Viewer {
             .map(|p| {
                 PasswordGate::new(
                     p,
-                    Duration::from_secs(12 * 3600),
+                    idn_web::login_life(),
                     idn_web::guard::VIEW.session(),
                     idn_web::guard::VIEW.header,
                 )
@@ -1124,8 +1118,31 @@ fn run_session(
 /// yet. The viewer is added under the feeds' lock: the pass that lets idle feeds go holds
 /// it, so it can't stop the feed between the two (a viewer given a feed
 /// just let go got its answer and then nothing). A new one over [`MAX_FEEDS`]: refused.
+/// Its thread can't be started: an error, and no feed is left behind.
 fn feed_for(st: &Arc<State>, source: &str, viewer: SyncSender<Wake>) -> io::Result<Arc<Feed>> {
-    let mut feeds = st.feeds.lock_ok();
+    feed_in(&mut st.feeds.lock_ok(), source, viewer, |f| {
+        let (st, f, name) = (st.clone(), f.clone(), source.to_owned());
+        std::thread::Builder::new()
+            .name("idn-whep-feed".into())
+            .spawn(move || {
+                if let Err(e) = run_feed(&st, &name, &f) {
+                    log(&format!("{name}: {e}"));
+                }
+                f.stop.store(true, Ordering::Relaxed);
+            })
+            .map(drop)
+    })
+}
+
+/// [`feed_for`] among `feeds` (locked by the caller), a new feed's thread started by
+/// `start`: one that didn't start isn't added. (It was added first, and the failure was a
+/// panic with the feeds locked.)
+fn feed_in(
+    feeds: &mut HashMap<String, Arc<Feed>>,
+    source: &str,
+    viewer: SyncSender<Wake>,
+    start: impl FnOnce(&Arc<Feed>) -> io::Result<()>,
+) -> io::Result<Arc<Feed>> {
     if let Some(f) = feeds
         .get(source)
         .filter(|f| !f.stop.load(Ordering::Relaxed))
@@ -1149,17 +1166,8 @@ fn feed_for(st: &Arc<State>, source: &str, viewer: SyncSender<Wake>) -> io::Resu
         stop: AtomicBool::new(false),
         last_viewer: Mutex::new(Instant::now()),
     });
+    start(&f)?;
     feeds.insert(source.to_owned(), f.clone());
-    let (st, f2, name) = (st.clone(), f.clone(), source.to_owned());
-    std::thread::Builder::new()
-        .name("idn-whep-feed".into())
-        .spawn(move || {
-            if let Err(e) = run_feed(&st, &name, &f2) {
-                log(&format!("{name}: {e}"));
-            }
-            f2.stop.store(true, Ordering::Relaxed);
-        })
-        .expect("thread");
     Ok(f)
 }
 

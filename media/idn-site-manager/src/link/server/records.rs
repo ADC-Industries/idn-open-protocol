@@ -38,7 +38,7 @@ pub struct Reach {
 }
 
 /// A token as stored.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TokenRecord {
     pub id: String,
     pub(super) secret: String,
@@ -61,6 +61,43 @@ pub struct TokenRecord {
     /// out so that a machine asking with it is told so.
     #[serde(default)]
     pub(super) withdrawn: bool,
+    /// Its machine was enrolled with it and hasn't linked since: until it does it may ask
+    /// for its certificate again with this token (the answer that brought it may be lost).
+    #[serde(default)]
+    pub(super) unlinked: bool,
+}
+
+impl std::fmt::Debug for TokenRecord {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            id,
+            secret: _,
+            name,
+            tags,
+            created_ms,
+            expires_ms,
+            used_by,
+            waiting,
+            asked,
+            withdrawn,
+            unlinked,
+        } = self;
+        f.debug_struct("TokenRecord")
+            .field("id", id)
+            .field("secret", &idn_common::secret::Hidden)
+            .field("name", name)
+            .field("tags", tags)
+            .field("created_ms", created_ms)
+            .field("expires_ms", expires_ms)
+            .field("used_by", used_by)
+            .field("waiting", waiting)
+            .field("asked", asked)
+            .field("withdrawn", withdrawn)
+            .field("unlinked", unlinked)
+            .finish()
+    }
 }
 
 /// A machine's request to join, made with a waiting token.

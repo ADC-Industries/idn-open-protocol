@@ -83,7 +83,17 @@ impl MixState {
     /// The scene a mix's multiview tile shows (§S.11): its program bus's, or for a mix
     /// that follows the program (its own buses are not set) the program's.
     pub(super) fn tile_bus(&self, program: Option<u32>) -> Option<u32> {
-        if self.follow { program } else { self.program }
+        self.buses(program, None)[0]
+    }
+
+    /// What its buses show: its own, or for a mix that follows the program the program's
+    /// (`program` and `preview`), as they are now.
+    pub(super) fn buses(&self, program: Option<u32>, preview: Option<u32>) -> [Option<u32>; 2] {
+        if self.follow {
+            [program, preview]
+        } else {
+            [self.program, self.preview]
+        }
     }
 }
 

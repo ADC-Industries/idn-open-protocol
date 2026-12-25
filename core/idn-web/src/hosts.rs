@@ -1,6 +1,7 @@
 //! The panel's certificate, and the Host names a panel answers to.
 
 use super::*;
+use idn_common::fsutil::{Saved, read_saved};
 
 /// A self-signed certificate for the panel, made once and kept in `dir`
 /// (`panel-p256.key`, `panel-p256.crt`, ECDSA P-256): the TLS configuration and the
@@ -31,16 +32,16 @@ pub(crate) fn panel_cert(dir: &Path, name: &str) -> io::Result<(Vec<u8>, Vec<u8>
     // Only a key that isn't there, or is no key, is made anew: one that can't be read now
     // (the wrong access, a disk error) may be fine later, and a new certificate would make
     // every client that pinned this one refuse the panel.
-    let read = idn_common::fsutil::load_saved_in_place(&key_path, |b| {
+    let read = read_saved(&key_path, |b| {
         rcgen::KeyPair::try_from(b).ok().map(|_| b.to_vec())
     });
     let saved = match read {
-        Ok(k) => k,
-        Err(why) if key_path.symlink_metadata().is_ok() => {
+        Saved::Read(k) => k,
+        Saved::Unread(why) => {
             return Err(idn_common::err::other(format!("the panel's key: {why}")));
         }
         // Set aside: it was no key.
-        Err(why) => {
+        Saved::Damaged(why) => {
             idn_open_protocol::log::log(&format!(
                 "the panel's key: {why}; a new key and certificate are made: clients that pinned the old one must trust the new one"
             ));

@@ -1436,3 +1436,71 @@ fn voice_may_be_dropped_in_a_call_to_the_program() {
     });
     idn_common::testing::wait_for("its store closed", within, || store.is_closed());
 }
+
+/// A moment the users or the site password can't be read: the users and the password
+/// stamps are as last read, so Voice ends nobody's login or session, and a sign-in is
+/// busy, not wrong.
+#[test]
+fn unreadable_users_and_password_are_given_as_last_read() {
+    use idn_voice::Host as _;
+    use std::sync::Arc;
+    let dir = idn_common::testing::TempDir::new("idn-sm-voice-unreadable");
+    let sm = dir.join("sm");
+    std::fs::create_dir_all(&sm).unwrap();
+    let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: Some("voice".into()),
+    })
+    .unwrap();
+    let users = Arc::new(crate::users::Users::new(&sm, None));
+    users
+        .set("sam", Some("password1"), Some(crate::users::Role::Operator))
+        .unwrap();
+    crate::set_password(&sm, "password-admin").unwrap();
+    let parts = super::Parts {
+        node: None,
+        public_urls: None,
+        dir: sm.clone(),
+        users,
+        authority: a,
+        logins: Default::default(),
+        broker: None,
+        notices: None,
+        data: None,
+        backend: None,
+        caller: None,
+        sessions: None,
+        audit: Arc::new(|_: &str, _: &str, _: serde_json::Value| {}),
+        trust: Default::default(),
+        api_port: None,
+        https: None,
+        door: None,
+        door_site: None,
+        door_addrs: None,
+        log_name: None,
+        recordings: Default::default(),
+        transcripts: Default::default(),
+        options: BOTH,
+    };
+    let host = super::SiteHost(parts, Default::default());
+    let from = std::net::IpAddr::from([127, 0, 0, 1]);
+    let sam = host.password_stamp("sam");
+    let admin = host.password_stamp("admin");
+    assert!(sam.is_some() && admin.is_some());
+    let listed = host.users();
+    assert_eq!(listed.len(), 2);
+    for file in [crate::users::USERS_FILE, crate::PASSWORD_FILE] {
+        std::fs::remove_file(sm.join(file)).unwrap();
+        std::fs::create_dir(sm.join(file)).unwrap();
+    }
+    assert_eq!(host.users(), listed);
+    assert_eq!(host.password_stamp("sam"), sam);
+    assert_eq!(host.password_stamp("admin"), admin);
+    for (name, password) in [("sam", "password1"), ("admin", "password-admin")] {
+        assert_eq!(
+            host.login(name, password, from),
+            Err(idn_voice::LoginRefused::Busy),
+            "{name}"
+        );
+    }
+}

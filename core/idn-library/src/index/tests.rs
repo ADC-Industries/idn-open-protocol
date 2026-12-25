@@ -227,10 +227,44 @@ fn a_file_back_with_another_time_is_its_item_by_sha() {
 /// does.
 fn hash_all(ix: &mut Index) {
     while let Some((id, path)) = ix.unhashed().into_iter().next() {
+        let next = ix.next_unhashed(|_| true).unwrap();
+        assert_eq!((&next.id, &next.path), (&id, &path), "the list's first");
         let f = ix.full(&path).unwrap();
         let m = std::fs::metadata(&f).unwrap();
         ix.set_sha(&id, (m.len(), mtime_of(&m)), sha256_of(&f, 0).unwrap());
     }
+}
+
+/// The next item to hash without the list is the list's first of those that may be done:
+/// a check of a new file's size, new files, others, then the other checks.
+#[test]
+fn the_next_to_hash_is_the_lists_first() {
+    let d = dir("next-unhashed");
+    let mut ix = Index::open(&d);
+    for (id, size, sha, unsettled) in [
+        ("a", 9, Some("00"), true),
+        ("b", 5, None, false),
+        ("c", 7, None, true),
+        ("d", 7, Some("01"), true),
+        ("e", 8, None, true),
+        ("f", 7, Some("02"), false),
+        ("g", 7, Some("03"), true),
+    ] {
+        let mut e = Entry::new(id.into(), format!("{id}.mp4"), size, 1);
+        (e.sha256, e.unsettled) = (sha.map(str::to_owned), unsettled);
+        ix.put(e);
+    }
+    let list: Vec<String> = ix.unhashed().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(list, ["d", "g", "c", "e", "b", "a"]);
+    let mut done: Vec<String> = Vec::new();
+    while let Some(e) = ix.next_unhashed(|e| !done.contains(&e.id)) {
+        let id = e.id.clone();
+        done.push(id);
+    }
+    assert_eq!(done, list);
+    // (Those that may not be done still count as new files.)
+    let left = |e: &Entry| e.sha256.is_some();
+    assert_eq!(ix.next_unhashed(left).unwrap().id, "d");
 }
 
 /// `bytes` in the file at `path` (its folder made), last changed at `mtime`.

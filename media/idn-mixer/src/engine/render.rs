@@ -23,16 +23,17 @@
 //! any: those a crash cut short are told at the desk's next start ([`tell_left`]).
 
 use super::edit::{EditAsked, Through};
+use super::recording::To;
 use super::{Console, Shared};
 use crate::record::Session;
 use crate::record::edit::{Lane as EditLane, Lengths};
 use crate::record::markers::{Marker, MarkerList};
-use crate::record::moving::changed_within;
 use crate::render::finish::{self, Chapter, Plan, RawWriter, Stream};
 use crate::render::{Pos, Spec, Store, What, plain_name, to_plain_name};
 use idn_common::ffmpeg::{Program, with_code};
 use idn_common::sync::LockOk as _;
 use idn_library::index::EXPORTS;
+use idn_library::recording::touched_within;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -319,7 +320,7 @@ impl Console {
         }
         // (Wherever it is: the library's recordings, or the desk's folder.)
         let dir = self.recording_dir(&recording)?;
-        self.not_moving(&dir)?;
+        self.not_in_use(&dir, To::Use)?;
         // Every file there and readable now: an export never renders a missing part as
         // silence. (A track the manifest names whose file isn't there is left out of it,
         // and said: `missing`.)
@@ -369,7 +370,7 @@ impl Console {
             return Err(format!("{QUEUE_MAX} exports are waiting already"));
         }
         // (Moved, renamed or deleted since it was looked at above, or being so now.)
-        self.not_moving(&dir)?;
+        self.not_in_use(&dir, To::Use)?;
         if !dir.is_dir() {
             return Err(format!("no recording {recording:?}"));
         }
@@ -751,7 +752,7 @@ fn make_part(part: &Path) -> Result<(), String> {
 /// Why the hidden folder `part` can't be taken now: it is there and something in it
 /// changed within [`PART_STALE`] (an export of that name being written).
 fn part_busy(part: &Path) -> Option<String> {
-    (part.is_dir() && changed_within(part, PART_STALE, 0)).then(|| {
+    (part.is_dir() && touched_within(part, PART_STALE, 2)).then(|| {
         format!(
             "an export of that name is being made in the library ({}): another name, or a \
              moment later",

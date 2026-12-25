@@ -38,6 +38,8 @@ mod files;
 pub mod pg;
 #[cfg(feature = "postgres")]
 mod pgtls;
+#[cfg(feature = "postgres")]
+mod reach;
 mod redb;
 pub mod snapshot;
 
@@ -579,6 +581,17 @@ impl Store {
     /// Whether it is an application's Postgres.
     pub fn is_postgres(&self) -> bool {
         !matches!(&self.0.kept, Kept::Redb(_))
+    }
+
+    /// Since when the database gives no answer (ms since 1970): every read and write fails at
+    /// once meanwhile, and it is asked until it answers again. `None` while it does, as far
+    /// as is known, and always on redb. Never waits for the database.
+    pub fn unreachable_since_ms(&self) -> Option<i64> {
+        match &self.0.kept {
+            Kept::Redb(_) => None,
+            #[cfg(feature = "postgres")]
+            Kept::Pg(p) => p.away_since_ms(),
+        }
     }
 
     /// Drops a Postgres store's schema with everything in it (a test's own schema, a

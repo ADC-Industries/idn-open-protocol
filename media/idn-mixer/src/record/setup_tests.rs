@@ -149,7 +149,7 @@ fn live_peaks_are_made_peaks() {
     let d = rec.dir.clone();
     rec.stop();
     let cancel = AtomicBool::new(false);
-    for (n, track) in track_files(&d).unwrap() {
+    for (n, track) in RecordingFolder::new(&d).track_files().unwrap() {
         let live = std::fs::read(peaks::path_for(&track)).unwrap();
         let made = d.join(format!("made {n}.peaks"));
         peaks::make(&track, &made, &cancel).unwrap();
@@ -159,7 +159,8 @@ fn live_peaks_are_made_peaks() {
         assert_eq!((r.frames, r.growing), (700 * 96, false));
     }
     assert_eq!(
-        track_files(&d)
+        RecordingFolder::new(&d)
+            .track_files()
             .unwrap()
             .into_iter()
             .map(|(n, _)| n)
@@ -187,7 +188,7 @@ fn long_names_are_cut_for_files() {
     let d = rec.dir.clone();
     rec.stop();
     assert!(d.file_name().unwrap().len() <= 200);
-    let files = track_files(&d).unwrap();
+    let files = RecordingFolder::new(&d).track_files().unwrap();
     let file = files[0].1.file_name().unwrap().to_string_lossy();
     assert!(
         file.starts_with("01 \u{e9}t\u{e9} ") && file.len() <= 107,

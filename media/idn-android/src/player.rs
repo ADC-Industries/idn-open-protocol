@@ -14,6 +14,7 @@ use idn_display_proto::proto::{
     DecodeLimit, DecodeLimitStats, FromChild, PictureLimit, State, Stats, Status, SyncStats,
     ToChild,
 };
+use idn_link::punch::DIRECT_WAIT;
 use idn_open_protocol::codec::{Codec, CodecInput, CodecUse, DecoderFactory, VideoDecoder};
 use idn_open_protocol::input::{
     AudioIn, CompressedVideo, ConnectionState, Input, InputConfig, InputEvent, InputStats,
@@ -34,7 +35,7 @@ use std::time::{Duration, Instant};
 pub trait VideoOut: Send {
     /// One access unit, in order from a keyframe. `Ok(Some(size))` once a picture of this
     /// size is on its way to the screen.
-    fn frame(&mut self, v: &CompressedVideo) -> io::Result<()>;
+    fn frame(&mut self, v: CompressedVideo) -> io::Result<()>;
     /// Pictures the decoder finished since the last call: released to the screen at their
     /// moments. Called often while a feed plays. The size of the last one (as received)
     /// and the turn it is shown with (clockwise degrees), if any.
@@ -165,9 +166,6 @@ const STATUS_EVERY: Duration = Duration::from_secs(1);
 const SWITCH_WAIT: Duration = Duration::from_secs(10);
 /// How often the feed's path (the LAN or the link) is looked at again.
 const PATH_EVERY: Duration = Duration::from_secs(1);
-/// A direct path whose first keyframe hasn't come in this long failed: the site's copy
-/// stays (idn-link.md §L.4.6).
-const DIRECT_WAIT: Duration = Duration::from_secs(8);
 /// A source whose direct path failed isn't tried that way again for this long.
 const DIRECT_AGAIN: Duration = Duration::from_secs(300);
 
@@ -218,9 +216,7 @@ impl Player {
     /// Stops the feed and the player's thread (also on drop); waits for it.
     pub fn stop(&self) {
         let _ = self.tx.send(Cmd::Stop);
-        if let Some(t) = self.thread.lock_ok().take() {
-            let _ = t.join();
-        }
+        idn_common::worker::join_taken(&self.thread);
     }
 
     /// The next message, waiting at most `timeout`.
@@ -818,7 +814,7 @@ impl Run {
                 {
                     self.screen.received(Instant::now());
                 }
-                if let Err(e) = self.video.frame(&v) {
+                if let Err(e) = self.video.frame(v) {
                     self.stats.decode_errors += 1;
                     self.screen.lost(&format!("decoder: {e}"));
                 }
@@ -1203,7 +1199,7 @@ mod tests {
 
     struct NoVideo;
     impl VideoOut for NoVideo {
-        fn frame(&mut self, _: &CompressedVideo) -> io::Result<()> {
+        fn frame(&mut self, _: CompressedVideo) -> io::Result<()> {
             Ok(())
         }
         fn poll(&mut self) -> Option<((u32, u32), u16)> {
@@ -1281,7 +1277,7 @@ mod tests {
         new: bool,
     }
     impl VideoOut for OnSurface {
-        fn frame(&mut self, _: &CompressedVideo) -> io::Result<()> {
+        fn frame(&mut self, _: CompressedVideo) -> io::Result<()> {
             let mut d = self.0.lock_ok();
             if d.surface {
                 d.given += 1;

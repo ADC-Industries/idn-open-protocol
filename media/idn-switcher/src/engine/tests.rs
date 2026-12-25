@@ -1321,7 +1321,15 @@ fn a_mixs_luma_wipe_without_its_pattern_is_a_mix() {
         let mut drawer = SceneDrawer::default();
         let at = (Instant::now(), (320, 180));
         let (scenes, views) = (BTreeMap::new(), BTreeMap::new());
-        match compose_mix(&m, &inputs, &scenes, &mut drawer, &views, at) {
+        let made = if follow {
+            match compose_following(&m, &inputs, &scenes, &mut drawer, &views, at) {
+                Following::Made(c) => c,
+                Following::ToMake(f) => Composed::Owned(f.make(&MixReads::default())),
+            }
+        } else {
+            compose_mix(&m, &inputs, &scenes, &mut drawer, &views, at)
+        };
+        match made {
             Composed::Shared(f) => (*f).clone(),
             Composed::Owned(f) => f,
         }
@@ -1387,4 +1395,77 @@ fn a_place_waits_on_when_its_worker_cannot_start() {
     let slot = sw.slot(id).unwrap();
     assert!(!slot.waits() && slot.link.thread.lock_ok().is_some());
     assert_eq!(sw.input_delays_now(id), Ok((40, 0)));
+}
+
+/// A trigger's action leaves the buses, the transition and the fade to black as the same
+/// call of the API does, a stinger's swap under way too.
+#[test]
+fn a_trigger_changes_the_program_as_the_api_does() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "TriggerSame".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let [a, b, c] = ["A", "B", "C"].map(|l| sw.add_input(l, Source::Scene).unwrap());
+    // Half way by hand, past a stinger's cut point (not running: the clock leaves it so).
+    let start = || {
+        let mut s = sw.shared.state.lock_ok();
+        (s.program, s.preview, s.kind) = (Some(a), Some(b), Kind::Mix);
+        (s.position, s.running, s.cut_done) = (0.7, false, true);
+        s.ftb = false;
+    };
+    let now = || {
+        let s = sw.shared.state.lock_ok();
+        (s.program, s.preview, s.position, s.cut_done, s.ftb)
+    };
+    type Api = fn(&Switcher, u32) -> Result<(), String>;
+    type Look = (Option<u32>, Option<u32>, f32, bool, bool);
+    let cases: [(TriggerAction, Api, u32, Look); 5] = [
+        (
+            TriggerAction::Program(b),
+            Switcher::program,
+            b,
+            (Some(b), Some(a), 0.0, false, false),
+        ),
+        (
+            TriggerAction::Program(c),
+            Switcher::program,
+            c,
+            (Some(c), Some(b), 0.0, false, false),
+        ),
+        (
+            TriggerAction::Preview(c),
+            Switcher::preview,
+            c,
+            (Some(a), Some(c), 0.7, true, false),
+        ),
+        (
+            TriggerAction::Cut,
+            |sw, _| sw.cut(),
+            0,
+            (Some(a), Some(b), 0.0, false, false),
+        ),
+        (
+            TriggerAction::Ftb { on: true },
+            |sw, _| sw.ftb(),
+            0,
+            (Some(a), Some(b), 0.7, true, true),
+        ),
+    ];
+    for (k, (action, api, id, want)) in cases.iter().enumerate() {
+        start();
+        fire(&sw.shared, action);
+        assert_eq!(now(), *want, "the trigger, case {k}");
+        start();
+        api(&sw, *id).unwrap();
+        assert_eq!(now(), *want, "the API, case {k}");
+    }
+    // Asked to be on, it stays on.
+    fire(&sw.shared, &TriggerAction::Ftb { on: true });
+    assert!(now().4);
 }

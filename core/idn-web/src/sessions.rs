@@ -259,7 +259,7 @@ impl Role {
 
 /// A password in front of a panel served on the network: login and logout requests,
 /// sessions in a cookie, failed logins rate-limited per address and over all addresses
-/// together ([`Logins::check_as`] with the name ""), the password kept only
+/// together ([`Logins::check_in_turn`] with the name ""), the password kept only
 /// as an Argon2id hash. Used by the switcher's and the mixing desk's network panels.
 /// With a [`TokenCheck`], site-signed tokens are taken too (idn-site-manager.md §SM.3.5), and a
 /// gate may have tokens and no password (a machine in a site).
@@ -407,17 +407,18 @@ impl PasswordGate {
                     // LAN password is one account): guesses spread over many addresses
                     // can't pass the name's limit. (A few Argon2 checks at a time: each
                     // takes ~19 MiB.)
-                    let right = self.logins.check_as(r.peer, "", || {
-                        self.checks.run_blocking(|| {
+                    let right = self
+                        .logins
+                        .check_in_turn(r.peer, Some(""), &self.checks, || {
                             self.hash
                                 .as_deref()
                                 .is_some_and(|h| verify_password(h, &pw))
-                        })
-                    });
+                        });
                     match right {
                         Err(LoginRefused::TooMany) => {
                             err("429 Too Many Requests", "too many tries; wait a minute")
                         }
+                        Err(LoginRefused::Busy) => Response::login_busy(),
                         Ok(()) => {
                             log(&format!("network login from {}", r.peer));
                             let sid = self.sessions.create();
@@ -546,7 +547,7 @@ mod gate_limit_tests {
     }
 
     #[test]
-    fn a_login_with_no_turn_in_time_is_too_many_and_not_counted() {
+    fn a_login_with_no_turn_in_time_is_busy_and_not_counted() {
         let mut g = PasswordGate::new("open sesame", Duration::from_secs(60), "c", "X-T").unwrap();
         g.checks = PasswordChecks::new(1).with_wait(Duration::from_millis(20));
         g.logins = Logins::new(LoginLimits {
@@ -568,7 +569,19 @@ mod gate_limit_tests {
             .run_blocking(|| {
                 for _ in 0..2 {
                     let a = g.handle(&r, &|_| {}).unwrap();
-                    assert_eq!(a.status, "429 Too Many Requests");
+                    assert_eq!(a.status, "503 Service Unavailable");
+                    assert!(
+                        a.headers
+                            .iter()
+                            .any(|(k, v)| k == "Retry-After" && v == "1")
+                    );
+                    let v: serde_json::Value = serde_json::from_slice(&a.body).unwrap();
+                    assert_eq!(
+                        v,
+                        serde_json::json!({
+                            "ok": false, "error": "busy: try again in a moment", "code": "busy"
+                        })
+                    );
                 }
             })
             .unwrap();

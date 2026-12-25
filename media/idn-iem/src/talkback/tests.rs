@@ -385,6 +385,8 @@ fn a_talk_the_server_ends_or_refuses_is_over() {
     inner.on_event(VoiceEvent::Error {
         what: Some("talk".into()),
         error: "no".into(),
+        code: None,
+        channel: None,
     });
     assert_eq!(
         take(&events)[1],
@@ -396,6 +398,8 @@ fn a_talk_the_server_ends_or_refuses_is_over() {
     inner.on_event(VoiceEvent::Error {
         what: Some("talk".into()),
         error: "old".into(),
+        code: None,
+        channel: None,
     });
     assert!(take(&events).is_empty());
 }
@@ -456,6 +460,8 @@ fn a_refused_channel_lets_the_held_talk_go() {
     inner.on_event(VoiceEvent::Error {
         what: Some("join".into()),
         error: "wrong password".into(),
+        code: None,
+        channel: None,
     });
     assert!(!inner.status().held);
     inner.on_event(joined(true));

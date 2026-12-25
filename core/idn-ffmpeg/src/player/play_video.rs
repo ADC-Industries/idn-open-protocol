@@ -319,14 +319,7 @@ impl Play {
             } else {
                 Fourcc::Shq0
             };
-            let sizes = at
-                .iter()
-                .map(|p| idn_open_protocol::shq::Plane {
-                    width: p.width as usize,
-                    height: p.height as usize,
-                    data: Vec::new(),
-                })
-                .collect();
+            let sizes = crate::gpu_planes::plane_sizes(&pic);
             let coded = self.coded_for(t);
             drop(frame); // (the surface goes back to the decoder)
             let pf = PlanarFrame {
@@ -386,22 +379,18 @@ impl Play {
                 f.timecode = Some(tc);
                 if self.out.gpu_only() {
                     let _ = self.out.send_planes_gpu_only(f, pic);
-                } else if let Some(hand) = self.ctl.gpu.lock_ok().clone()
-                    && let Ok(data) = pic.read_planes(&hand)
-                {
+                } else if let Some(hand) = self.ctl.gpu.lock_ok().clone() {
                     // Someone needs the samples since it was queued: read back, once.
-                    let planes = f
-                        .planes
-                        .iter()
-                        .zip(data)
-                        .map(|(p, data)| idn_open_protocol::shq::Plane {
-                            width: p.width,
-                            height: p.height,
-                            data,
-                        })
-                        .collect();
-                    f.planes = Arc::new(planes);
-                    let _ = self.out.send_planes(f);
+                    let kept = Default::default();
+                    match crate::gpu_planes::read_back(&f.planes, &pic, &hand, &kept) {
+                        Ok(planes) => {
+                            f.planes = Arc::new(planes);
+                            let _ = self.out.send_planes(f);
+                        }
+                        Err(e) => idn_open_protocol::log::log(&format!(
+                            "player: reading a picture back: {e}"
+                        )),
+                    }
                 }
             }
             Item::Audio(a, coded) => {
@@ -517,6 +506,11 @@ impl Play {
                 self.vdec = Some(d);
                 self.retiring = None;
                 self.parked_hw = None;
+                // Its surfaces on the application's GPU too: no picture comes from it again.
+                #[cfg(all(feature = "gpu", target_os = "linux"))]
+                {
+                    self.va = None;
+                }
                 self.pick.gpu_failed();
                 self.errors.stay_in_software();
                 self.want = None;

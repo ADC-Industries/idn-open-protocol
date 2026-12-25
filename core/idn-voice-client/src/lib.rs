@@ -86,6 +86,8 @@ pub mod ffi;
 mod framing;
 mod mic;
 mod outbox;
+#[cfg(test)]
+mod rules;
 mod session;
 mod speaker;
 mod tls;

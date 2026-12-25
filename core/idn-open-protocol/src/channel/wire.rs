@@ -137,8 +137,20 @@ impl Tx {
         }
     }
 
-    pub(super) fn is_tcp(&self) -> bool {
-        matches!(self, Tx::Tcp(..))
+    /// Lets go of the stream at once, told from its end (QUIC). Over TCP nothing: a yamux
+    /// stream dropped only ends.
+    pub(super) fn reset(&mut self) {
+        if let Tx::Quic(s) = self {
+            let _ = s.reset(0u32.into());
+        }
+    }
+
+    /// Waits until the peer has all that was written, the end included, or wants no more of
+    /// it (QUIC; over TCP nothing says so).
+    pub(super) async fn delivered(&mut self) {
+        if let Tx::Quic(s) = self {
+            let _ = s.stopped().await;
+        }
     }
 }
 
@@ -211,30 +223,37 @@ impl Rx {
 }
 
 /// After a served file's last byte and the stream's end: whether peer `who` took the
-/// whole file (§E.12.5). Over QUIC: every byte and the end acknowledged. Over TCP: the
-/// fetcher's one byte once it has read to the end, then its own end (yamux acknowledges
-/// no stream's end, and a stream dropped half-read ends just the same).
-pub(super) async fn taken(tx: &mut Tx, rx: &mut Rx, who: &str) -> io::Result<()> {
-    match tx {
-        Tx::Quic(s) => match s.stopped().await {
-            Ok(None) => Ok(()),
-            Ok(Some(code)) => Err(io::Error::other(format!(
-                "{who} stopped the transfer (code {})",
-                u64::from(code)
-            ))),
-            Err(e) => Err(io::Error::other(e)),
-        },
-        Tx::Tcp(..) => {
-            let mut b = [0u8; 16];
-            let mut acked = false;
-            loop {
-                match rx.read(&mut b).await {
-                    Ok(Some(_)) => acked = true,
-                    Ok(None) if acked => return Ok(()),
-                    _ => return Err(io::Error::other(format!("{who} stopped the transfer"))),
-                }
-            }
+/// whole file (§E.12.5). It did once it says so, the file checked and kept: one byte, then
+/// the end of its side. A reset (QUIC), or a stream dropped without the byte (TCP: yamux
+/// ends it just the same), says that it didn't.
+///
+/// Over QUIC a fetcher of an earlier version ended its side as it asked: such an end
+/// without the byte leaves the transport's word, every byte and the end acknowledged
+/// (within `stall`).
+pub(super) async fn taken(tx: &mut Tx, rx: &mut Rx, who: &str, stall: Duration) -> io::Result<()> {
+    let not_taken = || io::Error::other(format!("{who} stopped the transfer"));
+    match rx.read(&mut [0u8; 1]).await {
+        // (Enough: a connection closed right after it takes nothing back.)
+        Ok(Some(_)) => return Ok(()),
+        Ok(None) => {}
+        Err(e) => {
+            let lost = e
+                .get_ref()
+                .and_then(|i| i.downcast_ref::<quinn::ReadError>())
+                .is_some_and(|r| matches!(r, quinn::ReadError::ConnectionLost(_)));
+            return Err(if lost { e } else { not_taken() });
         }
+    }
+    let Tx::Quic(s) = tx else {
+        return Err(not_taken());
+    };
+    let stopped = async { s.stopped().await.map_err(io::Error::other) };
+    match within(stall, "the file's end acknowledged", stopped).await? {
+        None => Ok(()),
+        Some(code) => Err(io::Error::other(format!(
+            "{who} stopped the transfer (code {})",
+            u64::from(code)
+        ))),
     }
 }
 
@@ -355,6 +374,28 @@ impl Wire {
             Wire::Tcp(t) => t.mux.accept().await,
         }
     }
+}
+
+/// The two ends of a connection over TCP, with neither the network nor TLS: the one that
+/// opens streams first, then the one that accepts them.
+#[cfg(test)]
+pub(super) fn wire_pair() -> (Wire, Wire) {
+    fn end(io: tokio::io::DuplexStream, mode: yamux::Mode) -> Wire {
+        Wire::Tcp(Arc::new(TcpConn {
+            mux: Mux::start(io, mode),
+            port: 0,
+            cert: Vec::new(),
+        }))
+    }
+    let (a, b) = tokio::io::duplex(1 << 16);
+    (end(a, yamux::Mode::Client), end(b, yamux::Mode::Server))
+}
+
+/// [`wire_pair`] over QUIC, through this machine's loopback.
+#[cfg(test)]
+pub(super) async fn quic_pair() -> (Wire, Wire) {
+    let (a, b) = crate::quic::client::conn_pair().await;
+    (Wire::Quic(a), Wire::Quic(b))
 }
 
 /// A QUIC connection to `addr`, if its handshake completes within `wait`.

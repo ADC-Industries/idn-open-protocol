@@ -4,7 +4,7 @@ use super::*;
 
 /// The link component's Site Manager side ([`Config::link`]), and why it doesn't run
 /// when it was asked for and didn't start. Without it the audit still goes into the
-/// store's table (F2): one audit, read the same way either way.
+/// store's table: one audit, read the same way either way.
 pub(super) fn start_link_part(
     cfg: &Config,
     a: &Authority,
@@ -28,16 +28,40 @@ pub(super) fn start_link_part(
             Ok(r) => (Some(r), None),
             Err(e) => {
                 say(format!("IDN Site Manager link: {e}"));
+                without_link(store, users, parts);
                 (None, Some(e.to_string()))
             }
         },
         None => {
-            users
-                .audit_store()
-                .set_sink(Arc::new(crate::link::server::TableAudit(store.clone())));
+            without_link(store, users, parts);
             (None, None)
         }
     }
+}
+
+/// What the link takes over as it starts, the site's own again when it doesn't run (it was
+/// not asked for, or its start failed part way): the audit into the store's table, the update
+/// manager's lines into that audit, and the events on no broker until the API has its own. (A
+/// link that failed left its ended audit in place, and its broker's store open: the API's
+/// broker couldn't open it, and the site ran without MQTT until a restart.)
+fn without_link(
+    store: &idn_store::Store,
+    users: &Arc<crate::users::Users>,
+    parts: &crate::SiteParts,
+) {
+    users
+        .audit_store()
+        .set_sink(Arc::new(crate::link::server::TableAudit(store.clone())));
+    let u = users.clone();
+    parts.updates.set_audit(Arc::new(
+        move |by: &str, fp: &str, action: &str, mut detail: serde_json::Value| {
+            if !fp.is_empty() {
+                detail["machine"] = fp.into();
+            }
+            u.audit(by, "", action, &detail, None);
+        },
+    ));
+    parts.journal.clear_broker();
 }
 
 /// The Site Manager's API on the network ([`Config::api_port`]), on the link's broker
@@ -155,8 +179,7 @@ pub(super) fn hook_link_and_api(l: &LinkRunning, p: &Arc<crate::SiteManagerPanel
     // One update manager (E7): the API's LAN way and the link's way are both its
     // (`crate::updates`, set as each starts), so one rollout reaches either.
     if let Some(m) = &p.state.mqtt {
-        let w = l.sm.downgrade();
-        m.set_link(Arc::new(move |fp: &str| w.upgrade()?.topic_of(fp)));
+        m.set_link();
     }
 }
 
@@ -315,6 +338,7 @@ pub(super) fn start_link(
         users: Some(users.clone()),
         journal: Some(parts.journal.clone()),
         updates: Some(parts.updates.clone()),
+        topics: Some(parts.topics.clone()),
     };
     let sm = rt.block_on(crate::link::server::SiteManager::start_with(c, given))?;
     Ok(LinkRunning {

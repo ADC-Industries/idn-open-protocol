@@ -204,7 +204,9 @@ fn peaks_of_a_recording() {
     );
     assert_eq!(c.recordings()[0]["peaks"], true);
     // Gone: said, and made again as they were.
-    let files = crate::record::track_files(&folder.join(&t)).unwrap();
+    let files = idn_library::recording::RecordingFolder::new(&folder.join(&t))
+        .track_files()
+        .unwrap();
     for (_, f) in &files {
         std::fs::remove_file(crate::record::peaks::path_for(f)).unwrap();
     }
@@ -441,8 +443,15 @@ fn a_folder_recording_is_renamed_and_deleted() {
             .unwrap_err()
             .contains("already")
     );
-    for bad in ["", "a/b", ".hidden", " padded "] {
+    // (Nor one Windows can't hold.)
+    for bad in ["", "a/b", ".hidden", " padded ", "CON", "a?", "a."] {
         assert!(c.recording_rename(&live, bad).is_err(), "{bad:?}");
+    }
+    // One that has such a name already is renamed out of it.
+    #[cfg(unix)]
+    {
+        std::fs::rename(folder.join(&live), folder.join("a?")).unwrap();
+        c.recording_rename("a?", &live).unwrap();
     }
     c.command(
         "recording_rename",
@@ -751,4 +760,57 @@ fn soundcheck_loop_by_markers_or_seconds() {
         crate::engine::works_locked("soundcheck_transport")
     );
     c.soundcheck(None).unwrap();
+}
+
+/// What a recording is in use for, and what each use forbids: being made and loaded in the
+/// soundcheck.
+#[test]
+fn a_recording_in_use_is_kept_from_what_would_disturb_it() {
+    let folder = TempDir::new("mixer-in-use");
+    let c = desk("In use test", None, folder.path());
+    let all = [
+        To::TakeAway,
+        To::Taken,
+        To::MakePeaks,
+        To::ChangeMoves,
+        To::ChangeEdit,
+        To::StoreEdit,
+        To::Use,
+    ];
+    let refused = |dir: &std::path::Path| -> Vec<(To, String)> {
+        all.into_iter()
+            .filter_map(|to| Some((to, c.in_use(dir, to)?)))
+            .collect()
+    };
+    let t = c.record_start(Some(vec![1, 2]), Some("Take")).unwrap();
+    let dir = folder.join(&t);
+    assert_eq!(
+        refused(&dir),
+        [
+            (
+                To::TakeAway,
+                "the recording is being made (stop the recording first)".to_owned()
+            ),
+            (
+                To::MakePeaks,
+                "the recording is being made: its peaks are written as it records".to_owned()
+            ),
+            (
+                To::ChangeMoves,
+                "the recording is being made: its moves are written as it records (a mix \
+                 version can be written: version)"
+                    .to_owned()
+            ),
+        ]
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    c.record_stop().unwrap();
+    assert!(refused(&dir).is_empty());
+    c.soundcheck(Some(&t)).unwrap();
+    let loaded = "the recording is loaded in the soundcheck (soundcheck with no name ends it)";
+    assert_eq!(refused(&dir), [(To::TakeAway, loaded.to_owned())]);
+    assert_eq!(c.recording_delete(&t).unwrap_err(), loaded);
+    c.soundcheck(None).unwrap();
+    c.recording_delete(&t).unwrap();
+    assert!(!dir.exists());
 }

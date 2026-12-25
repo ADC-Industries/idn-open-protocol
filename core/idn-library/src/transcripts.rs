@@ -3,7 +3,7 @@
 //! written out with its parts' times. Nothing is ever transcribed by itself: no rule, no
 //! scan, no import makes one; a program asks ([`kinds::TRANSCRIBE`]), the library queues
 //! the job and hands it to the transcriber its host program gave it ([`Transcriber`]:
-//! whisper in a low-priority worker process, `idn_captions::library::for_library` in IDN's
+//! whisper in a low-priority worker process, an `idn_captions::Transcriber` in IDN's
 //! hosts), and keeps the result beside its subject, so the next ask is answered at once.
 //!
 //! - **Where they are kept**: a sound item's in the library's [`crate::META_DIR`]
@@ -41,7 +41,10 @@ mod sound;
 #[cfg(test)]
 mod tests;
 
-pub use jobs::JobState;
+pub use idn_voice_audio::transcribe::{
+    AUTO, CANCELLED, JobState, OpenPcm, Pcm, Progress, SEARCH_DEFAULT, SEARCH_TEXT_MAX,
+    TranscribeJob, Transcriber, TranscriberModel, Transcript, TranscriptSegment,
+};
 pub(crate) use jobs::Transcripts;
 pub use kept::{ITEMS_DIR, RECORDING_DIR};
 
@@ -49,7 +52,8 @@ use crate::index::Entry;
 use crate::kinds;
 use crate::server::{Caller, LibraryServer, refuse_unknown_fields};
 use idn_common::sync::LockOk as _;
-use jobs::Job;
+use idn_voice_audio::transcribe::TextMatch;
+use jobs::{Asked, Job, job_json};
 use kept::{Of, Stamp};
 use serde_json::{Value, json};
 use std::io;
@@ -57,145 +61,9 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Sound for a transcriber: mono samples at its rate, read a piece at a time.
-pub trait Pcm {
-    /// Its sample rate.
-    fn rate(&self) -> u32;
-    /// The next samples into `out`: how many, fewer than asked only at its end (0 there).
-    fn fill(&mut self, out: &mut [f32]) -> io::Result<usize>;
-}
-
-/// How a job's sound is opened: by the transcriber, on its own thread, when the job's turn
-/// comes (an archived item is read from the bucket then).
-pub type OpenPcm = Box<dyn FnOnce() -> io::Result<Box<dyn Pcm>> + Send>;
-
-/// A model the host's transcriber has installed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TranscriberModel {
-    /// Its name (`base.en`, `small`…).
-    pub name: String,
-    /// It hears English only.
-    pub english_only: bool,
-}
-
-/// Told how far a job is (0 to 1) and the text so far.
-pub type Progress = Box<dyn Fn(f32, &str) + Send + Sync>;
-
-/// What the library asks of a transcriber: one subject's speech written out.
-pub struct TranscribeJob {
-    /// The language as [`Transcriber::resolve`] gave it (`en`, `es`, … or `auto`).
-    pub language: String,
-    /// The model as [`Transcriber::resolve`] gave it.
-    pub model: String,
-    /// Its name in the transcriber's lists (`library:ID`, `library:ID/mix`,
-    /// `library:ID/track K`).
-    pub label: String,
-    /// The sound's length, ms, for the progress.
-    pub duration_ms: Option<u64>,
-    pub source: OpenPcm,
-    /// Told while the job runs (first when it starts): how far through, 0 to 1, and the
-    /// text so far (its end).
-    pub progress: Progress,
-    /// Told once when the job ends: the transcript, or why there is none ([`CANCELLED`]
-    /// for a job cancelled). On the transcriber's thread: it writes to the library.
-    pub done: Box<dyn FnOnce(Result<Transcript, String>) + Send>,
-}
-
-/// The transcriber a host program gives the library
-/// ([`LibraryServer::set_transcriber`]): IDN's hosts give whisper's
-/// (`idn_captions::library::for_library` of an `idn_captions::Transcriber`, which runs
-/// whisper in a worker process at the lowest priority, one job at a time by default).
-/// Each call returns at once; jobs run on the transcriber's own threads.
-pub trait Transcriber: Send + Sync + 'static {
-    /// The models installed now.
-    fn models(&self) -> Vec<TranscriberModel>;
-    /// The language and model a request for `language` (a code, or `auto`) with `model`
-    /// (none: the transcriber's default) would run with, or why it is refused (a language
-    /// it doesn't know, a model not installed or that doesn't hear the language): a
-    /// refusal says which models are installed.
-    fn resolve(&self, language: &str, model: Option<&str>) -> Result<(String, String), String>;
-    /// Queues `job`: its number in the transcriber, or why it is refused.
-    fn submit(&self, job: TranscribeJob) -> Result<u64, String>;
-    /// Stops job `id` (waiting or under way; its `done` is told [`CANCELLED`]). Whether
-    /// there was such a job not yet ended.
-    fn cancel(&self, id: u64) -> bool;
-}
-
-/// What a job cancelled ends with.
-pub const CANCELLED: &str = "cancelled";
-
 /// Why nothing is transcribed: the host program gave the library no transcriber.
 pub const NO_TRANSCRIBER: &str = "transcripts are not available on this machine: they are made \
      by a host program that installs speech-to-text models and hands the library its transcriber";
-
-/// `language` meaning "whichever is spoken" (the transcriber's own guess).
-pub const AUTO: &str = "auto";
-
-/// One part of a transcript: its words and where they are in the sound (ms from its
-/// start).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TranscriptSegment {
-    pub start_ms: u64,
-    pub end_ms: u64,
-    pub text: String,
-}
-
-/// A subject's speech written out, as kept.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Transcript {
-    /// The language it was heard in (`auto` only for one with no speech to tell it by).
-    pub language: String,
-    /// The model that made it.
-    pub model: String,
-    /// When it was made (ms since 1970).
-    pub made_ms: i64,
-    /// The sound's length, ms.
-    pub duration_ms: u64,
-    /// The whole text, its segments one space apart.
-    pub text: String,
-    pub segments: Vec<TranscriptSegment>,
-}
-
-impl Transcript {
-    /// As JSON: `{language, model, made_ms, duration_ms, text, segments: [{start_ms,
-    /// end_ms, text}]}`.
-    pub fn to_json(&self) -> Value {
-        json!({
-            "language": self.language,
-            "model": self.model,
-            "made_ms": self.made_ms,
-            "duration_ms": self.duration_ms,
-            "text": self.text,
-            "segments": self
-                .segments
-                .iter()
-                .map(|s| json!({"start_ms": s.start_ms, "end_ms": s.end_ms, "text": s.text}))
-                .collect::<Vec<_>>(),
-        })
-    }
-
-    /// Read back from [`to_json`](Self::to_json)'s form: `None` when it isn't one.
-    pub fn from_json(v: &Value) -> Option<Transcript> {
-        Some(Transcript {
-            language: v["language"].as_str()?.to_owned(),
-            model: v["model"].as_str().unwrap_or("").to_owned(),
-            made_ms: v["made_ms"].as_i64().unwrap_or(0),
-            duration_ms: v["duration_ms"].as_u64().unwrap_or(0),
-            text: v["text"].as_str().unwrap_or("").to_owned(),
-            segments: v["segments"]
-                .as_array()?
-                .iter()
-                .filter_map(|s| {
-                    Some(TranscriptSegment {
-                        start_ms: s["start_ms"].as_u64()?,
-                        end_ms: s["end_ms"].as_u64()?,
-                        text: s["text"].as_str()?.to_owned(),
-                    })
-                })
-                .collect(),
-        })
-    }
-}
 
 /// [`TranscriptSettings::queue`]'s range.
 pub const QUEUE: RangeInclusive<u32> = 1..=10_000;
@@ -203,10 +71,7 @@ pub const QUEUE: RangeInclusive<u32> = 1..=10_000;
 pub const JOBS_AT_ONCE: RangeInclusive<u32> = 1..=8;
 /// [`TranscriptSettings::bulk_max`]'s range.
 pub const BULK_MAX: RangeInclusive<u32> = 1..=1_000;
-/// The longest text searched for, in characters.
-pub const SEARCH_TEXT_MAX: usize = 200;
-/// Hits a search gives when no `limit` is asked, and at most.
-pub const SEARCH_DEFAULT: usize = 50;
+/// Hits a search gives at most ([`SEARCH_DEFAULT`] when no `limit` is asked).
 pub const SEARCH_MAX: usize = 500;
 
 /// How the library makes transcripts ([`LibraryServer::set_transcript_settings`]).
@@ -459,21 +324,14 @@ fn language_asked(v: &Value) -> Result<Option<String>, String> {
 impl LibraryServer {
     /// The transcriber transcripts are made with from now on (none: no longer made; jobs
     /// with the one before run to their end, those still in the library's queue fail).
-    /// IDN's hosts give whisper's (`idn_captions::library::for_library`).
+    /// IDN's hosts give whisper's (an `idn_captions::Transcriber`).
     pub fn set_transcriber(&self, t: Option<Arc<dyn Transcriber>>) {
-        let none = t.is_none();
-        self.transcripts.set(t);
-        if let Some(me) = self.transcripts.me() {
-            if none {
-                self.transcripts.fail_waiting(&me, NO_TRANSCRIBER);
-            }
-            self.transcripts.pump(&me);
-        }
+        self.transcripts.jobs.set(t);
     }
 
     /// Whether transcripts are made here (a transcriber was given).
     pub fn transcripts_available(&self) -> bool {
-        self.transcripts.get().is_some()
+        self.transcripts.jobs.get().is_some()
     }
 
     /// How transcripts are made from now on: checked first. Jobs queued keep their
@@ -481,9 +339,7 @@ impl LibraryServer {
     pub fn set_transcript_settings(&self, s: TranscriptSettings) -> Result<(), String> {
         s.check()?;
         self.transcripts.set_settings(s);
-        if let Some(me) = self.transcripts.me() {
-            self.transcripts.pump(&me);
-        }
+        self.transcripts.jobs.pump();
         Ok(())
     }
 
@@ -641,7 +497,6 @@ impl LibraryServer {
     /// job under way, or a job queued (and handed over when there is room).
     fn transcribe_one(
         &self,
-        me: &Arc<LibraryServer>,
         v: &Value,
         language: &str,
         model: &str,
@@ -655,7 +510,11 @@ impl LibraryServer {
         if !again && let Some(t) = self.kept_transcript(&s, &e, language) {
             return Made::Kept(t);
         }
-        if let Some(j) = self.transcripts.active(&s, Some(language)) {
+        if let Some(j) = self
+            .transcripts
+            .jobs
+            .active(|a| a.subject == s, Some(language))
+        {
             return Made::Already(j);
         }
         let (duration_ms, of) = match self.transcribable(&s, &e) {
@@ -663,21 +522,25 @@ impl LibraryServer {
             Err(e) => return Made::Refused(e),
         };
         let most = self.transcripts.settings().queue as usize;
-        let waiting = self.transcripts.waiting();
+        let waiting = self.transcripts.jobs.waiting();
         if waiting >= most {
             return Made::Full(waiting);
         }
-        let j = self
-            .transcripts
-            .enqueue(me, s, language, model, by, duration_ms, of);
-        self.transcripts.pump(me);
-        Made::Queued(self.transcripts.job(j.job).unwrap_or(j))
+        let asked = Asked {
+            subject: s,
+            duration_ms,
+            of,
+        };
+        let jobs = &self.transcripts.jobs;
+        // (As asked, one by one or in a call for many: the library's jobs have one order.)
+        let j = jobs.enqueue(asked, language, model, by, false);
+        jobs.pump();
+        Made::Queued(jobs.job(j.job).unwrap_or(j))
     }
 
     /// [`kinds::TRANSCRIBE`] asked by `by` (module docs).
     fn transcribe(&self, by: &str, v: &Value) -> Result<Value, String> {
-        let t = self.transcripts.get().ok_or(NO_TRANSCRIBER)?;
-        let me = self.transcripts.me().ok_or("the library is closing")?;
+        let t = self.transcripts.jobs.get().ok_or(NO_TRANSCRIBER)?;
         let set = self.transcripts.settings();
         let language = language_of(v, &set.language)?;
         let model = match &v["model"] {
@@ -688,10 +551,10 @@ impl LibraryServer {
         let again = v["again"] == true;
         let (language, model) = t.resolve(&language, model.as_deref())?;
         let Some(list) = v.get("subjects").filter(|s| !s.is_null()) else {
-            return match self.transcribe_one(&me, v, &language, &model, again, by) {
+            return match self.transcribe_one(v, &language, &model, again, by) {
                 Made::Kept(t) => Ok(self.with_subject(v, json!({"transcript": t.to_json()}))),
                 Made::Queued(j) | Made::Already(j) => {
-                    Ok(self.with_subject(v, json!({"job": j.to_json()})))
+                    Ok(self.with_subject(v, json!({"job": job_json(&j)})))
                 }
                 Made::Refused(e) => Err(e),
                 Made::Full(n) => Err(full(n)),
@@ -715,10 +578,10 @@ impl LibraryServer {
             if let Some(id) = one["id"].as_str() {
                 said["id"] = json!(self.real_id(id));
             }
-            match self.transcribe_one(&me, &subject, &language, &model, again, by) {
+            match self.transcribe_one(&subject, &language, &model, again, by) {
                 Made::Kept(_) => kept.push(said),
-                Made::Queued(j) => queued.push(j.to_json()),
-                Made::Already(j) => already.push(j.to_json()),
+                Made::Queued(j) => queued.push(job_json(&j)),
+                Made::Already(j) => already.push(job_json(&j)),
                 Made::Refused(why) => {
                     said["why"] = json!(why);
                     refused.push(said);
@@ -772,12 +635,17 @@ impl LibraryServer {
         {
             return Ok(self.with_subject(v, json!({"transcript": t.to_json()})));
         }
-        if let Some(j) = self.transcripts.active(&s, language.as_deref()) {
-            return Ok(self.with_subject(v, json!({"job": j.to_json()})));
+        if let Some(j) = self
+            .transcripts
+            .jobs
+            .active(|a| a.subject == s, language.as_deref())
+        {
+            return Ok(self.with_subject(v, json!({"job": job_json(&j)})));
         }
         Err(self
             .transcripts
-            .last_failed(&s, language.as_deref())
+            .jobs
+            .last_failed(|a| a.subject == s, language.as_deref())
             .and_then(|j| j.error)
             .map_or_else(
                 || "no transcript of it: ask for one (transcribe)".to_owned(),
@@ -792,16 +660,17 @@ impl LibraryServer {
     /// `auto` only.
     fn transcript_remove(&self, v: &Value) -> Result<Value, String> {
         let language = language_asked(v)?;
-        let me = self.transcripts.me();
+        let jobs = &self.transcripts.jobs;
         let (subjects, cancelled): (Vec<Subject>, usize) = if v["track"] == "all" {
             let (s, e) = self.transcript_subject(&json!({"id": v["id"]}))?;
             if e.kind != crate::recording::KIND {
                 return Err("track: only a recording has tracks".into());
             }
             // (Every job of the recording, whether any of its parts has one kept or not.)
-            let cancelled =
-                self.transcripts
-                    .cancel_recording(me.as_ref(), &s.id, language.as_deref());
+            let cancelled = jobs.cancel(
+                |a| a.subject.id == s.id && a.subject.part != Part::Item,
+                language.as_deref(),
+            );
             self.learn_recording(&s.id);
             let parts = self.transcripts.parts_of(&s.id);
             let subjects = parts
@@ -814,9 +683,7 @@ impl LibraryServer {
             (subjects, cancelled)
         } else {
             let s = self.transcript_subject(v)?.0;
-            let cancelled = self
-                .transcripts
-                .cancel_subject(me.as_ref(), &s, language.as_deref());
+            let cancelled = jobs.cancel(|a| a.subject == s, language.as_deref());
             (vec![s], cancelled)
         };
         let mut removed = Vec::new();
@@ -890,7 +757,8 @@ impl LibraryServer {
     /// ended in their order, then the last ended, newest first), how many wait or run,
     /// the settings, and the models the transcriber has installed.
     fn transcript_jobs(&self) -> Value {
-        let t = self.transcripts.get();
+        let jobs = &self.transcripts.jobs;
+        let t = jobs.get();
         let models: Vec<Value> = t
             .as_ref()
             .map(|t| t.models())
@@ -900,8 +768,8 @@ impl LibraryServer {
             .collect();
         json!({
             "available": t.is_some(),
-            "jobs": self.transcripts.list().iter().map(Job::to_json).collect::<Vec<_>>(),
-            "waiting": self.transcripts.waiting(),
+            "jobs": jobs.list().iter().map(job_json).collect::<Vec<_>>(),
+            "waiting": jobs.waiting(),
             "settings": self.transcripts.settings().to_json(),
             "models": models,
         })
@@ -910,14 +778,14 @@ impl LibraryServer {
     /// [`kinds::TRANSCRIPT_CANCEL`]: job `job` stopped (waiting, or under way: the
     /// transcriber stops it within a pass); the job as it is now.
     fn transcript_cancel(&self, job: u64) -> Result<Value, String> {
-        let me = self.transcripts.me();
-        if !self.transcripts.cancel_job(me.as_ref(), job) {
-            return Err(match self.transcripts.job(job) {
+        let jobs = &self.transcripts.jobs;
+        if !jobs.cancel_job(job) {
+            return Err(match jobs.job(job) {
                 Some(j) => format!("the job has ended ({})", j.state.name()),
                 None => "no such job".into(),
             });
         }
-        Ok(json!({"job": self.transcripts.job(job).map(|j| j.to_json())}))
+        Ok(json!({"job": jobs.job(job).as_ref().map(job_json)}))
     }
 
     /// [`kinds::TRANSCRIPT_SEARCH`]: the transcripts kept that have `text` (any case;
@@ -1038,7 +906,8 @@ impl LibraryServer {
                 if !m.hits(&t.text) {
                     continue;
                 }
-                let segments: Vec<Value> = hits_in(&t, &m)
+                let segments: Vec<Value> = m
+                    .segments(&t)
                     .into_iter()
                     .filter_map(|i| t.segments.get(i))
                     .map(|g| json!({"start_ms": g.start_ms, "end_ms": g.end_ms, "text": g.text}))
@@ -1140,10 +1009,14 @@ impl LibraryServer {
     /// to come back), those of items whose bytes changed since, and those of a recording's
     /// mix or track whose sound changed since (another mixdown, the tracks summed in its
     /// place, a track's files changed) removed. (A recording whose sound can't be told
-    /// now, being made or fetched, keeps its own.)
+    /// now, being made or fetched, keeps its own.) Nothing while the library's folder has
+    /// another index than the one held: they are of its items.
     pub(crate) fn transcripts_tidy(&self) {
         let (stamps, trash, recordings) = {
             let ix = self.index.lock_ok();
+            if !ix.folder_is_same() {
+                return;
+            }
             let stamps: std::collections::BTreeMap<String, Stamp> = ix
                 .items
                 .values()
@@ -1296,55 +1169,6 @@ fn annotate_recording(r: &mut Value, parts: &std::collections::BTreeMap<Part, Ve
             }
         }
     }
-}
-
-/// What a search looks for: a text, any case, as a whole word or anywhere.
-pub(crate) struct TextMatch {
-    needle: String,
-    whole_word: bool,
-}
-
-impl TextMatch {
-    /// `text` (trimmed; none for an empty one).
-    pub(crate) fn new(text: &str, whole_word: bool) -> Option<TextMatch> {
-        let needle = text.trim().to_lowercase();
-        (!needle.is_empty()).then_some(TextMatch { needle, whole_word })
-    }
-
-    /// Whether `text` has it: anywhere, or (whole word) with no letter or digit just
-    /// before or after.
-    pub(crate) fn hits(&self, text: &str) -> bool {
-        let hay = text.to_lowercase();
-        hay.match_indices(self.needle.as_str()).any(|(i, m)| {
-            !self.whole_word
-                || (hay[..i]
-                    .chars()
-                    .next_back()
-                    .is_none_or(|c| !c.is_alphanumeric())
-                    && hay[i + m.len()..]
-                        .chars()
-                        .next()
-                        .is_none_or(|c| !c.is_alphanumeric()))
-        })
-    }
-}
-
-/// The segments of `t` that have the text: each that has it, and where it runs over from
-/// one segment into the next, both.
-fn hits_in(t: &Transcript, m: &TextMatch) -> Vec<usize> {
-    let mut out = Vec::new();
-    for (i, s) in t.segments.iter().enumerate() {
-        if m.hits(&s.text) {
-            out.push(i);
-        } else if let Some(n) = t.segments.get(i + 1)
-            && !m.hits(&n.text)
-            && m.hits(&format!("{} {}", s.text.trim(), n.text.trim()))
-        {
-            out.extend([i, i + 1]);
-        }
-    }
-    out.dedup();
-    out
 }
 
 impl crate::Library {

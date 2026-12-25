@@ -421,9 +421,7 @@ impl Switcher {
         if let Some(ctl) = self.shared.media.slides.lock_ok().remove(&id) {
             ctl.wake.notify_all();
         }
-        if let Some(t) = slot.link.thread.lock_ok().take() {
-            let _ = t.join();
-        }
+        idn_common::worker::join_taken(&slot.link.thread);
         self.edit(|s| {
             if s.program == Some(id) {
                 s.program = None;

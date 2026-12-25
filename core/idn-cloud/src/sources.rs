@@ -341,6 +341,21 @@ fn made(name: &str) -> (String, u32) {
         .unwrap_or_default()
 }
 
+/// Whether a backup's name says it was made further ahead of now (`now_s`, seconds from
+/// 1970) than any local time can be: the clock of the machine that made it was wrong then.
+/// Such a one is taken only when there is no other. (The name's time is the maker's local
+/// time: up to 14 h ahead of this clock's, and a day and two hours allowed on top, as the
+/// Site Manager allows when it names and removes its backups.)
+fn far_ahead(stamp: &str, now_s: i64) -> bool {
+    let n = |at: std::ops::Range<usize>| {
+        let part = stamp.get(at).and_then(|s| s.parse::<i64>().ok());
+        part.unwrap_or(0)
+    };
+    let days = idn_common::epoch::days_from_civil(n(0..4), n(4..6), n(6..8));
+    let made_s = days * 86_400 + n(9..11) * 3600 + n(11..13) * 60 + n(13..15);
+    made_s - now_s > 40 * 3600
+}
+
 /// The newest backup of a site in the copy of the Site Manager whose folder is `machine`
 /// (as of the end of the day `as_of`; `None`: now) fetched into the folder `into`: its
 /// file there. One already there as it is in the copy isn't fetched again. The file is
@@ -355,11 +370,17 @@ pub fn site_backup(
 ) -> io::Result<PathBuf> {
     let halted = || stop.load(Ordering::Relaxed);
     let base = at.plan(machine.to_owned()).job_path(SITE_JOB);
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
     with_place(storage, &at.location, stop, |place, limit| {
         let newest = restore::copy_as_of(place, &base, as_of, &halted)?
             .into_iter()
             .filter(|(p, _)| !p.contains('/') && p.ends_with(SITE_BACKUP))
-            .max_by_key(|(p, v)| (made(p), v.modified, p.clone()));
+            .max_by_key(|(p, v)| {
+                let made = made(p);
+                (!far_ahead(&made.0, now_s), made, v.modified, p.clone())
+            });
         let Some((name, v)) = newest else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -375,13 +396,20 @@ pub fn site_backup(
             }
             to = under(into, &restore::beside(into, &name));
         }
-        restore::fetch(place, &join(&base, &v.at), &to, v.modified, &mut |n| {
-            if wait_unless_stopped(limit.owe(n as u64), stop) {
-                Ok(())
-            } else {
-                Err(stopped())
-            }
-        })?;
+        restore::fetch(
+            place,
+            &join(&base, &v.at),
+            &to,
+            v.size,
+            v.modified,
+            &mut |n| {
+                if wait_unless_stopped(limit.owe(n as u64), stop) {
+                    Ok(())
+                } else {
+                    Err(stopped())
+                }
+            },
+        )?;
         Ok(to)
     })
 }
@@ -570,6 +598,16 @@ mod tests {
         assert!(m("20300102-030405") < m("20300102-030405-2"));
         assert!(m("20300102-030405-9") < m("20300103-000000"));
         assert_eq!(made("mine.idnsite"), (String::new(), 0));
+        // One from a clock far ahead is not the newest.
+        let now_s = 20_000 * 86_400;
+        assert!(!far_ahead("20241004-000000", now_s));
+        assert!(
+            !far_ahead("20241005-150000", now_s),
+            "a day ahead: time zones"
+        );
+        assert!(far_ahead("20241006-000000", now_s));
+        assert!(far_ahead("20310101-000000", now_s));
+        assert!(!far_ahead("", now_s), "a name without a time");
     }
 
     #[test]

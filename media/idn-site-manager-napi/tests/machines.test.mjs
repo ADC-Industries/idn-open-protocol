@@ -45,6 +45,11 @@ test('a machine waits with a waiting token until it is let in', { timeout: 60000
     ep.offerUpdate({ product: 'p', version: '1.0.0', scope: 'machine:ab' }),
     (e) => e.status === 0 && e.code === 'bad_request' && /scope/.test(e.message),
   );
+  for (const none of [undefined, null, 'p']) {
+    const refused = (e) => e instanceof idn.IdnError && e.status === 0 && e.code === 'bad_request';
+    await assert.rejects(ep.offerUpdate(none), refused, String(none));
+    await assert.rejects(ep.setUser(none), refused, String(none));
+  }
   await ep.setUser({ name: 'viv', password: 'a-long-password', role: 'viewer' });
   assert.ok((await ep.users()).some((u) => u.name === 'viv' && u.role === 'viewer'));
   await ep.removeUser('viv');
@@ -97,15 +102,17 @@ test('a machine linking again at the same version tells no compat_changed', { ti
   const { ep } = await startEndpoint(t, dir);
   const s = collect(ep.stream());
   const { m, fingerprint } = await enrolMachine(t, ep, dir, 'compat-1');
-  const online = (x) => x.msg === 'event' && x.event === 'online' && x.fingerprint === fingerprint;
+  const told = (event) => (x) => x.msg === 'event' && x.event === event && x.fingerprint === fingerprint;
+  const online = told('online');
   await s.waitFor(online, 20000, 'online');
   assert.equal((await ep.machines()).find((x) => x.fingerprint === fingerprint).compat.status, 'ok');
 
-  // Its link again, as it was.
+  // Its link again, as it was, once its `offline` is told: a machine back within a second of
+  // its WebSocket's end has neither event, though machines() shows it away meanwhile.
   await m.stop();
-  await waitUntil('offline', async () => !(await ep.machines()).find((x) => x.online));
+  await s.waitFor(told('offline'), 20000, 'offline');
   const again = FakeMachine.start(t, { state: path.join(dir, 'compat-1'), name: 'compat-1' });
-  await waitUntil('online again', async () => (await ep.machines()).find((x) => x.online));
+  // (A change of its compatibility is told before the `online` of the same link.)
   await waitUntil('its second online event', () => s.messages.filter(online).length >= 2);
   assert.equal(s.messages.filter((x) => x.msg === 'event' && x.event === 'compat_changed').length, 0);
   await again.stop();

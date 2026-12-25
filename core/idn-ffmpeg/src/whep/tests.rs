@@ -21,6 +21,33 @@ fn sessions_together_stay_under_the_most() {
     assert_eq!(sessions.lock_ok().len(), MAX_SESSIONS);
 }
 
+/// A feed whose thread can't be started is an error for its viewer, and leaves nothing
+/// behind: the next viewer starts it, the one after joins it.
+#[test]
+fn a_feed_that_cant_start_is_an_error_and_not_kept() {
+    let mut feeds: HashMap<String, Arc<Feed>> = HashMap::new();
+    let (tx, rx) = sync_channel::<Wake>(1);
+    let refused = feed_in(&mut feeds, "CAM (1)", tx, |_| {
+        Err(io::Error::other("no more threads"))
+    });
+    assert!(refused.is_err_and(|e| e.to_string() == "no more threads"));
+    assert!(feeds.is_empty());
+    // Its viewer's queue is let go with it.
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
+    let (tx, _rx) = sync_channel::<Wake>(1);
+    let first = feed_in(&mut feeds, "CAM (1)", tx.clone(), |_| Ok(())).unwrap();
+    let again = feed_in(&mut feeds, "CAM (1)", tx, |_| {
+        panic!("a feed that runs isn't started again")
+    })
+    .unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    assert_eq!(first.viewers.lock_ok().len(), 2);
+    assert_eq!(feeds.len(), 1);
+}
+
 fn request(host: &str) -> Request {
     Request {
         method: "GET".into(),
@@ -416,6 +443,30 @@ fn sessions_share_one_socket() {
     b.send_to(b"\x16two", to).unwrap();
     assert_eq!(got(&rx2).expect("b's datagram").1, b"\x16two");
     assert!(rx1.try_recv().is_err());
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// One datagram larger than the reader takes, from anyone, ends nothing: the session still
+/// gets its viewer's. (On Windows it is a receive error, which ended every session.)
+#[test]
+fn an_oversized_datagram_ends_no_session() {
+    let all = Mutex::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let udp = shared_udp(&all, &stop, "127.0.0.1".parse().unwrap()).unwrap();
+    let to = udp.socket.local_addr().unwrap();
+    let (tx, rx) = sync_channel(16);
+    assert!(udp.routes.lock_ok().add("one", "pwd-one", tx));
+    let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+    stranger.send_to(&[0x16; 3000], to).unwrap();
+    let viewer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let hello = signed_request(&[(STUN_USERNAME, &b"one:a"[..])], "pwd-one");
+    viewer.send_to(&hello, to).unwrap();
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Wake::Datagram { source, .. }) => assert_eq!(source, viewer.local_addr().unwrap()),
+        Ok(Wake::Failed(e)) => panic!("the session ended: {e}"),
+        _ => panic!("nothing came"),
+    }
+    assert!(!udp.failed.load(Ordering::Relaxed));
     stop.store(true, Ordering::Relaxed);
 }
 

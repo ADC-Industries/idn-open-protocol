@@ -415,6 +415,33 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(
+        store: Option<Arc<dyn ClipStore>>,
+        place: Option<ClipPlace>,
+        places: Option<ClipPlaces>,
+        settings: ClipSettings,
+        dir: PathBuf,
+        log_name: Option<String>,
+    ) -> Shared {
+        Shared {
+            store,
+            place,
+            places,
+            opened: Mutex::default(),
+            settings,
+            dir,
+            log_name,
+            hub: OnceLock::new(),
+            waiting: AtomicU64::new(0),
+            waiting_bytes: AtomicU64::new(0),
+            uploaded: AtomicU64::new(0),
+            delete_failed: AtomicU64::new(0),
+            delete_waiting: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+            missed: AtomicBool::new(false),
+        }
+    }
+
     fn hub(&self) -> Option<Arc<Hub>> {
         self.hub.get()?.upgrade()
     }
@@ -462,30 +489,13 @@ impl Clips {
         dir: PathBuf,
         log_name: Option<String>,
     ) -> io::Result<Clips> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .thread_name("idn-voice-clips")
+        let rt = idn_common::runtime::Builder::current_thread()
+            .name("idn-voice-clips")
             .build()?;
         let handle = rt.handle().clone();
         let (tx, rx) = mpsc::channel(settings.queue.max(1));
         let (store, place) = into.map_or((None, None), |(s, p)| (Some(s), p));
-        let sh = Arc::new(Shared {
-            store,
-            place,
-            places,
-            opened: Mutex::default(),
-            settings,
-            dir,
-            log_name,
-            hub: OnceLock::new(),
-            waiting: AtomicU64::new(0),
-            waiting_bytes: AtomicU64::new(0),
-            uploaded: AtomicU64::new(0),
-            delete_failed: AtomicU64::new(0),
-            delete_waiting: AtomicU64::new(0),
-            last_error: Mutex::new(None),
-            missed: AtomicBool::new(false),
-        });
+        let sh = Arc::new(Shared::new(store, place, places, settings, dir, log_name));
         let run_sh = sh.clone();
         std::thread::Builder::new()
             .name("idn-voice-clips".into())
@@ -795,224 +805,316 @@ impl<K: Ord + Clone> Retries<K> {
 /// once its queue's senders are gone (the hub dropped) and what runs is done; what is left
 /// is marked in the store for the next start.
 async fn run(sh: Arc<Shared>, mut rx: mpsc::Receiver<Job>) {
-    use tokio::time::Instant;
-    // Recordings not tried yet, and those whose upload failed and is due again.
-    let mut uploads: BTreeSet<u64> = BTreeSet::new();
-    let mut again: BTreeSet<u64> = BTreeSet::new();
-    let mut deletes: BTreeSet<ClipAt> = BTreeSet::new();
-    let mut sending: BTreeSet<u64> = BTreeSet::new();
-    let mut removing: BTreeSet<ClipAt> = BTreeSet::new();
-    // Removals with no place noted that aren't in the store in use; and the places out of
-    // reach, with the tries that failed in a row at each.
-    let mut elsewhere: BTreeSet<ClipAt> = BTreeSet::new();
-    let mut away: BTreeMap<Option<ClipPlace>, u32> = BTreeMap::new();
-    // Those not in the host's list with removals owed there (said).
-    let mut unlisted: BTreeSet<Option<ClipPlace>> = BTreeSet::new();
-    let mut looked = false;
-    let mut waiting = Waiting::default();
-    // Uploads and removals that failed.
-    let mut unsent: Retries<u64> = Retries::new();
-    let mut tries: Retries<ClipAt> = Retries::new();
-    let mut work: tokio::task::JoinSet<Done> = tokio::task::JoinSet::new();
-    let mut backoff =
-        idn_common::backoff::Backoff::new(sh.settings.retry_first, sh.settings.retry_max);
-    let mut paused: Option<Instant> = None;
-    let mut open = true;
-    let most = sh.settings.uploads.max(1);
-    let most_tries = sh.settings.delete_tries.max(1);
+    let mut s = Sending::new(sh);
     loop {
-        let now = Instant::now();
-        if open && sh.missed.swap(false, Ordering::Relaxed) {
-            work.spawn(load_marks(sh.clone()));
-        }
-        if !looked && sh.hub().is_some() {
-            looked = true;
-            drop(tokio::spawn(note_places(sh.clone())));
-        }
-        if paused.is_some_and(|p| p <= now) {
-            paused = None;
-        }
-        // Uploads and removals whose wait is over, queued again.
-        again.extend(unsent.take_due(now));
-        deletes.extend(
-            tries
-                .take_due(now)
-                .into_iter()
-                .filter(|k| !removing.contains(k)),
-        );
-        if open && paused.is_none() {
-            while sending.len() + removing.len() < most {
-                if let Some(id) = uploads.pop_first() {
-                    sending.insert(id);
-                    work.spawn(uploading(sh.clone(), id));
-                } else if let Some(key) = deletes.pop_first() {
-                    removing.insert(key.clone());
-                    work.spawn(deleting(sh.clone(), key));
-                } else if let Some(id) = again.pop_first() {
-                    sending.insert(id);
-                    work.spawn(uploading(sh.clone(), id));
-                } else {
-                    break;
-                }
-            }
-        }
-        sh.waiting
-            .store(waiting.sizes.len() as u64, Ordering::Relaxed);
-        sh.waiting_bytes.store(waiting.bytes, Ordering::Relaxed);
-        let owed = deletes.len() + removing.len() + tries.waiting() + elsewhere.len();
-        sh.delete_waiting.store(owed as u64, Ordering::Relaxed);
-        if !open && work.is_empty() {
+        s.begin_turn();
+        s.start_work();
+        s.publish();
+        if !s.open && s.work.is_empty() {
             return;
         }
-        // The next moment something waits for: the pause's end, a failed one's next try.
-        let wake = [unsent.next_due(), tries.next_due(), paused]
-            .into_iter()
-            .flatten()
-            .min();
+        let wake = s.wake_at();
         tokio::select! {
-            j = rx.recv(), if open => match j {
-                Some(Job::Upload(id)) => {
-                    if !sending.contains(&id) && !unsent.contains(&id) {
-                        uploads.insert(id);
-                        waiting.add(&sh.dir, id);
-                    }
-                }
-                Some(Job::Delete(key)) => {
-                    if !removing.contains(&key) && !tries.contains(&key) {
-                        deletes.insert(key);
-                    }
-                }
-                Some(Job::Marks) => {
-                    work.spawn(load_marks(sh.clone()));
-                }
-                None => open = false,
-            },
-            Some(done) = work.join_next(), if !work.is_empty() => {
+            j = rx.recv(), if s.open => s.on_job(j),
+            Some(done) = s.work.join_next(), if !s.work.is_empty() => {
                 // (Uploads and removals always end with what became of them.)
-                let Ok(done) = done else { continue };
-                match done {
-                    Done::Uploaded(id) => {
-                        sending.remove(&id);
-                        unsent.remove(&id);
-                        waiting.remove(id);
-                        sh.uploaded.fetch_add(1, Ordering::Relaxed);
-                        backoff.reset();
-                        *sh.last_error.lock_ok() = None;
-                    }
-                    Done::UploadedGone(id, key) => {
-                        sending.remove(&id);
-                        unsent.remove(&id);
-                        waiting.remove(id);
-                        sh.uploaded.fetch_add(1, Ordering::Relaxed);
-                        backoff.reset();
-                        *sh.last_error.lock_ok() = None;
-                        if !removing.contains(&key) {
-                            deletes.insert(key);
-                        }
-                    }
-                    Done::Nothing(id) => {
-                        sending.remove(&id);
-                        unsent.remove(&id);
-                        waiting.remove(id);
-                    }
-                    Done::Later(id, e) => {
-                        sending.remove(&id);
-                        let n = unsent.failed(&id) + 1;
-                        let mut wait = retry_wait(&sh.settings, n);
-                        // (Its first failure: the bucket may be out of reach for all.)
-                        if n == 1 {
-                            let pause = backoff.next();
-                            wait = wait.max(pause);
-                            paused = Some(Instant::now() + pause);
-                        }
-                        unsent.wait(id, n, Instant::now() + wait);
-                        sh.log(&format!(
-                            "the bucket: recording {id}: {e} (tried again in {} s)",
-                            wait.as_secs_f32().ceil()
-                        ));
-                        *sh.last_error.lock_ok() = Some(e);
-                    }
-                    Done::Held(id, e) => {
-                        sending.remove(&id);
-                        unsent.remove(&id);
-                        waiting.remove(id);
-                        sh.log(&format!("recording {id} kept on this machine: {e}"));
-                    }
-                    Done::Deleted(key) => {
-                        removing.remove(&key);
-                        tries.remove(&key);
-                        away.remove(&key.place);
-                        unlisted.remove(&key.place);
-                        *sh.last_error.lock_ok() = None;
-                    }
-                    Done::DeleteElsewhere(key, why) => {
-                        removing.remove(&key);
-                        tries.remove(&key);
-                        sh.log(&format!("{} is still to be removed: {why}", key.key));
-                        // (Owed with nothing said of why: the status showed no error.)
-                        *sh.last_error.lock_ok() = Some(why.to_string());
-                        elsewhere.insert(key);
-                    }
-                    Done::DeleteLater(key, e) => {
-                        removing.remove(&key);
-                        let n = tries.failed(&key) + 1;
-                        *sh.last_error.lock_ok() = Some(match &key.place {
-                            Some(p) if sh.place.as_ref() != Some(p) => format!("{p}: {e}"),
-                            _ => e.to_string(),
-                        });
-                        if !refused(&e) {
-                            // Out of reach: owed, with all of that place, until it is back.
-                            let failed = away.entry(key.place.clone()).or_insert(0);
-                            *failed = failed.saturating_add(1);
-                            let due = Instant::now() + retry_wait(&sh.settings, *failed);
-                            let (same, others): (BTreeSet<ClipAt>, BTreeSet<ClipAt>) =
-                                deletes.into_iter().partition(|k| k.place == key.place);
-                            deletes = others;
-                            if !not_found(&e) {
-                                unlisted.remove(&key.place);
-                            } else if unlisted.insert(key.place.clone()) {
-                                sh.log(&format!(
-                                    "{} still to be removed where they were put, which isn't in the list now: they wait for it ({e})",
-                                    same.len() + 1
-                                ));
-                            }
-                            for k in same.into_iter().chain([key]) {
-                                let n = tries.failed(&k);
-                                tries.wait(k, n, due);
-                            }
-                        } else if n >= most_tries {
-                            // Left in the bucket for good (a lock or versioning may keep
-                            // it): counted, said once, its mark taken off.
-                            tries.remove(&key);
-                            sh.delete_failed.fetch_add(1, Ordering::Relaxed);
-                            sh.log(&format!(
-                                "{} left in the bucket: removing it failed {n} times ({e})",
-                                key.key
-                            ));
-                            drop(tokio::spawn(unmark(sh.clone(), key)));
-                        } else {
-                            let due = Instant::now() + retry_wait(&sh.settings, n);
-                            tries.wait(key, n, due);
-                        }
-                    }
-                    Done::Marks(ids, keys) => {
-                        for id in ids {
-                            if !sending.contains(&id) && !unsent.contains(&id) {
-                                uploads.insert(id);
-                                waiting.add(&sh.dir, id);
-                            }
-                        }
-                        deletes.extend(
-                            keys.into_iter()
-                                .filter(|k| !removing.contains(k) && !tries.contains(k))
-                                .filter(|k| !elsewhere.contains(k)),
-                        );
-                    }
+                if let Ok(done) = done {
+                    s.on_done(done);
                 }
             }
-            _ = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)),
+            _ = tokio::time::sleep_until(wake.unwrap_or_else(tokio::time::Instant::now)),
                 if wake.is_some() => {}
         }
+    }
+}
+
+/// What the sender ([`run`]) keeps from one turn of its loop to the next.
+struct Sending {
+    sh: Arc<Shared>,
+    /// Recordings not tried yet, and those whose upload failed and is due again.
+    uploads: BTreeSet<u64>,
+    again: BTreeSet<u64>,
+    deletes: BTreeSet<ClipAt>,
+    /// Those being sent, and being removed, now.
+    sending: BTreeSet<u64>,
+    removing: BTreeSet<ClipAt>,
+    /// Removals with no place noted that aren't in the store in use.
+    elsewhere: BTreeSet<ClipAt>,
+    /// The places out of reach, with the tries that failed in a row at each.
+    away: BTreeMap<Option<ClipPlace>, u32>,
+    /// Those not in the host's list with removals owed there (said).
+    unlisted: BTreeSet<Option<ClipPlace>>,
+    /// Those with no place noted were looked for (once a start).
+    looked: bool,
+    waiting: Waiting,
+    /// Uploads and removals that failed.
+    unsent: Retries<u64>,
+    tries: Retries<ClipAt>,
+    work: tokio::task::JoinSet<Done>,
+    backoff: idn_common::backoff::Backoff,
+    /// Nothing is started until then.
+    paused: Option<tokio::time::Instant>,
+    /// Its queue's senders are there.
+    open: bool,
+}
+
+impl Sending {
+    fn new(sh: Arc<Shared>) -> Sending {
+        let backoff =
+            idn_common::backoff::Backoff::new(sh.settings.retry_first, sh.settings.retry_max);
+        Sending {
+            sh,
+            uploads: BTreeSet::new(),
+            again: BTreeSet::new(),
+            deletes: BTreeSet::new(),
+            sending: BTreeSet::new(),
+            removing: BTreeSet::new(),
+            elsewhere: BTreeSet::new(),
+            away: BTreeMap::new(),
+            unlisted: BTreeSet::new(),
+            looked: false,
+            waiting: Waiting::default(),
+            unsent: Retries::new(),
+            tries: Retries::new(),
+            work: tokio::task::JoinSet::new(),
+            backoff,
+            paused: None,
+            open: true,
+        }
+    }
+
+    /// The marks read again after a nudge was missed, and what waited long enough queued.
+    fn begin_turn(&mut self) {
+        let now = tokio::time::Instant::now();
+        if self.open && self.sh.missed.swap(false, Ordering::Relaxed) {
+            self.work.spawn(load_marks(self.sh.clone()));
+        }
+        if !self.looked && self.sh.hub().is_some() {
+            self.looked = true;
+            drop(tokio::spawn(note_places(self.sh.clone())));
+        }
+        if self.paused.is_some_and(|p| p <= now) {
+            self.paused = None;
+        }
+        // Uploads and removals whose wait is over, queued again.
+        self.again.extend(self.unsent.take_due(now));
+        self.deletes.extend(
+            self.tries
+                .take_due(now)
+                .into_iter()
+                .filter(|k| !self.removing.contains(k)),
+        );
+    }
+
+    /// As much started as may run at once: recordings not tried yet, then removals, then
+    /// the recordings that failed.
+    fn start_work(&mut self) {
+        if !self.open || self.paused.is_some() {
+            return;
+        }
+        let most = self.sh.settings.uploads.max(1);
+        while self.sending.len() + self.removing.len() < most {
+            if let Some(id) = self.uploads.pop_first() {
+                self.sending.insert(id);
+                self.work.spawn(uploading(self.sh.clone(), id));
+            } else if let Some(key) = self.deletes.pop_first() {
+                self.removing.insert(key.clone());
+                self.work.spawn(deleting(self.sh.clone(), key));
+            } else if let Some(id) = self.again.pop_first() {
+                self.sending.insert(id);
+                self.work.spawn(uploading(self.sh.clone(), id));
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// What waits, for the status.
+    fn publish(&self) {
+        let sh = &self.sh;
+        sh.waiting
+            .store(self.waiting.sizes.len() as u64, Ordering::Relaxed);
+        sh.waiting_bytes
+            .store(self.waiting.bytes, Ordering::Relaxed);
+        let owed =
+            self.deletes.len() + self.removing.len() + self.tries.waiting() + self.elsewhere.len();
+        sh.delete_waiting.store(owed as u64, Ordering::Relaxed);
+    }
+
+    /// The next moment something waits for: the pause's end, a failed one's next try.
+    fn wake_at(&self) -> Option<tokio::time::Instant> {
+        [self.unsent.next_due(), self.tries.next_due(), self.paused]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Asked to do `j`; `None`: nobody is left to ask.
+    fn on_job(&mut self, j: Option<Job>) {
+        match j {
+            Some(Job::Upload(id)) => self.queue_upload(id),
+            Some(Job::Delete(key)) => {
+                if !self.removing.contains(&key) && !self.tries.contains(&key) {
+                    self.deletes.insert(key);
+                }
+            }
+            Some(Job::Marks) => {
+                self.work.spawn(load_marks(self.sh.clone()));
+            }
+            None => self.open = false,
+        }
+    }
+
+    /// Recording `id` queued, unless it is being sent or waits for its next try.
+    fn queue_upload(&mut self, id: u64) {
+        if !self.sending.contains(&id) && !self.unsent.contains(&id) {
+            self.uploads.insert(id);
+            self.waiting.add(&self.sh.dir, id);
+        }
+    }
+
+    /// A piece of the work ended.
+    fn on_done(&mut self, done: Done) {
+        match done {
+            Done::Uploaded(id) => self.on_uploaded(id),
+            Done::UploadedGone(id, key) => {
+                self.on_uploaded(id);
+                if !self.removing.contains(&key) {
+                    self.deletes.insert(key);
+                }
+            }
+            Done::Nothing(id) => self.upload_over(id),
+            Done::Later(id, e) => self.on_upload_failed(id, e),
+            Done::Held(id, e) => {
+                self.upload_over(id);
+                self.sh
+                    .log(&format!("recording {id} kept on this machine: {e}"));
+            }
+            Done::Deleted(key) => self.on_deleted(&key),
+            Done::DeleteElsewhere(key, why) => self.on_delete_elsewhere(key, why),
+            Done::DeleteLater(key, e) => self.on_delete_failed(key, e),
+            Done::Marks(ids, keys) => self.on_marks(ids, keys),
+        }
+    }
+
+    /// Recording `id` needs nothing more.
+    fn upload_over(&mut self, id: u64) {
+        self.sending.remove(&id);
+        self.unsent.remove(&id);
+        self.waiting.remove(id);
+    }
+
+    /// The bucket took recording `id`.
+    fn on_uploaded(&mut self, id: u64) {
+        self.upload_over(id);
+        self.sh.uploaded.fetch_add(1, Ordering::Relaxed);
+        self.backoff.reset();
+        *self.sh.last_error.lock_ok() = None;
+    }
+
+    /// Recording `id` wasn't sent: tried again after its wait.
+    fn on_upload_failed(&mut self, id: u64, e: String) {
+        use tokio::time::Instant;
+        self.sending.remove(&id);
+        let n = self.unsent.failed(&id) + 1;
+        let mut wait = retry_wait(&self.sh.settings, n);
+        // (Its first failure: the bucket may be out of reach for all.)
+        if n == 1 {
+            let pause = self.backoff.next();
+            wait = wait.max(pause);
+            self.paused = Some(Instant::now() + pause);
+        }
+        self.unsent.wait(id, n, Instant::now() + wait);
+        self.sh.log(&format!(
+            "the bucket: recording {id}: {e} (tried again in {} s)",
+            wait.as_secs_f32().ceil()
+        ));
+        *self.sh.last_error.lock_ok() = Some(e);
+    }
+
+    /// The object `key` is gone: its place answers.
+    fn on_deleted(&mut self, key: &ClipAt) {
+        self.removing.remove(key);
+        self.tries.remove(key);
+        self.away.remove(&key.place);
+        self.unlisted.remove(&key.place);
+        *self.sh.last_error.lock_ok() = None;
+    }
+
+    /// The object `key` isn't where it can be removed: owed until another start.
+    fn on_delete_elsewhere(&mut self, key: ClipAt, why: String) {
+        self.removing.remove(&key);
+        self.tries.remove(&key);
+        self.sh
+            .log(&format!("{} is still to be removed: {why}", key.key));
+        // (Owed with nothing said of why: the status showed no error.)
+        *self.sh.last_error.lock_ok() = Some(why);
+        self.elsewhere.insert(key);
+    }
+
+    /// The object `key` wasn't removed: with its place out of reach it waits with all of
+    /// that place; refused, it is tried again by itself, up to the most tries.
+    fn on_delete_failed(&mut self, key: ClipAt, e: io::Error) {
+        self.removing.remove(&key);
+        let n = self.tries.failed(&key) + 1;
+        *self.sh.last_error.lock_ok() = Some(match &key.place {
+            Some(p) if self.sh.place.as_ref() != Some(p) => format!("{p}: {e}"),
+            _ => e.to_string(),
+        });
+        if !refused(&e) {
+            self.place_away(key, &e);
+        } else if n >= self.sh.settings.delete_tries.max(1) {
+            // Left in the bucket for good (a lock or versioning may keep it): counted,
+            // said once, its mark taken off.
+            self.tries.remove(&key);
+            self.sh.delete_failed.fetch_add(1, Ordering::Relaxed);
+            self.sh.log(&format!(
+                "{} left in the bucket: removing it failed {n} times ({e})",
+                key.key
+            ));
+            drop(tokio::spawn(unmark(self.sh.clone(), key)));
+        } else {
+            let due = tokio::time::Instant::now() + retry_wait(&self.sh.settings, n);
+            self.tries.wait(key, n, due);
+        }
+    }
+
+    /// The place of `key` is out of reach: that removal is owed, with all of that place's,
+    /// until it is back.
+    fn place_away(&mut self, key: ClipAt, e: &io::Error) {
+        let failed = self.away.entry(key.place.clone()).or_insert(0);
+        *failed = failed.saturating_add(1);
+        let due = tokio::time::Instant::now() + retry_wait(&self.sh.settings, *failed);
+        let (same, others): (BTreeSet<ClipAt>, BTreeSet<ClipAt>) =
+            std::mem::take(&mut self.deletes)
+                .into_iter()
+                .partition(|k| k.place == key.place);
+        self.deletes = others;
+        if !not_found(e) {
+            self.unlisted.remove(&key.place);
+        } else if self.unlisted.insert(key.place.clone()) {
+            self.sh.log(&format!(
+                "{} still to be removed where they were put, which isn't in the list now: they \
+                 wait for it ({e})",
+                same.len() + 1
+            ));
+        }
+        for k in same.into_iter().chain([key]) {
+            let n = self.tries.failed(&k);
+            self.tries.wait(k, n, due);
+        }
+    }
+
+    /// The store's marks: what isn't known yet is queued.
+    fn on_marks(&mut self, ids: Vec<u64>, keys: Vec<ClipAt>) {
+        for id in ids {
+            self.queue_upload(id);
+        }
+        self.deletes.extend(
+            keys.into_iter()
+                .filter(|k| !self.removing.contains(k) && !self.tries.contains(k))
+                .filter(|k| !self.elsewhere.contains(k)),
+        );
     }
 }
 
@@ -1301,6 +1403,75 @@ mod tests {
             timeout: Duration::from_secs(5),
             ..ClipSettings::default()
         }
+    }
+
+    /// A sender with nothing to do, and no hub.
+    fn idle(d: &std::path::Path) -> Sending {
+        Sending::new(Arc::new(Shared::new(
+            Some(Arc::new(MemoryClips::default())),
+            None,
+            None,
+            quick(),
+            d.to_owned(),
+            None,
+        )))
+    }
+
+    #[test]
+    fn only_a_recordings_first_failure_holds_up_the_others() {
+        let d = idn_common::testing::TempDir::new("voice-clips-first-failure");
+        let mut s = idle(d.path());
+        s.on_job(Some(Job::Upload(1)));
+        assert_eq!(s.uploads.pop_first(), Some(1));
+        s.sending.insert(1);
+        s.on_done(Done::Later(1, "out of reach".into()));
+        assert!(s.paused.is_some() && s.sending.is_empty());
+        assert!(s.wake_at().is_some());
+        // Waiting for its next try: not queued a second time, and still counted.
+        s.on_job(Some(Job::Upload(1)));
+        s.on_done(Done::Marks(vec![1], Vec::new()));
+        assert!(s.uploads.is_empty());
+        s.publish();
+        assert_eq!(s.sh.waiting.load(Ordering::Relaxed), 1);
+        s.paused = None;
+        s.on_done(Done::Later(1, "out of reach".into()));
+        assert!(s.paused.is_none());
+        assert_eq!(s.unsent.failed(&1), 2);
+        s.on_done(Done::Uploaded(1));
+        s.publish();
+        assert_eq!(s.sh.waiting.load(Ordering::Relaxed), 0);
+        assert_eq!(s.wake_at(), None);
+        assert!(s.sh.last_error.lock_ok().is_none());
+    }
+
+    #[test]
+    fn a_place_out_of_reach_holds_up_its_own_removals_alone() {
+        let d = idn_common::testing::TempDir::new("voice-clips-place-away");
+        let mut s = idle(d.path());
+        let at = |key: &str, location: &str| ClipAt {
+            key: key.into(),
+            place: Some(ClipPlace {
+                location: location.into(),
+                folder: String::new(),
+            }),
+        };
+        s.removing.insert(at("a", "one"));
+        s.on_done(Done::Marks(
+            Vec::new(),
+            vec![at("a", "one"), at("b", "one"), at("c", "two")],
+        ));
+        // (The one being removed isn't queued again.)
+        assert_eq!(s.deletes, BTreeSet::from([at("b", "one"), at("c", "two")]));
+        s.on_done(Done::DeleteLater(
+            at("a", "one"),
+            io::Error::new(io::ErrorKind::TimedOut, "no answer"),
+        ));
+        assert_eq!(s.deletes, BTreeSet::from([at("c", "two")]));
+        assert_eq!(s.tries.waiting(), 2);
+        // (Not a try of theirs that failed: none is given up for it.)
+        assert_eq!(s.tries.failed(&at("a", "one")), 0);
+        s.publish();
+        assert_eq!(s.sh.delete_waiting.load(Ordering::Relaxed), 3);
     }
 
     fn transmission(id: u64, channel: Option<u32>, from: &str) -> Transmission {
@@ -1723,7 +1894,7 @@ mod tests {
             hub.recordings_status().last_error.is_none()
         });
         // The retention: the entry and the object.
-        crate::prune_before(&hub, i64::MAX);
+        hub.prune_before(i64::MAX, &|| true).unwrap();
         assert!(hub.store.transmission(b).unwrap().is_none());
         wait_until("the retention's removal", || mem.keys().is_empty());
     }
@@ -1961,7 +2132,7 @@ mod tests {
         sites.list("loc-a", Some(&a));
         let hub = sites.start(&d, None);
         wait_until("the owed one removed", || a.keys().len() == 1);
-        crate::prune_before(&hub, i64::MAX);
+        hub.prune_before(i64::MAX, &|| true).unwrap();
         wait_until("the retention's", || a.keys().is_empty());
         wait_until("nothing owed", || {
             hub.store.clip_deletes().unwrap().is_empty()

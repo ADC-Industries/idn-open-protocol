@@ -58,10 +58,7 @@ pub fn save_token(name: &str, token: &str) {
 /// Whether the desktop offers remote control (the RemoteDesktop portal). COSMIC, for
 /// one, shares screens but has none: there the keyboard and mouse go through uinput.
 pub fn remote_desktop_available() -> bool {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
+    let Ok(rt) = idn_common::runtime::Builder::current_thread().build() else {
         return false;
     };
     // A connection of its own, not ashpd's: ashpd keeps one for the whole program, whose
@@ -117,9 +114,7 @@ pub fn ask(restore: Option<&str>, pointer: bool) -> io::Result<Grant> {
                 CursorMode, Screencast, SelectSourcesOptions, SourceType,
             };
             let e = |x: ashpd::Error| io::Error::other(format!("screen share: {x}"));
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
+            let rt = match idn_common::runtime::Builder::current_thread().build()
             {
                 Ok(rt) => rt,
                 Err(err) => {
@@ -276,9 +271,7 @@ pub fn ask_with_control(restore: Option<&str>, pointer: bool) -> io::Result<(Gra
                 CursorMode, Screencast, SelectSourcesOptions, SourceType,
             };
             let e = |x: ashpd::Error| io::Error::other(format!("remote control: {x}"));
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
+            let rt = match idn_common::runtime::Builder::current_thread().build()
             {
                 Ok(rt) => rt,
                 Err(err) => {

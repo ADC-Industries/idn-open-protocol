@@ -52,9 +52,39 @@ fn rd(i: u32) -> u32 {
     return (pics[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu;
 }
 
-// A plane (`pw` × `ph` from byte `off`) at (`fx`, `fy`) in sample coordinates, bilinear
-// with 8-bit weights (scene.rs `bilinear`, frame.rs `resample`).
-fn bil(off: u32, pw: u32, ph: u32, fx0: f32, fy0: f32) -> u32 {
+// (`taps`, `tap_index`, `tap_weight` and `averaged` come first, from
+// idn_open_protocol::scale::TAPS_WGSL: the CPU's taps.)
+
+// A plane (`pw` × `ph` from byte `off`) scaled below half size along an axis or both: the
+// mean of what one sample at (`fx`, `fy`) covers, `sx` × `sy` of its samples.
+fn mean(off: u32, pw: u32, ph: u32, fx: f32, fy: f32, sx: f32, sy: f32) -> u32 {
+    let tx = taps(fx, sx, pw);
+    let ty = taps(fy, sy, ph);
+    var sum = 0.0;
+    var total = 0.0;
+    for (var j = 0u; j < ty.count; j++) {
+        let row = off + tap_index(ty, j) * pw;
+        var across = 0.0;
+        var weights = 0.0;
+        for (var i = 0u; i < tx.count; i++) {
+            let w = tap_weight(tx, i);
+            across += f32(rd(row + tap_index(tx, i))) * w;
+            weights += w;
+        }
+        let w = tap_weight(ty, j);
+        sum += across * w;
+        total += weights * w;
+    }
+    return u32(floor(sum / total + 0.5));
+}
+
+// A plane (`pw` × `ph` from byte `off`) at (`fx`, `fy`) in sample coordinates, one sample
+// covering `sx` × `sy` of its own: bilinear with 8-bit weights, averaged below half size
+// (scene.rs `scaled_at`, the library's `scale::bilinear_planes`).
+fn scaled_at(off: u32, pw: u32, ph: u32, fx0: f32, fy0: f32, sx: f32, sy: f32) -> u32 {
+    if averaged(sx) || averaged(sy) {
+        return mean(off, pw, ph, fx0, fy0, sx, sy);
+    }
     let fx = clamp(fx0, 0.0, f32(pw - 1u));
     let fy = clamp(fy0, 0.0, f32(ph - 1u));
     let xa = u32(floor(fx));
@@ -97,7 +127,7 @@ fn up(op: Op, off: u32, pw: u32, start: f32, step: f32, i: u32, j: u32) -> u32 {
     }
     let fx = start + (f32(i) + 0.5) * step - 0.5;
     let fy = op.ty.x + (f32(j) + 0.5) * op.ty.y - 0.5;
-    return bil(off, pw, op.size.y, fx, fy);
+    return scaled_at(off, pw, op.size.y, fx, fy, step, op.ty.y);
 }
 
 // An upright operation's coverage at pixel `i` of its rectangle's row `j`.
@@ -140,11 +170,21 @@ fn corner(op: Op, px: f32, py: f32) -> u32 {
     return u32(round(clamp(r - sqrt(ox * ox + oy * oy) + 0.5, 0.0, 1.0) * 255.0));
 }
 
+// How many samples across (of a plane `pw` wide) and down one canvas pixel of a turned
+// operation covers, along the picture's own sides.
+fn turned_step(op: Op, pw: u32) -> vec2<f32> {
+    return vec2<f32>(
+        (op.crop.z - op.crop.x) * f32(pw) / op.place.z,
+        (op.crop.w - op.crop.y) * f32(op.size.y) / op.place.w,
+    );
+}
+
 fn turned_alpha(op: Op, fx: f32, fy: f32) -> u32 {
     if op.size.w == 0u || (op.par.w & 2u) != 0u {
         return 255u;
     }
-    return bil(op.offs.w, op.size.x, op.size.y, fx, fy);
+    let s = turned_step(op, op.size.x);
+    return scaled_at(op.offs.w, op.size.x, op.size.y, fx, fy, s.x, s.y);
 }
 
 // Luma and alpha at pixel (px, row).
@@ -185,7 +225,8 @@ fn pixel(px: u32, row: u32) -> vec2<u32> {
             if (op.par.w & 2u) != 0u {
                 sv = op.col.x;
             } else {
-                sv = bil(op.offs.x, op.size.x, op.size.y, fx, fy);
+                let s = turned_step(op, op.size.x);
+                sv = scaled_at(op.offs.x, op.size.x, op.size.y, fx, fy, s.x, s.y);
             }
         }
         let kw = weight(al, op.par.x);
@@ -240,7 +281,9 @@ fn chroma(plane: u32, ci: u32, row: u32) -> u32 {
             if (op.par.w & 2u) != 0u {
                 sv = colour;
             } else {
-                sv = bil(off, op.size.z, op.size.y, m.x * f32(op.size.z) - 0.5, fy);
+                // (A chroma sample covers two pixels across.)
+                let s = turned_step(op, op.size.z);
+                sv = scaled_at(off, op.size.z, op.size.y, m.x * f32(op.size.z) - 0.5, fy, 2.0 * s.x, s.y);
             }
         }
         let kw = weight(al, op.par.x);

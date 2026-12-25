@@ -16,6 +16,7 @@ use crate::record::moves::{
     self as mv, Coalescer, Keys, Log, Move, MoveChange, MovesSpan, Player, Select, Store, Version,
     VersionLine,
 };
+use idn_library::recording::{NamedFiles, Places, file_name_ok};
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::Weak;
@@ -33,7 +34,7 @@ mod versions;
 use playback::*;
 pub(super) use playback::{ExportMoves, own_settings, placed_again, start};
 use versions::*;
-pub(super) use versions::{stored, touch_moved, touch_turn, versions_on_list};
+pub(super) use versions::{places, stored, touch_moved, touch_turn, versions_on_list};
 
 /// Changes waiting for the writer, at most (more dropped and counted).
 const QUEUE: usize = 256;

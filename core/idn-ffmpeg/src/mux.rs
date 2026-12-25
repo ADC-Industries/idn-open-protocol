@@ -3,6 +3,7 @@
 
 use crate::ffi::{EAGAIN, Packet, Params, check, err};
 use ffmpeg_sys_next as ff;
+use idn_common::text::{UrlMask, url_masked};
 use std::ffi::{CString, c_int, c_void};
 use std::io;
 use std::ptr;
@@ -504,30 +505,16 @@ impl Muxer {
 /// A URL with any stream key, passphrase or login hidden, for logs and status: the one
 /// redaction for outputs (the gateway's targets) and inputs (an ingest's address).
 pub fn redact(url: &str) -> String {
-    let base = url.split('?').next().unwrap_or(url);
-    let hide_path = base.starts_with("rtmp");
-    let mut out = if hide_path {
-        // rtmp(s)://host/app/KEY: the last path part is the key.
-        match base.rsplit_once('/') {
-            Some((head, key)) if !key.is_empty() && head.matches('/').count() >= 3 => {
-                format!("{head}/•••")
-            }
-            _ => base.to_owned(),
-        }
-    } else {
-        base.to_owned()
-    };
-    if url.contains('?') {
-        out.push_str("?•••");
-    }
-    // A login in the address (`rtmp://user:pass@host/…`): hidden too.
-    if let Some((scheme, rest)) = out.split_once("://") {
-        let host_end = rest.find('/').unwrap_or(rest.len());
-        if let Some(at) = rest[..host_end].rfind('@') {
-            out = format!("{scheme}://•••@{}", &rest[at + 1..]);
-        }
-    }
-    out
+    // (An RTMP path of one part is the application's name, not a key.)
+    url_masked(
+        url,
+        &UrlMask {
+            mark: "•••",
+            keep_user: false,
+            query_keys: None,
+            key_parts: 2,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -549,6 +536,8 @@ mod tests {
             "srt://ingest.example:9000?•••"
         );
         assert_eq!(redact("/tmp/service.mp4"), "/tmp/service.mp4");
+        // A scheme in capitals, and a slash after the key.
+        assert_eq!(redact("RTMP://h/app/key/"), "RTMP://h/app/•••/");
         assert_eq!(
             redact("rtmp://user:pass@host/app/key"),
             "rtmp://•••@host/app/•••"

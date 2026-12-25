@@ -3,6 +3,30 @@
 
 use super::*;
 
+/// Picture `sh` copied out of its slot in the source's GPU ring (§E.27) into a buffer of
+/// this input's; `None` when it isn't there, was written over meanwhile, or can't be copied.
+#[cfg(feature = "gpu")]
+fn copy_from_gpu_ring(
+    slots: &crate::gpu::GpuSlots,
+    control: &crate::machine::Control,
+    sh: &crate::machine::Shared,
+) -> Option<crate::gpu::GpuPicture> {
+    let (slot, gseq) = sh.gpu?;
+    let sizes: Vec<(u32, u32)> = sh
+        .planes
+        .iter()
+        .map(|p| (p.width as u32, p.height as u32))
+        .collect();
+    let (planes, _) = crate::gpu::slot_layout(&sizes);
+    let stamp = control.gpu_stamp(slot as usize)?;
+    let current = || stamp.load(Ordering::Acquire) == gseq * 2;
+    if !current() {
+        return None;
+    }
+    let got = slots.copy_out(slot as usize, planes).ok()?;
+    current().then_some(got)
+}
+
 impl Worker {
     /// Item `seq` of the source's rings (§E.26): a picture (`sound` false) or a block of
     /// sound, handed over as one that came over the connection is. One gone from its slot
@@ -48,7 +72,7 @@ impl Worker {
             match m
                 .sound
                 .as_ref()
-                .and_then(|r| crate::machine::get_sound_in(r, seq, Some(&self.sound_pool)))
+                .and_then(|r| crate::machine::get_sound_in(r, seq, Some(&self.sound.pool)))
             {
                 Some(snd) => self.machine_sound(snd),
                 None => self.stat(|s| s.dropped += 1),
@@ -61,8 +85,39 @@ impl Worker {
                     self.stat(|s| s.late += 1);
                     return;
                 }
-                let fresh = self.uploads.is_none();
+                // In the source's GPU ring too (§E.27): from there, its samples not copied
+                // here first. When that fails, uploaded below like one that isn't there.
+                let there = m
+                    .pic
+                    .as_ref()
+                    .and_then(|r| crate::machine::get_picture_in_gpu_ring(r, seq, precise));
+                if let Some(sh) = there {
+                    match &m.gpu {
+                        Some((slots, control)) => {
+                            if let Some(g) = copy_from_gpu_ring(slots, control, &sh) {
+                                return self.machine_gpu_picture(sh, g, "video via machine (GPU)");
+                            }
+                            if sh.gpu_only {
+                                self.stat(|s| s.video_dropped += 1);
+                                return;
+                            }
+                        }
+                        // That ring isn't open here (another GPU): through memory.
+                        None => {
+                            let sh = m
+                                .pic
+                                .as_ref()
+                                .and_then(|r| crate::machine::get_picture(r, seq, precise));
+                            return match sh {
+                                Some(sh) => self.machine_picture(sh),
+                                None => self.stat(|s| s.video_dropped += 1),
+                            };
+                        }
+                    }
+                }
+                let fresh = self.video.uploads.is_none();
                 let up = self
+                    .video
                     .uploads
                     .get_or_insert_with(|| crate::gpu::Uploads::new(hand));
                 let got = m.pic.as_ref().and_then(|r| {
@@ -121,7 +176,7 @@ impl Worker {
                 }
                 // (The channels not asked for: their buffers back for the next block.)
                 for c in src.into_iter().filter(|c| c.capacity() > 0) {
-                    self.sound_pool.give_back(c);
+                    self.sound.pool.give_back(c);
                 }
                 (picked, Some(crate::ext::channels_metadata(&kept, total)))
             }
@@ -153,7 +208,7 @@ impl Worker {
             channels,
             "machine",
             received,
-            &self.sound_pool,
+            &self.sound.pool,
         ));
         self.present(ev, false, ts, None, 0, received);
     }
@@ -171,24 +226,12 @@ impl Worker {
         // then its stamp looked at again, as a slot of the CPU ring is.
         // (Not one with its 16-bit planes here: the GPU's is the 8-bit one.)
         #[cfg(feature = "gpu")]
-        if let Some((slot, gseq)) = sh.gpu.filter(|_| sh.precise.is_none())
+        if sh.gpu.is_some()
+            && sh.precise.is_none()
             && let Some((slots, control)) =
                 self.session.machine.as_ref().and_then(|m| m.gpu.as_ref())
         {
-            let sizes: Vec<(u32, u32)> = sh
-                .planes
-                .iter()
-                .map(|p| (p.width as u32, p.height as u32))
-                .collect();
-            let (planes, _) = crate::gpu::slot_layout(&sizes);
-            let stamp = control.gpu_stamp(slot as usize);
-            let current = || stamp.is_some_and(|s| s.load(Ordering::Acquire) == gseq * 2);
-            let got = if current() {
-                slots.copy_out(slot as usize, planes).ok()
-            } else {
-                None
-            };
-            match got.filter(|_| current()) {
+            match copy_from_gpu_ring(slots, control, &sh) {
                 Some(g) => return self.machine_gpu_picture(sh, g, "video via machine (GPU)"),
                 None if sh.gpu_only => {
                     self.stat(|s| s.video_dropped += 1);

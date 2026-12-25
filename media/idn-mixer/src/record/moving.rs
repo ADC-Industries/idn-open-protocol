@@ -6,14 +6,11 @@
 //! starts. While it is copied the hidden folder is marked growing, so a backup passes
 //! over it.
 
-use idn_library::recording::STALE;
+use idn_library::recording::{DEPTH_MAX, STALE, touched_within};
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-/// Folders inside a recording followed, at most this deep.
-const DEPTH_MAX: usize = 8;
 /// The hidden folder a recording is copied into is named so, then its name.
 const ARRIVING: &str = ".moving-";
 /// The hidden name a recording's folder has while it is deleted.
@@ -146,30 +143,8 @@ fn held(dir: &Path) -> bool {
         Ok(Ok(())) => false,
         Ok(Err(TryLockError::WouldBlock)) => true,
         // (Not held yet or no more, or a file system without locks: by its age.)
-        _ => changed_within(dir, STALE, 0),
+        _ => touched_within(dir, STALE, 2),
     }
-}
-
-/// Whether the folder `dir`, or anything in it (two folders deep), changed within
-/// `within`.
-pub(crate) fn changed_within(dir: &Path, within: Duration, depth: usize) -> bool {
-    let fresh = |m: &std::fs::Metadata| {
-        m.modified()
-            .is_ok_and(|t| t.elapsed().map_or(true, |age| age < within))
-    };
-    if std::fs::metadata(dir).is_ok_and(|m| fresh(&m)) {
-        return true;
-    }
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| {
-            e.metadata().is_ok_and(|m| {
-                fresh(&m)
-                    || (m.is_dir() && depth < 2 && changed_within(&e.path(), within, depth + 1))
-            })
-        })
 }
 
 /// What moves and deletions cut short left in the recordings' folder `root` taken away

@@ -9,7 +9,7 @@
 //! FFmpeg's Vulkan structures are declared here as FFmpeg 8 (libavutil 60) lays them
 //! out; with another libavutil this writer isn't used (the picture is read back).
 
-use super::nv12::{Nv12Draw, nv12_pitch, nv12_size};
+use super::nv12::{Nv12Draw, nv12_at, nv12_pitch, nv12_size};
 use crate::ffi;
 use crate::gpu_convert::err;
 use ffmpeg_sys_next as ff;
@@ -320,7 +320,7 @@ impl VkWriter {
                 pic,
                 &self.shared.as_ref().expect("made").ours,
                 (dw, dh),
-                pitch,
+                nv12_at(dh, pitch),
             )?;
             let vkf = (*f).data[0] as *mut VkFrame;
             let vfc = &*((*fc).hwctx as *const FramesCtx);

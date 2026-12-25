@@ -171,6 +171,32 @@ pub mod wire {
     }
 }
 
+/// Writes a connection's outgoing messages until there are no more to come. One over
+/// [`MAX_MESSAGE`] can't go: left out and said (by its element only), the connection going
+/// on. (It ended the connection, and a registration that large, sent again on each new
+/// one, ended them all.)
+async fn write_messages<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+) -> io::Result<()> {
+    while let Some(m) = rx.recv().await {
+        if m.len() > MAX_MESSAGE {
+            let what = m
+                .trim_start_matches('<')
+                .split([' ', '/', '>'])
+                .next()
+                .unwrap_or("");
+            crate::log::log(&format!(
+                "IDN Node: a message ({what}) of {} bytes, over 1 MiB, not sent",
+                m.len()
+            ));
+            continue;
+        }
+        wire::write_str(w, &m).await?;
+    }
+    Ok(())
+}
+
 /// One reply, awaited by a request.
 #[derive(Default)]
 struct Slot {
@@ -290,10 +316,7 @@ impl Conn {
         std::thread::Builder::new()
             .name("idn-node-client".into())
             .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
+                let rt = match idn_common::runtime::Builder::current_thread().build() {
                     Ok(rt) => rt,
                     Err(e) => {
                         let _ = first_tx.send(Err(e));
@@ -351,12 +374,7 @@ impl Conn {
         let me = weak.upgrade().ok_or_else(gone)?;
         let (mut rd, mut wr, mut rx) = me.start_session(first).await?;
         drop(me);
-        let writer = async {
-            while let Some(m) = rx.recv().await {
-                wire::write_str(&mut wr, &m).await?;
-            }
-            Ok::<_, io::Error>(())
-        };
+        let writer = write_messages(&mut wr, &mut rx);
         let reader = async {
             loop {
                 let Some(m) = wire::read(&mut rd).await? else {
@@ -508,12 +526,21 @@ impl Conn {
     }
 
     /// Sends `e` with a fresh id and waits for its reply; the Node's error answer is an
-    /// `Err` carrying [`Refused`].
+    /// `Err` carrying [`Refused`]. One over [`MAX_MESSAGE`] is `InvalidInput`, at once.
     pub fn request(&self, e: Element, timeout: Duration) -> io::Result<Element> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let msg = e.with_attr("id", &id.to_string()).to_xml();
+        if msg.len() > MAX_MESSAGE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "a request to the IDN Node of {} bytes, over 1 MiB",
+                    msg.len()
+                ),
+            ));
+        }
         let slot = Arc::new(Slot::default());
         self.pending.lock_ok().insert(id, slot.clone());
-        let msg = e.with_attr("id", &id.to_string()).to_xml();
         let sent = self
             .tx
             .lock_ok()
@@ -1197,6 +1224,55 @@ mod tests {
             next_handle: AtomicU64::new(1),
             route_watch: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// A request too large to send is refused at once, and the connection goes on: the next
+    /// one is answered.
+    #[test]
+    fn a_request_over_the_limit_is_refused_at_once() {
+        let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let conn = test_conn(tx);
+        let big = Element::new("library").with_attr("json", &"a".repeat(MAX_MESSAGE));
+        let e = conn.request(big, Duration::from_secs(10)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+        assert!(conn.pending.lock_ok().is_empty());
+        assert!(sent.try_recv().is_err(), "nothing sent");
+        let c = conn.clone();
+        let node = std::thread::spawn(move || {
+            let m = crate::xml::parse(&sent.blocking_recv().expect("a request")).expect("XML");
+            c.dispatch(Element::new("ok").with_attr("id", m.attr("id").expect("an id")));
+        });
+        assert!(
+            conn.request(Element::new("status"), Duration::from_secs(10))
+                .is_ok()
+        );
+        node.join().unwrap();
+    }
+
+    /// A message too large to send (a registration grown past the limit, sent again on each
+    /// new connection) is left out: those around it go, and the connection stays.
+    #[test]
+    fn a_message_over_the_limit_is_left_out() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let big = Element::new("register").with_attr("sound", &"a".repeat(MAX_MESSAGE));
+        for e in [Element::new("one"), big, Element::new("two")] {
+            tx.send(e.to_xml()).unwrap();
+        }
+        drop(tx);
+        let rt = idn_common::runtime::Builder::current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // (Room for the two small ones: written before they are read.)
+            let (mut w, mut r) = tokio::io::duplex(4096);
+            write_messages(&mut w, &mut rx).await.expect("it goes on");
+            drop(w);
+            let mut got = Vec::new();
+            while let Some(m) = wire::read(&mut r).await.unwrap() {
+                got.push(m.name);
+            }
+            assert_eq!(got, ["one", "two"]);
+        });
     }
 
     /// The directory a program asked for without waiting reaches it as an event: any other

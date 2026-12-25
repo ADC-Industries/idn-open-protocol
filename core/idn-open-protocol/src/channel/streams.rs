@@ -2,6 +2,7 @@
 //! served, files offered, fetched and checked.
 
 use super::*;
+use crate::fetch::{Answer, Ask, Body, Described};
 
 /// The `idn.` request types that are the application's to answer: the site's media
 /// library's (§E.12.11), and the machine's offline desk's (idn-node.md §N.49). Every
@@ -200,11 +201,7 @@ pub(super) async fn on_push(
     payload: &[u8],
     conn: Wire,
 ) -> (u8, Vec<u8>) {
-    let Some(info) = std::str::from_utf8(payload)
-        .ok()
-        .and_then(parse_one)
-        .and_then(|e| parse_file(&e, None))
-    else {
+    let Some(info) = Described::parse(payload).and_then(|f| checked(f, None)) else {
         return (ST_ERROR, b"bad offer".to_vec());
     };
     let (h, p, i) = (ch.handler.clone(), peer.clone(), info.clone());
@@ -229,30 +226,23 @@ pub(super) async fn on_push(
     (ST_OK, Vec::new())
 }
 
-/// The single XML element in `s`.
-pub(super) fn parse_one(s: &str) -> Option<Element> {
-    crate::xml::parse_fragment(s)?.into_iter().next()
+/// A file's description as it goes on the channel: `<idn_file …/>`.
+pub(super) fn description(info: &FileInfo) -> String {
+    Described {
+        id: Some(info.id.clone()),
+        name: info.name.clone(),
+        size: info.size,
+        version: info.version.clone(),
+    }
+    .to_element()
+    .to_xml()
 }
 
-pub(super) fn file_element(info: &FileInfo) -> Element {
-    Element::new("idn_file")
-        .with_attr("id", &info.id)
-        .with_attr("name", &info.name)
-        .with_attr("size", &info.size.to_string())
-        .with_attr("version", &info.version)
-}
-
-pub(super) fn parse_file(e: &Element, id: Option<&str>) -> Option<FileInfo> {
-    if e.name != "idn_file" {
-        return None;
-    }
-    let version = e.attr("version")?.to_owned();
-    if version.len() != 64 || !version.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    // A name a receiver may write under: never one that leaves its folder (an absolute
-    // path, `..`, a backslash, a drive, NUL), whatever the handler does with it.
-    let name = e.attr("name").unwrap_or("");
+/// The file a peer described, known as `id` (none: the id it gives). `None` with no id, or
+/// a name that isn't one a receiver may write under: never one that leaves its folder (an
+/// absolute path, `..`, a backslash, a drive, NUL), whatever the handler does with it.
+pub(super) fn checked(file: Described, id: Option<&str>) -> Option<FileInfo> {
+    let name = file.name;
     if name.starts_with('/')
         || name.contains(['\\', '\0'])
         || (cfg!(windows) && name.contains(':'))
@@ -261,10 +251,10 @@ pub(super) fn parse_file(e: &Element, id: Option<&str>) -> Option<FileInfo> {
         return None;
     }
     Some(FileInfo {
-        id: id.or(e.attr("id"))?.to_owned(),
-        name: name.to_owned(),
-        size: e.attr("size")?.parse().ok()?,
-        version,
+        id: id.map(str::to_owned).or(file.id)?,
+        name,
+        size: file.size,
+        version: file.version,
     })
 }
 
@@ -276,14 +266,10 @@ pub(super) async fn serve_fetch(
     payload: &[u8],
 ) -> io::Result<()> {
     send.files_last(); // files go last (§E.12.5)
-    let Some(req) = std::str::from_utf8(payload)
-        .ok()
-        .and_then(parse_one)
-        .filter(|e| e.name == "idn_fetch")
-    else {
+    let Some(ask) = Ask::parse(payload) else {
         return answer_end(&mut send, ST_ERROR, b"bad fetch").await;
     };
-    let id = req.attr("id").unwrap_or("").to_owned();
+    let id = ask.id.clone();
     let path = ch
         .offers
         .lock_ok()
@@ -304,7 +290,7 @@ pub(super) async fn serve_fetch(
     };
     // The application hears how it went: the box that fetched an offered file has it all,
     // or not (a sender's "sent").
-    let r = serve_file(ch, peer, &mut send, &mut rs, &id, &req, path, ident).await;
+    let r = serve_file(ch, peer, &mut send, &mut rs, &ask, path, ident).await;
     let served = match &r {
         Ok(size) => Served::Done { size: *size },
         Err(e) => Served::Failed(e.to_string()),
@@ -314,22 +300,20 @@ pub(super) async fn serve_fetch(
     r.map(|_| ())
 }
 
-/// An answer that ends the stream (over TCP the fetcher's side is still open, §E.12.8).
+/// An answer that ends the stream (the fetcher's side is still open, §E.12.5).
 async fn answer_end(send: &mut Tx, status: u8, body: &[u8]) -> io::Result<()> {
     write_reply(send, status, body).await?;
     send.finish().await
 }
 
-/// Serves file `id` at `path` (as identified when offered) for `req`: its size once the
+/// Serves the file at `path` (as identified when offered) as `ask` asks for it: its size once the
 /// peer has read it to the end, else why not (an error answered to the peer included).
-#[allow(clippy::too_many_arguments)]
 async fn serve_file(
     ch: &Arc<Channel>,
     peer: &Peer,
     send: &mut Tx,
     rs: &mut Rx,
-    id: &str,
-    req: &Element,
+    ask: &Ask,
     path: PathBuf,
     ident: Option<super::FileIdentity>,
 ) -> io::Result<u64> {
@@ -337,8 +321,8 @@ async fn serve_file(
         let _ = answer_end(send, ST_ERROR, why.as_bytes()).await;
         io::Error::other(why.to_owned())
     }
-    let offset: u64 = req.attr("offset").and_then(|o| o.parse().ok()).unwrap_or(0);
-    let Ok(_permit) = ch.serving.clone().try_acquire_owned() else {
+    let id = ask.id.as_str();
+    let Ok(permit) = ch.serving.clone().try_acquire_owned() else {
         return Err(answer(send, "busy: too many transfers").await);
     };
     // Opened first, and the very file offered (its path was opened
@@ -366,17 +350,11 @@ async fn serve_file(
         Ok(i) => i,
         Err(e) => return Err(answer(send, &e.to_string()).await),
     };
-    // Resuming a version that no longer exists, or more held than the file has: start
-    // over (status 4, from 0; the same on the machine link).
-    let (status, from) = match req.attr("version") {
-        Some(v) if v != info.version => (ST_CHANGED, 0),
-        _ if offset > info.size => (ST_CHANGED, 0),
-        _ => (ST_OK, offset),
-    };
+    let (status, from) = ask.start(info.size, &info.version);
     // Every step bounded by the stall limit while the transfer's turn is held: a fetcher
     // that stopped reading doesn't keep it (§E.12.8).
     let stall = ch.stall;
-    let reply = file_element(&info).to_xml();
+    let reply = description(&info);
     within(
         stall,
         "answering the fetch",
@@ -419,17 +397,53 @@ async fn serve_file(
         left -= want as u64;
     }
     let _ = within(stall, "ending the file", send.finish()).await;
-    // Whole: every byte and the stream's end acknowledged (the fetcher reads to the end,
-    // §E.12.5); a stop before means it didn't take it all. (A fetcher from before that
-    // let the stream go once it had its bytes shows here as stopped: the receiving
-    // machine's own transfer state is the one to trust.)
+    // Whole once the fetcher says so (§E.12.5), after it has checked the file and put it in
+    // its place, which takes a while for a large one: waited for longer than a stall, and
+    // without the transfer's turn, as nothing is left to send.
+    drop(permit);
     within(
-        stall,
-        "the file's end acknowledged",
-        taken(send, rs, &peer.name),
+        FETCH_ANSWER_WAIT.max(stall),
+        "the word that the file was taken",
+        taken(send, rs, &peer.name, stall),
     )
     .await
     .map(|_| info.size)
+}
+
+/// The fetcher's side of a fetch's stream, open until it says that the file was taken
+/// ([`Asking::taken`]). Let go of before that, whatever the reason, it is reset: a stream
+/// merely dropped would end over QUIC, as an earlier version's does for a file it took
+/// (§E.12.5).
+struct Asking {
+    send: Tx,
+    /// The file was taken: the side ends, never reset.
+    said: bool,
+}
+
+impl Asking {
+    /// Tells the holder that the file was taken, checked and kept: one byte, then the end.
+    /// Failing to say it changes nothing here: the file is kept.
+    async fn taken(mut self, stall: Duration) {
+        self.said = true;
+        let send = &mut self.send;
+        let word = async {
+            send.write_all(&[0]).await?;
+            send.finish().await
+        };
+        let sent = within(stall, "saying that the file was taken", word).await;
+        // (A program that closes its channel right after the fetch doesn't cut the word off.)
+        if sent.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.send.delivered()).await;
+        }
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        if !self.said {
+            self.send.reset();
+        }
+    }
 }
 
 pub(super) async fn fetch_into(
@@ -442,25 +456,18 @@ pub(super) async fn fetch_into(
 ) -> io::Result<FileInfo> {
     use idn_common::err::invalid_data as bad;
     let held = sink.held()?;
-    let mut req = Element::new("idn_fetch").with_attr("id", id);
-    if let Some((n, v)) = &held {
-        req = req
-            .with_attr("offset", &n.to_string())
-            .with_attr("version", v);
-    } else {
-        req = req.with_attr("offset", "0");
-    }
+    let (offset, version) = held.clone().unzip();
+    let ask = Ask {
+        id: id.to_owned(),
+        offset: offset.unwrap_or(0),
+        version,
+    };
     // Every step bounded (§E.12.8): a holder that stops sending fails the fetch, which
     // resumes from what is held next time, rather than holding the caller for ever.
-    let (mut send, mut recv) = within(stall, "opening the fetch", conn.open_bi()).await?;
-    let ask = header(OP_FETCH, "idn.file", req.to_xml().as_bytes());
-    within(stall, "asking for the file", send.write_all(&ask)).await?;
-    // Over TCP this side stays open until the whole file is read: its byte and end then
-    // say so (yamux acknowledges no stream's end, §E.12.8).
-    let tcp = send.is_tcp();
-    if !tcp {
-        within(stall, "asking for the file", send.finish()).await?;
-    }
+    let (send, mut recv) = within(stall, "opening the fetch", conn.open_bi()).await?;
+    let mut asking = Asking { send, said: false };
+    let msg = header(OP_FETCH, "idn.file", ask.to_xml().as_bytes());
+    within(stall, "asking for the file", asking.send.write_all(&msg)).await?;
     // (The holder may first hash a file it hasn't served before: a longer wait.)
     let (status, body) = within(
         FETCH_ANSWER_WAIT.max(stall),
@@ -468,16 +475,18 @@ pub(super) async fn fetch_into(
         read_reply(&mut recv),
     )
     .await?;
-    let text = String::from_utf8_lossy(&body).into_owned();
-    match status {
-        ST_OK | ST_CHANGED => {}
-        ST_UNKNOWN => return Err(io::Error::new(io::ErrorKind::NotFound, "no such file")),
-        ST_REFUSED => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused")),
-        _ => return Err(io::Error::other(text)),
-    }
-    let info = parse_one(&text)
-        .and_then(|e| parse_file(&e, Some(id)))
-        .ok_or_else(|| bad("bad file description"))?;
+    let not_now = |why: &[u8]| io::Error::other(String::from_utf8_lossy(why).into_owned());
+    let (file, from) = match ask.read_answer(status, &body, not_now)? {
+        Answer::Bytes { file, from } => (file, from),
+        Answer::Unusable(why) => {
+            sink.restart()?;
+            return Err(bad(why));
+        }
+    };
+    // (Checked here only when the whole file comes in this transfer: the sink checks it all
+    // once it is there.)
+    let mut body = Body::after(&file, from);
+    let info = checked(file, Some(id)).ok_or_else(|| bad("bad file description"))?;
     // A push: the file offered, not another (the offer's size was
     // checked for room and its version kept as the file's SHA-256, while the bytes
     // fetched followed the fetch's own description).
@@ -486,54 +495,32 @@ pub(super) async fn fetch_into(
     {
         return Err(bad("the file fetched isn't the one offered"));
     }
-    let mut have = match (status, &held) {
-        (ST_OK, Some((n, _))) => *n,
-        _ => {
-            sink.restart()?;
-            0
-        }
-    };
-    sink.begin(&info)?;
-    // Hashed as it arrives when the whole file comes in this transfer.
-    let mut hash = (have == 0).then(sha2::Sha256::new);
-    let mut buf = vec![0u8; CHUNK];
-    while have < info.size {
-        let n = match within(stall, "receiving the file", recv.read(&mut buf)).await? {
-            Some(n) => n,
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "transfer cut short",
-                ));
-            }
-        };
-        if have + n as u64 > info.size {
-            return Err(bad("more data than announced"));
-        }
-        sink.write(&buf[..n])?;
-        if let Some(h) = &mut hash {
-            h.update(&buf[..n]);
-        }
-        have += n as u64;
-        progress(have, info.size);
-    }
-    // The stream read to its end, so the holder sees the whole file taken (not a stop;
-    // a sender's "sent", §E.12.5).
-    match tokio::time::timeout(Duration::from_secs(5), recv.read(&mut buf[..1])).await {
-        Ok(Ok(Some(_))) => return Err(bad("more data than announced")),
-        Ok(Ok(None)) if tcp => {
-            let _ = send.write_all(&[0]).await;
-            let _ = send.finish().await;
-        }
-        _ => {}
-    }
-    if let Some(h) = hash
-        && idn_common::hex::hex(&h.finalize()) != info.version
-    {
+    if held.is_none() || status == ST_CHANGED {
         sink.restart()?;
-        return Err(bad("SHA-256 mismatch"));
+    }
+    sink.begin(&info)?;
+    let mut buf = vec![0u8; CHUNK];
+    while body.left() > 0 {
+        let Some(n) = within(stall, "receiving the file", recv.read(&mut buf)).await? else {
+            return Err(fetch::cut_short());
+        };
+        body.take(&buf[..n])?;
+        sink.write(&buf[..n])?;
+        progress(body.have(), info.size);
+    }
+    // (To the stream's end: more bytes than said fail the fetch.)
+    let end = tokio::time::timeout(Duration::from_secs(5), recv.read(&mut buf[..1])).await;
+    if let Ok(Ok(Some(_))) = end {
+        return Err(fetch::too_many());
+    }
+    if let Err(e) = body.whole() {
+        sink.restart()?;
+        return Err(e);
     }
     sink.finish(&info)?;
+    // Only now, the file checked and in its place. (Said before the check, a file that
+    // arrived damaged counted as delivered.)
+    asking.taken(stall).await;
     Ok(info)
 }
 

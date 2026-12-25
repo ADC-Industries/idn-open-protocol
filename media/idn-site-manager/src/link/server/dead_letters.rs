@@ -396,7 +396,7 @@ impl SiteManager {
         let open = self.0.store.read(dead_open).unwrap_or(0);
         let dropped = self.dead_dropped();
         let _ = self.0.broker.publish(&Msg::new(
-            "idn/site/dead-letters",
+            idn_mqtt::topic::SITE_DEAD_LETTERS,
             serde_json::to_vec(&serde_json::json!({ "open": open, "dropped": dropped }))
                 .unwrap_or_default(),
             1,

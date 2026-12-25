@@ -136,6 +136,7 @@ impl NodeCore {
             link_status: Mutex::default(),
             sql_states: Mutex::default(),
             token_join: Mutex::default(),
+            cancel_join: Mutex::default(),
             pushed_settings: Mutex::default(),
             status_json: Mutex::default(),
             remote_support: Mutex::default(),
@@ -572,6 +573,7 @@ impl NodeCore {
             return Err(Code::InSite.why(text));
         }
         e.join_with_code(code)?;
+        self.cancel_waiting_join();
         self.log("site: a join code typed; asking the site with it");
         Ok(())
     }
@@ -636,6 +638,9 @@ impl NodeCore {
             let _ = self.save_own(&own_before);
             return Err(Refusal::from(e).said(|e| format!("saving: {e}")));
         }
+        // A token join still waiting to be admitted ends too (the usual way to cancel one:
+        // the machine in no site yet).
+        self.cancel_waiting_join();
         // In no site by choice: not switched back into a remembered one while the Node
         // runs (§N.43.3).
         self.pause_auto_switch();
@@ -806,9 +811,9 @@ impl NodeCore {
 /// the library makes no transcripts.
 #[cfg(feature = "transcripts")]
 fn library_transcriber(dir: &Path) -> Option<Arc<dyn idn_library::transcripts::Transcriber>> {
-    let cfg = idn_captions::TranscribeConfig::new(dir.join("models"));
+    let cfg = idn_captions::TranscribeConfig::new(idn_common::speech::models_dir(dir));
     match idn_captions::Transcriber::start(cfg) {
-        Ok(t) => Some(idn_captions::library::for_library(t)),
+        Ok(t) => Some(Arc::new(t)),
         Err(e) => {
             idn_open_protocol::log::log(&format!(
                 "library: transcripts are off (the transcriber didn't start): {e}"

@@ -67,8 +67,17 @@ pub enum Event {
     Sos(Value),
     /// A command refused (`what`: the command), a command dropped unsent by the
     /// configuration's limits (`hold_cmd_s`, `hold_message_s`, `hold_sos_s`, `hold_cmds`;
-    /// `what`: its `t`, `error` starting "not sent"), or a connection's error.
-    Error { what: Option<String>, error: String },
+    /// `what`: its `t`, `error` starting "not sent"), or a connection's error. `code`: the
+    /// server's word for why (`busy`, `too_many`, `code_wrong`, …; VOICE-CLIENT.md §4.2),
+    /// none for the library's own; `channel`: a refused join's. (A channel joined again
+    /// on a fresh session and refused as `busy` or `too_many` is tried again by the
+    /// library a few times: [`Event::Joined`] tells when it is in.)
+    Error {
+        what: Option<String>,
+        error: String,
+        code: Option<String>,
+        channel: Option<u32>,
+    },
     /// The session ended for good: `bye` from the server (revoked, taken over by another
     /// connection of this handset), or the credential refused. The library stops; a new
     /// [`Client`](crate::Client) is needed (after enrolling again, for a refused one).
@@ -110,9 +119,14 @@ impl Event {
             Event::Talk { on, why } => json!({"event": "talk", "on": on, "why": why}),
             Event::Message(m) => json!({"event": "message", "message": m}),
             Event::Sos(m) => json!({"event": "sos", "message": m}),
-            Event::Error { what, error } => {
-                json!({"event": "error", "what": what, "error": error})
-            }
+            Event::Error {
+                what,
+                error,
+                code,
+                channel,
+            } => json!({
+                "event": "error", "what": what, "error": error, "code": code, "channel": channel,
+            }),
             Event::Closed { why } => json!({"event": "closed", "why": why}),
             Event::Data { topic, payload } => {
                 json!({"event": "data", "topic": topic, "payload": payload.as_str()})

@@ -18,7 +18,7 @@ impl SiteManager {
         {
             return None;
         }
-        // One new record at a time: its topic picked against the records there now.
+        // One new record at a time.
         let _one = self.0.new_records.lock_ok();
         if let Some(m) = self.machine(fp) {
             return Some(m); // another link made it a moment ago
@@ -36,10 +36,17 @@ impl SiteManager {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| format!("machine-{}", &fp[..8]));
         let tags = recovered_tags(hello);
+        let topic = match self.unique_topic(&name, fp) {
+            Ok(t) => t,
+            Err(e) => {
+                self.log(&format!("site manager: recovering {fp}: {e}"));
+                return None;
+            }
+        };
         let now = wire::now_ms();
         let m = Machine {
             fingerprint: fp.to_owned(),
-            topic: self.unique_topic(&name, fp),
+            topic,
             name,
             tags,
             enrolled_ms: now,

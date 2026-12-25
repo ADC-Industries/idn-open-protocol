@@ -53,6 +53,7 @@ pub(super) fn machine_record(
     e: &AuthorityEvent,
     link: Option<&crate::link::server::SiteManager>,
     ev: &crate::journal::Journal,
+    topics: &crate::topics::Topics,
     by_code: &mut std::collections::BTreeSet<String>,
 ) {
     match e {
@@ -71,7 +72,9 @@ pub(super) fn machine_record(
                     send_link_urls(a, &d.fingerprint, sm.public_urls().join(" "));
                 }
                 None => {
-                    let topic = idn_mqtt::topic::machine_level(&d.name);
+                    let topic = topics
+                        .level_of(&d.fingerprint)
+                        .or_else(|| idn_mqtt::topic::machine_level(&d.name));
                     let mut joined =
                         machine_event("joined", &d.fingerprint, &d.name, topic.as_deref());
                     joined["method"] = method.into();
@@ -154,12 +157,13 @@ fn send_link_urls(a: &Authority, fp: &str, urls: String) {
         });
 }
 
-/// Where the events about machines get their names and topics: the site authority, and the
-/// link component's records and the site's broker where they run.
+/// Where the events about machines get their names and topics: the site authority, the link
+/// component's records where it runs, and the site's table of topics.
 #[derive(Clone, Copy)]
 pub(super) struct Names<'a> {
     pub(super) a: &'a Authority,
     pub(super) link: Option<&'a crate::link::server::SiteManager>,
+    pub(super) topics: &'a crate::topics::Topics,
     pub(super) p: Option<&'a crate::SiteManagerPanel>,
 }
 
@@ -180,9 +184,8 @@ impl Names<'_> {
     fn event(&self, what: &str, fp: &str, else_name: &str) -> serde_json::Value {
         let name = self.name(fp, else_name);
         let topic = self
-            .link
-            .and_then(|sm| sm.topic_of(fp))
-            .or_else(|| self.p?.state.mqtt.as_ref()?.level_of(fp))
+            .topics
+            .level_of(fp)
             .or_else(|| idn_mqtt::topic::machine_level(&name));
         machine_event(what, fp, &name, topic.as_deref())
     }
@@ -445,6 +448,8 @@ pub(super) struct EventsThread {
     /// The site's store (what the command line leaves there for a Site Manager running
     /// without its panel, [`super::CommandLineFollow`]).
     pub(super) store: idn_store::Store,
+    /// The machines' topics.
+    pub(super) topics: crate::topics::Topics,
     /// The name its log lines start with ([`super::Config::log_name`]), when it has one.
     pub(super) log_name: Option<String>,
 }
@@ -469,6 +474,7 @@ impl EventsThread {
             link_rt,
             dir,
             store,
+            topics,
             log_name,
         } = self;
         // Without the panel (`--no-panel`, or it didn't start), what the command line
@@ -554,6 +560,7 @@ impl EventsThread {
             let names = Names {
                 a: &a,
                 link: link.as_ref(),
+                topics: &topics,
                 p: api.as_deref(),
             };
             if let Some(e) = e {
@@ -581,7 +588,7 @@ impl EventsThread {
                 }
                 // Every join gives the machine its record (§SM.4.5), so it may
                 // also open the link; a revoke here marks it (the CRL is shared).
-                machine_record(&a, &e, link.as_ref(), &ev, &mut by_code);
+                machine_record(&a, &e, link.as_ref(), &ev, &topics, &mut by_code);
                 // The site CA's lists changed (a join, a revoke, a leave from any
                 // side): sent to the store's copy of the folder at once.
                 if matches!(

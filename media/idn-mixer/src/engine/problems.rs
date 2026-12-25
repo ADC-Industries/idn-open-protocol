@@ -6,11 +6,14 @@
 //! - Routed sources: `lost` (`reason`, `cause`), `recovered`.
 //! - A backup input taking over (`failover`), and back (`over`).
 //! - Plugins: `plugin_failed` (the plugin host stopped and started again; a strip's
-//!   plugins failing), `over` when a strip's error clears.
+//!   plugins failing, with the plugin's `index`, `name` and `key` where it is one), `over`
+//!   when that error clears.
 //! - The multitrack recorder: `recorder_failed`, `disk_low` (`over` with room again).
 //! - The X32's control link: `x32_unreachable` (`over` once it answers).
 //! - The desk's sound card (or network-audio device): `card_lost` (`over`).
 //! - The DSP: `overloaded` (blocks skipped, or taking longer than their time; `over`).
+//! - The desk's own files: `state_not_saved` (a problem only): one couldn't be written,
+//!   until it is saved.
 //! - The clock: `behind` (blocks started past the desk's `behind_ms`; once a second at
 //!   most, no `over`).
 //! - The clock: `clock_device_missing` (the transmitter chosen as the desk's clock isn't
@@ -70,6 +73,8 @@ pub struct RecordLook {
     pub folder: String,
     pub path: String,
     pub error: Option<String>,
+    /// It ended at its error: else it goes on recording.
+    pub ended: bool,
     /// Its disk's free space and size, bytes.
     pub free: Option<(u64, u64)>,
 }
@@ -102,8 +107,9 @@ pub struct Look {
     /// By channel (from 1).
     pub failover: BTreeMap<usize, FailoverLook>,
     pub plugin_restarts: u64,
-    /// Strip → error.
-    pub plugin_errors: BTreeMap<String, String>,
+    /// What is wrong with a strip's plugins, by strip and plugin (its place, from 0;
+    /// `None`: not one plugin, or not known): the state's `plugins.errors` entries.
+    pub plugin_errors: BTreeMap<(String, Option<u64>), Value>,
     pub record: Option<RecordLook>,
     pub x32: Option<X32Look>,
     pub cards: Vec<CardLook>,
@@ -149,7 +155,7 @@ pub struct Watcher {
     lost: BTreeMap<String, Value>,
     failover: BTreeMap<usize, Value>,
     restarts: Option<u64>,
-    plugin_errors: BTreeMap<String, String>,
+    plugin_errors: BTreeMap<(String, Option<u64>), Value>,
     record_error: Option<Value>,
     disk: &'static str,
     disk_problem: Option<Value>,
@@ -402,25 +408,29 @@ impl Watcher {
             ));
         }
         self.restarts = Some(l.plugin_restarts);
-        for (strip, e) in &l.plugin_errors {
-            if self.plugin_errors.get(strip) != Some(e) {
-                out.push((
-                    "plugin_failed",
-                    "warning",
-                    format!("{strip}: {e}"),
-                    json!({"strip": strip, "error": e}),
-                ));
+        for (at, e) in &l.plugin_errors {
+            let before = self.plugin_errors.get(at);
+            if before.is_none_or(|b| b["error"] != e["error"] || b["key"] != e["key"]) {
+                let text = format!("{}: {}", at.0, s(e, "error"));
+                out.push(("plugin_failed", "warning", text, e.clone()));
             }
         }
-        for strip in self.plugin_errors.keys() {
-            if !l.plugin_errors.contains_key(strip) {
-                out.push((
-                    "plugin_failed",
-                    "ok",
-                    format!("{strip}: its plugins run again"),
-                    json!({"strip": strip, "over": true}),
-                ));
+        for (at, e) in &self.plugin_errors {
+            if l.plugin_errors.contains_key(at) {
+                continue;
             }
+            let strip = &at.0;
+            let text = if l.plugin_errors.keys().any(|(other, _)| other == strip) {
+                format!("{strip}: this is over: {}", s(e, "error"))
+            } else {
+                format!("{strip}: its plugins run again")
+            };
+            let mut f = e.clone();
+            if let Some(o) = f.as_object_mut() {
+                o.remove("error");
+                o.insert("over".into(), json!(true));
+            }
+            out.push(("plugin_failed", "ok", text, f));
         }
         self.plugin_errors = l.plugin_errors.clone();
     }
@@ -434,13 +444,28 @@ impl Watcher {
             return;
         };
         match &r.error {
-            Some(e) if self.record_error.as_ref().is_none_or(|p| p["error"] != *e) => {
-                let text = format!("the recording {} stopped: {e}", r.folder);
-                let f = json!({"folder": r.folder, "path": r.path, "error": e});
-                self.record_error = Some(problem("recorder_failed", "error", &text, f.clone()));
-                out.push(("recorder_failed", "error", text, f));
+            Some(e) => {
+                // (One it goes on after isn't said to have stopped it: an operator told
+                // so stopped a recording that was going on.)
+                let (level, text) = if r.ended {
+                    let text = format!("the recording {} stopped: {e}", r.folder);
+                    ("error", text)
+                } else {
+                    let folder = &r.folder;
+                    let text =
+                        format!("part of the recording {folder} may not be on the disk: {e}");
+                    ("warning", text)
+                };
+                if self
+                    .record_error
+                    .as_ref()
+                    .is_none_or(|p| p["error"] != *e || p["level"] != level)
+                {
+                    let f = json!({"folder": r.folder, "path": r.path, "error": e});
+                    self.record_error = Some(problem("recorder_failed", level, &text, f.clone()));
+                    out.push(("recorder_failed", level, text, f));
+                }
             }
-            Some(_) => {}
             None => self.record_error = None,
         }
         // Its disk.
@@ -599,13 +624,9 @@ impl Watcher {
     pub fn problems(&self) -> Vec<Value> {
         let mut out: Vec<Value> = self.lost.values().cloned().collect();
         out.extend(self.failover.values().cloned());
-        out.extend(self.plugin_errors.iter().map(|(strip, e)| {
-            problem(
-                "plugin_failed",
-                "warning",
-                &format!("{strip}: {e}"),
-                json!({"strip": strip, "error": e}),
-            )
+        out.extend(self.plugin_errors.iter().map(|((strip, _), e)| {
+            let text = format!("{strip}: {}", s(e, "error"));
+            problem("plugin_failed", "warning", &text, e.clone())
         }));
         out.extend(self.record_error.iter().cloned());
         out.extend(self.disk_problem.iter().cloned());
@@ -670,10 +691,8 @@ pub(super) fn look(sh: &Shared) -> Look {
     }
     l.plugin_restarts = *sh.plugins.restarts.lock_ok();
     for e in sh.plugins.errors() {
-        l.plugin_errors.insert(
-            s(&e, "strip").to_owned(),
-            e["error"].as_str().unwrap_or("").to_owned(),
-        );
+        l.plugin_errors
+            .insert((s(&e, "strip").to_owned(), e["index"].as_u64()), e);
     }
     // (Its two names and its error alone: its whole status copies every marker with the
     // recorder held, which the clock takes every block.)
@@ -684,6 +703,8 @@ pub(super) fn look(sh: &Shared) -> Look {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
         path: r.dir.to_string_lossy().into_owned(),
+        // (Before the error: ended is never said of an error not read yet.)
+        ended: !r.writing(),
         error: r.error(),
         free: None,
     });
@@ -781,7 +802,13 @@ impl Console {
 
     /// What is wrong now (§M.27): the state's `problems`.
     pub fn problems(&self) -> Vec<Value> {
-        self.shared.watcher.lock_ok().problems()
+        let mut out = self.shared.watcher.lock_ok().problems();
+        out.extend(self.shared.unsaved.lock_ok().iter().map(|(file, e)| {
+            let text = format!("{file} couldn't be saved: {e}");
+            let f = json!({"file": file, "error": e});
+            problem("state_not_saved", "error", &text, f)
+        }));
+        out
     }
 
     /// One round of the failure watch now (it runs each second by itself).

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 mod calls;
 mod channels;
+mod cleanup;
 mod data;
 mod drivers;
 mod enrol;
@@ -49,6 +50,11 @@ pub type Sid = u32;
 
 /// The longest talk, whatever the channel (§V.12).
 const MAX_TALK: Duration = Duration::from_secs(600);
+/// A feed's talk this old is started again when it isn't recorded as its channel says.
+const FEED_FOLLOWS: Duration = Duration::from_secs(5);
+/// The wait doubles after each such start whose recording didn't start either (a disk that
+/// hangs), up to this.
+const FEED_WAIT_MAX: Duration = Duration::from_secs(600);
 /// A call that isn't answered in this long is missed (§V.5).
 const RING_FOR: Duration = Duration::from_secs(30);
 /// After instant talk, the one spoken to may answer into it for this long (§V.5).
@@ -304,6 +310,9 @@ struct Session {
     by_driver: BTreeSet<u32>,
     channels: BTreeMap<u32, bool>,
     talk: Option<Talk>,
+    /// An IEM feed's: how old its talk is before it is started again for a recording that
+    /// isn't there ([`FEED_FOLLOWS`], longer after each try that got none).
+    feed_wait: Duration,
     seq: u32,
     /// Its connection on IDN's link, when that takes QUIC datagrams: a talk whose mode is
     /// `datagram` (its channel's, else the site's) comes to it as datagrams there, not
@@ -457,6 +466,11 @@ impl State {
 
 pub struct Hub {
     st: Mutex<State>,
+    /// Held by whoever writes a handset's or a person's record, from reading it through its
+    /// store write to `hs` or `people`: the store and those two then agree though the
+    /// clean-up writes with both let go ([`Hub::expire`]). Taken before `hs`, `people` and
+    /// `st`, never under them.
+    records: Mutex<()>,
     /// Handsets (§V.13) by id, as stored. Taken before `st` when both are (a session of
     /// a handset made under both, so a revoke can't slip between), never after.
     hs: Mutex<BTreeMap<String, Handset>>,
@@ -532,6 +546,8 @@ pub struct Hub {
     stream_sound_dropped: AtomicU64,
     /// The program that takes app data, and what it is to be told.
     data: data::DataSide,
+    /// The thread that removes what is past its time ([`Hub::start_cleaner`]).
+    cleaner: cleanup::Cleaner,
 }
 
 /// Sound datagrams a session's link connection may send a second (§V.14); the rest are
@@ -568,15 +584,16 @@ fn send(s: &Session, v: Value) {
     let _ = s.tx.send(Out::Json(v));
 }
 
-/// The frame a WebSocket listener is sent (§V.8).
-fn frame(kind: u8, talker: Sid, channel: u32, seq: u32, data: &[u8]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(13 + data.len());
-    b.push(kind);
-    b.extend_from_slice(&talker.to_le_bytes());
-    b.extend_from_slice(&channel.to_le_bytes());
-    b.extend_from_slice(&seq.to_le_bytes());
-    b.extend_from_slice(data);
-    b
+/// The frame a WebSocket listener is sent (§V.8), in the clients' own reading of it.
+fn frame(kind: u8, talker: Sid, channel: u32, seq: u32, packet: &[u8]) -> Vec<u8> {
+    idn_voice_audio::AudioFrame {
+        kind,
+        talker,
+        channel,
+        seq,
+        packet,
+    }
+    .to_bytes()
 }
 
 /// Whether any sound may come as datagrams: the site's latency mode or a channel's is
@@ -738,6 +755,7 @@ impl Hub {
                 next_alert: 1,
                 ..Default::default()
             }),
+            records: Mutex::default(),
             hs: Mutex::new(hs),
             people: Mutex::new(people),
             signing_in: idn_web::limits::ConnSlots::new(usize::MAX, usize::MAX),
@@ -750,7 +768,7 @@ impl Hub {
             #[cfg(feature = "opus")]
             analyser,
             exporting: AtomicBool::new(false),
-            transcripts: crate::transcripts::Transcripts::new(),
+            transcripts: crate::transcripts::Transcripts::new(Default::default()),
             messages: Mutex::default(),
             admin: Mutex::default(),
             edits: Mutex::default(),
@@ -767,6 +785,7 @@ impl Hub {
             datagrams_dropped: AtomicU64::new(0),
             stream_sound_dropped: AtomicU64::new(0),
             data: Default::default(),
+            cleaner: Default::default(),
         });
         // What the store has marked to send or remove is taken up now.
         if let Some(c) = &hub.clips {
@@ -774,7 +793,7 @@ impl Hub {
         }
         #[cfg(feature = "opus")]
         hub.analyser.attach(Arc::downgrade(&hub));
-        hub.transcripts.attach(Arc::downgrade(&hub));
+        hub.transcripts.keeper().attach(Arc::downgrade(&hub));
         hub.take_up()?;
         Ok(hub)
     }
@@ -799,6 +818,12 @@ impl Hub {
     /// listed at this start (each one kept is marked `cut_short`).
     pub fn recordings_cut_short(&self) -> u64 {
         self.recorder.cut_short()
+    }
+
+    /// The disk recordings are written to, while it is almost full and voice is on for the
+    /// site (each is written there first, wherever it is kept after).
+    pub fn recordings_disk_low(&self) -> Option<record::DiskLow> {
+        self.recorder.disk_low()
     }
 
     /// How the recordings' store is doing: where they are kept and, with a bucket, those
@@ -935,5 +960,24 @@ impl Hub {
         if st.link_offer.is_some() {
             self.link_changed.send_modify(|n| *n += 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::frame;
+
+    /// The bytes on the wire: kind, talker, channel, seq (little-endian), the packet.
+    #[test]
+    fn a_frames_bytes_are_as_clients_read_them() {
+        let b = frame(3, 0x0102_0304, 0x0506_0708, 0x090A_0B0C, &[0xF8, 1, 2]);
+        let want = [3, 4, 3, 2, 1, 8, 7, 6, 5, 0x0C, 0x0B, 0x0A, 9, 0xF8, 1, 2];
+        assert_eq!(b, want);
+        // One allocation, of its own size.
+        assert_eq!(b.capacity(), want.len());
+        assert_eq!(
+            frame(2, 0, 0, 0, &[]),
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
     }
 }

@@ -326,7 +326,7 @@ mod tests {
         let h = hub(&d);
         let s = h.set_aside();
         assert_eq!((s.files, s.moved), (1, 0));
-        crate::prune(&h);
+        h.prune(&|| true);
         assert_eq!(h.set_aside().files, 1);
         h.prune_set_aside(now_ms() + 2 * 86_400_000);
         assert_eq!(h.set_aside().files, 0);
@@ -489,7 +489,7 @@ mod tests {
         assert!(h.settings_error().is_some());
         assert!(h.status()["settings_error"].is_string());
         assert_eq!(h.settings(), Settings::default());
-        crate::prune(&h);
+        h.prune(&|| true);
         assert!(h.store.transmission(1).unwrap().is_some());
         assert!(record::path(&d, 1).exists());
         let all = crate::store::ListenedPick {
@@ -507,7 +507,7 @@ mod tests {
         assert_eq!(h.settings_error(), None);
         assert_eq!(h.settings().keep_days, 365);
         assert_eq!(h.store.settings().unwrap().keep_days, 365);
-        crate::prune(&h);
+        h.prune(&|| true);
         assert!(h.store.transmission(1).unwrap().is_some());
         assert!(h.store.listened(&all).unwrap().is_empty());
     }

@@ -5,8 +5,8 @@
 //! if Voice stops before the store works again.
 
 use super::{
-    CLIP_UPLOADS, MESSAGES, META, Message, SOS_LOG, SosRecord, TRANSMISSIONS, Transmission, db_err,
-    message_key, meta_u64,
+    CLIP_UPLOADS, MESSAGES, META, Message, PEAKS, SOS_LOG, SosRecord, TRANSMISSIONS, Transmission,
+    db_err, message_key, meta_u64,
 };
 use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
@@ -177,35 +177,85 @@ pub(super) enum Job {
     Flush(SyncSender<Result<(), String>>),
 }
 
-/// What [`WAITING_FILE`] in `dir` holds, in order. A file (or a line of it) that can't be
-/// read is kept beside it as `waiting.unread`, and said.
-pub(super) fn waiting_in(dir: &Path, log_name: Option<&str>) -> Vec<Entry> {
+/// What waited at the last stop, as [`waiting_in`] found it.
+#[derive(Default)]
+pub(super) struct Waited {
+    /// What could be read, in order.
+    pub(super) entries: Vec<Entry>,
+    /// [`WAITING_FILE`] still holds what couldn't be read, kept nowhere else: it is
+    /// neither removed nor written over.
+    pub(super) unread: bool,
+}
+
+/// What [`WAITING_FILE`] in `dir` holds. A file that can't be read is moved beside it under
+/// a name of its own (`waiting.unread-SECS-PID-N`), one with lines that can't be read is
+/// copied there; where neither can be done it is left alone ([`Waited::unread`]). Said
+/// either way. (The copy of a file that couldn't be read failed for the same reason, and
+/// the file was then removed with all that waited in it.)
+pub(super) fn waiting_in(dir: &Path, log_name: Option<&str>) -> Waited {
     let file = dir.join(WAITING_FILE);
-    let unread = |why: &str| {
-        let _ = std::fs::copy(&file, dir.join("waiting.unread"));
-        crate::log_as(
-            log_name,
-            &format!("voice: {WAITING_FILE}: {why} (kept as waiting.unread)"),
-        );
+    // Whether what can't be read is kept under `aside` now.
+    let said = |why: &str, aside: &Path, kept: io::Result<()>| {
+        let aside = aside.file_name().unwrap_or_default().to_string_lossy();
+        let then = match &kept {
+            Ok(()) => format!("kept as {aside}"),
+            Err(e) => format!("left as it is: it can't be kept as {aside}: {e}"),
+        };
+        crate::log_as(log_name, &format!("voice: {WAITING_FILE}: {why} ({then})"));
+        kept.is_ok()
     };
-    let text = match std::fs::read(&file) {
+    let text = match read_waiting(&file) {
         Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Waited::default(),
         Err(e) => {
-            unread(&e.to_string());
-            return Vec::new();
+            // (Moved, not copied: that needs no read.)
+            let aside = unread_name(dir);
+            let kept = said(&e.to_string(), &aside, std::fs::rename(&file, &aside));
+            return Waited {
+                entries: Vec::new(),
+                unread: !kept,
+            };
         }
     };
     let mut bad = 0;
-    let out: Vec<Entry> = text
+    let entries: Vec<Entry> = text
         .split(|b| *b == b'\n')
         .filter(|l| !l.is_empty())
         .filter_map(|l| serde_json::from_slice(l).map_err(|_| bad += 1).ok())
         .collect();
+    let mut unread = false;
     if bad > 0 {
-        unread(&format!("{bad} lines can't be read"));
+        let aside = unread_name(dir);
+        let why = format!("{bad} lines can't be read");
+        unread = !said(&why, &aside, std::fs::write(&aside, &text));
     }
-    out
+    Waited { entries, unread }
+}
+
+/// `file` read, tried again twice on an error but "not found" (a passing one).
+fn read_waiting(file: &Path) -> io::Result<Vec<u8>> {
+    for pause_ms in [20, 80] {
+        match std::fs::read(file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                std::thread::sleep(Duration::from_millis(pause_ms));
+            }
+            r => return r,
+        }
+    }
+    std::fs::read(file)
+}
+
+/// A name in `dir` no other file has, for what of [`WAITING_FILE`] can't be read.
+fn unread_name(dir: &Path) -> PathBuf {
+    let (secs, pid) = (idn_common::epoch::secs(), std::process::id());
+    let mut n = 0u32;
+    loop {
+        let p = dir.join(format!("waiting.unread-{secs}-{pid}-{n}"));
+        if std::fs::symlink_metadata(&p).is_err() {
+            return p;
+        }
+        n += 1;
+    }
 }
 
 /// The writer's thread.
@@ -228,6 +278,8 @@ pub(super) struct Writer {
     /// [`WAITING_FILE`] is this run's to change: it was written, or taken up, since the
     /// start.
     ours: bool,
+    /// [`Waited::unread`]: it can't be this run's until that is kept elsewhere.
+    unread: bool,
     /// What waits changed since the file was written.
     changed: bool,
 }
@@ -238,7 +290,7 @@ impl Writer {
         settings: WriteSettings,
         dir: Option<PathBuf>,
         log_name: Option<String>,
-        held: Vec<Entry>,
+        waited: Waited,
     ) -> Writer {
         Writer {
             kv,
@@ -249,9 +301,10 @@ impl Writer {
             to_send: Recorded::default(),
             to_tell: Recorded::default(),
             here: super::SoundsHere::default(),
-            held,
+            held: waited.entries,
             pending: VecDeque::new(),
             ours: false,
+            unread: waited.unread,
             changed: false,
         }
     }
@@ -345,7 +398,7 @@ impl Writer {
                 (_, None) => {}
             },
             Job::TakeUp => {
-                self.ours = true;
+                self.ours = !self.unread;
                 for entry in std::mem::take(&mut self.held) {
                     let size = entry.size();
                     // (Kept whatever the limit: it was within it before the stop.)
@@ -429,6 +482,11 @@ impl Writer {
                         }
                         let v = serde_json::to_vec(t).map_err(db_err)?;
                         w.insert(TRANSMISSIONS, &t.id, v.as_slice())?;
+                        // (Put whole in place of one there may be; one just recorded has a
+                        // number no other had.)
+                        if matches!(i.entry, Entry::Transmission(_)) {
+                            w.remove(PEAKS, &t.id)?;
+                        }
                         if mark && matches!(i.entry, Entry::Recorded(_)) {
                             w.insert(CLIP_UPLOADS, &t.id, &[][..])?;
                         }
@@ -515,6 +573,13 @@ impl Writer {
         let Some(dir) = &self.dir else {
             return Ok(());
         };
+        if self.unread {
+            // (What it holds that can't be read isn't written over: moved aside first.)
+            match std::fs::rename(dir.join(WAITING_FILE), unread_name(dir)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => self.unread = false,
+            }
+        }
         let part = dir.join("waiting.part");
         let mut f = io::BufWriter::new(std::fs::File::create(&part)?);
         for e in self
@@ -532,5 +597,125 @@ impl Writer {
         self.ours = true;
         self.changed = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Store;
+    use super::*;
+
+    fn quick() -> WriteSettings {
+        WriteSettings {
+            retry_first: Duration::from_millis(10),
+            retry_max: Duration::from_millis(40),
+            stop_wait: Duration::from_millis(50),
+            ..WriteSettings::default()
+        }
+    }
+
+    fn dir(name: &str) -> idn_common::testing::TempDir {
+        idn_common::testing::TempDir::new(&format!("voice-writer-{name}"))
+    }
+
+    /// The files kept beside [`WAITING_FILE`] for what couldn't be read of it.
+    fn unread(d: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy();
+                name.starts_with("waiting.unread-")
+            })
+            .collect()
+    }
+
+    /// The store opened, what waited taken up and written, and closed.
+    fn run(d: &Path) -> Store {
+        let s = Store::open_with(d, None, quick()).unwrap();
+        s.take_up_waiting();
+        s.flush().unwrap();
+        s
+    }
+
+    /// A line of the file: a message in channel 1.
+    fn line(text: &str) -> String {
+        let m = {
+            let d = dir("line");
+            let s = Store::open_with(&d, None, quick()).unwrap();
+            s.add_message("c:1", "ann", text, 1).unwrap()
+        };
+        serde_json::to_string(&Entry::Message(m)).unwrap()
+    }
+
+    /// A file that can't be read (here a folder in its place) is kept under another name
+    /// once the store has written everything, not removed.
+    #[test]
+    fn a_waiting_file_that_cant_be_read_is_kept() {
+        let d = dir("unread");
+        std::fs::create_dir(d.join(WAITING_FILE)).unwrap();
+        std::fs::write(d.join(WAITING_FILE).join("in it"), b"kept").unwrap();
+        drop(run(&d));
+        assert!(!d.join(WAITING_FILE).exists());
+        let kept = unread(&d);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(kept[0].join("in it")).unwrap(), b"kept");
+    }
+
+    /// Lines that can't be read are kept, those of a second such file beside the first's;
+    /// the others are written.
+    #[test]
+    fn lines_that_cant_be_read_are_kept_each_time() {
+        let d = dir("bad-lines");
+        let good = line("late");
+        for bad in ["first", "second"] {
+            std::fs::write(d.join(WAITING_FILE), format!("{good}\n{bad}\n")).unwrap();
+            let s = run(&d);
+            assert_eq!(s.history("c:1", 10).unwrap()[0].text, "late");
+            assert!(!d.join(WAITING_FILE).exists());
+        }
+        let mut kept: Vec<String> = unread(&d)
+            .iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [format!("{good}\nfirst\n"), format!("{good}\nsecond\n")]
+        );
+    }
+
+    /// A file whose unread lines could be kept nowhere else is neither removed once all is
+    /// written nor written over while the store takes nothing: it is moved aside first.
+    #[test]
+    fn a_file_not_kept_elsewhere_is_never_lost() {
+        let d = dir("left");
+        let s = Store::open_with(&d, None, quick()).unwrap();
+        std::fs::write(d.join(WAITING_FILE), "not read\n").unwrap();
+        let waited = Waited {
+            entries: Vec::new(),
+            unread: true,
+        };
+        let mut w = Writer::new(
+            s.kv.clone(),
+            quick(),
+            Some(d.path().to_path_buf()),
+            None,
+            waited,
+        );
+        w.take(Job::TakeUp, &mut Vec::new());
+        w.write_pending().unwrap();
+        assert!(d.join(WAITING_FILE).exists());
+        w.shared.refuse.store(true, Ordering::SeqCst);
+        let entry: Entry = serde_json::from_str(&line("waits")).unwrap();
+        let size = entry.size();
+        w.shared.room(size, u64::MAX);
+        w.take(Job::Entry(entry, size), &mut Vec::new());
+        assert!(w.write_pending().is_err());
+        let now = std::fs::read_to_string(d.join(WAITING_FILE)).unwrap();
+        assert!(now.contains("waits"));
+        let kept = unread(&d);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "not read\n");
     }
 }

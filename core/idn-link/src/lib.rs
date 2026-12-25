@@ -50,6 +50,9 @@ pub mod update {
     /// A machine's request for a piece of its platform's package (JSON `{"product",
     /// "version", "platform", "offset", "len"}`), answered by the Site Manager itself.
     pub const PIECE: &str = "idn.update.piece";
+    /// The bytes of a package a machine asks for at a time, and the most the Site Manager
+    /// answers a [`PIECE`] with.
+    pub const PIECE_BYTES: usize = 1 << 20;
     /// The command asking a machine for the rollback (JSON `{}`).
     pub const ROLLBACK: &str = "idn.update.rollback";
 }

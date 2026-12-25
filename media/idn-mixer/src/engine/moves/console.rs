@@ -1,5 +1,6 @@
 //! The desk's moves calls: the writer, recording and playing moves, and the commands.
 
+use super::super::recording::To;
 use super::*;
 
 impl Console {
@@ -16,17 +17,6 @@ impl Console {
         } else {
             Err("an offline desk's command (start one on the recording)".into())
         }
-    }
-
-    /// Whether the recording in `dir` is being made: by this desk, or (its growing mark)
-    /// by another.
-    pub(super) fn moves_recorded_now(&self, dir: &Path) -> bool {
-        self.shared
-            .recorder
-            .lock_ok()
-            .as_ref()
-            .is_some_and(|r| r.dir.as_path() == dir)
-            || crate::record::being_made(dir)
     }
 
     /// The writer started for the recording in `dir`: into its file (`file`), or kept in
@@ -167,10 +157,7 @@ impl Console {
     pub(in crate::engine) fn moves_stop(&self) {
         let m = &self.shared.moves;
         m.stop.store(true, Ordering::Release);
-        let t = m.follower.lock_ok().take();
-        if let Some(t) = t {
-            let _ = t.join();
-        }
+        idn_common::worker::join_taken(&m.follower);
         if self.moves_writer_end(true).is_none() {
             let _ = self.moves_record_end();
         }
@@ -229,9 +216,10 @@ impl Console {
     ) -> Result<usize, String> {
         let rate = self.moves_rate(dir);
         let _turn = EDITS.lock_ok();
-        let at = store_dir(&self.shared, dir, version_target(&self.shared, dir, name));
+        let places = places(&self.shared, dir);
+        let at = places.dir(version_target(&self.shared, dir, name));
         let edit = super::edit::open_on_dir(&self.shared, dir).map(|(l, _)| l.edit);
-        let n = version_edit(&at, name, rate, edit, f)?;
+        let n = version_edit(at, name, rate, edit, f)?;
         self.shared.moves.generation.fetch_add(1, Ordering::AcqRel);
         self.bump();
         Ok(n)
@@ -276,7 +264,7 @@ impl Console {
         if let Some(n) = version {
             let found = version_found(&self.shared, &dir, n);
             let v = match found {
-                Some(s) => Version::load(&store_dir(&self.shared, &dir, s), n, rate)
+                Some(s) => Version::load(places(&self.shared, &dir).dir(s), n, rate)
                     .map_err(|e| format!("version: {e}"))?,
                 None => None,
             }
@@ -320,18 +308,14 @@ impl Console {
         version: Option<&str>,
     ) -> Result<usize, String> {
         let dir = self.recording_dir(recording)?;
-        self.not_moving(&dir)?;
+        self.not_in_use(&dir, To::Use)?;
         if let Some(n) = version
-            && !mv::version_name_ok(n)
+            && !file_name_ok(n)
         {
             return Err("version: 1 to 40 letters, digits, - or _".into());
         }
-        if version.is_none() && self.moves_recorded_now(&dir) {
-            return Err(
-                "the recording is being made: its moves are written as it records (a mix \
-                 version can be written: version)"
-                    .into(),
-            );
+        if version.is_none() {
+            self.not_in_use(&dir, To::ChangeMoves)?;
         }
         if changes.len() > mv::ANSWER_MAX {
             return Err(format!("changes: at most {} at once", mv::ANSWER_MAX));
@@ -449,7 +433,7 @@ impl Console {
             .lock_ok()
             .clone()
             .ok_or("no recording is loaded")?;
-        self.not_moving(&dir)?;
+        self.not_in_use(&dir, To::Use)?;
         // (Into a mix version: written as the touch goes on, so a crash loses little;
         // each time where the version is kept then, so one moved meanwhile goes on in its
         // new place.)
@@ -463,9 +447,10 @@ impl Console {
                 };
                 let until = soundcheck_at(&sh).unwrap_or(0);
                 let _turn = EDITS.lock_ok();
-                let at = store_dir(&sh, &dir, version_target(&sh, &dir, &n));
+                let places = places(&sh, &dir);
+                let at = places.dir(version_target(&sh, &dir, &n));
                 let edit = super::edit::open_on_dir(&sh, &dir).map(|(l, _)| l.edit);
-                version_edit(&at, &n, rate, edit, |v| {
+                version_edit(at, &n, rate, edit, |v| {
                     v.merge(kept, until);
                     Ok(())
                 })

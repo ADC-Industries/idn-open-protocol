@@ -546,7 +546,9 @@ export interface ItemMessage {
  * happens; an outage's end is its event again with `over: true`.
  */
 export type KnownEvent =
-  // Machines: `online` with a machine's first connection (LAN or link), `offline` with its last.
+  // Machines: `online` with a machine's first connection (LAN or link), `offline` with the end
+  // of its last. A WebSocket link that ends is waited for a second: a machine linked again by
+  // then has neither event (machines() shows it away meanwhile).
   | 'online' | 'offline' | 'joined' | 'left' | 'revoked' | 'linked' | 'recovered'
   | 'revocations_applied' | 'compat_changed'
   // Joining and pairing.
@@ -988,6 +990,8 @@ export interface Health {
   version: string;
   sidecar: boolean;
   stopping: boolean;
+  /** How the endpoint's store does. */
+  store: StoreHealth;
   revocations_first: boolean;
   revocations_applied: boolean;
   machines: number;
@@ -1006,6 +1010,15 @@ export interface Health {
   voice: VoiceHealth | null;
   /** The QUIC door; null while QUIC is off. */
   door: DoorHealth | null;
+}
+
+/** The endpoint's store in the health (`Health.store`). */
+export interface StoreHealth {
+  /**
+   * Since when the database gives no answer, ms: calls that need it fail at once until it does, and
+   * the health's other figures are the last ones read, or null. Null while it answers.
+   */
+  failing_since_ms: number | null;
 }
 
 /** Voice's recordings in the health (`Health.voice_recordings`). */
@@ -1059,7 +1072,7 @@ export interface VoiceHealth {
    * at this start (`cut_short` in Voice's list).
    */
   recordings_cut_short: number;
-  /** What is wrong now, of the above; empty: nothing. */
+  /** What is wrong now, of the above and the recordings' disk; empty: nothing. */
   problems: VoiceProblem[];
 }
 
@@ -1084,11 +1097,20 @@ export interface VoiceSetAside {
 
 /** One thing wrong with Voice (`VoiceHealth.problems`). */
 export interface VoiceProblem {
-  /** `voice_store_failing`, `voice_entries_lost`, `voice_settings_unread` or `voice_files_set_aside`. */
+  /**
+   * `voice_store_failing`, `voice_entries_lost`, `voice_settings_unread`,
+   * `voice_files_set_aside` or `disk_low`.
+   */
   problem: string;
   /** `error` or `warning`. */
   level: string;
   text: string;
+  /** `disk_low`'s: the recordings' folder on the engine's machine. */
+  path?: string;
+  /** `disk_low`'s: what is left on its disk, GB (to a tenth). */
+  free_gb?: number;
+  /** The same in bytes. */
+  free_bytes?: number;
 }
 
 /** The QUIC door in the health (`Health.door`). */
@@ -1367,7 +1389,8 @@ export declare class Endpoint {
    * out stays as it is (`{}` reads them). Resolves to all three as they are now. It counts at
    * once: talks and calls end when voice goes off, clients are told, texts stay kept. Voice
    * and messaging off: Voice runs on with sign-in, presence, SOS and app data only. Kept over a restart with the same options.
-   * Audited as `voice.settings`. Refused: `not_running` when Voice doesn't run on this
+   * Audited as `voice.settings`. Refused: `bad_request` for anything but an object of these
+   * three, `not_running` when Voice doesn't run on this
    * endpoint, `conflict` while the site's Voice settings can't be read.
    */
   setFeatures(change: FeaturesChange): Promise<VoiceFeatures>;

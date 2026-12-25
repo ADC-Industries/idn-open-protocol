@@ -371,3 +371,19 @@ fn schema_lists_the_commands() {
     }
     assert!(text.contains("Swaps preview and program at once."));
 }
+
+/// A command's debug line has neither a token's secret nor a key in an address.
+#[test]
+fn a_debug_line_has_no_secret() {
+    for (name, body) in [
+        ("pco_login", json!({"app_id": "id", "secret": "hunter2"})),
+        (
+            "stream_add",
+            json!({"url": "rtmp://a.example/live/hunter2", "backup": "srt://h:1?passphrase=hunter2"}),
+        ),
+    ] {
+        let c = Command::parse(name, &body).unwrap_or_else(|e| panic!("{e}"));
+        let line = format!("{c:?}");
+        assert!(line.contains(name) && !line.contains("hunter2"), "{line}");
+    }
+}

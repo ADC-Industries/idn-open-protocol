@@ -10,7 +10,7 @@
 #   API org.idn.iem.IdnIem and IdnIemTalkback over libidn_iem_android.so.
 #
 # Each AAR holds its native library for arm64-v8a, armeabi-v7a (32-bit devices) and x86_64
-# (the emulator). An app adds it as a local file
+# (the emulator), and IDN's licences. An app adds it as a local file
 # (`implementation(files("libs/idn-iem-VER.aar"))`); it needs Kotlin's standard library,
 # which a Kotlin app has. Never published to Maven.
 #
@@ -89,7 +89,8 @@ aar() {
     # (A failed build may leave an older library in target/: its exit decides.)
     if ! grep -q "cargo exit 0" <<<"$log"; then
       grep -E "^error|cargo exit" <<<"$log" | sed -n '1,8p' >&2
-      echo "build-android: $name $abi: the build failed" >&2
+      printf '%s\n' "$log" > "$OUT/$name-$abi.log"
+      echo "build-android: $name $abi: the build failed; its full output: $OUT/$name-$abi.log" >&2
       exit 1
     fi
     local so="$IMPL/target/$triple/release/lib$lib.so"
@@ -122,7 +123,11 @@ aar() {
   : > "$w/aar/R.txt"
   # (An app that shrinks its code keeps the native methods' classes as they are.)
   printf '%s\n' "-keep class ${pkg//\//.}.** { *; }" > "$w/aar/proguard.txt"
-  (cd "$w/aar" && zip -q -r -X "$aar" AndroidManifest.xml classes.jar R.txt proguard.txt jni)
+  # (The licences at its top, not in classes.jar: an app with both libraries would have two
+  # files of one name to pack.)
+  cp "$IMPL/LICENSE-MIT" "$IMPL/LICENSE-APACHE" "$IMPL/NOTICE" "$w/aar/"
+  (cd "$w/aar" && zip -q -r -X "$aar" AndroidManifest.xml classes.jar R.txt proguard.txt \
+    LICENSE-MIT LICENSE-APACHE NOTICE jni)
 
   # ---- The test app.
   local d="$dir/demo"

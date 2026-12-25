@@ -123,6 +123,8 @@ fn recv(src: &str, name: &str, node: Option<&idn_open_protocol::node::Node>, unt
     // Made with the first picture's frame rate.
     // The output, its frame rate and whether it carries alpha.
     let mut out: Option<(Output, (u32, u32), bool)> = None;
+    // The planes last handed to the output: their memory is used again.
+    let mut sent: Option<Arc<Vec<Plane>>> = None;
     // A new frame rate seen, and in how many pictures in a row.
     let mut rate_seen: Option<((u32, u32), u32)> = None;
     let mut tally_at = Instant::now();
@@ -221,11 +223,19 @@ fn recv(src: &str, name: &str, node: Option<&idn_open_protocol::node::Node>, unt
                     }
                     None => Fourcc::Shq2,
                 };
+                let planes = Arc::new(planes);
+                // The last picture's memory for the next one's, once nothing sends it still.
+                if let Some(old) = sent
+                    .replace(planes.clone())
+                    .and_then(|p| Arc::try_unwrap(p).ok())
+                {
+                    old.into_iter().for_each(Plane::recycle);
+                }
                 let r = o.send_planes(PlanarFrame {
                     layout,
                     width: w,
                     height: h,
-                    planes: Arc::new(planes),
+                    planes,
                     timestamp: Some(stamp),
                     timecode: None,
                     audio: None,
@@ -441,6 +451,14 @@ fn send(
                 ) {
                     failed.log(&format!("idn-omt: {e}"), "pictures not sent");
                 }
+                // Both pictures' memory for the next ones.
+                Plane {
+                    width: w,
+                    height: h,
+                    data: uyvy,
+                }
+                .recycle();
+                p.recycle();
             }
             Some(InputEvent::Audio(a)) => {
                 tx.send_audio(&a.channels, a.header.sample_rate, a.header.timestamp);

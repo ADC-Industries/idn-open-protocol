@@ -400,6 +400,24 @@ fn odd_sizes_round_down_to_even() {
     assert_eq!(fit(1, 1, None), (0, 0));
 }
 
+/// A picture inside a largest size: its shape kept, never larger but for an encoder's
+/// smallest side (16), even.
+#[test]
+fn sizes_fit_inside_a_limit() {
+    for ((w, h), max, want) in [
+        ((1920, 1080), (1280, 720), (1280, 720)),
+        ((1080, 1920), (1920, 1080), (608, 1080)),
+        ((1366, 768), (1280, 720), (1280, 720)),
+        ((721, 481), (1920, 1080), (720, 480)),
+        ((100, 8), (50, 50), (50, 16)),
+        ((10, 10), (50, 50), (16, 16)),
+    ] {
+        assert_eq!(fit(w, h, Some(max)), want, "{w}x{h} in {max:?}");
+    }
+    // No limit: no smallest side either.
+    assert_eq!(fit(10, 10, None), (10, 10));
+}
+
 /// Silence for pictures at 59.94 a second keeps to their timestamps over an hour
 /// (truncated blocks fell 48 samples a second behind).
 /// The second before silence stands in is filled, not jumped (a lab check).

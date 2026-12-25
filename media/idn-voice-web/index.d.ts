@@ -345,7 +345,7 @@ export interface VoiceClientOptions {
   allowPlain?: boolean;
   /** Connect again after a drop (default true). */
   reconnect?: boolean;
-  /** The wait before reconnect try number `failures` (0: the connection had lived), ms. Default 0, 1, 2, 4, 8, 10, 10… s. */
+  /** The wait before reconnect try number `failures` (0: the connection had lived), ms. Default 0, 1, 2, 4, 8, 10, 10… s, each up to 30 % shorter at random. */
   reconnectDelay?: (failures: number) => number;
   /** A try with no `hello` after this is given up, ms (default 10000). */
   connectTimeoutMs?: number;
@@ -717,7 +717,7 @@ export function opusPacketDurationUs(packet: ArrayLike<number>): number | null;
 /** The next talk start number: nonzero, wrapping past 0xFFFFFFFF to 1. */
 export function nextTalkNumber(n: number): number;
 /** The reconnect wait after `failures` failed tries, ms. */
-export function backoffMs(failures: number): number;
+export function backoffMs(failures: number, random?: () => number): number;
 /** The talk command's target fields; throws TypeError for one the server could not read. */
 export function talkTarget(target: TalkTarget): TalkTarget;
 /** The WebSocket address for a way of signing in. */
@@ -804,6 +804,8 @@ export interface TimelineSettings {
   keepDecodedMs: number;
   /** Sounds fetched at once at most. Default 3. */
   fetchConcurrency: number;
+  /** A sound that doesn't come within this has failed, ms (0: waited for without end). Default 60000. */
+  fetchTimeoutMs: number;
   /** Decoded sound held at most, MB (the least recently near let go first). Default 64. */
   maxDecodedMb: number;
   /** The packed mode's longest silence, ms. Default 250. */
@@ -863,8 +865,12 @@ export interface TimelineSettings {
 export interface RecordingTimelineOptions {
   /** The entries of a time range (the page's backend asks `GET BASE/api/recordings`; `recordingsQuery(q)` writes its query): the newest `limit` that started in [sinceMs, untilMs), oldest first; with `beforeId`, ids below it, newest first. */
   list(q: { sinceMs: number; untilMs: number; beforeId?: number; limit?: number }): Promise<RecordingEntry[]>;
-  /** One entry's sound, the Ogg Opus file (`GET BASE/api/recordings/{id}/sound`). */
-  sound(entry: RecordingEntry): Promise<ArrayBuffer | ArrayBufferView | { arrayBuffer(): Promise<ArrayBuffer> }>;
+  /**
+   * One entry's sound, the Ogg Opus file (`GET BASE/api/recordings/{id}/sound`). `signal`
+   * aborts when it is no longer wanted (another `load`, `close`) or took `fetchTimeoutMs`:
+   * give it to `fetch`.
+   */
+  sound(entry: RecordingEntry, o: { signal?: AbortSignal }): Promise<ArrayBuffer | ArrayBufferView | { arrayBuffer(): Promise<ArrayBuffer> }>;
   /**
    * Markers of a time range (SOS alerts, messages, the page's own), as the API writes them
    * (`at_ms`, `end_ms`) or with `atMs`, `endMs`; read back they have `atMs` and `endMs`.
@@ -1104,6 +1110,8 @@ export interface RecordingPlayerSettings {
   maxDecodedMb: number;
   /** Segments fetched at once at most. Default 6. */
   fetchConcurrency: number;
+  /** A sound that doesn't come within this has failed, ms (0: waited for without end). Default 60000. */
+  fetchTimeoutMs: number;
   /** Muted and unsoloed tracks are fetched too (after the heard ones), so unmuting doesn't wait. Default true. */
   fetchInaudible: boolean;
   /** Seeks, pause/play and mixer changes ramp this long, ms. Default 8. */
@@ -1131,7 +1139,8 @@ export interface RecordingPlayerOptions {
    * One segment of one track (`'mix'` for the mix stream): [fromMs, toMs) of the
    * recording, on the grid (fromMs = index × segmentMs; toMs the next boundary or the
    * recording's end). Called again for a segment let go of and needed again: the answer
-   * may be cached. `signal` aborts when the segment is no longer wanted (a seek, close).
+   * may be cached. `signal` aborts when the segment is no longer wanted (a seek, close) or
+   * took `fetchTimeoutMs`: give it to `fetch`.
    */
   sound(trackId: string | number, fromMs: number, toMs: number, o: { signal?: AbortSignal; index: number }): RecordingSegment | Promise<RecordingSegment>;
   /** An AudioContext the page already has (not closed by close()); default: one made here (48 kHz). */

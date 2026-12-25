@@ -66,6 +66,10 @@ pub const SUBJECTS: &[&str] = &[
     "cmd",
 ];
 
+/// For an event with none of [`SUBJECTS`]: every one of these it has, together. (Feedback
+/// on two strips, or a sound card's input and output, was one event for the log.)
+const SUBJECT_PARTS: &[&str] = &["part", "strip", "index", "recording", "user", "app"];
+
 /// A typed event: `{"type": "event", "event", "level", "text", "at", …fields}`.
 /// `level`: `error`, `warning`, `info` or `ok` (a problem over).
 pub fn event(name: &str, level: &str, text: &str, fields: Value) -> Value {
@@ -103,7 +107,13 @@ pub fn key_of(ev: &Value) -> String {
     let subject = SUBJECTS
         .iter()
         .find_map(|k| ev.get(*k).filter(|v| !v.is_null()).map(Value::to_string))
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            SUBJECT_PARTS
+                .iter()
+                .filter_map(|k| Some(format!("{k}={}", ev.get(*k).filter(|v| !v.is_null())?)))
+                .collect::<Vec<_>>()
+                .join("\u{1f}")
+        });
     let over = if ev["over"] == true { "\u{1f}over" } else { "" };
     format!("{name}\u{1f}{subject}{over}")
 }
@@ -450,6 +460,41 @@ mod tests {
             .values_mut()
             .for_each(|(at, _)| *at = Instant::now() - LOG_EVERY - Duration::from_secs(1));
         assert_eq!(f.offer(&ev).unwrap().detail["repeats"], 2);
+    }
+
+    /// An event without a subject field is told apart by the parts it is about.
+    #[test]
+    fn events_about_different_parts_each_reach_the_log() {
+        let f = LogForward::default();
+        let goes =
+            |name: &str, fields: Value| f.offer(&event(name, "warning", "t", fields)).is_some();
+        for over in [false, true] {
+            for strip in [3, 9] {
+                let fields = json!({"bus": "main", "strip": strip, "over": over});
+                assert!(goes("feedback", fields), "strip {strip}, over {over}");
+            }
+        }
+        assert!(goes("card_lost", json!({"part": "input", "device": "USB"})));
+        assert!(goes(
+            "card_lost",
+            json!({"part": "output", "device": "USB"})
+        ));
+        assert!(!goes(
+            "card_lost",
+            json!({"part": "output", "device": "USB"})
+        ));
+        assert!(goes("plugin_failed", json!({"strip": "1", "index": 0})));
+        assert!(goes("plugin_failed", json!({"strip": "1", "index": 1})));
+        assert!(goes("moves_failed", json!({"recording": "a"})));
+        assert!(goes("moves_failed", json!({"recording": "b"})));
+        // A phone that comes and goes is one phone, whatever session it is on.
+        let phone = |client: &str, user: &str| json!({"client": client, "user": user});
+        assert!(goes("iem_phone_dropped", phone("01", "ann")));
+        assert!(!goes("iem_phone_dropped", phone("02", "ann")));
+        assert!(goes("iem_phone_dropped", phone("03", "ben")));
+        // With a subject field, that alone says it.
+        assert!(goes("lost", json!({"input": 1, "part": "a"})));
+        assert!(!goes("lost", json!({"input": 1, "part": "b"})));
     }
 
     #[test]

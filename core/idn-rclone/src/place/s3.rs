@@ -256,15 +256,25 @@ impl Place for S3Place {
     }
 
     fn remove_all(&self, dir: &str) -> io::Result<()> {
+        self.remove_all_unless(dir, &|| false)
+    }
+
+    fn remove_all_unless(&self, dir: &str, stop: &dyn Fn() -> bool) -> io::Result<()> {
         if dir.trim_matches('/').is_empty() {
             return Err(top_kept());
         }
         let mut keys = Vec::new();
         self.client.list_all(&self.under(dir), &mut |o| {
+            if stop() {
+                return Err(super::stopped());
+            }
             keys.push(o.key);
             Ok(())
         })?;
         for k in keys {
+            if stop() {
+                return Err(super::stopped());
+            }
             self.client.delete(&k)?;
         }
         Ok(())
@@ -409,6 +419,26 @@ mod tests {
                         held.insert(key, body);
                         continue;
                     }
+                    ("GET", _) => {
+                        let prefix = key
+                            .split(['?', '&'])
+                            .find_map(|p| p.strip_prefix("prefix="));
+                        let prefix = prefix.unwrap_or_default().replace("%2F", "/");
+                        let mut list = String::from("<ListBucketResult>");
+                        for (k, b) in held.iter().filter(|(k, _)| k.starts_with(&prefix)) {
+                            let size = b.len();
+                            list.push_str(&format!(
+                                "<Contents><Key>{k}</Key><Size>{size}</Size></Contents>"
+                            ));
+                        }
+                        list.push_str("</ListBucketResult>");
+                        let _ = write!(
+                            r.get_mut(),
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{list}",
+                            list.len()
+                        );
+                        continue;
+                    }
                     ("DELETE", _) => {
                         held.remove(&key);
                         "204 No Content\r\nContent-Length: 0".to_owned()
@@ -448,6 +478,24 @@ mod tests {
         let mut both = old(&["removed/song"]);
         both.insert("current/song".into(), b"new".to_vec());
         assert_eq!(replace(Puts::Unanswered), both);
+    }
+
+    #[test]
+    fn a_folders_removal_stops_between_objects_when_told() {
+        let (address, objects) = store(Puts::Refused);
+        let keys = ["old/1", "old/2", "old/3", "kept/1"];
+        *objects.lock().unwrap() = keys.map(|k| (k.to_owned(), b"x".to_vec())).into();
+        let left = || -> Vec<String> { objects.lock().unwrap().keys().cloned().collect() };
+        let p = S3Place::new(&remote(&address, "garage", "")).unwrap();
+        // Told to stop once the first is gone.
+        let e = p
+            .remove_all_unless("old", &|| left().len() < 4)
+            .unwrap_err();
+        assert_eq!(trouble(&e), Trouble::Stopped, "{e}");
+        assert_eq!(left(), ["kept/1", "old/2", "old/3"]);
+        // The next goes on with what is left.
+        p.remove_all("old").unwrap();
+        assert_eq!(left(), ["kept/1"]);
     }
 
     /// A store that refuses every removal with `AccessDenied`, and every other call too

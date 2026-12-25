@@ -27,11 +27,21 @@ for img in debian:12 ubuntu:24.04 ubuntu:26.04; do
     [ -z "$missing" ] || { echo "$missing"; exit 1; }
     # Every symbol bound at the start, not when first used.
     export LD_BIND_NOW=1 PATH=$PWD/bin:$PATH
-    idn --version | head -1; idn-node --version | head -1; idn-site-manager --version
-    idn-switcher --version 2>&1 | head -1; idn-codec --version 2>&1 | head -1
+    # Not piped straight into head: its exit would be taken for the program.
+    run() { v=$("$@" 2>&1) || { echo "error: $*: $v"; exit 1; }; echo "$v" | head -1; }
+    for p in idn idn-node idn-site-manager idn-switcher idn-codec idn-session idn-display; do
+      run $p --version
+    done
     # Screen and webcam capture: the bundled libavdevice loads (and its libavfilter).
     idn-codec capture devices >/dev/null
-    idn-aoip --help | head -1
+    run idn-aoip --help
+    # Every symbol of each IDN program and plug-in, those of the two that cannot be asked
+    # their version included (idn-release, idn-plugin-host). ldd -r says an undefined one
+    # in its output alone, not by its exit.
+    for f in bin/idn* plugins/cwASIO/*.so plugins/clap/IDN.clap; do
+      u=$(ldd -r $f 2>&1 | grep "undefined symbol" || true)
+      [ -z "$u" ] || { echo "error: $f: $u"; exit 1; }
+    done
     echo ok
   '
 done

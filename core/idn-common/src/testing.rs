@@ -184,6 +184,119 @@ impl Drop for TempDir {
     }
 }
 
+/// WAV files a reader of them meets, by name: as this software writes them, still being
+/// written or cut short, as other programs write them, and broken ones. Each reader's test
+/// says what it makes of every one of them.
+pub fn odd_wavs() -> Vec<(&'static str, Vec<u8>)> {
+    use crate::pcm::Pcm;
+    use crate::wav::header;
+    type Chunks<'a> = &'a [(&'a [u8; 4], Vec<u8>)];
+    let wav = |chunks: Chunks| {
+        let mut b = b"RIFF\0\0\0\0WAVE".to_vec();
+        for (id, body) in chunks {
+            b.extend_from_slice(*id);
+            b.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            b.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                b.push(0);
+            }
+        }
+        let riff = (b.len() - 8) as u32;
+        b[4..8].copy_from_slice(&riff.to_le_bytes());
+        b
+    };
+    let fmt = |tag: u16, channels: u16, rate: u32, bits: u16| {
+        let align = channels * bits / 8;
+        let mut b = Vec::new();
+        b.extend_from_slice(&tag.to_le_bytes());
+        b.extend_from_slice(&channels.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * u32::from(align)).to_le_bytes());
+        b.extend_from_slice(&align.to_le_bytes());
+        b.extend_from_slice(&bits.to_le_bytes());
+        b
+    };
+    // A float file whose header says `said` bytes of sound, with `held` there.
+    let float = |said: u32, held: usize| {
+        let mut b = header(Pcm::F32, 1, 48_000, u64::from(said));
+        let n = b.len();
+        b[n - 4..].copy_from_slice(&said.to_le_bytes());
+        b.resize(n + held, 0);
+        b
+    };
+    let pcm16 = || fmt(1, 1, 48_000, 16);
+    let sized = |mut b: Vec<u8>, n: usize| {
+        b.resize(n, 0);
+        b
+    };
+    let mut extensible = sized(fmt(0xFFFE, 1, 48_000, 24), 40);
+    extensible[24] = 1;
+    let mut rf64 = float(16, 16);
+    rf64[..4].copy_from_slice(b"RF64");
+    let mut marked = float(16, 16);
+    marked.extend_from_slice(b"cue \x04\0\0\0\0\0\0\0");
+    let mut many: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"JUNK", Vec::new()); 64];
+    many.extend([(b"fmt ", pcm16()), (b"data", vec![0; 4])]);
+    vec![
+        ("as written", float(16, 16)),
+        ("not brought up to date", float(0, 16)),
+        ("no size known", float(u32::MAX, 16)),
+        ("cut short", float(16, 8)),
+        ("header behind its sound", float(8, 16)),
+        ("markers after its sound", marked),
+        (
+            "chunks before its sound",
+            wav(&[
+                (b"JUNK", vec![0; 3]),
+                (b"fmt ", fmt(1, 2, 44_100, 16)),
+                (b"LIST", b"INFO".to_vec()),
+                (b"data", vec![0; 8]),
+            ]),
+        ),
+        (
+            "an extensible format",
+            wav(&[(b"fmt ", extensible), (b"data", vec![0; 6])]),
+        ),
+        ("sixty-four chunks first", wav(&many)),
+        (
+            "its sound past 64 KB",
+            wav(&[
+                (b"JUNK", vec![0; 70_000]),
+                (b"fmt ", pcm16()),
+                (b"data", vec![0; 4]),
+            ]),
+        ),
+        (
+            "a long format",
+            wav(&[(b"fmt ", sized(pcm16(), 2000)), (b"data", vec![0; 4])]),
+        ),
+        (
+            "8-bit samples",
+            wav(&[(b"fmt ", fmt(1, 1, 48_000, 8)), (b"data", vec![0; 4])]),
+        ),
+        (
+            "no channels",
+            wav(&[(b"fmt ", fmt(1, 0, 48_000, 16)), (b"data", vec![0; 4])]),
+        ),
+        (
+            "no rate",
+            wav(&[(b"fmt ", fmt(1, 1, 0, 16)), (b"data", vec![0; 4])]),
+        ),
+        (
+            "a short format",
+            wav(&[(b"fmt ", sized(pcm16(), 14)), (b"data", vec![0; 4])]),
+        ),
+        (
+            "sound before its format",
+            wav(&[(b"data", vec![0; 4]), (b"fmt ", pcm16())]),
+        ),
+        ("no sound", wav(&[(b"fmt ", pcm16())])),
+        ("cut in its format", float(16, 0)[..30].to_vec()),
+        ("cut in its head", b"RIFF".to_vec()),
+        ("an RF64", rf64),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

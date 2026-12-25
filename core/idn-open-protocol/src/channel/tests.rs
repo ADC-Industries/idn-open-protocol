@@ -1,6 +1,11 @@
 //! Tests of channels: message types, path sinks, and the transfer cap.
 
 use super::*;
+use crate::fetch::Described;
+
+#[path = "../../tests/common/fetch_cases.rs"]
+mod fetch_cases;
+use fetch_cases::{Case, End, ID, cases};
 
 #[test]
 fn message_types_are_checked() {
@@ -38,6 +43,38 @@ fn a_path_sink_resumes_and_checks_the_hash() {
     s.write(b"not it").unwrap();
     assert!(s.finish(&info).is_err());
     assert_eq!(s.held().unwrap(), None);
+}
+
+/// An empty file arrives as one, though no byte of it is ever written; checked as any other.
+#[test]
+fn a_path_sink_keeps_an_empty_file() {
+    let dir = idn_common::testing::TempDir::new("ch-sink-empty");
+    let mut info = FileInfo {
+        id: "f".into(),
+        name: "f.bin".into(),
+        size: 0,
+        version: crate::hash::sha256_hex(b""),
+    };
+    let path = dir.join("sub").join("f.bin");
+    let mut s = PathSink::new(&path);
+    s.begin(&info).unwrap();
+    s.finish(&info).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    let left: Vec<_> = std::fs::read_dir(dir.join("sub")).unwrap().collect();
+    assert_eq!(left.len(), 1, "nothing beside it: {left:?}");
+    // Said to be empty, with another file's hash.
+    info.version = crate::hash::sha256_hex(b"x");
+    let other = dir.join("g.bin");
+    let mut s = PathSink::new(&other);
+    s.begin(&info).unwrap();
+    let e = s.finish(&info).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    assert!(!other.exists());
+    assert_eq!(s.held().unwrap(), None);
+    // A file with bytes, none of which came, is no empty file.
+    info.size = 1;
+    assert!(s.finish(&info).is_err());
+    assert!(!other.exists());
 }
 
 #[test]
@@ -157,4 +194,182 @@ fn a_connection_moving_a_file_is_not_idle() {
     drop(busy);
     assert_eq!(transfers.load(Ordering::Relaxed), 0);
     assert!(!is_idle(*last_used.lock_ok(), 0));
+}
+
+/// One case of the table over a connection of the channel: what the fetch came to, and
+/// whether the holder saw the file taken whole.
+fn fetched(c: &Case, sink: &mut PathSink, quic: bool) -> (io::Result<FileInfo>, bool) {
+    if let Some((bytes, version)) = &c.held {
+        sink.note_version(version).unwrap();
+        sink.write(bytes).unwrap();
+    }
+    let (status, body, bytes) = (c.status, c.body.clone(), c.bytes.clone());
+    crate::quic::runtime().block_on(async {
+        let stall = Duration::from_secs(10);
+        let (mine, holder) = if quic { quic_pair().await } else { wire_pair() };
+        let script = tokio::spawn(async move {
+            let (mut tx, mut rx) = holder.accept_bi().await.unwrap();
+            let mut op = [0u8; 1];
+            rx.read_exact(&mut op).await.unwrap();
+            let (kind, ask) = read_message(&mut rx).await.unwrap();
+            // (A fetcher that has heard enough lets go of the stream.)
+            let _ = write_reply(&mut tx, status, body.as_bytes()).await;
+            let _ = tx.write_all(&bytes).await;
+            let _ = tx.finish().await;
+            let taken = taken(&mut tx, &mut rx, "the fetcher", stall).await;
+            (op[0], kind, String::from_utf8(ask).unwrap(), taken.is_ok())
+        });
+        let r = fetch_into(mine.clone(), ID, None, sink, &mut |_, _| {}, stall).await;
+        let (op, kind, ask, taken) = tokio::time::timeout(stall, script)
+            .await
+            .expect("the holder's side ends")
+            .unwrap();
+        assert_eq!((op, kind.as_str()), (3, "idn.file"), "{}", c.what);
+        assert_eq!(ask, c.ask, "{}", c.what);
+        drop(mine);
+        (r, taken)
+    })
+}
+
+/// The table of fetches ([`fetch_cases`]) over the channel, over TCP; the machine link's
+/// tests run the same.
+#[test]
+fn the_fetch_table_over_the_channel() {
+    fetch_table(false);
+}
+
+/// The same over QUIC, where a stream that ends without a word is an earlier version's.
+#[test]
+fn the_fetch_table_over_quic() {
+    fetch_table(true);
+}
+
+/// A fetcher of an earlier version over QUIC, which ended its side as it asked: the file is
+/// taken once the transport says that all of it arrived, not when the fetcher stopped it.
+#[test]
+fn an_earlier_fetcher_is_heard_by_its_transport() {
+    let limit = Duration::from_secs(10);
+    let run = async {
+        let (mine, holder) = quic_pair().await;
+        for stops in [false, true] {
+            let (mut tx, mut rx) = mine.open_bi().await.unwrap();
+            tx.write_all(b"ask").await.unwrap();
+            tx.finish().await.unwrap();
+            let (mut to, mut from) = holder.accept_bi().await.unwrap();
+            from.read_exact(&mut [0u8; 3]).await.unwrap();
+            if stops {
+                rx.stop(0);
+                // (Until the stop has come.)
+                while to.write_all(b"x").await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } else {
+                to.write_all(b"the file").await.unwrap();
+                to.finish().await.unwrap();
+                assert_eq!(rx.read_len(8).await.unwrap(), b"the file");
+                assert_eq!(rx.read(&mut [0u8; 1]).await.unwrap(), None);
+            }
+            let r = taken(&mut to, &mut from, "it", limit).await;
+            match r {
+                Ok(()) => assert!(!stops),
+                Err(e) => assert!(stops && e.to_string().contains("stopped"), "{e}"),
+            }
+        }
+    };
+    crate::quic::runtime()
+        .block_on(async { tokio::time::timeout(limit * 2, run).await })
+        .expect("in time");
+}
+
+fn fetch_table(quic: bool) {
+    let dir = idn_common::testing::TempDir::new("ch-table");
+    for (i, c) in cases(crate::hash::sha256_hex).iter().enumerate() {
+        let path = dir.join(format!("{i}.bin"));
+        let mut sink = PathSink::new(&path);
+        let (r, taken) = fetched(c, &mut sink, quic);
+        match (&c.end, r) {
+            (End::Whole(bytes), Ok(info)) => {
+                assert_eq!(info.size, bytes.len() as u64, "{}", c.what);
+                assert_eq!((info.id.as_str(), info.name.as_str()), (ID, "a.bin"));
+                assert!(std::fs::read(&path).unwrap() == *bytes, "{}", c.what);
+                assert!(taken, "{}: the holder hears it", c.what);
+            }
+            (End::No { kind, last }, Err(e)) => {
+                assert_eq!(e.kind(), *kind, "{}: {e}", c.what);
+                assert_eq!(fetch::is_final_answer(&e), *last, "{}: {e}", c.what);
+                assert!(!path.exists(), "{}", c.what);
+                assert!(!taken, "{}: not told as taken", c.what);
+                if let Some(n) = c.kept {
+                    let held = PathSink::new(&path).held().unwrap();
+                    assert_eq!(held.map_or(0, |(n, _)| n), n as u64, "{}", c.what);
+                }
+            }
+            (_, r) => panic!("{}: {r:?}", c.what),
+        }
+    }
+}
+
+/// The exchange's messages as they are on the channel, byte for byte: devices of another
+/// version read them.
+#[test]
+fn the_fetch_messages_on_the_channel_byte_for_byte() {
+    let ask = format!(r#"<idn_fetch id="{ID}" offset="0"/>"#);
+    let mut want = vec![3, 8, 0];
+    want.extend(b"idn.file");
+    want.extend([35, 0, 0, 0]);
+    want.extend(ask.as_bytes());
+    assert_eq!(header(OP_FETCH, "idn.file", ask.as_bytes()), want);
+
+    let v = "0f".repeat(32);
+    let info = FileInfo {
+        id: "a&b".into(),
+        name: "Sunday/\"x\".mp4".into(),
+        size: 70_000,
+        version: v.clone(),
+    };
+    let xml = description(&info);
+    assert_eq!(
+        xml,
+        format!(
+            r#"<idn_file id="a&amp;b" name="Sunday/&quot;x&quot;.mp4" size="70000" version="{v}"/>"#
+        )
+    );
+    assert_eq!(
+        Described::parse(xml.as_bytes()).and_then(|f| checked(f, None)),
+        Some(info)
+    );
+    assert_eq!(
+        (ST_OK, ST_ERROR, ST_UNKNOWN, ST_REFUSED, ST_CHANGED),
+        (0, 1, 2, 3, 4)
+    );
+
+    let answer = crate::quic::runtime().block_on(async {
+        let (mine, holder) = wire_pair();
+        let (mut tx, _rx) = mine.open_bi().await.unwrap();
+        write_reply(&mut tx, 4, b"<x/>").await.unwrap();
+        let (_tx, mut rx) = holder.accept_bi().await.unwrap();
+        rx.read_len(9).await
+    });
+    assert_eq!(answer.unwrap(), b"\x04\x04\0\0\0<x/>");
+}
+
+/// A file's name that would leave the folder it is written in is refused, in a fetch's
+/// answer and in a push's offer; one naming a folder below it is not.
+#[test]
+fn a_name_that_leaves_its_folder_is_refused() {
+    let file = |name: &str| {
+        let f = Described {
+            id: Some(ID.into()),
+            name: name.into(),
+            size: 3,
+            version: "0f".repeat(32),
+        };
+        checked(f, None).map(|f| f.name)
+    };
+    for bad in ["../x", "/etc/passwd", "a/../../x", "..", "a\\b", "a\0b"] {
+        assert_eq!(file(bad), None, "{bad:?}");
+    }
+    for ok in ["x.mp4", "Sunday/x.mp4", "a..b", ""] {
+        assert_eq!(file(ok).as_deref(), Some(ok));
+    }
 }

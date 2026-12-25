@@ -4,6 +4,7 @@
 //! doesn't know, kept as it was whenever the Node saves its part.
 
 use super::*;
+use idn_common::fsutil::{Saved, read_saved};
 
 /// The settings document in the state folder: the Node's settings and the modules'.
 pub const SETTINGS_FILE: &str = "node.toml";
@@ -86,12 +87,9 @@ pub fn read_document(path: &Path) -> toml::Table {
         .unwrap_or_default()
 }
 
-/// The settings document as a table, `None` if missing; one that isn't TOML is set aside
-/// (`node.toml.bad-…`) and said.
-fn load_document(path: &Path) -> Result<Option<toml::Table>, String> {
-    idn_common::fsutil::load_saved(path, |b| {
-        toml::from_str::<toml::Table>(std::str::from_utf8(b).ok()?).ok()
-    })
+/// The settings document's bytes as a table, `None` for one that isn't TOML.
+fn parse_document(b: &[u8]) -> Option<toml::Table> {
+    toml::from_str(std::str::from_utf8(b).ok()?).ok()
 }
 
 /// One of the Node's settings tables (`[video]`, `[audio]`, …), read and written by name
@@ -308,8 +306,9 @@ impl Settings {
     /// Node's). A document that isn't TOML is set aside and said; the defaults then.
     pub(super) fn load(path: &Path) -> Self {
         let s = Settings::defaults();
-        // (Unreadable or unparsable: set aside and said, not saved over with defaults.)
-        let t = match load_document(path) {
+        // (Not TOML: set aside, `node.toml.bad-…`, and said; one that can't be read is set
+        // aside before the next save. Never saved over with defaults.)
+        let t = match idn_common::fsutil::load_saved(path, parse_document) {
             Ok(Some(t)) => t,
             Ok(None) => return s,
             Err(why) => {
@@ -681,12 +680,16 @@ impl Settings {
 
     /// Saves the Node's part in the settings document at `path` (readable by the
     /// service only: it holds the passphrase key), the document's other keys kept as
-    /// they are. A document there that isn't TOML is set aside first.
+    /// they are. A document there that isn't TOML is set aside first; one that can't be
+    /// read is an error, nothing written (the other keys would be gone).
     pub(super) fn save(&self, path: &Path) -> io::Result<()> {
         let _one_at_a_time = DOCUMENT.lock_ok();
-        let mut t = match load_document(path) {
-            Ok(t) => t.unwrap_or_default(),
-            Err(why) => {
+        let mut t = match read_saved(path, parse_document) {
+            Saved::Read(t) => t.unwrap_or_default(),
+            Saved::Unread(why) => {
+                return Err(idn_common::err::other(format!("settings not saved: {why}")));
+            }
+            Saved::Damaged(why) => {
                 idn_common::log::log_or_stderr(&format!("idn-node: settings: {why}"));
                 toml::Table::new()
             }
@@ -695,5 +698,26 @@ impl Settings {
         t.extend(self.to_document());
         let text = toml::to_string(&t).map_err(idn_common::err::invalid_input)?;
         write_private(path, text.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A document that can't be read (a folder where it is) isn't written over: the save
+    /// fails, and works again once it can be read, the modules' keys kept.
+    #[test]
+    fn settings_are_not_saved_over_a_document_that_cant_be_read() {
+        let dir = idn_common::testing::TempDir::new("idn-node-unread-settings");
+        let p = dir.join(SETTINGS_FILE);
+        std::fs::create_dir(&p).unwrap();
+        assert!(Settings::defaults().save(&p).is_err());
+        assert!(p.is_dir(), "left where it is");
+        assert!(idn_common::fsutil::set_aside_copies(&p).is_empty());
+        std::fs::remove_dir(&p).unwrap();
+        std::fs::write(&p, "[health]\nevery = 5\n").unwrap();
+        Settings::defaults().save(&p).unwrap();
+        assert!(read_document(&p).contains_key("health"));
     }
 }

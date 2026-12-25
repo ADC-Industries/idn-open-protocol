@@ -22,7 +22,7 @@ pub(crate) fn resume_token() -> String {
 
 impl Hub {
     /// The handset a credential (`Authorization: Bearer …`) is, if it is a live one's
-    /// (not revoked, not past its expiry though the tick hasn't revoked it yet).
+    /// (not revoked, not past its expiry though the clean-up hasn't revoked it yet).
     pub fn handset_by_credential(&self, token: &str) -> Option<Handset> {
         let rest = token.strip_prefix(CREDENTIAL_PREFIX)?;
         let (id, _) = rest.split_once('.')?;

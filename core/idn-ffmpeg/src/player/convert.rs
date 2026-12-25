@@ -233,11 +233,13 @@ fn first_picture<T>(
     let path = path.as_ref().to_string_lossy().into_owned();
     let mut demux = Demuxer::open(&path)?;
     demux.set_read_timeout(Some(address_wait()));
+    // (An address may hold a login or a key: hidden, as in the opening's errors.)
+    let shown = crate::mux::redact(&path);
     let v = demux
         .streams
         .iter()
         .position(|s| s.video)
-        .ok_or_else(|| io::Error::other(format!("{path}: no picture")))?;
+        .ok_or_else(|| io::Error::other(format!("{shown}: no picture")))?;
     let mut dec = FileDecoder::open(&demux.streams[v], None)?;
     // (A packet names FFmpeg's stream number, not the place in `streams`: a timecode
     // track first in a camera's file makes them differ.)
@@ -258,7 +260,7 @@ fn first_picture<T>(
         }
     }
     dec.drain();
-    first(&mut dec)?.ok_or_else(|| io::Error::other(format!("{path}: no picture decoded")))
+    first(&mut dec)?.ok_or_else(|| io::Error::other(format!("{shown}: no picture decoded")))
 }
 
 /// A picture file (PNG, JPEG, …: anything FFmpeg reads, its first frame) as 4:2:2 planes,

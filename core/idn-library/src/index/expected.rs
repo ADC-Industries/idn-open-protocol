@@ -53,6 +53,17 @@ impl Index {
     /// the library. Told on the feed as the item `removed` and the trash's new entry
     /// `removed`. The new entry's id.
     pub fn put_aside(&mut self, path: &str, by: &str) -> Result<String, String> {
+        let id = self.unused_id();
+        self.put_aside_as(path, by, id)
+    }
+
+    /// [`put_aside`](Self::put_aside), the trash's new entry under `id` (one not used here).
+    pub(crate) fn put_aside_as(
+        &mut self,
+        path: &str,
+        by: &str,
+        id: String,
+    ) -> Result<String, String> {
         let e = self
             .by_path(path)
             .cloned()
@@ -67,33 +78,16 @@ impl Index {
             return Err(READ_ONLY_SHARE.to_owned() + ": put it aside there");
         }
         self.not_growing(&e)?;
-        let id = self.unused_id();
         let into = self.trash_dir_of(&e.path).join(&id);
         std::fs::create_dir_all(&into).map_err(|x| x.to_string())?;
         let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
         let from = self.full(&e.path).ok_or("no such folder")?;
         crate::merge::move_file(&from, &into.join(name)).map_err(|x| x.to_string())?;
         let now = idn_common::epoch::secs();
-        // (The file as it was, on its own: not attached to another item, no program's
-        // data, which belong to the item kept aside.)
-        let copy = Entry {
-            id: id.clone(),
-            path: e.path.clone(),
-            size: e.size,
-            mtime: e.mtime,
-            sha256: e.sha256.clone(),
-            added: e.added,
-            title: e.title.clone(),
-            tags: e.tags.clone(),
-            kind: e.kind.clone(),
-            font: e.font.clone(),
-            unsettled: e.unsettled && e.sha256.is_some(),
-            ..Default::default()
-        };
         self.trash.insert(
             id.clone(),
             Trashed {
-                entry: copy,
+                entry: aside::file_alone(&e, &id),
                 at: now,
                 by: by.to_owned(),
                 merged: None,

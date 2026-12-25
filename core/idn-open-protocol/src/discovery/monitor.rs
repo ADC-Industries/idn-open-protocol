@@ -235,7 +235,7 @@ impl Drop for Monitor {
         self.stop.store(true, Ordering::Relaxed);
         // Not stalled by a half-dead server.
         for t in self.threads.drain(..) {
-            crate::pool::join_within(t, std::time::Duration::from_millis(500));
+            idn_common::worker::join_within(t, std::time::Duration::from_millis(500));
         }
     }
 }

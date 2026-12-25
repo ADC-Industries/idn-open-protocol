@@ -9,10 +9,9 @@
 use super::*;
 use crate::site_state::UPDATE_OFFERS;
 use idn_common::code::{Code, Refusal};
+use idn_link::update::PIECE_BYTES;
 use idn_open_protocol::release::{self, Release};
 
-/// The longest piece a machine is sent over its link.
-const PIECE: usize = 1 << 20;
 /// How long an offer waits for a machine that isn't connected.
 const OFFER_FOR_MS: i64 = 24 * 3600 * 1000;
 /// How long after its offer a machine may fetch the release's pieces: the offer's wait,
@@ -158,7 +157,7 @@ impl SiteManager {
         let version = ask["version"].as_str().unwrap_or("");
         let platform = ask["platform"].as_str().unwrap_or("");
         let offset = ask["offset"].as_u64().unwrap_or(0);
-        let len = ask["len"].as_u64().unwrap_or(PIECE as u64) as usize;
+        let len = ask["len"].as_u64().unwrap_or(PIECE_BYTES as u64) as usize;
         if let Err(why) = self.may_fetch(fp, product, version) {
             return wire::refused(wire::ST_ERROR, why);
         }
@@ -166,7 +165,7 @@ impl SiteManager {
             .0
             .updates
             .store()
-            .piece(product, version, platform, offset, len.min(PIECE))
+            .piece(product, version, platform, offset, len.min(PIECE_BYTES))
         {
             Ok(b) => (wire::ST_OK, b),
             Err(e) => wire::refused(wire::ST_ERROR, e),
@@ -288,7 +287,7 @@ impl SiteManager {
         if m.topic.is_empty() {
             return None;
         }
-        let at = format!("idn/{}/v/{}", m.topic, crate::updates::UPDATE_VALUE);
+        let at = idn_mqtt::topic::value(&m.topic, crate::updates::UPDATE_VALUE);
         self.0
             .broker
             .retained_under(std::slice::from_ref(&at))

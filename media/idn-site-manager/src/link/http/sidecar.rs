@@ -293,7 +293,7 @@ pub(super) async fn health(State(app): State<App>, h: HeaderMap) -> Response {
     if let Err(e) = require(&app, &h, link_needs("GET", "health")) {
         return e;
     }
-    match blocking(&app.sm, |sm| Ok(sm.health())).await {
+    match app.sm.health_soon().await {
         Ok(v) => Json(v).into_response(),
         Err(e) => fail(e),
     }

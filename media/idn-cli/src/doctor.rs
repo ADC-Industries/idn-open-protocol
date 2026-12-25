@@ -27,7 +27,7 @@ pub fn main() {
     let mut args = idn_open_protocol::cli::Args::new(
         "usage: idn doctor [--seconds N] [--iface IPV4] [--server HOST[:PORT]] [--no-node] [--test \"HOST (source)\"]... [--test-all]\n\
          \x20                 [--only GROUP[,GROUP…]] [--json]\n\
-         \x20                 [--passphrase TEXT | env IDN_PASSPHRASE] (test encrypted media too)\n\
+         \x20                 [--passphrase TEXT|-|@FILE | env IDN_PASSPHRASE] (test encrypted media too)\n\
          \x20                 [--site-manager URL [--insecure]] (the off-site checks; its API key in env IDN_API_KEY)\n\
          groups: network, node, clock, firewall, shared_network, discovery, off_site, media",
     );

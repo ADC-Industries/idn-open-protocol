@@ -1,0 +1,132 @@
+//! The frame's sound: made for the frame, held with it while the GPU's pipeline has its
+//! picture, and sent to the program and the mixes.
+
+use super::*;
+use idn_open_protocol::api::AudioOptions;
+
+/// One frame's sound, as it goes out with the picture that came out this frame.
+pub(super) struct FrameSound {
+    /// The samples this frame carries.
+    pub(super) n: usize,
+    /// The program's sound (none for the first frame out of the GPU's pipeline).
+    pub(super) audio: Option<AudioBlock>,
+    /// The stamps (timecode, timestamp) of the picture going out.
+    pub(super) stamps: (i64, i64),
+    /// How much earlier than the picture the sound is stamped (100 ns).
+    pub(super) offset: i64,
+    /// This frame's own stamps and offset (pipelined, `stamps` and `offset` are the held
+    /// frame's): the mixes, the ISO taps and the mixes' own feeds are made now.
+    pub(super) now: ((i64, i64), i64),
+    /// The sound of each mix with a feed of its own.
+    pub(super) mix_sound: BTreeMap<u32, AudioBlock>,
+    /// The sound held for a frame the GPU's pipeline lost (it failed), with its stamps and
+    /// offset: sent before this frame's.
+    pub(super) lost: Option<(AudioBlock, (i64, i64), i64)>,
+}
+
+impl Clock {
+    /// This frame's share of the program's sound (and the mixes' and the monitor's),
+    /// stamped `stamps`. Pipelined, the frame that came out is the last one: so is its
+    /// sound, held a frame.
+    pub(super) fn frame_sound(
+        &mut self,
+        sh: &Shared,
+        s: &State,
+        inputs: &BTreeMap<u32, Arc<Slot>>,
+        scene_defs: &BTreeMap<u32, Vec<crate::scene::Item>>,
+        stamps: (i64, i64),
+        pipelined: bool,
+    ) -> FrameSound {
+        let n =
+            (sh.rate() as u64 * (self.k + 1) * self.den / self.num - self.samples_sent) as usize;
+        self.samples_sent += n as u64;
+        let Sound {
+            channels,
+            offset,
+            mix_sound,
+        } = self.sound.frame(sh, s, inputs, scene_defs, n, stamps);
+        let audio = AudioBlock::new(sh.rate(), channels);
+        let now = (stamps, offset);
+        // Pipelined, the frame that came out is the last one: so is its sound.
+        let (audio, stamps, offset, lost) = if pipelined {
+            match self.held_audio.replace((audio, stamps.0, stamps.1, offset)) {
+                Some((a, tc, ts, off)) => (Some(a), (tc, ts), off, None),
+                None => (None, stamps, 0, None),
+            }
+        } else {
+            // The pipeline given up (the GPU failed): the sound held for its lost frame
+            // goes first, with its own stamps (a frame's sound was never sent).
+            let lost = self
+                .held_audio
+                .take()
+                .map(|(a, tc, ts, off)| (a, (tc, ts), off));
+            (Some(audio), stamps, offset, lost)
+        };
+        FrameSound {
+            n,
+            audio,
+            stamps,
+            offset,
+            now,
+            mix_sound,
+            lost,
+        }
+    }
+}
+
+/// Lanes an earlier run of this clock made (it restarted after a panic) dropped: this
+/// run knows only its own, and an input left with one went on being mixed into the
+/// program (and the monitor) for good. The Preview output's too:
+/// a new run's preview follows only its own.
+pub(in crate::engine) fn drop_earlier_lanes(sh: &Shared) {
+    for slot in sh.inputs.lock_ok().values() {
+        *slot.sound.lane.lock_ok() = None;
+        *slot.sound.monitor_lane.lock_ok() = None;
+        *slot.sound.preview_lane.lock_ok() = None;
+    }
+}
+
+/// The frame's sound sent: to each mix (its own feed, or the program's) and the program,
+/// stamped with its own time plus `offset`. The mixes with a feed of their own (in
+/// `mix_sound`) are stamped with `fed`, this frame's stamps and offset (made now, as their
+/// pictures are); without it they are left out: theirs went with this frame already.
+pub(super) fn send_audio(
+    sh: &Shared,
+    audio: Option<AudioBlock>,
+    mix_sound: &BTreeMap<u32, AudioBlock>,
+    stamps: (i64, i64),
+    offset: i64,
+    fed: Option<((i64, i64), i64)>,
+) {
+    if let Some(a) = audio {
+        // The mixes carry the stream's sound too, or their own feed (§S.26).
+        let outs: Vec<(u32, Arc<Output>)> = sh
+            .outs
+            .mix_outs
+            .lock_ok()
+            .iter()
+            .map(|(id, o)| (*id, o.clone()))
+            .collect();
+        let opts = AudioOptions {
+            timecode: Some(stamps.0 + offset),
+            timestamp: Some(stamps.1 + offset),
+            ..Default::default()
+        };
+        for (id, o) in &outs {
+            let (block, opts) = match (mix_sound.get(id), fed) {
+                (Some(own), Some((at, off))) => (
+                    own.clone(),
+                    AudioOptions {
+                        timecode: Some(at.0 + off),
+                        timestamp: Some(at.1 + off),
+                        ..Default::default()
+                    },
+                ),
+                (Some(_), None) => continue,
+                (None, _) => (a.clone(), opts.clone()),
+            };
+            let _ = o.send_audio(block, opts);
+        }
+        let _ = sh.outs.program_out.send_audio(a, opts);
+    }
+}

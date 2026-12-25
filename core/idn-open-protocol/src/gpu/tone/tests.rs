@@ -264,3 +264,66 @@ fn tone_map_bench() {
         );
     }
 }
+
+/// The numbers the shader is given for a BT.2020 limited-range picture, worked out by hand
+/// (no GPU needed).
+#[test]
+fn the_shader_is_given_the_standards_terms() {
+    let plane = |offset, width| PlaneAt {
+        offset,
+        row_bytes: 256,
+        width,
+        height: 2,
+    };
+    let bytes = job_bytes(
+        &[plane(0, 8), plane(512, 4), plane(1024, 4)],
+        (8, 2),
+        256,
+        &ColorConfig {
+            matrix: Matrix::Bt2020,
+            transfer: Transfer::Hlg,
+            primaries: Primaries::Bt2020,
+            sdr_white_nits: 203.0,
+            ..Default::default()
+        },
+    );
+    let words: Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(
+        words[..16],
+        [0, 512, 1024, 64, 256, 256, 256, 4, 8, 2, 2, 1, 2, 1, 1, 0]
+    );
+    let want = [
+        // 1/219, the offset, Cr→R, Cb→G; Cr→G, Cb→B, the white.
+        0.00456621,
+        16.0,
+        0.006583036,
+        -0.000734612,
+        -0.002550684,
+        0.008399107,
+        203.0,
+        0.0,
+        // BT.2020 → BT.709.
+        3401.0 / 2048.0,
+        -1204.0 / 2048.0,
+        -149.0 / 2048.0,
+        0.0,
+        -255.0 / 2048.0,
+        2320.0 / 2048.0,
+        -17.0 / 2048.0,
+        0.0,
+        -37.0 / 2048.0,
+        -206.0 / 2048.0,
+        2291.0 / 2048.0,
+        0.0,
+    ];
+    assert_eq!(words.len(), 16 + want.len());
+    for (k, (w, want)) in words[16..].iter().zip(want).enumerate() {
+        let got = f32::from_bits(*w);
+        assert!((got - want).abs() < 1e-7, "number {k}: {got}, not {want}");
+    }
+}

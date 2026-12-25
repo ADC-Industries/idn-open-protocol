@@ -40,6 +40,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// A screen's saved settings, when their files were looked for, and what they resolved to.
+type Resolved = (Settings, Instant, Settings);
+
 /// A thumbnail as it came back: when, and the JPEG or why not.
 type Thumb = (Instant, Result<Vec<u8>, String>);
 
@@ -146,8 +149,8 @@ struct Running {
     /// What it was last sent: the feed, the settings (files resolved).
     sent_feed: Option<String>,
     sent_settings: Option<Settings>,
-    /// The saved settings last resolved, when, and what they resolved to.
-    resolved: Option<(Settings, Instant, Settings)>,
+    /// The saved settings last resolved.
+    resolved: Option<Resolved>,
     /// Its screen and GPU once its window is up.
     ready: Option<(ScreenInfo, String)>,
     status: Option<Status>,
@@ -265,6 +268,24 @@ impl Inner {
             .unwrap_or(RESTART_AFTER)
     }
 
+    /// Whether `screen`'s process, not running, still waits before it is started again.
+    fn waits(&self, screen: &str, now: Instant) -> bool {
+        self.failed
+            .get(screen)
+            .is_some_and(|(t, _)| now.duration_since(*t) < self.restart_wait(screen))
+    }
+
+    /// Whether `screen` is to have a process: a feed, identify, the test pattern, or the
+    /// fallback when idle.
+    fn wanted(&self, screen: &str) -> bool {
+        self.identify.contains_key(screen)
+            || self.test.contains_key(screen)
+            || self
+                .saved
+                .get(screen)
+                .is_some_and(|s| !s.feed.is_empty() || s.settings.idle == Idle::Fallback)
+    }
+
     /// `screen`'s process stopped or couldn't start (`why`) at `now`: kept as failed, and
     /// its next start after a wait that grows while it keeps failing; said once for each
     /// longer wait.
@@ -328,6 +349,9 @@ pub struct Service {
     /// The failure events to the Site Manager's log through the Node (idn-node.md §N.41),
     /// rate-limited; its sink set by whoever runs the service.
     pub log: idn_web::problems::LogForward,
+    /// Called before each look for a logo's or slideshow's files on the disk.
+    #[cfg(test)]
+    on_look: Mutex<Option<tests::OnLook>>,
 }
 
 /// `logo.png`, `logo.jpg` or `logo.jpeg` in `dir`, if there.
@@ -385,6 +409,8 @@ impl Service {
             stop: AtomicBool::new(false),
             tv_soon: Mutex::default(),
             log: Default::default(),
+            #[cfg(test)]
+            on_look: Mutex::default(),
         })
     }
 
@@ -516,11 +542,13 @@ impl Service {
 
     /// `path` if it is inside the state folder or the media folder (a logo or a slide:
     /// no other file of this machine may be shown, or read back as a thumbnail).
+    /// (Looks at the disk: never with `inner` held.)
     /// A logo is a file, a slideshow a folder: either is taken (
     /// the shared check, `idn_common::fsutil`). Relative paths are in the
     /// media folder (the state folder without one).
     fn allowed(&self, path: &str) -> Result<PathBuf, String> {
         use idn_common::fsutil::{dir_inside, file_inside};
+        self.looking();
         let base = self.media.as_deref().unwrap_or(&self.dir);
         let given = Path::new(path.trim());
         let roots: Vec<PathBuf> = [Some(self.dir.clone()), self.media.clone()]
@@ -551,9 +579,21 @@ impl Service {
         ))
     }
 
+    /// Tells the tests that the disk is about to be looked at.
+    fn looking(&self) {
+        #[cfg(test)]
+        {
+            let look = self.on_look.lock_ok().clone();
+            if let Some(look) = look {
+                look();
+            }
+        }
+    }
+
     /// The settings as the screen's process gets them: the logo (or the site's) and the
-    /// slideshow's folder as full paths.
+    /// slideshow's folder as full paths. (Looks at the disk: never with `inner` held.)
     fn resolved(&self, s: &Settings) -> Settings {
+        self.looking();
         let mut s = s.clone();
         // (The TV's adapter is the service's: not the process's.)
         s.cec.clear();
@@ -654,10 +694,46 @@ impl Service {
         }
     }
 
+    /// The settings of the screens that have or are to have a process, resolved where they
+    /// changed or [`RESOLVE_EVERY`] is over, by screen. The files are looked for outside the
+    /// lock: a media folder on a share that stopped answering held up every command and
+    /// the state.
+    fn resolve_due(&self) -> BTreeMap<String, Resolved> {
+        let due: Vec<(String, Settings)> = {
+            let g = self.inner.lock_ok();
+            let now = Instant::now();
+            g.screens
+                .iter()
+                .filter(|s| g.wanted(&s.name))
+                .filter_map(|s| {
+                    let given = g
+                        .saved
+                        .get(&s.name)
+                        .map(|x| x.settings.clone())
+                        .unwrap_or_default();
+                    let due = match g.running.get(&s.name) {
+                        Some(r) => r.resolved.as_ref().is_none_or(|(was, at, _)| {
+                            *was != given || now.duration_since(*at) >= RESOLVE_EVERY
+                        }),
+                        None => !g.waits(&s.name, now),
+                    };
+                    due.then(|| (s.name.clone(), given))
+                })
+                .collect()
+        };
+        due.into_iter()
+            .map(|(name, given)| {
+                let out = self.resolved(&given);
+                (name, (given, Instant::now(), out))
+            })
+            .collect()
+    }
+
     /// Brings the screens' processes in line with what is wanted, and takes in what they
     /// said.
     pub fn tend(&self) {
         self.relist();
+        let mut looked = self.resolve_due();
         let mut g = self.inner.lock_ok();
         let g = &mut *g;
         let now = Instant::now();
@@ -693,12 +769,7 @@ impl Service {
         let screens = g.screens.clone();
         for s in &screens {
             let saved = g.saved.get(&s.name).cloned().unwrap_or_default();
-            // A feed, identify, the test pattern, or the fallback when idle.
-            let want = !saved.feed.is_empty()
-                || g.identify.contains_key(&s.name)
-                || g.test.contains_key(&s.name)
-                || (g.saved.contains_key(&s.name) && saved.settings.idle == Idle::Fallback);
-            if !want {
+            if !g.wanted(&s.name) {
                 let ran = g.running.remove(&s.name).is_some();
                 if ran {
                     g.last.remove(&s.name);
@@ -714,12 +785,11 @@ impl Service {
                 }
                 continue;
             }
+            let looked = looked.remove(&s.name);
             if !g.running.contains_key(&s.name) {
-                let wait = g.restart_wait(&s.name);
-                if g.failed
-                    .get(&s.name)
-                    .is_some_and(|(t, _)| now.duration_since(*t) < wait)
-                {
+                // (Wanted, or its settings changed, since they were resolved: at the next
+                // look, which has them.)
+                if g.waits(&s.name, now) || looked.as_ref().is_none_or(|l| l.0 != saved.settings) {
                     continue;
                 }
                 match self.driver.start(s) {
@@ -752,14 +822,15 @@ impl Service {
             let Some(r) = g.running.get_mut(&s.name) else {
                 continue;
             };
-            let fresh = r.resolved.as_ref().is_some_and(|(given, at, _)| {
-                *given == saved.settings && now.duration_since(*at) < RESOLVE_EVERY
-            });
-            if !fresh {
-                let out = self.resolved(&saved.settings);
-                r.resolved = Some((saved.settings.clone(), now, out));
+            if looked.is_some() {
+                r.resolved = looked;
             }
-            let Some((_, _, resolved)) = &r.resolved else {
+            // (Changed since they were resolved: sent at the next look.)
+            let Some((_, _, resolved)) = r
+                .resolved
+                .as_ref()
+                .filter(|(given, _, _)| *given == saved.settings)
+            else {
                 continue;
             };
             // Settings first (the sound card, the wall's sync group), then the feed.

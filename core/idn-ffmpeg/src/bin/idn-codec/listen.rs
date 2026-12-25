@@ -15,7 +15,13 @@ pub(super) fn listen(mut args: idn_open_protocol::cli::Args) {
             "--port" => port = args.value("--port"),
             "--title" => cfg.title = Some(args.value("--title")),
             "--kbps" => cfg.listen_kbps = Some(args.value("--kbps")),
-            "--password" => cfg.password = Some(args.value("--password")),
+            "--password" => {
+                let v: String = args.value("--password");
+                cfg.password = Some(
+                    idn_common::secret::from_argument(&v)
+                        .unwrap_or_else(|e| args.fail(&format!("--password: {e}"))),
+                );
+            }
             "--discovery-server" => cfg.discovery_server = Some(args.value("--discovery-server")),
             "--seconds" => secs = args.value("--seconds"),
             "--no-node" => no_node = true,

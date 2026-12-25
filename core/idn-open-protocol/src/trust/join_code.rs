@@ -63,7 +63,7 @@ pub const CODES_FILE: &str = "join_codes.tsv";
 
 /// A code just issued (`POST /api/v1/join_code`): shown to the operator once, then only
 /// its expiry and tries are listed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IssuedCode {
     /// Its id, as [`JoinCodeInfo::id`].
     pub id: u64,
@@ -71,6 +71,23 @@ pub struct IssuedCode {
     pub code: String,
     /// When it expires, Unix seconds.
     pub expires: u64,
+}
+
+impl std::fmt::Debug for IssuedCode {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            id,
+            code: _,
+            expires,
+        } = self;
+        f.debug_struct("IssuedCode")
+            .field("id", id)
+            .field("code", &idn_common::secret::Hidden)
+            .field("expires", expires)
+            .finish()
+    }
 }
 
 /// A code waiting to be typed, as listed: not the code itself.

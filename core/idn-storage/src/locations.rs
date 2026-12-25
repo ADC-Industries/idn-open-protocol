@@ -6,13 +6,15 @@
 use crate::location::{Location, is_guest, overlaid, remote_changed, set_scope};
 use crate::{Scope, Sealed};
 use idn_common::code::Code;
+use idn_common::fsutil::{Saved, read_saved};
 use idn_common::sync::LockOk as _;
 use idn_rclone::Allowed;
 use idn_rclone::place::{Trouble, told};
 use serde_json::{Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// The list's file.
 pub const FILE: &str = "storage-locations.json";
@@ -64,56 +66,118 @@ pub struct Locations {
     changed: Mutex<Vec<Changed>>,
 }
 
-#[derive(Default)]
 struct State {
     list: Vec<Listed>,
     generation: u64,
+    /// The file is there and couldn't be read, when last tried: the list isn't known (empty
+    /// here), and nothing is saved over it.
+    unread: Option<Instant>,
+}
+
+/// How long after a file that couldn't be read a look at the list tries it again.
+const READ_AGAIN: Duration = Duration::from_secs(5);
+
+/// The list in the state folder `dir`; a damaged file is set aside, and none known. The
+/// error: the file can't be read now, and stays as it is.
+fn read_list(dir: &Path) -> Result<Vec<Listed>, String> {
+    let path = dir.join(FILE);
+    let saved = match read_saved(&path, |b| serde_json::from_slice::<Value>(b).ok()) {
+        Saved::Read(v) => v.unwrap_or_default(),
+        Saved::Unread(e) => return Err(e),
+        Saved::Damaged(e) => {
+            idn_open_protocol::log::log(&format!("storage locations: {e}: none known"));
+            Value::Null
+        }
+    };
+    let entries = saved["locations"].as_array().cloned().unwrap_or_default();
+    // (The key is made by the first sealing, not by a look at an empty list.)
+    let key = match entries.is_empty() {
+        true => Err(String::new()),
+        false => Sealed::new(dir).map_err(|e| e.to_string()),
+    };
+    Ok(entries.iter().filter_map(|v| read_entry(v, &key)).collect())
+}
+
+impl State {
+    /// The file that couldn't be read tried again, its list taken up when it can.
+    fn read_again(&mut self, dir: &Path) -> Result<(), String> {
+        if self.unread.is_none() {
+            return Ok(());
+        }
+        match read_list(dir) {
+            Ok(list) => {
+                self.list = list;
+                self.generation += 1;
+                self.unread = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.unread = Some(Instant::now());
+                Err(e)
+            }
+        }
+    }
 }
 
 impl Locations {
     /// The list kept in the state folder `dir` (empty when there is none yet: nothing is
-    /// made there before the first is added).
+    /// made there before the first is added). A file that can't be read now stays as it is:
+    /// none are known until it can (looks at the list try it again), and a change is refused.
     pub fn load(dir: &Path) -> Locations {
-        let saved = idn_common::fsutil::load_json::<Value>(&dir.join(FILE)).unwrap_or_else(|e| {
-            idn_open_protocol::log::log(&format!("storage locations: {e}: none known"));
-            None
-        });
-        let saved = saved.unwrap_or_default();
-        let entries = saved["locations"].as_array().cloned().unwrap_or_default();
-        // (The key is made by the first sealing, not by a look at an empty list.)
-        let key = match entries.is_empty() {
-            true => Err(String::new()),
-            false => Sealed::new(dir).map_err(|e| e.to_string()),
+        let (list, unread) = match read_list(dir) {
+            Ok(list) => (list, None),
+            Err(e) => {
+                idn_open_protocol::log::log(&format!(
+                    "storage locations: {e}: none known until it can be read"
+                ));
+                (Vec::new(), Some(Instant::now()))
+            }
         };
-        let list = entries.iter().filter_map(|v| read_entry(v, &key)).collect();
         Locations {
             dir: dir.to_owned(),
             state: Mutex::new(State {
                 list,
                 generation: 0,
+                unread,
             }),
             changed: Mutex::new(Vec::new()),
         }
     }
 
+    /// The list to look at; a file that couldn't be read is tried again now and then, and
+    /// its list, taken up, told of as a change.
+    fn look(&self) -> MutexGuard<'_, State> {
+        let mut st = self.state.lock_ok();
+        // (A failure was said when it was loaded.)
+        if st.unread.is_some_and(|t| t.elapsed() >= READ_AGAIN) && st.read_again(&self.dir).is_ok()
+        {
+            // (Not on this thread: who only looks may hold what a callback waits for.)
+            let told = self.changed.lock_ok().clone();
+            let started = std::thread::Builder::new()
+                .name("idn-storage-told".into())
+                .spawn(move || told.iter().for_each(|f| f()));
+            if let Err(e) = started {
+                idn_open_protocol::log::log(&format!(
+                    "storage locations: read again, but nobody could be told: {e}"
+                ));
+            }
+        }
+        st
+    }
+
     /// All of them, in the order they were added.
     pub fn list(&self) -> Vec<Listed> {
-        self.state.lock_ok().list.clone()
+        self.look().list.clone()
     }
 
     /// Whether there are none.
     pub fn is_empty(&self) -> bool {
-        self.state.lock_ok().list.is_empty()
+        self.look().list.is_empty()
     }
 
     /// The one with id `id`, listed.
     pub fn listed(&self, id: &str) -> Option<Listed> {
-        self.state
-            .lock_ok()
-            .list
-            .iter()
-            .find(|l| l.id == id)
-            .cloned()
+        self.look().list.iter().find(|l| l.id == id).cloned()
     }
 
     /// The location `id` with its sign-in. The error: there is none
@@ -128,11 +192,12 @@ impl Locations {
     /// Counts the changes of the list: a user that kept the number it opened with sees that
     /// it is to open again ([`crate::Opened::stale`] looks at its own location only).
     pub fn generation(&self) -> u64 {
-        self.state.lock_ok().generation
+        self.look().generation
     }
 
-    /// `f` called after every change of the list (on the thread that made it, with nothing
-    /// locked).
+    /// `f` called after every change of the list, with nothing of it locked: on the thread
+    /// that made the change, or on one of its own when a list that couldn't be read is known
+    /// again.
     pub fn on_change(&self, f: impl Fn() + Send + Sync + 'static) {
         self.changed.lock_ok().push(Arc::new(f));
     }
@@ -273,21 +338,40 @@ impl Locations {
     /// The list changed by `f` (`false` from it: not after all), saved, then told of. On an
     /// error it is as it was.
     fn edit(&self, f: impl FnOnce(&mut Vec<Listed>) -> io::Result<bool>) -> io::Result<()> {
-        {
+        let (taken_up, edited) = {
             let mut st = self.state.lock_ok();
-            let mut list = st.list.clone();
-            if !f(&mut list)? {
-                return Ok(());
+            let unread = st.unread.is_some();
+            st.read_again(&self.dir).map_err(|e| {
+                Code::Busy.io(format_args!(
+                    "the storage locations can't be read now, so nothing is changed: {e}"
+                ))
+            })?;
+            (unread, self.edit_in(&mut st, f))
+        };
+        // (Known again is a change too, whatever became of this one.)
+        if taken_up || matches!(edited, Ok(true)) {
+            let told: Vec<Changed> = self.changed.lock_ok().clone();
+            for f in told {
+                f();
             }
-            self.save(&list, &st.list)?;
-            st.list = list;
-            st.generation += 1;
         }
-        let told: Vec<Changed> = self.changed.lock_ok().clone();
-        for f in told {
-            f();
+        edited.map(|_| ())
+    }
+
+    /// The list of `st` changed by `f` and saved; whether it was.
+    fn edit_in(
+        &self,
+        st: &mut State,
+        f: impl FnOnce(&mut Vec<Listed>) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        let mut list = st.list.clone();
+        if !f(&mut list)? {
+            return Ok(false);
         }
-        Ok(())
+        self.save(&list, &st.list)?;
+        st.list = list;
+        st.generation += 1;
+        Ok(true)
     }
 
     /// `list` written; one that can't be opened keeps the sealed text the file has for it.
@@ -486,6 +570,62 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert!(Locations::load(&d).is_empty());
+    }
+
+    /// A list that can't be read (a folder where its file is) is not saved over, and is
+    /// taken up once it can be.
+    #[test]
+    fn a_list_that_cant_be_read_is_not_saved_over() {
+        let d = TempDir::new("locations-unread");
+        let (a, b) = (store("Store"), store("Other"));
+        Locations::load(&d).add(a.clone()).unwrap();
+        let (file, away) = (d.join(FILE), d.join("away"));
+        std::fs::rename(&file, &away).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let l = Locations::load(&d);
+        assert!(l.is_empty());
+        let e = l.add(b.clone()).unwrap_err();
+        assert_eq!(crate::code_of(&e), Code::Busy, "{e}");
+        assert!(file.is_dir());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&away, &file).unwrap();
+        l.add(b.clone()).unwrap();
+        let l = Locations::load(&d);
+        assert!(l.get(&a.id).is_ok() && l.get(&b.id).is_ok());
+    }
+
+    /// A list that couldn't be read and can be again is told of like a change: found so by a
+    /// look (its caller holding what the callback waits for), or by a change that is refused.
+    #[test]
+    fn a_list_that_can_be_read_again_is_told_of() {
+        let d = TempDir::new("locations-read-again");
+        let a = store("Store");
+        Locations::load(&d).add(a.clone()).unwrap();
+        let (file, away) = (d.join(FILE), d.join("away"));
+        for by_look in [true, false] {
+            std::fs::rename(&file, &away).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            let l = Locations::load(&d);
+            let held = Arc::new(Mutex::new(0));
+            let n = held.clone();
+            l.on_change(move || *n.lock_ok() += 1);
+            std::fs::remove_dir(&file).unwrap();
+            std::fs::rename(&away, &file).unwrap();
+            if by_look {
+                let n = held.lock_ok();
+                l.state.lock_ok().unread = Instant::now().checked_sub(READ_AGAIN);
+                assert!(l.get(&a.id).is_ok());
+                assert_eq!(*n, 0);
+            } else {
+                let e = l.remove("loc-none", &[]).unwrap_err();
+                assert_eq!(crate::code_of(&e), Code::NotFound, "{e}");
+                assert_eq!(*held.lock_ok(), 1);
+            }
+            idn_common::testing::wait_for("the callback", Duration::from_secs(20), || {
+                *held.lock_ok() == 1
+            });
+            assert_eq!((l.generation(), l.list().len()), (1, 1));
+        }
     }
 
     #[test]

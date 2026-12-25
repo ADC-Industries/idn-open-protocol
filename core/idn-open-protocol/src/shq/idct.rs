@@ -573,7 +573,11 @@ mod tests {
                 total += 64;
             }
             assert!(off * 100 < total, "{off} of {total} off");
+        } else {
+            idn_common::testing::skip("avx2", "no AVX2 here");
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        idn_common::testing::skip("avx2", "not an x86-64 processor");
     }
 
     #[test]

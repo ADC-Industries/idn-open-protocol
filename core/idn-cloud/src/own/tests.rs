@@ -237,6 +237,23 @@ fn old_removed_days_are_deleted_newer_ones_kept() {
     let _ = std::fs::remove_dir_all(&dest);
 }
 
+/// A stop is asked for within an old day too, which the next time goes on with.
+#[test]
+fn an_old_days_removal_stops_when_told() {
+    let store = Store::default();
+    for n in 1..=3 {
+        store.files.lock().unwrap().insert(
+            format!("site/job/box/removed/2001-02-03/010203/{n}.txt"),
+            (b"x".to_vec(), 1),
+        );
+    }
+    let left = || store.files.lock().unwrap().len();
+    prune(&store, "site/job/box", 30, &|| left() < 3);
+    assert_eq!(left(), 2);
+    prune(&store, "site/job/box", 30, &|| false);
+    assert_eq!(left(), 0);
+}
+
 /// What cut-short runs of any machine left goes once old enough, in the copies alone.
 #[test]
 fn old_leftovers_of_every_copy_are_cleared_and_nothing_else() {
@@ -363,8 +380,15 @@ impl Place for Store {
         all.into_iter().try_for_each(each)
     }
 
-    fn folders(&self, _dir: &str) -> io::Result<Vec<String>> {
-        Ok(Vec::new())
+    fn folders(&self, dir: &str) -> io::Result<Vec<String>> {
+        let under = format!("{dir}/");
+        let files = self.files.lock().unwrap();
+        let names: BTreeSet<String> = files
+            .keys()
+            .filter_map(|k| k.strip_prefix(&under)?.split_once('/'))
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        Ok(names.into_iter().collect())
     }
 
     fn size(&self, path: &str) -> io::Result<Option<u64>> {
@@ -412,6 +436,20 @@ impl Place for Store {
             .lock()
             .unwrap()
             .retain(|k, _| !k.starts_with(&under));
+        Ok(())
+    }
+
+    /// (As a store does: one after the other.)
+    fn remove_all_unless(&self, dir: &str, stop: &dyn Fn() -> bool) -> io::Result<()> {
+        let under = format!("{dir}/");
+        let mut all: Vec<String> = self.files.lock().unwrap().keys().cloned().collect();
+        all.retain(|k| k.starts_with(&under));
+        for path in all {
+            if stop() {
+                return Err(idn_rclone::place::stopped());
+            }
+            self.remove(&path)?;
+        }
         Ok(())
     }
 

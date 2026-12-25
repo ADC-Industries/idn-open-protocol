@@ -532,9 +532,7 @@ pub fn run_as_service() -> io::Result<()> {
             let _ = stop_tx.send(());
         },
         move || {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
+            idn_common::runtime::Builder::workers(2)
                 .build()?
                 .block_on(crate::host::serve(
                     place,

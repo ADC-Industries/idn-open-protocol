@@ -87,9 +87,11 @@ Channels the app joined (`join`, or a `join` through `send_json`) are remembered
 the server answers `joined`: a session that has to start afresh (its resume window
 over: a site-token or program session the server no longer holds) joins them again
 before anything else, a held talk included (a join still waiting to go is sent once, in
-its turn). A join the server refuses (`error`, `what` "join") is not remembered; a
-channel the server takes the session out of (`left`), one no longer in the channel list
-(deleted), or one a resumed session no longer has (`hello`'s `joined`) is forgotten.
+its turn). A join the server refuses (`error`, `what` "join") is not remembered (one the
+library sent again on a fresh session and refused as `busy` or `too_many` is tried 4 times
+more, waiting longer each time); a channel the server takes the session out of (`left`),
+one no longer in the channel list (deleted), or one a resumed session no longer has
+(`hello`'s `joined`) is forgotten.
 
 ## App data
 
@@ -206,10 +208,11 @@ Events are JSON, `{"event": NAME, …}`: `connected` (`transport`), `reconnectin
 (`channel`, `talkers`: each `sid`, `name`, `key`, and in a dispatch line `conversation`
 and `conversation_name`), `talk` (`on`, `why`; `why` `busy` when half duplex refused the
 start, with the server's `busy` after it as `other`), `message`, `sos`, `error` (`what`,
-`error`), `closed` (`why`: the session ended for good, e.g. revoked), `data`
-(`topic`, `payload`: app data pushed), `data_answer` (`id`, and `status` and `payload` or
-`error` and `code`: a request's end), `other` (any other
-server message, whole). The string is valid during the callback only.
+`error`, `code`: the server's word for why, null for the library's own, `channel`: a
+refused join's, else null), `closed` (`why`: the session ended for good, e.g. revoked),
+`data` (`topic`, `payload`: app data pushed), `data_answer` (`id`, and `status` and
+`payload` or `error` and `code`: a request's end), `other` (any other server message,
+whole). The string is valid during the callback only.
 
 ## JNI (the app's wrapper)
 

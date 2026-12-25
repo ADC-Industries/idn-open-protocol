@@ -1,8 +1,18 @@
-//! The switcher's frame clock: each frame's program composed (on the GPU, or the CPU),
-//! sent, recorded, its sound mixed, and the monitor's picture made.
+//! The switcher's frame clock: each frame waited for, the state moved on, and its program
+//! composed (on the GPU, or the CPU). What goes out with the frame is beside it: its
+//! [`sound`], the pictures it [`send`]s, the [`multiview`]'s job and the [`monitor`]'s
+//! sound.
 
 use super::*;
-use idn_open_protocol::api::AudioOptions;
+
+mod monitor;
+mod multiview;
+mod send;
+mod sound;
+pub(super) use monitor::*;
+pub(super) use multiview::*;
+pub(super) use send::*;
+pub(super) use sound::*;
 
 pub(super) fn frame_clock(sh: &Arc<Shared>) {
     let mut clock = Clock::start(sh);
@@ -84,26 +94,6 @@ struct Clock {
     num: u64,
     den: u64,
     period: Duration,
-}
-
-/// One frame's sound, as it goes out with the picture that came out this frame.
-struct FrameSound {
-    /// The samples this frame carries.
-    n: usize,
-    /// The program's sound (none for the first frame out of the GPU's pipeline).
-    audio: Option<AudioBlock>,
-    /// The stamps (timecode, timestamp) of the picture going out.
-    stamps: (i64, i64),
-    /// How much earlier than the picture the sound is stamped (100 ns).
-    offset: i64,
-    /// This frame's own stamps and offset (pipelined, `stamps` and `offset` are the held
-    /// frame's): the mixes, the ISO taps and the mixes' own feeds are made now.
-    now: ((i64, i64), i64),
-    /// The sound of each mix with a feed of its own.
-    mix_sound: BTreeMap<u32, AudioBlock>,
-    /// The sound held for a frame the GPU's pipeline lost (it failed), with its stamps and
-    /// offset: sent before this frame's.
-    lost: Option<(AudioBlock, (i64, i64), i64)>,
 }
 
 impl Clock {
@@ -576,209 +566,6 @@ impl Clock {
         }
     }
 
-    /// This frame's share of the program's sound (and the mixes' and the monitor's),
-    /// stamped `stamps`. Pipelined, the frame that came out is the last one: so is its
-    /// sound, held a frame.
-    fn frame_sound(
-        &mut self,
-        sh: &Shared,
-        s: &State,
-        inputs: &BTreeMap<u32, Arc<Slot>>,
-        scene_defs: &BTreeMap<u32, Vec<crate::scene::Item>>,
-        stamps: (i64, i64),
-        pipelined: bool,
-    ) -> FrameSound {
-        let n =
-            (sh.rate() as u64 * (self.k + 1) * self.den / self.num - self.samples_sent) as usize;
-        self.samples_sent += n as u64;
-        let Sound {
-            channels,
-            offset,
-            mix_sound,
-        } = self.sound.frame(sh, s, inputs, scene_defs, n, stamps);
-        let audio = AudioBlock::new(sh.rate(), channels);
-        let now = (stamps, offset);
-        // Pipelined, the frame that came out is the last one: so is its sound.
-        let (audio, stamps, offset, lost) = if pipelined {
-            match self.held_audio.replace((audio, stamps.0, stamps.1, offset)) {
-                Some((a, tc, ts, off)) => (Some(a), (tc, ts), off, None),
-                None => (None, stamps, 0, None),
-            }
-        } else {
-            // The pipeline given up (the GPU failed): the sound held for its lost frame
-            // goes first, with its own stamps (a frame's sound was never sent).
-            let lost = self
-                .held_audio
-                .take()
-                .map(|(a, tc, ts, off)| (a, (tc, ts), off));
-            (Some(audio), stamps, offset, lost)
-        };
-        FrameSound {
-            n,
-            audio,
-            stamps,
-            offset,
-            now,
-            mix_sound,
-            lost,
-        }
-    }
-
-    /// The preview output's frame (§S.25), when there is one: `n` samples of sound.
-    fn send_preview(
-        &mut self,
-        sh: &Shared,
-        s: &State,
-        rs: &State,
-        inputs: &BTreeMap<u32, Arc<Slot>>,
-        scene_defs: &BTreeMap<u32, Vec<crate::scene::Item>>,
-        n: usize,
-    ) {
-        if let Some(po) = &sh.outs.preview_out {
-            // Its sound: the preview scene's loudest input's (§S.25).
-            let sound = s
-                .preview
-                .and_then(|p| sound_of(p, scene_defs, inputs).first().map(|h| h.0));
-            let pic = picker(
-                inputs,
-                &self.black,
-                self.w,
-                self.h,
-                crate::frame::Sampling::S422,
-            );
-            self.preview.frame(po, sh, rs, inputs, &pic, n, sound);
-        }
-    }
-
-    /// The multiview, about 15 times a second, while it's sent or looked at: a job for
-    /// its thread with the program `out` at its tile's size and this frame's `usage`
-    /// (its tally).
-    fn send_multiview(
-        &mut self,
-        sh: &Shared,
-        out: Option<&Composed>,
-        s: &State,
-        inputs: &BTreeMap<u32, Arc<Slot>>,
-        scene_defs: &Arc<BTreeMap<u32, Vec<crate::scene::Item>>>,
-        usage: &Arc<Usage>,
-    ) {
-        let (w, h) = (self.w, self.h);
-        // (As the multiview output's rate says.)
-        let every = u64::from(multiview_every(sh.cfg.fps));
-        let wanted = multiview_wanted(sh);
-        if let Some(out) = out
-            && wanted
-            && self.k.is_multiple_of(every)
-        {
-            // The program at its tile's size: on the GPU, shrunk there and read back (the
-            // whole 2160p program was read back every frame for it); else scaled
-            // here (the multiview's thread gets no 4K picture to copy). (Its largest
-            // program tile's; none: a small one, for the API's look at it.)
-            let layout = layout_of(sh, inputs);
-            let (tw, th) = layout
-                .iter()
-                .filter(|t| t.kind == crate::multiview::TileKind::Program)
-                .map(|t| crate::multiview::picture_size(t.pixels()))
-                .max_by_key(|(a, b)| a * b)
-                .unwrap_or((w / 4, h / 4));
-            let (tw, th) = (tw.max(2) & !1, th.max(1));
-            #[allow(unused_mut)]
-            let mut small = None;
-            // (Read back on the multiview's thread: waited for here, it lengthened the
-            // frame.)
-            #[cfg(feature = "gpu")]
-            if out.y().is_empty()
-                && let Some(g) = self.gpu.as_mut()
-                && let Some((pic, hand)) = g.program_small_on_gpu(tw, th)
-            {
-                small = Some(MultiviewProgram::OnGpu(pic, hand, (tw, th)));
-            }
-            if small.is_none() && !out.y().is_empty() {
-                small = Some(MultiviewProgram::Here(out.fitted(tw, th)));
-            }
-            if let Some(program) = small {
-                let _ = self.mv_jobs.try_send(MultiviewJob {
-                    state: s.clone(),
-                    inputs: inputs.clone(),
-                    scenes: scene_defs.clone(),
-                    usage: usage.clone(),
-                    layout,
-                    program: Some(program),
-                    size: (w, h),
-                });
-            }
-        }
-    }
-
-    /// The program's picture `out` sent (or recorded, or made HDR), stamped `stamps`, with
-    /// its closed captions.
-    fn send_program(&mut self, sh: &Shared, out: Composed, stamps: (i64, i64)) {
-        let (w, h) = (self.w, self.h);
-        // An HDR program composed on the GPU (P216, or P016 when written 4:2:0), taken
-        // before the program's 8-bit planes borrow the GPU below.
-        #[cfg(feature = "gpu")]
-        let hdr_from_gpu = if sh.outs.program_hdr.is_some() {
-            self.gpu.as_mut().and_then(|g| g.take_hdr())
-        } else {
-            None
-        };
-        #[cfg(not(feature = "gpu"))]
-        let hdr_from_gpu: Option<(Vec<u16>, bool)> = None;
-        // Composed on the GPU and still there: shared from there too (§E.27). Passed
-        // through as it came: uploaded once, while a receiver here takes it on the GPU.
-        // Left for the shared memory to read straight from the GPU's mapped memory.
-        #[cfg(feature = "gpu")]
-        let (on_gpu, ring) = match (&out, self.gpu.as_mut()) {
-            (Composed::Owned(_), Some(g)) => {
-                let g: &crate::gpu::Gpu = g;
-                (g.program_on_gpu(), g.read_pending().then_some(g))
-            }
-            (Composed::Shared(p), Some(g)) if sh.outs.program_out.wants_gpu_pictures() => {
-                (g.upload_program(p), None)
-            }
-            _ => (None, None),
-        };
-        // An HDR program's 8-bit planes stay 4:2:2 (made HDR from them on the CPU, when
-        // they are): its own chroma is the HDR picture's, taken down in 16 bits.
-        let hdr_420 = sh.outs.program_hdr.is_some().then_some(self.chroma.1);
-        let want = if self.chroma.1 && hdr_420.is_none() {
-            crate::frame::Sampling::S420
-        } else {
-            crate::frame::Sampling::S422
-        };
-        let (planes, sent) = program_planes(out, want, &mut self.pool, &mut self.shared_planes);
-        // 4:2:0 where 4:2:2 is wanted: composed on the GPU without its samples read back
-        // (none wanted them then), a receiver come since. That one frame isn't sent,
-        // rather than sent as written. (4:2:2 where 4:2:0 is
-        // wanted goes as it is: every receiver takes 4:2:2.)
-        if sent == crate::frame::Sampling::S420 && want == crate::frame::Sampling::S422 {
-            caption_next(sh, self.num, self.den);
-            return;
-        }
-        note_sent(
-            sh,
-            match hdr_420 {
-                Some(true) => crate::frame::Sampling::S420,
-                Some(false) => crate::frame::Sampling::S422,
-                None => sent,
-            },
-        );
-        // The GPU's copy only where it is laid out as sent: a frame written in the other
-        // chroma the frame before (pipelined), or a direct picture uploaded 4:2:2 and sent
-        // 4:2:0, goes from memory.
-        #[cfg(feature = "gpu")]
-        let on_gpu = on_gpu.filter(|(_, at)| at[1].height as usize == sent.chroma_height(h));
-        let mut f = planar(planes, w, h);
-        f.layout = sent.fourcc();
-        (f.timecode, f.timestamp) = (Some(stamps.0), Some(stamps.1));
-        caption_next(sh, self.num, self.den);
-        let hdr = (hdr_from_gpu, hdr_420 == Some(true));
-        #[cfg(feature = "gpu")]
-        send_program_picture(sh, f, (w, h), hdr, on_gpu, ring);
-        #[cfg(not(feature = "gpu"))]
-        send_program_picture(sh, f, (w, h), hdr);
-    }
-
     /// The inputs' picture rates, once a second.
     fn note_input_rates(&mut self, inputs: &BTreeMap<u32, Arc<Slot>>) {
         if self.fps_at.elapsed() >= Duration::from_secs(1) {
@@ -794,18 +581,6 @@ impl Clock {
             }
             self.fps_at = Instant::now();
         }
-    }
-}
-
-/// Lanes an earlier run of this clock made (it restarted after a panic) dropped: this
-/// run knows only its own, and an input left with one went on being mixed into the
-/// program (and the monitor) for good. The Preview output's too:
-/// a new run's preview follows only its own.
-pub(super) fn drop_earlier_lanes(sh: &Shared) {
-    for slot in sh.inputs.lock_ok().values() {
-        *slot.sound.lane.lock_ok() = None;
-        *slot.sound.monitor_lane.lock_ok() = None;
-        *slot.sound.preview_lane.lock_ok() = None;
     }
 }
 
@@ -859,18 +634,6 @@ fn spawn_scene_worker(sh: &Arc<Shared>, drawer: SceneDrawer) {
     {
         idn_open_protocol::log::log(&format!("switcher: no thread for scenes ({e})"));
     }
-}
-
-/// The multiview drawn on a thread of its own: its tiles (each input's newest picture
-/// scaled to its tile) took 30-140 ms of a 2160p frame on this one, the program's frames
-/// late meanwhile. One waiting at most: one that comes while it draws goes.
-fn spawn_multiview_worker(sh: &Arc<Shared>) -> std::sync::mpsc::SyncSender<MultiviewJob> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<MultiviewJob>(1);
-    let shared = Arc::downgrade(sh);
-    let _ = std::thread::Builder::new()
-        .name("idn-switcher-mv".into())
-        .spawn(move || multiview_worker(&shared, rx));
-    tx
 }
 
 /// The compositor's picture regions made now for the largest picture it takes (the
@@ -1001,58 +764,6 @@ fn resolve_buses(
     r
 }
 
-/// The frame's sound sent: to each mix (its own feed, or the program's) and the program,
-/// stamped with its own time plus `offset`. The mixes with a feed of their own (in
-/// `mix_sound`) are stamped with `fed`, this frame's stamps and offset (made now, as their
-/// pictures are); without it they are left out: theirs went with this frame already.
-fn send_audio(
-    sh: &Shared,
-    audio: Option<AudioBlock>,
-    mix_sound: &BTreeMap<u32, AudioBlock>,
-    stamps: (i64, i64),
-    offset: i64,
-    fed: Option<((i64, i64), i64)>,
-) {
-    if let Some(a) = audio {
-        // The mixes carry the stream's sound too, or their own feed (§S.26).
-        let outs: Vec<(u32, Arc<Output>)> = sh
-            .outs
-            .mix_outs
-            .lock_ok()
-            .iter()
-            .map(|(id, o)| (*id, o.clone()))
-            .collect();
-        let opts = AudioOptions {
-            timecode: Some(stamps.0 + offset),
-            timestamp: Some(stamps.1 + offset),
-            ..Default::default()
-        };
-        for (id, o) in &outs {
-            let (block, opts) = match (mix_sound.get(id), fed) {
-                (Some(own), Some((at, off))) => (
-                    own.clone(),
-                    AudioOptions {
-                        timecode: Some(at.0 + off),
-                        timestamp: Some(at.1 + off),
-                        ..Default::default()
-                    },
-                ),
-                (Some(_), None) => continue,
-                (None, _) => (a.clone(), opts.clone()),
-            };
-            let _ = o.send_audio(block, opts);
-        }
-        let _ = sh.outs.program_out.send_audio(a, opts);
-    }
-}
-
-/// The planes made from the program's last shared picture, with their chroma.
-pub(super) type SharedPlanes = Option<(
-    std::sync::Weak<Frame>,
-    crate::frame::Sampling,
-    Arc<Vec<Plane>>,
-)>;
-
 /// The GPU compositor's output chroma for this frame (§S.2a), from the mode and whether
 /// the program output takes 4:2:0 as it is (`chroma`): 4:2:0 written as 4:2:0 then, else
 /// written as 4:2:2 (the one up-conversion, made in the same pass and shared by all that
@@ -1065,151 +776,6 @@ pub(super) fn out_chroma_of(chroma: (crate::frame::Sampling, bool)) -> crate::gp
         (crate::frame::Sampling::S422, _) => OutChroma::S422,
         (crate::frame::Sampling::S420, true) => OutChroma::S420,
         (crate::frame::Sampling::S420, false) => OutChroma::S420As422,
-    }
-}
-
-/// The program's planes in chroma `want` (§S.2a), and the chroma they are in: a composed
-/// frame's handed over (kept in `pool` to be used again); a shared picture's shared with it
-/// (no copy) when it is laid out as `want`, else made once and kept in
-/// `shared_planes` while it is shown. A frame of the other chroma is converted (on the CPU
-/// path: a 4:2:2 composite averaged down to 4:2:0 once; on the GPU, a frame composed in
-/// 4:2:0 the frame before an output came to need 4:2:2: written twice up; a direct
-/// picture of the other chroma). A frame with no samples here (sizes only, read from the
-/// GPU later) goes in its own chroma.
-pub(super) fn program_planes(
-    out: Composed,
-    want: crate::frame::Sampling,
-    pool: &mut Vec<Arc<Vec<Plane>>>,
-    shared_planes: &mut SharedPlanes,
-) -> (Arc<Vec<Plane>>, crate::frame::Sampling) {
-    match out {
-        Composed::Owned(f) => {
-            let f = in_chroma(f, want);
-            let sampling = f.sampling;
-            (to_planes(f, pool), sampling)
-        }
-        Composed::Shared(f) => {
-            // Passed through as it is: its own planes, shared.
-            if let Some(p) = f.planes_shared(Some(want)) {
-                return (p, want);
-            }
-            match &*shared_planes {
-                // The same picture as last frame: the same planes.
-                Some((last, s, p))
-                    if *s == want && last.upgrade().is_some_and(|l| Arc::ptr_eq(&l, &f)) =>
-                {
-                    (p.clone(), *s)
-                }
-                _ => {
-                    // Converted once, straight into the planes; a picture without
-                    // its samples here made as a composed one is.
-                    let (p, sampling) = match f.planes_copied(Some(want)) {
-                        Some(p) => (Arc::new(p), want),
-                        None => {
-                            let pic = in_chroma((*f).clone(), want);
-                            let sampling = pic.sampling;
-                            (pic.into_shared_planes(), sampling)
-                        }
-                    };
-                    *shared_planes = Some((Arc::downgrade(&f), sampling, p.clone()));
-                    (p, sampling)
-                }
-            }
-        }
-    }
-}
-
-/// `f` in chroma `want`, where it has samples to convert; else as it is.
-fn in_chroma(f: Frame, want: crate::frame::Sampling) -> Frame {
-    // (A 4:2:0 picture as coefficients or on the GPU: its own rows for 4:2:0.)
-    let f = if f.deferred() { f.pixels_as(want) } else { f };
-    if f.sampling == want || !f.has_samples() {
-        return f;
-    }
-    match want {
-        crate::frame::Sampling::S420 => f.into_420(),
-        crate::frame::Sampling::S422 => f.into_422(),
-    }
-}
-
-/// Closed captions with this picture (§S.29), for the streams' encoders (a frame of
-/// `num`/`den` per second).
-fn caption_next(sh: &Shared, num: u64, den: u64) {
-    let mut c = sh.captions.lock_ok();
-    if c.on {
-        let after = c.clear_after;
-        let cc = c.captioner.next_frame(num as f64 / den as f64, after);
-        sh.outs.program_out.caption_next(cc);
-    }
-}
-
-/// The program's picture `f` (`size`) sent: an HDR program made HDR on its own thread
-/// (from the GPU's 16-bit picture in `hdr`, P216 or P016 (`true`), when there is one) and
-/// sent 4:2:0 when `hdr.1` says so; else sent from the GPU (`on_gpu`) or read back from it
-/// (`ring`) where it is still there, or from memory.
-fn send_program_picture(
-    sh: &Shared,
-    f: PlanarFrame,
-    size: (usize, usize),
-    (hdr_from_gpu, hdr_420): (Option<(Vec<u16>, bool)>, bool),
-    #[cfg(feature = "gpu")] on_gpu: Option<(&wgpu::Buffer, [idn_open_protocol::gpu::PlaneAt; 3])>,
-    #[cfg(feature = "gpu")] ring: Option<&crate::gpu::Gpu>,
-) {
-    let (w, h) = size;
-    // An HDR program: made HDR and sent on its own thread (the frame clock never
-    // waits for the conversion).
-    if let Some(hdr) = &sh.outs.program_hdr {
-        // Composed in HDR on the GPU: sent as it came back (P216 or P016), in the other
-        // layout only for the frame after the feed changed (pipelined).
-        if let Some((data, is_420)) = hdr_from_gpu {
-            sh.comp.hdr_path.store(1, Ordering::Relaxed);
-            hdr.send_hdr16(data, is_420, (w, h), (f.timecode, f.timestamp), hdr_420);
-        } else {
-            sh.comp.hdr_path.store(2, Ordering::Relaxed);
-            #[cfg(feature = "gpu")]
-            let f = match ring {
-                Some(g) if f.planes.first().is_some_and(|p| p.data.is_empty()) => {
-                    let mut f = f;
-                    let mut planes: Vec<Plane> = (*f.planes).clone();
-                    for p in &mut planes {
-                        p.data = vec![0; p.width * p.height];
-                    }
-                    let mut bufs: Vec<&mut [u8]> =
-                        planes.iter_mut().map(|p| &mut p.data[..]).collect();
-                    g.read_into(&mut bufs);
-                    f.planes = Arc::new(planes);
-                    f
-                }
-                _ => f,
-            };
-            #[cfg(feature = "gpu")]
-            let _ = on_gpu;
-            hdr.send(f, hdr_420);
-        }
-    } else {
-        // (A frame left on the GPU has planes with sizes only: sent so, or not at all.)
-        #[cfg(feature = "gpu")]
-        let _ = match (on_gpu, ring) {
-            (Some((buffer, from)), Some(g)) => {
-                sh.outs
-                    .program_out
-                    .send_planes_gpu_filled(f, buffer, &from, &mut |p| g.read_into(p))
-            }
-            (None, Some(g)) => sh
-                .outs
-                .program_out
-                .send_planes_filled(f, &mut |p| g.read_into(p)),
-            (on_gpu, None) => match on_gpu {
-                Some((buffer, from)) if f.planes.first().is_some_and(|p| p.data.is_empty()) => {
-                    sh.outs.program_out.send_planes_gpu_sizes(f, buffer, &from)
-                }
-                _ if f.planes.first().is_some_and(|p| p.data.is_empty()) => Ok(()),
-                Some((buffer, from)) => sh.outs.program_out.send_planes_gpu(f, buffer, &from),
-                None => sh.outs.program_out.send_planes(f),
-            },
-        };
-        #[cfg(not(feature = "gpu"))]
-        let _ = sh.outs.program_out.send_planes(f);
     }
 }
 
@@ -1235,164 +801,6 @@ fn note_frame_parts(
     took
 }
 
-/// ISO recording: each tapped input's newest picture, stamped as this program frame
-/// (`stamps`: its files line up with the program's), with its own sound since the last
-/// frame (at its own rate, else the program's, `program_rate`).
-pub(super) fn iso_frame(inputs: &BTreeMap<u32, Arc<Slot>>, stamps: (i64, i64), program_rate: u32) {
-    for slot in inputs.values() {
-        let mut iso = slot.rec.iso.lock_ok();
-        if iso.is_empty() {
-            continue;
-        }
-        let audio = std::mem::take(&mut *slot.rec.iso_audio.lock_ok());
-        // No picture yet: the recording starts with the first one, and so does its sound
-        // (kept until then, up to a second of older sound went with the first picture).
-        let Some(pic) = slot.pics.latest.lock_ok().clone() else {
-            continue;
-        };
-        let rate = match slot.rec.iso_rate.load(Ordering::Relaxed) {
-            0 => program_rate,
-            r => r,
-        };
-        // A tap that is behind skips the picture but not the sound: kept, it goes with
-        // the next one (it went with the picture: gaps in the ISO's sound and drift),
-        // up to 2 s.
-        iso.retain_mut(|(_, tx, carry)| {
-            let mut sound = std::mem::take(carry);
-            if sound.len() < audio.len() {
-                sound.resize(audio.len(), Vec::new());
-            }
-            for (c, a) in sound.iter_mut().zip(&audio) {
-                c.extend_from_slice(a);
-            }
-            match tx.try_send((pic.clone(), sound, rate, stamps.0, stamps.1)) {
-                Ok(()) => true,
-                Err(std::sync::mpsc::TrySendError::Full((_, mut sound, ..))) => {
-                    let most = rate as usize * 2;
-                    for c in &mut sound {
-                        let over = c.len().saturating_sub(most);
-                        c.drain(..over);
-                    }
-                    *carry = sound;
-                    true
-                }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
-            }
-        });
-    }
-}
-
-/// The monitor's share of a frame (§S.24): `stream` is the stream's sound as it goes out
-/// (`n` frames); `from` the inputs whose lanes feed the monitor now.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn monitor_frame(
-    sh: &Shared,
-    s: &State,
-    inputs: &BTreeMap<u32, Arc<Slot>>,
-    scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
-    stream: &[Vec<f32>],
-    n: usize,
-    from: &mut Vec<(u32, u32)>,
-) {
-    let m = &s.monitor;
-    let mut out = sh.monitor.monitor_out.lock_ok();
-    out.stream.add(stream);
-    #[cfg(feature = "card")]
-    let card = sh.monitor.monitor_card.lock_ok().as_ref().map(|c| c.lane());
-    #[cfg(not(feature = "card"))]
-    let card: Option<Arc<Lane>> = None;
-    let listening = out.listened.is_some_and(|t| t.elapsed() < LISTEN_KEEP);
-    let received = sh.monitor.monitor_net.receivers() > 0;
-    let active = card.is_some()
-        || listening
-        || received
-        || out.metered.is_some_and(|t| t.elapsed() < LISTEN_KEEP);
-    // The inputs heard instead of the stream (nobody listening or looking: none, no lanes).
-    let want: Vec<(u32, u32)> = if !active {
-        Vec::new()
-    } else if !m.solo.is_empty() {
-        soloed(&m.solo, scenes, inputs)
-    } else if m.preview {
-        // The inputs the preview's scene carries the sound of (§S.12).
-        s.preview
-            .map(|p| {
-                sound_of(p, scenes, inputs)
-                    .into_iter()
-                    .map(|h| h.0)
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    }
-    .into_iter()
-    .filter_map(|id| {
-        let slot = inputs.get(&id)?;
-        Some((id, sound_latency_ms(slot)))
-    })
-    .collect();
-    follow(
-        &sh.monitor.monitor_mixer,
-        inputs,
-        |sl| &sl.sound.monitor_lane,
-        want,
-        from,
-    );
-    if !active {
-        out.monitor.add::<Vec<f32>>(&[]);
-        return;
-    }
-    let solo_or_preview = !m.solo.is_empty() || m.preview;
-    let mut ch: Vec<Vec<f32>> = if solo_or_preview {
-        let mut buf = vec![0f32; n * 2];
-        sh.monitor.monitor_mixer.fill(&mut buf);
-        (0..2)
-            .map(|c| buf.iter().skip(c).step_by(2).copied().collect())
-            .collect()
-    } else {
-        stream.to_vec()
-    };
-    let g = if m.mute {
-        0.0
-    } else {
-        10f32.powf(m.volume_db / 20.0)
-    };
-    for c in &mut ch {
-        for v in c.iter_mut() {
-            *v *= g;
-        }
-    }
-    // (Shared from here: the monitor's network send copies nothing.)
-    let ch = idn_open_protocol::api::Samples::share(ch);
-    out.monitor.add(&ch);
-    if let Some(lane) = card {
-        lane.push(sh.rate(), &ch, &[(0, 0), (1, 1)]);
-    }
-    if received {
-        // Stamped with the frame's due moment, as the program's sound is (at the send's
-        // own moment its stamps stepped unevenly: 0.1 to 3.7 ms).
-        let _ = sh.monitor.monitor_net.send_audio(
-            AudioBlock::shared(sh.rate(), ch.clone()),
-            AudioOptions {
-                timestamp: idn_open_protocol::audio::block_due_said()
-                    .map(idn_open_protocol::api::timestamp_at),
-                ..AudioOptions::default()
-            },
-        );
-    }
-    if listening {
-        for i in 0..n {
-            for c in &ch {
-                out.ring.push_back((c[i].clamp(-1.0, 1.0) * 32767.0) as i16);
-            }
-        }
-        let extra = out.ring.len().saturating_sub(listen_ring(sh.rate()) * 2);
-        out.ring.drain(..extra);
-        out.end += n as u64;
-        sh.monitor.monitor_ready.notify_all();
-    }
-}
-
 /// A frame whose planes' memory is a set the library has finished with (none: new).
 // (Used by the GPU path only.)
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
@@ -1410,19 +818,6 @@ pub(super) fn recycled(pool: &mut Vec<Arc<Vec<Plane>>>) -> Frame {
         f.set_planes(y, cb, cr);
     }
     f
-}
-
-pub(super) fn planar(planes: Arc<Vec<Plane>>, w: usize, h: usize) -> PlanarFrame {
-    PlanarFrame {
-        layout: Fourcc::Shq2,
-        width: w,
-        height: h,
-        planes,
-        timestamp: None,
-        timecode: None,
-        audio: None,
-        coded: None,
-    }
 }
 
 pub(super) fn cpu_compose(
@@ -1573,70 +968,4 @@ pub(super) fn next_frame(
     let n = since / p.as_nanos() as u64 + 1;
     let due = start + Duration::from_nanos(p.as_nanos() as u64 * n);
     (due, due - lead, k + n)
-}
-
-/// What the multiview's thread draws from: the state, the inputs, the scenes, what is in
-/// use (its tally), the layout and the program at its tile's size, as the frame clock had
-/// them.
-pub(super) struct MultiviewJob {
-    pub(super) state: State,
-    pub(super) inputs: BTreeMap<u32, Arc<Slot>>,
-    pub(super) scenes: Arc<BTreeMap<u32, Vec<crate::scene::Item>>>,
-    /// The frame's usage: what is on air and on preview.
-    pub(super) usage: Arc<Usage>,
-    pub(super) layout: Vec<crate::multiview::TileSpec>,
-    /// Taken by the multiview's thread (moved into its tile, not copied).
-    program: Option<MultiviewProgram>,
-    size: (usize, usize),
-}
-
-/// The multiview's program picture: here, or shrunk on the GPU and still to be read back
-/// (its size).
-enum MultiviewProgram {
-    Here(Frame),
-    #[cfg(feature = "gpu")]
-    OnGpu(
-        idn_open_protocol::gpu::GpuPicture,
-        idn_open_protocol::gpu::GpuHandIn,
-        (usize, usize),
-    ),
-}
-
-/// Draws the multiview from each job (see `frame_clock`), until the switcher goes.
-fn multiview_worker(
-    shared: &std::sync::Weak<Shared>,
-    jobs: std::sync::mpsc::Receiver<MultiviewJob>,
-) {
-    let mut mv_preview: Option<PreviewTile> = None;
-    #[cfg(feature = "gpu")]
-    let down = idn_open_protocol::gpu::ReadBuffers::default();
-    // Shown for an empty bus: made again only for another size (a program-size picture
-    // was made for every job, 15 a second).
-    let mut black_kept: Option<Arc<Frame>> = None;
-    while let Ok(mut job) = jobs.recv() {
-        let Some(sh) = shared.upgrade() else { return };
-        let (w, h) = job.size;
-        let black = match black_kept.take() {
-            Some(b) if (b.width, b.height) == (w, h) => b,
-            _ => Arc::new(Frame::black(w, h)),
-        };
-        black_kept = Some(black.clone());
-        let program = match job.program.take() {
-            Some(MultiviewProgram::Here(f)) => f,
-            #[cfg(feature = "gpu")]
-            Some(MultiviewProgram::OnGpu(small, hand, (tw, th))) => {
-                match crate::gpu::read_small(&small, &hand, tw, th, &down) {
-                    Some(f) => f,
-                    None => continue,
-                }
-            }
-            None => continue,
-        };
-        let pic = |id: Option<u32>| -> Arc<Frame> {
-            id.and_then(|i| job.inputs.get(&i))
-                .and_then(|slot| fitted(slot, w, h))
-                .unwrap_or_else(|| black.clone())
-        };
-        multiview_frame(&sh, &job, Arc::new(program), &pic, &mut mv_preview);
-    }
 }

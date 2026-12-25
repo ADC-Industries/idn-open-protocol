@@ -1,7 +1,10 @@
 //! The switcher's media library: files, stills, playlists.
 
+use super::library::{Found, No, Own, on_this_machine};
 use super::*;
 use crate::engine::{TitlePicture, TitlePictures};
+use idn_common::code::{Code, Refusal};
+use idn_open_protocol::node::Refused;
 
 /// A file input's file, opened.
 #[cfg(feature = "ffmpeg")]
@@ -37,24 +40,112 @@ fn library_item<'a>(cat: &'a idn_library::Catalog, name: &str) -> Option<&'a idn
 }
 
 impl MediaFiles {
-    /// The site's library and its catalog, as found in the last 30 s, else again.
-    pub(super) fn library(
+    /// The site's library and its catalog, and when they were asked for: as found in the last
+    /// 30 s, else again; with `since` not from before then. With a copy at `local` a library
+    /// that was away at the last ask isn't waited for.
+    fn site_library(
         &self,
         node: &idn_open_protocol::node::Node,
-    ) -> std::io::Result<(Arc<idn_library::Library>, idn_library::Catalog)> {
-        let mut held = self.library.lock_ok();
-        if let Some((at, lib, cat)) = held.as_ref()
-            && at.elapsed() < Duration::from_secs(30)
-        {
-            return Ok((lib.clone(), cat.clone()));
+        since: Option<Instant>,
+        local: &std::path::Path,
+        gone: &dyn Fn() -> bool,
+    ) -> Result<(Found<idn_library::Library>, Instant), No> {
+        let member = node.enrollment().clone();
+        let ask = move |last: Option<Found<idn_library::Library>>| {
+            // (A newer catalog: from the library known already, while it answers.)
+            if let Some((lib, _)) = last
+                && let Ok(cat) = lib.catalog()
+            {
+                return Ok((lib, Arc::new(cat)));
+            }
+            let lib = idn_library::Library::find(member.clone(), Duration::from_secs(10))
+                .map_err(|e| e.to_string())?;
+            let cat = lib.catalog().map_err(|e| e.to_string())?;
+            Ok((Arc::new(lib), Arc::new(cat)))
+        };
+        self.library.site.get(since, local.is_file(), gone, ask)
+    }
+
+    /// What the library this machine's Node serves has for `item`, a `library:` name without
+    /// its beginning.
+    fn on_this_machine(&self, item: &str) -> Own {
+        use idn_open_protocol::xml::Element;
+        let Some(node) = self.node.get() else {
+            return Own::Nothing;
+        };
+        let Ok(media) = node.request(Element::new("media")) else {
+            return Own::Nothing;
+        };
+        let ask = |v: Value| -> Result<Value, Refusal> {
+            let r = node
+                .request(Element::new("library").with_attr("json", &v.to_string()))
+                .map_err(|e| match Refused::of(&e) {
+                    Some(r) => r.code.why(&r.text),
+                    None => Code::NotRunning.why(e),
+                })?;
+            serde_json::from_str(r.attr("json").unwrap_or("null"))
+                .map_err(|e| Code::Internal.why(e))
+        };
+        match media.attr("dir").filter(|d| !d.is_empty()) {
+            Some(dir) if media.attr("library") == Some("true") => {
+                on_this_machine(std::path::Path::new(dir), item, &ask)
+            }
+            _ => Own::Nothing,
         }
-        let lib = Arc::new(idn_library::Library::find(
-            node.enrollment().clone(),
-            Duration::from_secs(10),
-        )?);
-        let cat = lib.catalog()?;
-        *held = Some((std::time::Instant::now(), lib.clone(), cat.clone()));
-        Ok((lib, cat))
+    }
+
+    /// The site library's item `item` (`name`: as it was given) at `local` on this machine:
+    /// fetched (`fetch`) unless it is there with its size. `look` gives the library and its
+    /// catalog, and when they were asked for. While the library can't be reached, the copy at
+    /// `local` is used as it is; what the library has no item for is refused.
+    fn of_site<L>(
+        &self,
+        name: &str,
+        item: &str,
+        local: &std::path::Path,
+        gone: &(dyn Fn() -> bool + Sync),
+        look: &dyn Fn(Option<Instant>) -> Result<(Found<L>, Instant), No>,
+        fetch: &dyn Fn(&L, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let now = Instant::now();
+        let found = look(None).and_then(|(found, asked)| {
+            // (Not in a catalog from before: it may be there since. A file just put in the
+            // library was refused for up to 30 s.)
+            if asked < now && library_item(&found.1, item).is_none() {
+                return look(Some(now));
+            }
+            Ok((found, asked))
+        });
+        let (lib, cat) = match found {
+            Ok((found, _)) => found,
+            Err(No::Gone) => return Err(NOT_WAITED_FOR.into()),
+            Err(No::Failed(e)) => {
+                // (Whole: a fetch gives a file its name only once all of it came.)
+                if !local.is_file() {
+                    return Err(format!("{name}: the site's library: {e}"));
+                }
+                if self.library.copy_used(local) {
+                    idn_open_protocol::log::log(&format!(
+                        "switcher: {name}: the site's library can't be reached ({e}): the copy on this machine is used, it may be older than the library's"
+                    ));
+                }
+                return Ok(());
+            }
+        };
+        self.library.answered();
+        let it =
+            library_item(&cat, item).ok_or_else(|| format!("{name}: not in the site's library"))?;
+        let here = || std::fs::metadata(local).map(|m| m.len()).ok() == Some(it.size);
+        if !here() {
+            // (Fetched for another meanwhile: once is enough.)
+            let one = self.fetching.wait(local.to_owned(), usize::MAX, gone);
+            let _one = one.ok_or(NOT_WAITED_FOR)?;
+            if !here() {
+                fetch(&lib, &it.id)
+                    .map_err(|e| format!("{name}: fetching it from the library: {e}"))?;
+            }
+        }
+        Ok(())
     }
 
     /// The folders local files and folders may be in (§S.17a): the switcher's own, the
@@ -70,15 +161,16 @@ impl MediaFiles {
     /// on any machine with the file there; `library:FOLDER/FILE` (or `library:ID`) the site's
     /// media library's item, fetched into the media folder at the same place the first time (or
     /// when the library's copy has another size) and played from there, the network not
-    /// needed while it plays. A local path is checked again each time it is read (a link
-    /// made meanwhile can't lead out). (any full path, and
-    /// `file://` addresses, were read.)
+    /// needed while it plays; the copy there is used as it is while the library can't be
+    /// reached. An item of the library this machine's Node serves is played from where it
+    /// is. A local path is checked again each time it is read (a link made meanwhile can't
+    /// lead out). (any full path, and `file://` addresses, were read.)
     pub(super) fn resolve(&self, name: &str) -> Result<String, String> {
         self.resolve_until(name, &|| false)
     }
 
     /// [`resolve`](Self::resolve), a fetch from the library ended once `gone` says so.
-    fn resolve_until(
+    pub(super) fn resolve_until(
         &self,
         name: &str,
         gone: &(dyn Fn() -> bool + Sync),
@@ -90,26 +182,26 @@ impl MediaFiles {
         // (Checked before a library item is fetched there: a link in the media folder
         // can't send the download elsewhere.)
         let at = self.confined(name, &local)?;
-        if let (Some(id), Some(node)) = (item, self.node.get()) {
-            let (lib, cat) = self
-                .library(node)
-                .map_err(|e| format!("{name}: the site's library: {e}"))?;
-            let it = library_item(&cat, id)
-                .ok_or_else(|| format!("{name}: not in the site's library"))?;
-            let id = it.id.as_str();
-            let here = || std::fs::metadata(&local).map(|m| m.len()).ok() == Some(it.size);
-            if !here() {
-                // (Fetched for another meanwhile: once is enough.)
-                let one = self.fetching.wait(local.clone(), usize::MAX, gone);
-                let _one = one.ok_or(NOT_WAITED_FOR)?;
-                if !here() {
-                    lib.fetch_until(id, &local, gone, &mut |_, _| {})
-                        .map_err(|e| format!("{name}: fetching it from the library: {e}"))?;
-                }
-            }
-            return self.confined(name, &local);
-        }
-        Ok(at)
+        let (Some(item), Some(node)) = (item, self.node.get()) else {
+            return Ok(at);
+        };
+        let unread = match self.on_this_machine(item) {
+            Own::File(file) => return Ok(file.to_string_lossy().into_owned()),
+            Own::NoFile(why) => return Err(format!("{name}: {why}")),
+            Own::Nothing => None,
+            Own::Unread(e) => Some(e),
+        };
+        let look = |since: Option<Instant>| self.site_library(node, since, &local, gone);
+        let fetch = |lib: &idn_library::Library, id: &str| {
+            lib.fetch_until(id, &local, gone, &mut |_, _| {})
+                .map_err(|e| e.to_string())
+        };
+        self.of_site::<idn_library::Library>(name, item, &local, gone, &look, &fetch)
+            .map_err(|e| match unread {
+                Some(why) => format!("{e} (this machine's own library can't be asked: {why})"),
+                None => e,
+            })?;
+        self.confined(name, &local)
     }
 
     /// The names the saved input `x` is made from: those opened as it is made (its file, a
@@ -273,7 +365,6 @@ impl MediaFiles {
                 "{name}: a name inside the media folder (no \"..\")"
             ));
         }
-        let own = || super::files_dir_in(&state_dir());
         let dir = match self.node.get() {
             Some(n) => {
                 let media = n.media_dir().map_err(|e| format!("{name}: {e}"))?;
@@ -282,9 +373,9 @@ impl MediaFiles {
                 if item.is_none()
                     && self.late.load(std::sync::atomic::Ordering::Relaxed)
                     && !media.join(rel).exists()
-                    && own().join(rel).exists()
+                    && self.own.join(rel).exists()
                 {
-                    own()
+                    self.own.clone()
                 } else {
                     media
                 }
@@ -292,18 +383,21 @@ impl MediaFiles {
             None if item.is_some() => {
                 return Err(format!("{name}: the site's library needs the IDN Node"));
             }
-            None => own(),
+            None => self.own.clone(),
         };
         Ok((item, dir.join(rel)))
     }
 
-    /// When the file `name` is read from was last changed: a library item's copy on this
-    /// machine (nothing is fetched). `None`: an address, or a file not there or not allowed.
+    /// When the file `name` is read from was last changed: a library item's own file or copy
+    /// on this machine (nothing is fetched). `None`: an address, or a file not there or not allowed.
     pub(super) fn stamp(&self, name: &str) -> Option<crate::FileStamp> {
         if name.contains("://") {
             return None;
         }
-        let (_, local) = self.local_path(name).ok()?;
+        let (item, local) = self.local_path(name).ok()?;
+        if let Some(Own::File(file)) = item.map(|i| self.on_this_machine(i)) {
+            return crate::FileStamp::of(&file);
+        }
         let at = self.confined(name, &local).ok()?;
         crate::FileStamp::of(std::path::Path::new(&at))
     }
@@ -573,5 +667,84 @@ mod tests {
         assert_eq!(id("co/b.mp4"), Some("co/b.mp4"), "the id first");
         assert_eq!(id("co/c.mp4"), Some("co/b.mp4"));
         assert_eq!(id("co/none.mp4"), None);
+    }
+
+    /// Where files are found, with `dir` the only folder and no Node.
+    fn files_in(dir: &std::path::Path) -> MediaFiles {
+        MediaFiles {
+            node: NodeCell::default(),
+            late: std::sync::atomic::AtomicBool::new(false),
+            roots: vec![dir.to_path_buf()],
+            own: dir.to_path_buf(),
+            library: Default::default(),
+            fetching: Arc::default(),
+            trying: Arc::default(),
+            asking: Arc::default(),
+        }
+    }
+
+    /// A library with one item, `path` of 3 bytes.
+    fn with_item(path: &str) -> Found<()> {
+        let cat = json!({"folders": [], "items": [{"id": "a1", "path": path, "size": 3}]});
+        let cat = idn_library::Catalog::from_json(&cat).expect("a catalog");
+        (Arc::new(()), Arc::new(cat))
+    }
+
+    /// While the site's library can't be reached the copy here is used; with none, or one no
+    /// longer waited for, it is refused.
+    #[test]
+    fn a_copy_here_is_used_while_the_library_is_away() {
+        let dir = idn_common::testing::TempDir::new("switcher-library-away");
+        let files = files_in(&dir);
+        let local = dir.join("a.mp4");
+        let get = |no: fn() -> No| {
+            let look = |_: Option<Instant>| -> Result<(Found<()>, Instant), No> { Err(no()) };
+            let fetch = |_: &(), _: &str| -> Result<(), String> { panic!("nothing there") };
+            files.of_site::<()>("library:a.mp4", "a.mp4", &local, &|| false, &look, &fetch)
+        };
+        let away = || No::Failed("away".into());
+        assert_eq!(
+            get(away),
+            Err("library:a.mp4: the site's library: away".into())
+        );
+        std::fs::write(&local, b"older").unwrap();
+        assert_eq!(get(away), Ok(()));
+        assert!(!files.library.copy_used(&local), "said already");
+        assert_eq!(get(|| No::Gone), Err(NOT_WAITED_FOR.into()));
+        assert_eq!(std::fs::read(&local).unwrap(), b"older");
+    }
+
+    /// A file put in the library since its catalog was read is found, with one ask more; one
+    /// it doesn't have is refused after that one, a copy here or not.
+    #[test]
+    fn a_name_not_in_the_known_catalog_is_asked_for_once_more() {
+        let dir = idn_common::testing::TempDir::new("switcher-library-new");
+        let files = files_in(&dir);
+        let before = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        let asks = std::cell::Cell::new(0);
+        let look = |since: Option<Instant>| -> Result<(Found<()>, Instant), No> {
+            if since.is_none() {
+                return Ok((with_item("old.mp4"), before));
+            }
+            asks.set(asks.get() + 1);
+            Ok((with_item("new.mp4"), Instant::now()))
+        };
+        let get = |item: &str| {
+            let local = dir.join(item);
+            let fetch = |_: &(), _: &str| std::fs::write(&local, b"new").map_err(|e| e.to_string());
+            files.of_site::<()>(item, item, &local, &|| false, &look, &fetch)
+        };
+        assert_eq!(get("old.mp4"), Ok(()));
+        assert_eq!(asks.get(), 0);
+        assert_eq!(get("new.mp4"), Ok(()));
+        assert_eq!(asks.get(), 1);
+        assert_eq!(std::fs::read(dir.join("new.mp4")).unwrap(), b"new");
+        std::fs::write(dir.join("none.mp4"), b"left").unwrap();
+        assert_eq!(
+            get("none.mp4"),
+            Err("none.mp4: not in the site's library".into())
+        );
+        assert_eq!(asks.get(), 2);
     }
 }

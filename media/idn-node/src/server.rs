@@ -424,6 +424,8 @@ pub struct NodeCore {
     sql_states: Mutex<Option<crate::link::service::SqlStates>>,
     /// Joins a site by token through the link, once the link started.
     token_join: Mutex<Option<crate::link::sites::TokenJoin>>,
+    /// Ends a token join still waiting to be admitted, once the link started.
+    cancel_join: Mutex<Option<crate::link::sites::CancelJoin>>,
     /// Takes the settings the Site Manager pushes over the trust connection
     /// (`site_settings`, §N.45) to the link's modules, once the link started.
     pushed_settings: Mutex<Option<crate::link::sites::PushedSettings>>,

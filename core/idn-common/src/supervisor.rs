@@ -271,15 +271,19 @@ impl Supervisor {
 
     /// Keeps exactly `want` running (each a list of arguments to `idn`): stops the others,
     /// starts the missing, starts again those that stopped (by the module's rules; one
-    /// that can't run here, status 5, waits a minute, or until it is wanted anew).
+    /// that can't run here, status 5, waits a minute, or until it is wanted anew). Those no
+    /// longer wanted are stopped together, waited for before any is started: [`STOP_WAIT`]
+    /// at most, however many.
     pub fn supervise(&mut self, want: &[Vec<String>]) {
+        let mut dropped = Vec::new();
         self.running.retain(|args, b| {
             let keep = want.contains(args);
-            if !keep && let Some(c) = b.child.take() {
-                stop_many(vec![c]);
+            if !keep {
+                dropped.extend(b.child.take());
             }
             keep
         });
+        stop_many(dropped);
         for args in want {
             self.running.entry(args.clone()).or_insert(Bridge {
                 child: None,
@@ -480,6 +484,38 @@ mod tests {
         let u = s.state(&unable).unwrap();
         assert!(u.gave_up && !u.up && u.restarts == 0, "{u:?}");
         assert_eq!(u.line, "no sound server");
+    }
+
+    /// Bridges no longer wanted are stopped together: three that don't end when asked take
+    /// one [`STOP_WAIT`], not one each; the one still wanted runs on.
+    #[test]
+    fn dropped_bridges_stop_together() {
+        let mut s = Supervisor::new("/bin/sh".into());
+        let deaf = |n: u32| {
+            let run = format!("trap '' TERM; echo ready {n}; exec sleep 30");
+            vec!["-c".to_owned(), run]
+        };
+        let kept = vec!["-c".to_owned(), "echo ready; exec sleep 30".to_owned()];
+        let mut want = vec![deaf(1), deaf(2), deaf(3), kept.clone()];
+        s.supervise(&want);
+        // (Asked to end before its `trap`, one would just end.)
+        let until = Instant::now() + Duration::from_secs(20);
+        while !want
+            .iter()
+            .all(|w| s.state(w).unwrap().line.starts_with("ready"))
+        {
+            assert!(Instant::now() < until, "all four started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        want.drain(..3);
+        let pid = s.running[&kept].child.as_ref().unwrap().id();
+        let t = Instant::now();
+        s.supervise(&want);
+        let took = t.elapsed();
+        assert!(took >= STOP_WAIT, "each given its time: {took:?}");
+        assert!(took < STOP_WAIT * 3, "one after another: {took:?}");
+        assert_eq!(s.status(), [(kept.clone(), true)]);
+        assert_eq!(s.running[&kept].child.as_ref().unwrap().id(), pid);
     }
 
     /// \r status lines with no \n come out as they come, not when a \n (or the end) does.

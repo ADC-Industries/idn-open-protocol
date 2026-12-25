@@ -11,7 +11,7 @@ use std::io::BufRead;
 use std::sync::mpsc;
 use std::time::Duration;
 
-const USAGE: &str = "usage: idn discovery-server [--port P] [--trust-dir DIR [--passphrase TEXT | env IDN_PASSPHRASE]\n\
+const USAGE: &str = "usage: idn discovery-server [--port P] [--trust-dir DIR [--passphrase TEXT|-|@FILE | env IDN_PASSPHRASE]\n\
     \x20                   [--panel-port N | --no-panel] [--panel-password-file FILE] [--no-announce]\n\
     \x20                   [--restore BACKUP] [--setup]]\n\
     \x20                  (the idn-site-manager program takes the same options and is always a Site Manager)\n\
@@ -20,7 +20,8 @@ const USAGE: &str = "usage: idn discovery-server [--port P] [--trust-dir DIR [--
     \x20                   else \"site-manager\" in the state folder\n\
     \x20 --setup           make the site's keys (and the site password from IDN_SITE_PASSWORD, if set)\n\
     \x20                   and stop: the carrier's install step before the Node runs it\n\
-    \x20 --passphrase      devices that know it join without approval (and can still be revoked)\n\
+    \x20 --passphrase      devices that know it join without approval (and can still be revoked);\n\
+    \x20                   -: read from standard input, @FILE: from a file\n\
     \x20 --panel-port N    the Site Manager's web panel (https, all interfaces; default 29202)\n\
     \x20 --panel-password-file FILE   set the site password from the file's first line\n\
     \x20 --no-announce     don't announce the site on mDNS (new IDN Nodes then need its address)\n\
@@ -90,10 +91,7 @@ fn inputs(console: bool) -> mpsc::Receiver<Input> {
         });
     }
     std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
+        let Ok(rt) = idn_common::runtime::Builder::current_thread().build() else {
             return;
         };
         rt.block_on(stopped());
@@ -299,7 +297,13 @@ fn options(args: &mut idn_open_protocol::cli::Args) -> Options {
                 trust_dir = Some(crate::config::node_folder().to_string_lossy().into_owned())
             }
             "--setup" => setup = true,
-            "--passphrase" => passphrase = Some(args.value("--passphrase")),
+            "--passphrase" => {
+                let v: String = args.value("--passphrase");
+                passphrase = Some(
+                    idn_common::secret::from_argument(&v)
+                        .unwrap_or_else(|e| args.fail(&format!("--passphrase: {e}"))),
+                );
+            }
             "--panel-port" => panel_port = args.value("--panel-port"),
             "--no-panel" => panel = false,
             "--no-announce" => announce = false,
@@ -448,7 +452,7 @@ fn set_up(
     // The one way (§SM.3.5): a changed password withdraws the administrator's tokens
     // (a restored site's included), the same one nothing.
     if let Some(p) = crate::env_site_password() {
-        crate::users::set_site_password(&a, dir, &store, &p, None)?;
+        crate::users::reset_site_password(&a, dir, &store, &p, None)?;
         println!("site password set");
     }
     println!("site set up in {d}");

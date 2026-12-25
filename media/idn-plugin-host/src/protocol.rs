@@ -5,7 +5,8 @@
 //! Requests (`cmd`; scanning for plugins is a run of its own, `--scan`):
 //! - `chain` `{"chain", "channels", "rate", "block", "plugins": [{"key", "state"}]}` →
 //!   `{"latency", "plugins": [{"name", "params": […]}]}`: creates (or replaces) a chain of
-//!   plugins run in series; `state` is a plugin's saved state (base64), optional.
+//!   plugins run in series; `state` is a plugin's saved state (base64), optional. One that
+//!   can't be loaded: `{"error", "index"}`, its place in the chain.
 //! - `remove` `{"chain"}`.
 //! - `params` `{"chain", "index"}` → `{"params": [{"id", "name", "min", "max", "default",
 //!   "value", "text"}]}`.
@@ -25,7 +26,8 @@
 //! again), `{"event": "failed", "chain", "error"}` (its audio thread ended: left out),
 //! `{"event": "plugin_failed", "chain", "index", "error"}` (that plugin asked to be
 //! restarted and couldn't be started again: the chain plays on without it, its latency not
-//! counted) and `{"event": "plugin_running", "chain", "index"}` (a later restart of it
+//! counted; the host tries it again after 5 s, then twice as long each time up to a
+//! minute) and `{"event": "plugin_running", "chain", "index"}` (a later restart of it
 //! worked: it plays again).
 //!
 //! A plugin that asks to be restarted (its latency or ports changed) is stopped and

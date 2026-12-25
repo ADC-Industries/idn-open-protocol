@@ -4,8 +4,9 @@
 //! is ever held in memory.
 //!
 //! Requests are signed with AWS Signature Version 4 and carry the payload's SHA-256;
-//! none of the newer checksum headers are sent (some stores refuse them). Blocking: one
-//! request, one connection; call it from a thread that may wait.
+//! none of the newer checksum headers are sent (some stores refuse them). Blocking: call it
+//! from a thread that may wait. A few connections are kept for the next requests, for half a
+//! minute at most and no longer than the client and its clones.
 //!
 //! ```no_run
 //! # fn main() -> std::io::Result<()> {
@@ -24,9 +25,9 @@
 //! ```
 
 mod sign;
-mod wire;
 
 use idn_common::epoch::rfc3339;
+use idn_web::httpc::{self, Answer, Ask, Kept, Opened, STEP};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -169,6 +170,11 @@ fn bad(m: impl fmt::Display) -> io::Error {
     idn_common::err::invalid_input(format!("object store: {m}"))
 }
 
+/// The HTTP client's error, said as the store's.
+fn ctx(e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("object store: {e}"))
+}
+
 /// The metadata header an object's SHA-256 is noted in ([`Client::put_file_with_sum`]).
 const SUM_HEADER: &str = "x-amz-meta-sha256";
 
@@ -177,8 +183,13 @@ const SUM_HEADER: &str = "x-amz-meta-sha256";
 pub const GET_MAX: usize = 64 << 20;
 
 /// The largest object copied in one request ([`Client::copy`]); a larger one is copied in
-/// parts.
-const COPY_MAX: u64 = 5 << 30;
+/// parts. (A store answers a copy once it is made: one of several GiB, which stores take in one
+/// request, can need longer than a request may.)
+const COPY_MAX: u64 = 512 << 20;
+
+/// The size of a part of a copy inside the store, in MiB. (Nothing of it passes through here:
+/// larger than one sent.)
+const COPY_PART_MB: u32 = 128;
 
 /// The largest object a store takes in parts.
 const OBJECT_MAX: u64 = 5 << 40;
@@ -195,6 +206,8 @@ pub struct Client {
     root: String,
     /// The TLS settings for an `https` endpoint; `None`: `http`.
     tls: Option<Arc<rustls::ClientConfig>>,
+    /// Its connections between requests.
+    kept: Kept,
 }
 
 impl fmt::Debug for Client {
@@ -257,9 +270,9 @@ impl Client {
                         format!("object store: ca {}: {e}", file.display()),
                     )
                 })?;
-                Some(Arc::new(idn_web::httpc::client_config_with_ca(&pem)?))
+                Some(Arc::new(httpc::client_config_with_ca(&pem)?))
             }
-            None => Some(Arc::new(idn_web::httpc::client_config(false)?)),
+            None => Some(Arc::new(httpc::client_config(false)?)),
         };
         let (host, root) = if set.path_style {
             (authority.to_owned(), format!("/{}/", set.bucket))
@@ -271,6 +284,7 @@ impl Client {
             host,
             root,
             tls,
+            kept: Kept::default(),
             set,
         })
     }
@@ -281,7 +295,8 @@ impl Client {
     }
 
     /// Asks the store whether the bucket is there and the keys may list it: an error
-    /// that says what is wrong (no such bucket, keys refused, the address unreachable).
+    /// that says what is wrong (no such bucket, keys refused, the address unreachable, or not
+    /// a store that lists as this client asks).
     pub fn check(&self) -> io::Result<()> {
         self.list_page("", None, 1).map(|_| ())
     }
@@ -345,7 +360,8 @@ impl Client {
         Ok((target, headers))
     }
 
-    /// One signed request: the answer, whatever its status.
+    /// One signed request: the answer with its whole body (up to `limit` bytes), whatever
+    /// its status.
     fn send(
         &self,
         method: &str,
@@ -354,25 +370,15 @@ impl Client {
         extra: &[(&str, &str)],
         body: Option<&[u8]>,
         limit: usize,
-    ) -> io::Result<idn_web::httpc::Answer> {
-        let payload_hash = sign::sha256_hex(body.unwrap_or_default());
-        let (target, headers) = self.signed(method, key, query, extra, &payload_hash)?;
-        let url = format!("{}{target}", self.base);
-        idn_web::httpc::request_full(
-            method,
-            &url,
-            &headers,
-            body,
-            self.tls.as_ref(),
-            self.set.timeout,
-            limit,
-        )
-        .map_err(|e| io::Error::new(e.kind(), format!("object store: {e}")))
+    ) -> io::Result<Answer> {
+        self.open(method, key, query, extra, body, &mut |_| Ok(()))?
+            .whole(limit)
+            .map_err(ctx)
     }
 
     /// One signed request whose body is sent a slice at a time (`sent` told each slice's
-    /// bytes as it goes, its error ending the request) and whose answer's body is left to
-    /// be read as it comes.
+    /// bytes as it goes, its error ending the request and returned as it is) and whose
+    /// answer's body is left to be read as it comes.
     fn open(
         &self,
         method: &str,
@@ -381,29 +387,32 @@ impl Client {
         extra: &[(&str, &str)],
         body: Option<&[u8]>,
         sent: &mut dyn FnMut(usize) -> io::Result<()>,
-    ) -> io::Result<wire::Answer> {
+    ) -> io::Result<Opened<'static>> {
         let payload_hash = sign::sha256_hex(body.unwrap_or_default());
         let (target, headers) = self.signed(method, key, query, extra, &payload_hash)?;
-        let mut head = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: idn-open-protocol\r\nConnection: close\r\n",
-            self.host
-        );
-        for (k, v) in &headers {
-            if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
-                return Err(bad("a header can't hold a line break"));
-            }
-            head.push_str(&format!("{k}: {v}\r\n"));
-        }
-        let to = wire::To {
-            authority: &self.host,
+        let url = format!("{}{target}", self.base);
+        let ask = Ask {
+            method,
+            url: &url,
+            headers: &headers,
+            body,
             tls: self.tls.as_ref(),
             timeout: self.set.timeout,
+            kept: Some(&self.kept),
         };
-        wire::exchange(&to, &head, body, sent)
+        let mut ended = None;
+        let opened = httpc::open(&ask, &mut |n| {
+            sent(n).map_err(|e| {
+                let kind = e.kind();
+                ended = Some(e);
+                kind.into()
+            })
+        });
+        opened.map_err(|e| ended.unwrap_or_else(|| ctx(e)))
     }
 
     /// The error for an answer that isn't a success.
-    fn refused(a: &idn_web::httpc::Answer) -> io::Error {
+    fn refused(a: &Answer) -> io::Error {
         let text = String::from_utf8_lossy(&a.body);
         let code = tag(&text, "Code").map(|c| c.chars().take(64).collect::<String>());
         let kind = match a.status {
@@ -421,7 +430,7 @@ impl Client {
         )
     }
 
-    fn ok(a: idn_web::httpc::Answer) -> io::Result<idn_web::httpc::Answer> {
+    fn ok(a: Answer) -> io::Result<Answer> {
         if (200..300).contains(&a.status) {
             Ok(a)
         } else {
@@ -507,17 +516,17 @@ impl Client {
             return Ok(None);
         }
         if !(200..300).contains(&a.status) {
-            return Err(Self::refused(&a.small(1 << 16)?));
+            return Err(Self::refused(&a.small(1 << 16).map_err(ctx)?));
         }
         let mut body = a.body;
-        let mut buf = vec![0u8; wire::STEP];
+        let mut buf = vec![0u8; STEP];
         let mut got = 0u64;
         loop {
             let n = match body.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                Err(e) => return Err(ctx(e)),
             };
             sink(&buf[..n])?;
             got += n as u64;
@@ -539,7 +548,7 @@ impl Client {
     }
 
     /// The store's answer to a `HEAD` of `key`, when there is such an object.
-    fn head_answer(&self, key: &str) -> io::Result<Option<idn_web::httpc::Answer>> {
+    fn head_answer(&self, key: &str) -> io::Result<Option<Answer>> {
         let a = self.send("HEAD", key, &[], &[], None, 1 << 16)?;
         if a.status == 404 {
             return Ok(None);
@@ -560,12 +569,12 @@ impl Client {
 
     /// Copies the object at `from_key` to `to_key` inside the bucket, by the store itself
     /// (nothing passes through here), replacing what was at `to_key`; its type and
-    /// metadata go with it. Up to 5 GiB in one request; a larger object in parts of
-    /// [`Settings::part_mb`] (larger when that would need more than 10,000), withdrawn when
+    /// metadata go with it. Up to 512 MiB in one request; a larger object in parts of
+    /// 128 MiB (larger when that would need more than 10,000), withdrawn when
     /// one fails, and each copied only while the source is still the object first
     /// asked for. No object at `from_key`: an error of kind `NotFound`.
     pub fn copy(&self, from_key: &str, to_key: &str) -> io::Result<()> {
-        self.copy_with(from_key, to_key, COPY_MAX, &mut || false)
+        self.copy_with(from_key, to_key, COPY_MAX, COPY_PART_MB, &mut || false)
     }
 
     /// [`Client::copy`], given up when `stop` says so (asked before each part of a large
@@ -577,15 +586,16 @@ impl Client {
         to_key: &str,
         stop: &mut dyn FnMut() -> bool,
     ) -> io::Result<()> {
-        self.copy_with(from_key, to_key, COPY_MAX, stop)
+        self.copy_with(from_key, to_key, COPY_MAX, COPY_PART_MB, stop)
     }
 
-    /// [`Client::copy`], in parts above `single_max` bytes.
+    /// [`Client::copy`], in parts of `part_mb` MiB above `single_max` bytes.
     fn copy_with(
         &self,
         from_key: &str,
         to_key: &str,
         single_max: u64,
+        part_mb: u32,
         stop: &mut dyn FnMut() -> bool,
     ) -> io::Result<()> {
         let Some(a) = self.head_answer(from_key)? else {
@@ -628,7 +638,7 @@ impl Client {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let id = self.start_upload(to_key, &carried)?;
-        let part = part_size(self.set.part_mb, head.size);
+        let part = part_size(part_mb, head.size);
         let copied = self.copy_parts(&source, to_key, &id, &head, part, stop);
         if copied.is_err() {
             let _ = self.abort_upload(to_key, &id);
@@ -709,7 +719,17 @@ impl Client {
             q.push(("delimiter", "/"));
         }
         let a = Self::ok(self.send("GET", "", &q, &[], None, 8 << 20)?)?;
-        Ok(parse_list(&String::from_utf8_lossy(&a.body)))
+        let text = String::from_utf8_lossy(&a.body);
+        answers(
+            &text,
+            "ListBucketResult",
+            "a bucket's objects (ListObjectsV2)",
+        )?;
+        let page = parse_list(&text);
+        if page.next.is_none() && truncated(&text) {
+            return Err(cut_short("a bucket's objects (ListObjectsV2)"));
+        }
+        Ok(page)
     }
 
     /// Every object whose key starts with `prefix`, in key order (`limit` at most).
@@ -835,7 +855,7 @@ impl Client {
                 done += n as u64;
                 go_on(progress(done, size), "upload")
             })?;
-            Self::ok(a.small(1 << 20)?)?;
+            Self::ok(a.small(1 << 20).map_err(ctx)?)?;
             if size == 0 {
                 progress(0, 0);
             }
@@ -907,7 +927,12 @@ impl Client {
                 }
             }
             let a = Self::ok(self.send("GET", "", &q, &[], None, 8 << 20)?)?;
-            let (uploads, next) = parse_uploads(&String::from_utf8_lossy(&a.body));
+            let text = String::from_utf8_lossy(&a.body);
+            answers(&text, "ListMultipartUploadsResult", "the uploads not ended")?;
+            let (uploads, next) = parse_uploads(&text);
+            if next.is_none() && truncated(&text) {
+                return Err(cut_short("the uploads not ended"));
+            }
             for u in uploads {
                 each(u)?;
             }
@@ -920,7 +945,8 @@ impl Client {
     }
 
     /// When the last part of the upload `id` at `key` came, in seconds since 1970 (UTC);
-    /// `None` when it has no part yet, or there is no such upload any more.
+    /// `None` when it has no part yet, or there is no such upload any more. A list of parts
+    /// that ends early is an error: the upload would look older than it is.
     pub fn last_part(&self, key: &str, id: &str) -> io::Result<Option<u64>> {
         let mut last = None;
         let mut after: Option<String> = None;
@@ -935,16 +961,19 @@ impl Client {
             }
             let a = Self::ok(a)?;
             let text = String::from_utf8_lossy(&a.body);
+            answers(&text, "ListPartsResult", "an upload's parts")?;
             let mut rest: &str = &text;
             while let Some((item, more)) = block(rest, "Part") {
                 last = last.max(tag(item, "LastModified").and_then(rfc3339));
                 rest = more;
             }
-            let next = truncated(&text)
-                .then(|| tag(&text, "NextPartNumberMarker").map(|n| n.trim().to_owned()))
-                .flatten();
-            if next.is_none() || next == after {
+            if !truncated(&text) {
                 return Ok(last);
+            }
+            let next = tag(&text, "NextPartNumberMarker").map(|n| n.trim().to_owned());
+            // (A page after itself: a store that doesn't take the marker.)
+            if next.is_none() || next == after {
+                return Err(cut_short("an upload's parts"));
             }
             after = next;
         }
@@ -973,7 +1002,7 @@ impl Client {
                 moved += m as u64;
                 go_on(progress(moved, size), "upload")
             })?;
-            let a = Self::ok(a.small(1 << 20)?)?;
+            let a = Self::ok(a.small(1 << 20).map_err(ctx)?)?;
             let etag = a
                 .header("etag")
                 .ok_or_else(|| bad("the store's answer names no tag for a part"))?;
@@ -1007,7 +1036,7 @@ impl Client {
 
     /// A failure a store said in the body of a success (`200`, then `<Error>`), as a
     /// completed upload's or a copy's answer can.
-    fn no_error_in(a: &idn_web::httpc::Answer) -> io::Result<()> {
+    fn no_error_in(a: &Answer) -> io::Result<()> {
         let text = String::from_utf8_lossy(&a.body);
         if text.contains("<Error>") {
             return Err(io::Error::other(Refusal {
@@ -1096,15 +1125,16 @@ impl Client {
                     if length.is_some_and(|l| l != size) {
                         return Err(changed(out));
                     }
-                    let skipped = io::copy(&mut Read::take(&mut a.body, done), &mut io::sink())?;
+                    let skipped = io::copy(&mut Read::take(&mut a.body, done), &mut io::sink())
+                        .map_err(ctx)?;
                     if skipped != done {
                         return Err(changed(out));
                     }
                 }
-                _ => return Err(Self::refused(&a.small(1 << 16)?)),
+                _ => return Err(Self::refused(&a.small(1 << 16).map_err(ctx)?)),
             }
             let mut body = a.body;
-            let mut buf = vec![0u8; wire::STEP];
+            let mut buf = vec![0u8; STEP];
             let mut unreported = 0usize;
             loop {
                 let n = match body.read(&mut buf) {
@@ -1114,7 +1144,7 @@ impl Client {
                     Err(e) => {
                         // (What came is kept, to carry on from.)
                         let _ = out.sync_data();
-                        return Err(e);
+                        return Err(ctx(e));
                     }
                 };
                 if done + n as u64 > size {
@@ -1123,7 +1153,7 @@ impl Client {
                 out.write_all(&buf[..n])?;
                 done += n as u64;
                 unreported += n;
-                if unreported >= wire::STEP || done == size {
+                if unreported >= STEP || done == size {
                     unreported = 0;
                     if !progress(done, size) {
                         out.sync_data()?;
@@ -1163,7 +1193,7 @@ fn go_on(more: bool, what: &str) -> io::Result<()> {
 }
 
 /// An object's size, time and tag from the store's answer to a `HEAD`.
-fn head_of(a: &idn_web::httpc::Answer) -> io::Result<Head> {
+fn head_of(a: &Answer) -> io::Result<Head> {
     let size = a
         .header("content-length")
         .and_then(|n| n.trim().parse().ok())
@@ -1241,8 +1271,30 @@ fn parse_list(text: &str) -> Page {
     }
     page.next = truncated(text)
         .then(|| tag(text, "NextContinuationToken").map(unescape))
-        .flatten();
+        .flatten()
+        .filter(|t| !t.is_empty());
     page
+}
+
+/// Whether the answer `text` is the list asked for, by its outermost element `root` (which may
+/// carry attributes): the error names it as `what`. (Another server's page, answered with a
+/// `200`, was read as a list of nothing.)
+fn answers(text: &str, root: &str, what: &str) -> io::Result<()> {
+    if text.contains(&format!("<{root}")) {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "object store: what answered doesn't support listing {what}: is this the address of \
+         an S3-compatible store?"
+    )))
+}
+
+/// The error for a list of `what` that says there is more after it and not where that begins.
+fn cut_short(what: &str) -> io::Error {
+    io::Error::other(format!(
+        "object store: the store doesn't support listing {what}: its answer was cut short, and \
+         it didn't say where the rest begins"
+    ))
 }
 
 /// Whether a listing's answer says there is more after it.

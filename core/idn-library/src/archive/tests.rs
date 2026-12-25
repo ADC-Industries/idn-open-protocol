@@ -1,8 +1,12 @@
+use super::jobs::Job;
 use super::*;
 use crate::index::Index;
-use crate::kinds;
-use idn_open_protocol::channel::Reply;
-use std::sync::atomic::AtomicU64;
+use crate::server::Caller;
+use crate::{META_DIR, kinds};
+use idn_open_protocol::channel::{Peer, Reply};
+use idn_rclone::place::PutAs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 /// A bucket in memory: told to be down (no answer), or to refuse deletes (as a bucket
 /// that keeps versions or locks its objects does).
@@ -312,6 +316,8 @@ fn an_archived_item_keeps_its_entry_and_side_files() {
 
     // What needs the file here is refused with `archived`.
     assert!(s.local_path(&id).unwrap_err().starts_with(ARCHIVED));
+    let e = s.local(&json!({"op": "file", "id": id})).unwrap_err();
+    assert!(e.starts_with(ARCHIVED), "{e}");
     let other = s.dir().join("new.mp4");
     std::fs::write(&other, b"new bytes").unwrap();
     let e = s
@@ -323,6 +329,168 @@ fn an_archived_item_keeps_its_entry_and_side_files() {
     assert_eq!(path, "Archive/clip.mp4");
     assert_eq!(key_of(&s, &id), key);
     assert!(mem.has(&key));
+}
+
+/// What an archive keeps, byte for byte, of an item and of a recording of two tracks, one in
+/// two parts: the names of the objects, what each was sent as, the index's record of it and
+/// what the feed tells. Archives are in buckets already: none of these changes. Brought
+/// back, the entry is as it was but for its last use and its place in the changes.
+#[test]
+fn what_an_archive_keeps_stays_as_it_is() {
+    let mem = Arc::new(Mem::default());
+    let go = AtomicBool::new(false);
+    let (_base, s, clip, _) = library("lib-archive-layout", &mem, 3000, Some(1_600_000_000));
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    s.rescan();
+    let rec = s.id_of("Recordings/Sunday").unwrap();
+    let entry = |id: &str| s.index.lock_ok().get(id).unwrap().clone();
+    let plain = |mut e: Entry| {
+        (e.rev, e.used) = (0, 0);
+        e.to_json().to_string()
+    };
+    let files = ["01 Vox.wav", "02 Keys part 2.wav", "02 Keys.wav"].map(|f| {
+        let at = dir.join(f);
+        let m = std::fs::metadata(&at).unwrap();
+        let sha = index::sha256_of(&at, 0).unwrap();
+        (f, m.len(), index::mtime_of(&m), sha)
+    });
+    let (mut before, rec_before) = (entry(&clip), entry(&rec));
+    let mut facts = crate::recording::listing(&dir, rec_before.size, rec_before.mtime);
+    facts.as_object_mut().unwrap().remove("growing");
+    let (_, seq, _) = s.changes(0, Duration::ZERO);
+
+    s.archive_one(&clip, &go).unwrap();
+    s.archive_one(&rec, &go).unwrap();
+    let (key, of) = (key_of(&s, &clip), key_of(&s, &rec));
+    assert!(is_new_key(&key, "Lib/Sunday/clip", &clip, ".mp4"), "{key}");
+    assert!(is_new_key(&of, "Lib/Recordings/Sunday", &rec, ""), "{of}");
+    let mut names = vec![key.clone()];
+    names.extend(files.iter().map(|(f, ..)| format!("{of}/{f}")));
+    names.sort();
+    let sent: Vec<String> = mem.objects.lock_ok().keys().cloned().collect();
+    assert_eq!(sent, names);
+    let types = mem.types.lock_ok().clone();
+    for (k, t) in &types {
+        let want = if *k == key { "video/mp4" } else { "audio/wav" };
+        assert_eq!(t, want, "{k}");
+    }
+    let (a, b) = (entry(&clip), entry(&rec));
+    let at = a.archived.as_ref().unwrap().at;
+    assert_eq!(
+        a.to_json()["archived"].to_string(),
+        format!(r#"{{"at":{at},"key":"{key}"}}"#)
+    );
+    let listed: Vec<String> = files
+        .iter()
+        .map(|(f, size, mtime, sha)| {
+            format!(r#"{{"file":"{f}","mtime":{mtime},"sha256":"{sha}","size":{size}}}"#)
+        })
+        .collect();
+    let rec_at = b.archived.as_ref().unwrap().at;
+    assert_eq!(
+        b.to_json()["archived"].to_string(),
+        format!(
+            r#"{{"at":{rec_at},"facts":{facts},"files":[{}],"key":"{of}"}}"#,
+            listed.join(",")
+        )
+    );
+    let (c, seq, _) = s.changes(seq, Duration::ZERO);
+    let told = |c: &[index::Change], kind: &str| -> Vec<(String, String)> {
+        c.iter()
+            .filter(|c| c.kind == kind)
+            .map(|c| {
+                let d = c.detail.clone().unwrap_or_default();
+                (c.id.clone(), d.to_string())
+            })
+            .collect()
+    };
+    assert_eq!(
+        told(&c, "archived"),
+        [
+            (clip.clone(), format!(r#"{{"at":{at},"key":"{key}"}}"#)),
+            (
+                rec.clone(),
+                format!(r#"{{"at":{rec_at},"files":3,"key":"{of}"}}"#)
+            ),
+        ]
+    );
+
+    s.restore_one(&clip, &go).unwrap();
+    s.restore_one(&rec, &go).unwrap();
+    // (Its bytes were read before they were put back; a recording has no SHA-256.)
+    before.sha_here = true;
+    assert_eq!(plain(entry(&clip)), plain(before));
+    assert_eq!(plain(entry(&rec)), plain(rec_before));
+    for (f, size, mtime, sha) in &files {
+        let m = std::fs::metadata(dir.join(f)).unwrap();
+        assert_eq!((m.len(), index::mtime_of(&m)), (*size, *mtime), "{f}");
+        assert_eq!(&index::sha256_of(&dir.join(f), 0).unwrap(), sha);
+    }
+    assert!(mem.objects.lock_ok().is_empty());
+    let (c, _, _) = s.changes(seq, Duration::ZERO);
+    let null = || "null".to_owned();
+    assert_eq!(told(&c, "restored"), [(clip, null()), (rec, null())]);
+}
+
+/// A restore finds what an earlier try fetched whole: used when it is right, fetched again
+/// when it isn't; the same for an item and for a recording's file.
+#[test]
+fn a_restore_checks_what_an_earlier_try_fetched() {
+    let mem = Arc::new(Mem::default());
+    let go = AtomicBool::new(false);
+    let (_base, s, clip, bytes) = library("lib-archive-earlier", &mem, 3000, None);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    s.rescan();
+    let rec = s.id_of("Recordings/Sunday").unwrap();
+    let vox = std::fs::read(dir.join("01 Vox.wav")).unwrap();
+    for (id, name, own) in [(&clip, "clip.mp4", &bytes), (&rec, "01 Vox.wav", &vox)] {
+        for right in [true, false] {
+            s.archive_one(id, &go).unwrap();
+            let all: u64 = {
+                let objects = mem.objects.lock_ok();
+                objects.values().map(|b| b.len() as u64).sum()
+            };
+            let tmp = s.dir().join(META_DIR).join(ARCHIVE_DIR).join("restore");
+            std::fs::create_dir_all(tmp.join(id)).unwrap();
+            let left = if right {
+                own.clone()
+            } else {
+                vec![9; own.len()]
+            };
+            std::fs::write(tmp.join(id).join(name), left).unwrap();
+            mem.fetched.store(0, Ordering::Relaxed);
+            s.restore_one(id, &go).unwrap();
+            let had = if right { own.len() as u64 } else { 0 };
+            assert_eq!(mem.fetched.load(Ordering::Relaxed), all - had, "{name}");
+            assert!(!tmp.join(id).exists());
+        }
+    }
+    assert_eq!(std::fs::read(s.path_of(&clip).unwrap()).unwrap(), bytes);
+    assert_eq!(std::fs::read(dir.join("01 Vox.wav")).unwrap(), vox);
+}
+
+/// A file with an archived item's size and time at its place is not taken for the item by
+/// them: the restore is refused, and the object stays.
+#[test]
+fn a_restore_never_takes_a_file_at_its_place_for_the_item() {
+    let mem = Arc::new(Mem::default());
+    let go = AtomicBool::new(false);
+    let t = 1_600_000_000;
+    let (_base, s, id, bytes) = library("lib-archive-place-taken", &mem, 3000, Some(t));
+    s.archive_one(&id, &go).unwrap();
+    let key = key_of(&s, &id);
+    let file = s.dir().join("Sunday/clip.mp4");
+    std::fs::write(&file, vec![9; 3000]).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(t))
+        .unwrap();
+    let e = s.restore_one(&id, &go).unwrap_err();
+    assert!(e.to_string().contains("move that away first"), "{e}");
+    assert_eq!(mem.objects.lock_ok()[&key], bytes);
+    assert!(s.is_archived(&id));
 }
 
 /// An archived item plays from the bucket through the library (ranges as asked; a link
@@ -2152,4 +2320,75 @@ fn where_deletes_wait_is_said_as_it_is() {
     assert_eq!(Owing::of(&told(Trouble::NotReached, "no route")), away);
     let refused = told(Trouble::Refused, "oauth2: \"invalid_grant\"");
     assert_eq!(Owing::of(&refused), Owing::Refuses);
+}
+
+/// The index of `s` made one that can't be written (a folder in its journal's place), until
+/// what this gives is called.
+fn unwritable(s: &LibraryServer) -> impl FnOnce() + use<> {
+    // (No write under way while it is swapped.)
+    let _ix = s.index.lock_ok();
+    let log = s.dir().join(META_DIR).join(index::JOURNAL_FILE);
+    let aside = log.with_extension("log.aside");
+    let was = log.is_file();
+    if was {
+        std::fs::rename(&log, &aside).unwrap();
+    }
+    std::fs::create_dir(&log).unwrap();
+    move || {
+        std::fs::remove_dir(&log).unwrap();
+        if was {
+            std::fs::rename(&aside, &log).unwrap();
+        }
+    }
+}
+
+/// Archived while the index can't be written: the job fails, the file stays and the item is
+/// one with its file here, now and after a restart. What was sent is deleted once the index
+/// is written, not before.
+#[test]
+fn nothing_is_archived_while_the_index_cant_be_written() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-archive-unsaved", &mem, 3000, None);
+    let writable = unwritable(&s);
+    let e = s.archive_one(&id, &AtomicBool::new(false)).unwrap_err();
+    assert!(
+        matches!(&e, JobError::Fail(w) if w.contains("index couldn't be written")),
+        "{e}"
+    );
+    let file = s.dir().join("Sunday/clip.mp4");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert!(!s.is_archived(&id));
+    s.delete_due();
+    assert_eq!(mem.objects.lock_ok().len(), 1, "kept for now");
+    writable();
+    assert!(s.saved_whether(&s.index.lock_ok()));
+    s.delete_due();
+    assert!(mem.objects.lock_ok().is_empty());
+    let back = Index::load(s.dir()).unwrap();
+    assert!(back.get(&id).unwrap().archived.is_none());
+    // Asked again: archived.
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    assert!(!file.exists() && s.is_archived(&id));
+}
+
+/// Restored while the index can't be written: the file is back, and its object stays until
+/// the index says so on the disk.
+#[test]
+fn a_restores_object_stays_until_the_index_is_written() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-restore-unsaved", &mem, 3000, None);
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let key = key_of(&s, &id);
+    let writable = unwritable(&s);
+    s.restore_one(&id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        std::fs::read(s.dir().join("Sunday/clip.mp4")).unwrap(),
+        bytes
+    );
+    s.delete_due();
+    assert!(mem.has(&key));
+    writable();
+    assert!(s.saved_whether(&s.index.lock_ok()));
+    s.delete_due();
+    assert!(!mem.has(&key));
 }

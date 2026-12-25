@@ -82,7 +82,7 @@ unsafe impl Send for GpuView {}
 unsafe impl Sync for GpuView {}
 
 /// The effect OBS draws the planes with (its effect language: HLSL-like, compiled for
-/// Direct3D and OpenGL).
+/// Direct3D and OpenGL), its numbers by name: [`effect`] puts them in.
 const EFFECT: &str = r#"
 uniform float4x4 ViewProj;
 uniform texture2d tex_y;
@@ -141,8 +141,8 @@ float3 planes_rgb(float2 uv)
 // ST 2084: signal to nits.
 float pq_nits(float e)
 {
-    float p = pow(clamp(e, 0.0, 1.0), 1.0 / 78.84375);
-    return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125)
+    float p = pow(clamp(e, 0.0, 1.0), 1.0 / PQ_M2);
+    return pow(max(p - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * p), 1.0 / PQ_M1)
         * 10000.0;
 }
 
@@ -152,7 +152,7 @@ float hlg_scene(float e)
     float v = clamp(e, 0.0, 1.0);
     if (v <= 0.5)
         return v * v / 3.0;
-    return (exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+    return (exp((v - HLG_C) / HLG_A) + HLG_B) / 12.0;
 }
 
 float srgb_encode(float l)
@@ -165,11 +165,11 @@ float srgb_encode(float l)
 // Linear light (1.0: SDR white) to sRGB-encoded BT.709.
 float4 sdr_out(float3 lin)
 {
-    float3 l = min(lin, float3(8.0, 8.0, 8.0));
+    float3 l = min(lin, float3(LIGHT_MOST, LIGHT_MOST, LIGHT_MOST));
     if (hdr_wide > 0.5) {
-        l = float3(dot(float3(1.6605, -0.5876, -0.0728), l),
-                   dot(float3(-0.1246, 1.1329, -0.0083), l),
-                   dot(float3(-0.0182, -0.1006, 1.1187), l));
+        l = float3(dot(float3(TO_709_R), l),
+                   dot(float3(TO_709_G), l),
+                   dot(float3(TO_709_B), l));
     }
     float3 c = clamp(l, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
     return float4(srgb_encode(c.r), srgb_encode(c.g), srgb_encode(c.b), 1.0);
@@ -186,9 +186,9 @@ float4 PSHlg(VertInOut vert_in) : TARGET
 {
     float3 e = planes_rgb(vert_in.uv);
     float3 s = float3(hlg_scene(e.r), hlg_scene(e.g), hlg_scene(e.b));
-    // The OOTF for a 1000 nit display (BT.2100: gamma 1.2) on BT.2020's luminance.
-    float ys = max(dot(s, float3(0.2627, 0.6780, 0.0593)), 0.0);
-    return sdr_out(s * (1000.0 * pow(ys, 0.2) / hdr_white));
+    // The OOTF for the display HLG is made for (BT.2100) on BT.2020's luminance.
+    float ys = max(dot(s, float3(LUMA_2020)), 0.0);
+    return sdr_out(s * (HLG_PEAK * pow(ys, HLG_OOTF_POWER) / hdr_white));
 }
 
 technique Draw
@@ -218,6 +218,38 @@ technique DrawHLG
     }
 }
 "#;
+
+/// [`EFFECT`] with its numbers: the library's own (`color::transfer`), so OBS shows an HDR
+/// picture as every other screen does.
+fn effect() -> String {
+    use idn_open_protocol::color::transfer as t;
+    let three = |v: [f64; 3]| format!("{:?}, {:?}, {:?}", v[0], v[1], v[2]);
+    let one = |v: f64| format!("{v:?}");
+    let [r, g, b] = t::m2020_709();
+    let luma = [t::KR_2020, 1.0 - t::KR_2020 - t::KB_2020, t::KB_2020];
+    // (No name is the start of another.)
+    [
+        ("PQ_M1", one(t::PQ_M1)),
+        ("PQ_M2", one(t::PQ_M2)),
+        ("PQ_C1", one(t::PQ_C1)),
+        ("PQ_C2", one(t::PQ_C2)),
+        ("PQ_C3", one(t::PQ_C3)),
+        ("HLG_A", one(t::HLG_A)),
+        ("HLG_B", one(t::HLG_B)),
+        ("HLG_C", one(t::HLG_C)),
+        ("HLG_PEAK", one(t::HLG_PEAK)),
+        ("HLG_OOTF_POWER", one(t::HLG_OOTF_POWER)),
+        ("LIGHT_MOST", one(t::LIGHT_MOST)),
+        ("TO_709_R", three(r)),
+        ("TO_709_G", three(g)),
+        ("TO_709_B", three(b)),
+        ("LUMA_2020", three(luma)),
+    ]
+    .into_iter()
+    .fold(EFFECT.to_owned(), |text, (name, number)| {
+        text.replace(name, &number)
+    })
+}
 
 /// OBS's effect, made once on its graphics context.
 struct Effect(*mut ffi::gs_effect_t);
@@ -423,7 +455,7 @@ impl GpuView {
             let mut e = THE_EFFECT.lock_ok();
             if e.is_none() {
                 let mut err: *mut std::ffi::c_char = std::ptr::null_mut();
-                let code = std::ffi::CString::new(EFFECT).expect("no NUL");
+                let code = std::ffi::CString::new(effect()).expect("no NUL");
                 let fx =
                     ffi::gs_effect_create(code.as_ptr(), c"idn_planes.effect".as_ptr(), &mut err);
                 if fx.is_null() {
@@ -888,3 +920,6 @@ impl Drop for GpuView {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

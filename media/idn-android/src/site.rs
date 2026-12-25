@@ -319,7 +319,10 @@ impl Site {
             Some(e) => e,
             None => self.start_lan(None)?,
         };
-        e.join_with_code(code)
+        e.join_with_code(code)?;
+        // (In place of a join by token still waiting to be admitted.)
+        self.link.cancel_waiting();
+        Ok(())
     }
 
     /// Asks to join on the LAN; an administrator approves it at the Site Manager,
@@ -378,11 +381,7 @@ impl Site {
     /// Stops the link, the trust connection and the agent's thread (waits for it).
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.lock_ok().take()
-            && t.thread().id() != std::thread::current().id()
-        {
-            let _ = t.join();
-        }
+        idn_common::worker::join_taken(&self.thread);
         self.link.stop();
         // (Under `starting`: none is being started now, so none is left running.)
         let _g = self.starting.lock_ok();
@@ -682,6 +681,10 @@ impl SiteStore for Store {
 
     fn active(&self) -> Option<LinkSite> {
         self.slot.active()
+    }
+
+    fn active_checked(&self) -> io::Result<Option<LinkSite>> {
+        self.slot.active_checked()
     }
 
     fn join(&self, j: &Joined) -> io::Result<String> {

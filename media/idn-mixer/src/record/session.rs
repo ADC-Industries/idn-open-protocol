@@ -38,18 +38,21 @@ impl Session {
     pub fn open(dir: &Path) -> io::Result<Session> {
         let mut files = Vec::new();
         let mut labels = Vec::new();
-        if let Ok(b) = std::fs::read(dir.join(SESSION)) {
-            let v: Value = serde_json::from_slice(&b).map_err(idn_common::err::invalid_data)?;
-            for t in v["tracks"].as_array().into_iter().flatten() {
-                let file = t["file"].as_str().unwrap_or("");
-                // A file in the session's folder only.
-                if file.is_empty() || file.contains(['/', '\\', ':', '\0']) || file == ".." {
+        let folder = RecordingFolder::new(dir);
+        let manifest = match folder.manifest() {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(e),
+            m => m.ok(),
+        };
+        if let Some(m) = &manifest {
+            for t in m.tracks() {
+                let Some(file) = t.file_anywhere() else {
                     return Err(idn_common::err::invalid_data(format!(
-                        "{file:?}: not a file in the session's folder"
+                        "{:?}: not a file in the session's folder",
+                        t.file_said()
                     )));
-                }
+                };
                 // (At most the desk's largest: a huge number overflowed.)
-                let input = t["input"].as_u64().unwrap_or(1).clamp(1, 4096) as usize - 1;
+                let input = t.value()["input"].as_u64().unwrap_or(1).clamp(1, 4096) as usize - 1;
                 let path = dir.join(file);
                 // (Not there: silent, one channel as a desk records them, until it comes.)
                 let parts = match Parts::open(&path) {
@@ -57,11 +60,7 @@ impl Session {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                     Err(e) => return Err(e),
                 };
-                labels.push(format!(
-                    "{} → In {}",
-                    t["name"].as_str().unwrap_or(file),
-                    input + 1
-                ));
+                labels.push(format!("{} → In {}", t.name().unwrap_or(file), input + 1));
                 let ch = parts.as_ref().map_or(1, |w| w.channels as usize);
                 files.push(TrackIn {
                     file: file.to_owned(),
@@ -69,22 +68,15 @@ impl Session {
                     parts,
                     map: (input..input + ch).collect(),
                     next: None,
-                    number: t["channel"]
-                        .as_u64()
+                    number: t
+                        .channel()
                         .and_then(|n| u32::try_from(n).ok())
                         .unwrap_or(files.len() as u32 + 1),
                 });
             }
         } else {
-            let mut wavs: Vec<PathBuf> = std::fs::read_dir(dir)?
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")))
-                .filter(|p| !later_part(p))
-                .collect();
-            wavs.sort();
             let mut next = 0;
-            for p in wavs {
+            for p in folder.wav_files()? {
                 let w = Parts::open(&p)?;
                 let ch = w.channels as usize;
                 let name = p

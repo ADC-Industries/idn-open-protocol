@@ -85,15 +85,7 @@ impl Switcher {
     pub fn program(&self, id: u32) -> Result<(), String> {
         self.bus_scene(id)?;
         self.edit(|s| {
-            if s.preview == Some(id) {
-                s.preview = s.program;
-            }
-            s.program = Some(id);
-            s.running = false;
-            s.position = 0.0;
-            // A stinger's swap at its cut point ends with it: left set, the next
-            // transition played out and snapped back.
-            s.cut_done = false;
+            put_on_program(s, id);
             Ok(())
         })
     }
@@ -102,7 +94,7 @@ impl Switcher {
     pub fn preview(&self, id: u32) -> Result<(), String> {
         self.bus_scene(id)?;
         self.edit(|s| {
-            s.preview = Some(id);
+            put_on_preview(s, id);
             Ok(())
         })
     }
@@ -143,7 +135,8 @@ impl Switcher {
     /// Fade to black, or back.
     pub fn ftb(&self) -> Result<(), String> {
         self.edit(|s| {
-            s.ftb = !s.ftb;
+            let on = !s.ftb;
+            set_ftb(s, on);
             Ok(())
         })
     }
@@ -160,7 +153,8 @@ impl Switcher {
     /// Faded to black at once, with no fade (at a start whose program was).
     pub(crate) fn black_at_once(&self) {
         let _ = self.edit(|s| {
-            (s.ftb, s.ftb_level) = (true, 1.0);
+            set_ftb(s, true);
+            s.ftb_level = 1.0;
             Ok(())
         });
     }

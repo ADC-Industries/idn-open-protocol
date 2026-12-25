@@ -66,12 +66,9 @@ impl Service {
             .filter(|n| !n.is_empty() && n.len() <= 64)
             .ok_or("name: 1–64 characters")?;
         // (Held from the read to the write: of two templates saved at once, one was lost.)
-        let _saving = self.saving.lock_ok();
+        let saving = self.store.saving();
         // (One that can't be read is set aside, not saved over.)
-        let mut all: serde_json::Map<String, Value> =
-            super::super::saved::load_saved_value(TEMPLATES_FILE)
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
+        let mut all = self.saved_templates();
         if v["title"].is_null() {
             all.remove(name);
         } else {
@@ -85,7 +82,7 @@ impl Service {
             }
             all.insert(name.to_owned(), t.to_json());
         }
-        Self::write_state_file(TEMPLATES_FILE, &Value::Object(all))?;
+        saving.write(TEMPLATES_FILE, &Value::Object(all))?;
         Ok(json!({}))
     }
 

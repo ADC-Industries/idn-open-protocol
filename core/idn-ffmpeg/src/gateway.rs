@@ -812,41 +812,15 @@ use queue::Queue;
 // Parameter sets with start codes (the group's check; one copy in `h264`).
 use crate::h264::annex_b;
 
-/// `w` × `h` fitted inside `max` (shape kept, even, never larger). With no `max`, rounded
-/// down to even (4:2:0 encoders refuse odd sizes).
-pub(crate) fn fit(w: usize, h: usize, max: Option<(usize, usize)>) -> (usize, usize) {
-    let Some((mw, mh)) = max else {
-        return (w & !1, h & !1);
-    };
-    let s = (mw as f64 / w as f64).min(mh as f64 / h as f64).min(1.0);
-    (
-        ((w as f64 * s).round() as usize).max(16) & !1,
-        ((h as f64 * s).round() as usize).max(16) & !1,
-    )
-}
+/// The smallest side a picture made smaller is encoded at (hardware encoders take no less).
+const LEAST_SIDE: usize = 16;
 
-/// `f`'s planes (sizes without samples) with the samples of `pic`, its picture on the
-/// GPU, read back through `kept`. Only the planes: the frame's sound and captions aren't
-/// copied.
-#[cfg(feature = "gpu")]
-fn read_back(
-    f: &TappedFrame,
-    pic: &idn_open_protocol::gpu::GpuPicture,
-    hand: &idn_open_protocol::gpu::GpuHandIn,
-    kept: &idn_open_protocol::gpu::ReadBuffers,
-) -> io::Result<Vec<idn_open_protocol::shq::Plane>> {
-    let data = pic.read_planes_kept(hand, kept).map_err(io::Error::other)?;
-    let planes: Vec<idn_open_protocol::shq::Plane> = f
-        .planes
-        .iter()
-        .zip(data)
-        .map(|(p, data)| idn_open_protocol::shq::Plane {
-            width: p.width,
-            height: p.height,
-            data,
-        })
-        .collect();
-    Ok(planes)
+/// The size a `w` × `h` picture is encoded at: inside `max` (shape kept, never larger, each
+/// side [`LEAST_SIDE`] at least). With no `max`, rounded down to even (4:2:0 encoders refuse
+/// odd sizes).
+pub(crate) fn fit(w: usize, h: usize, max: Option<(usize, usize)>) -> (usize, usize) {
+    let least = if max.is_some() { LEAST_SIDE } else { 0 };
+    idn_open_protocol::scale::fit_within((w, h), max, least)
 }
 
 /// Scales `planes` (laid out as `layout`) to `w` × `h` (swscale), keeping the layout;

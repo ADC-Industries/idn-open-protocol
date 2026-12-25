@@ -47,7 +47,7 @@ impl Layer {
         let rect = if (pic.width, pic.height) == (w, h) {
             (0, 0, w, h)
         } else {
-            crate::frame::fit_rect(pic.width, pic.height, w, h)
+            idn_open_protocol::scale::Letterbox::fit(pic.width, pic.height, w, h, 1).rect()
         };
         Layer {
             pic,

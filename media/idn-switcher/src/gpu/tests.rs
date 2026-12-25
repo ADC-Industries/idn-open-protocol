@@ -223,6 +223,47 @@ fn the_gpu_makes_what_the_cpu_makes() {
     assert_eq!(gpu.y()[540 * w2 + 10], 16);
 }
 
+/// Pictures shown below half size, whole and a part of one (a virtual shot), by whole
+/// ratios and others: every sample averaged, on the GPU as on the CPU.
+#[test]
+fn small_pictures_are_averaged_as_on_the_cpu() {
+    let _one = crate::GPU_TESTS.lock_ok();
+    let (w, h) = (640, 360);
+    let Some(mut g) = gpu(w, h) else { return };
+    let big = Arc::new(pattern(1920, 1080, 6));
+    let wide = Arc::new(pattern(2560, 900, 7));
+    let part = (0.125f32, 0.25f32, 0.875f32, 0.95f32);
+    let layers = [
+        (Layer::fitted(big.clone(), w, h), big.fitted(w, h)),
+        (Layer::fitted(wide.clone(), w, h), wide.fitted(w, h)),
+        (
+            Layer {
+                pic: big.clone(),
+                rect: (0, 0, w, h),
+                crop: part,
+            },
+            big.scaled(
+                (part.0 as f64, part.1 as f64, part.2 as f64, part.3 as f64),
+                w,
+                h,
+            ),
+        ),
+    ];
+    for (k, (program, cpu)) in layers.into_iter().enumerate() {
+        let scene = Scene {
+            width: w,
+            height: h,
+            program,
+            transition: None,
+            ftb: 0.0,
+            pattern: None,
+            stinger: None,
+        };
+        let d = max_diff(&g.compose(&scene).unwrap(), &cpu);
+        assert!(d <= 1, "picture {k}: off by {d}");
+    }
+}
+
 /// A zoom whose preview is not the program's shape (4:3 in 16:9), without and with alpha,
 /// and a stinger's clip of another shape without alpha: the GPU makes what the CPU makes,
 /// the preview's bars zoomed with it (they popped in at the end on the GPU) and the clip's

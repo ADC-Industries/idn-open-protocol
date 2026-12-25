@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Load on the Site Manager's link for round7.sh, from fake machines (idn-fake-machine).
+"""Load on the Site Manager's link, from fake machines (idn-fake-machine).
 
   link_load.py RATE SECONDS DIR...
       each machine (DIR/in: the FIFO its stdin reads, DIR/out: its stdout's file) is

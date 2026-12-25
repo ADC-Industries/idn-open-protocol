@@ -171,6 +171,13 @@ test('unknown options and unusable publicUrls are refused', async (t) => {
   assert.throws(() => new idn.Endpoint(options({ store })), refused('store.shema: '));
   await assert.rejects(idn.markRestored(store), refused('store.shema: '));
   await assert.rejects(idn.openDoor('127.0.0.1:0', { stunn: [] }), refused('openDoor: stunn: '));
+  // No options at all, or no object: refused the same way.
+  for (const none of [undefined, null, 'x', []]) {
+    assert.throws(() => new idn.Endpoint(none), refused('EndpointOptions: '), String(none));
+    await assert.rejects(idn.markRestored(none), refused('StoreOptions: '), String(none));
+  }
+  assert.throws(() => new idn.Endpoint(options({ store: 'x' })), refused('StoreOptions: '));
+  await assert.rejects(idn.openDoor('127.0.0.1:0', 'x'), refused('DoorOptions: '));
   for (const bad of ['nonsense', 'https://a.example.com/idn/link', 'idn://a.example.com', 'wss:///idn/link']) {
     assert.throws(() => new idn.Endpoint(options({ publicUrls: [bad] })), refused(`publicUrls: "${bad}": `), bad);
   }

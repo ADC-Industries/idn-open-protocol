@@ -15,6 +15,35 @@ fn finished_requests() {
     assert!(!finished(&Value::Null));
 }
 
+/// Titles and tags that can't be read (a folder where their file is) are not taken as none
+/// and saved over: the change is refused, and works again once they can be read.
+#[test]
+fn metadata_that_cant_be_read_is_not_saved_over() {
+    let dir = idn_common::testing::TempDir::new("data-lib-unread");
+    let dl = Arc::new(Downloads::new(
+        Arc::new(YtDlp::new(dir.join(".tools"), None)),
+        dir.to_path_buf(),
+    ));
+    let l = Library::new(dir.to_path_buf(), dl, None);
+    let set = |id: &str| {
+        let id = id.to_owned();
+        l.edit(move |m| {
+            m.insert(id, json!({"title": "T"}));
+        })
+    };
+    set("one").unwrap();
+    let (file, away) = (l.meta_path(), dir.join("away"));
+    std::fs::rename(&file, &away).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(set("two").is_err());
+    assert!(file.is_dir());
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&away, &file).unwrap();
+    set("two").unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert!(saved["items"]["one"].is_object() && saved["items"]["two"].is_object());
+}
+
 /// The catalog lists what is here; what a restore still brings is counted beside it.
 #[test]
 fn a_restore_s_items_to_come_are_counted_in_the_catalog() {

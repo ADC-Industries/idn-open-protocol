@@ -34,7 +34,7 @@ use idn_common::sync::LockOk as _;
 use idn_open_protocol::trust::SiteOptions;
 use idn_open_protocol::trust::pki::DeviceCreds;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -68,10 +68,8 @@ use idn_common::err::other as err;
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("idn-link")
-            .enable_all()
+        idn_common::runtime::Builder::workers(2)
+            .name("idn-link")
             .build()
             .expect("tokio runtime")
     })
@@ -109,7 +107,8 @@ fn own_settings(state: &std::path::Path) -> crate::config::Settings {
     let path = state.join("node.toml");
     match std::fs::read_to_string(&path) {
         Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-            idn_open_protocol::log::log(&format!("link: {}: {e}", path.display()));
+            let why = crate::config::unreadable(&path.display().to_string(), &text, &e);
+            idn_open_protocol::log::log(&format!("link: {why}"));
             Default::default()
         }),
         Err(_) => Default::default(),
@@ -220,7 +219,7 @@ type Answering = oneshot::Sender<(u8, Vec<u8>)>;
 
 /// The link's state, shared by its tasks. Locks are taken in this order when more than
 /// one is held: `site.refreshing`, then `config.one`, then `site.now`, then `config.keys`
-/// or `config.now` (each alone after that); `site.urls_keeping` before `site.urls_to_keep`;
+/// or `config.now` (each alone after that); `site.outbox_upto` alone; `site.urls_keeping` before `site.urls_to_keep`;
 /// `site.crl_keeping` before `site.now`.
 struct Shared {
     cfg: LinkConfig,
@@ -262,6 +261,12 @@ struct SiteState {
     /// The outbox still holds items queued for another site (they couldn't be deleted
     /// when the site changed): nothing is sent from it until they are gone.
     outbox_foreign: std::sync::atomic::AtomicBool,
+    /// While the outbox waits for a new active site that can't be read: the last item (its
+    /// sequence number) queued for the site before. What came later is the new site's.
+    outbox_upto: Mutex<Option<u64>>,
+    /// The active site couldn't be read at the last look (said once): the link stays as it
+    /// is, or ends when it is another site's, and the outbox is kept, until it reads again.
+    unread: std::sync::atomic::AtomicBool,
     /// The address the link in use was reached at (a QUIC link a WebSocket link moved
     /// to: the WebSocket's); kept beside the Site Manager's new list (idn-link.md §L.4.5).
     url_now: Mutex<Option<String>>,
@@ -372,7 +377,13 @@ impl LinkClient {
         // connects first, and a `to/` message the Site Manager kept while the Node was
         // stopped came at once, was answered "nothing takes it" and was dropped there).
         let downlink_expected = settings.mqtt.is_some_and(|m| m.enabled);
-        let site = linked(sites.active());
+        // (One that can't be read now: no link yet, and what is queued stays for it; the
+        // look every 2 s takes it up.)
+        let (active, unread) = match sites.active_checked() {
+            Ok(s) => (s, None),
+            Err(e) => (None, Some(e)),
+        };
+        let site = linked(active.clone());
         let (tx, rx) = mpsc::channel(64);
         let files = Arc::new(crate::machine::files::NodeFiles::new(
             &cfg.state_dir,
@@ -399,7 +410,11 @@ impl LinkClient {
             site: SiteState {
                 now: Mutex::new(site.clone()),
                 refreshing: Mutex::new(()),
-                outbox_foreign: false.into(),
+                // (Until the outbox has followed the active site: not known yet whose
+                // items it holds.)
+                outbox_foreign: unread.is_some().into(),
+                outbox_upto: Mutex::new(None),
+                unread: Default::default(),
                 url_now: Mutex::new(None),
                 urls_to_keep: Mutex::new(None),
                 urls_keeping: Mutex::new(()),
@@ -433,16 +448,14 @@ impl LinkClient {
             link_test: Default::default(),
             waiting_join: Default::default(),
         }));
-        node.follow_outbox(site.as_ref());
-        // Copies in `files/out/` no offer in the outbox is for (the Node stopped between
-        // keeping one and queueing its offer, or before deleting it once dropped).
-        node.0.files.sweep_out(|| {
-            node.0.outbox.items_of(wire::OP_FILE).map(|v| {
-                v.iter()
-                    .filter_map(crate::machine::files::offer_id)
-                    .collect()
-            })
-        });
+        match unread {
+            None => node.follow_outbox(active.as_ref()),
+            Some(e) => node.site_unread(&e),
+        }
+        // Copies in `files/out/` no offer in the outbox is for, and that the Site Manager
+        // can't be about to fetch (the Node stopped half-way through keeping one, or long
+        // ago).
+        node.0.files.sweep_out(|| node.queued_files());
         // The Site Manager's file offers fetched while the client lives.
         {
             let weak = Arc::downgrade(&node.0);
@@ -456,6 +469,15 @@ impl LinkClient {
             node.0.sites.set_on_leave(Arc::new(move || {
                 if let Some(shared) = weak.upgrade() {
                     LinkClient(shared).tell_leaving();
+                }
+            }));
+        }
+        // A waiting token join, ended by the Node's join by code, switch or leave.
+        {
+            let weak = Arc::downgrade(&node.0);
+            node.0.sites.set_cancel_join(Arc::new(move || {
+                if let Some(shared) = weak.upgrade() {
+                    LinkClient(shared).cancel_waiting();
                 }
             }));
         }
@@ -638,6 +660,15 @@ impl LinkClient {
         *self.0.down.taker.lock_ok() = None;
         *self.0.commands_rx.lock_ok() = None;
         self.0.streams.let_go();
+    }
+
+    /// The ids of the files the outbox's offers name.
+    fn queued_files(&self) -> io::Result<HashSet<String>> {
+        let offers = self.0.outbox.items_of(wire::OP_FILE)?;
+        Ok(offers
+            .iter()
+            .filter_map(crate::machine::files::offer_id)
+            .collect())
     }
 
     fn drop_link(&self, why: &str) {

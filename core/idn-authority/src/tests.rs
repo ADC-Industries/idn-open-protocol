@@ -1023,6 +1023,118 @@ fn a_join_approved_after_a_deny_gets_no_certificate() {
     assert!(a.devices().iter().all(|d| d.fingerprint != fp));
 }
 
+/// The lists in memory, their writes failing while `fail` is set.
+#[derive(Default)]
+struct FailingLists {
+    parts: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl store::ListStore for FailingLists {
+    fn read(&self, part: &str) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.parts.lock_ok().get(part).cloned())
+    }
+
+    fn write(&self, parts: &[(&str, &[u8])]) -> io::Result<()> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("the store is away"));
+        }
+        let mut kept = self.parts.lock_ok();
+        for (part, bytes) in parts {
+            kept.insert((*part).to_owned(), bytes.to_vec());
+        }
+        Ok(())
+    }
+
+    fn place(&self, part: &str) -> String {
+        part.to_owned()
+    }
+
+    fn copy_aside(&self, part: &str, _bytes: &[u8]) -> io::Result<String> {
+        Ok(part.to_owned())
+    }
+}
+
+/// An authority with its lists in `lists`, joins by approval, its window open.
+fn authority_on(dir: &std::path::Path, lists: Arc<FailingLists>) -> Authority {
+    let options = idn_open_protocol::trust::options::OptionsFile(dir.join("options.xml"));
+    let a = Authority::open_with_stores(
+        AuthorityConfig {
+            state_dir: dir.to_path_buf(),
+            passphrase: None,
+        },
+        Arc::new(options),
+        lists,
+    )
+    .unwrap();
+    a.set_join_mode(idn_open_protocol::trust::JoinMode::Approval)
+        .unwrap();
+    a.open_pairing(Duration::from_secs(60));
+    a
+}
+
+/// An approved machine that can't be kept isn't on the site: not listed, and its request
+/// told as cancelled. The same by token; once the store is back it joins.
+#[test]
+fn a_join_that_cannot_be_kept_leaves_no_machine() {
+    let dir = idn_common::testing::TempDir::new("auth-join-unkept");
+    let lists = Arc::new(FailingLists::default());
+    let a = authority_on(&dir, lists.clone());
+    let fail = |on| lists.fail.store(on, std::sync::atomic::Ordering::SeqCst);
+    let dev = KeyFile::generate().unwrap();
+    let (_c, t) = join_to_nonce(&a, &dev, &dev);
+    let asked = || a.pending().len() == 1;
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(10),
+        asked
+    ));
+    let id = a.pending()[0].id;
+    fail(true);
+    a.approve(id, None).unwrap();
+    t.join().unwrap();
+    assert!(a.devices().is_empty());
+    assert!(!a.has_active_certificate(&dev.fingerprint()));
+    {
+        let q = a.0.events.0.lock_ok();
+        let cancelled =
+            |e: &AuthorityEvent| matches!(e, AuthorityEvent::JoinCancelled(i) if *i == id);
+        assert!(q.iter().any(cancelled));
+        assert!(!q.iter().any(|e| matches!(e, AuthorityEvent::Approved(_))));
+    }
+    assert!(a.enrol_approved(&dev.spki(), "Cam", "app").is_err());
+    assert!(a.devices().is_empty());
+    fail(false);
+    a.enrol_approved(&dev.spki(), "Cam", "app").unwrap();
+    assert_eq!(a.devices().len(), 1);
+}
+
+/// A device that goes away as it is approved is on the site all the same, and told so.
+#[test]
+fn an_approved_device_that_went_away_is_told_as_joined() {
+    let dir = idn_common::testing::TempDir::new("auth-join-gone");
+    let a = authority_on(&dir, Arc::default());
+    let dev = KeyFile::generate().unwrap();
+    let spki = dev.spki();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (mut s, _) = l.accept().unwrap();
+    // (Nothing can be sent to it any more.)
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    let approved = "<idn_join_status state=\"approved\"/>";
+    assert!(
+        a.finish_join(&mut s, &spki, "Cam", "app", approved, Some(1))
+            .is_err()
+    );
+    drop(c);
+    assert!(a.has_active_certificate(&dev.fingerprint()));
+    let q = a.0.events.0.lock_ok();
+    assert!(q.iter().any(|e| matches!(e, AuthorityEvent::Approved(_))));
+    assert!(
+        !q.iter()
+            .any(|e| matches!(e, AuthorityEvent::JoinCancelled(_)))
+    );
+}
+
 /// Machines listed and the CA key gone (a restore cut short): the authority doesn't start
 /// with a new CA of its own.
 #[test]

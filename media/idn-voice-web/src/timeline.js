@@ -8,7 +8,8 @@
 //   sound is fetched only when the playhead comes near it (`aheadMs`), decoded with the
 //   context's decodeAudioData, and let go again when the playhead is far from it
 //   (`keepDecodedMs`) or decoded sound passes `maxDecodedMb` (the least recently near
-//   goes first).
+//   goes first). A sound that doesn't come within `fetchTimeoutMs` has failed; a load of
+//   another window, or closing, gives up those on their way (src/fetching.js).
 // - Playing, mixing and the speed are the audio thread's (src/timeline-engine.js in an
 //   AudioWorklet): the page posts each clip's sound there and the clips start on the
 //   audio clock, not on a timer. The playhead is reported back about every 20 ms.
@@ -17,6 +18,7 @@
 
 import { VoiceError } from './client.js';
 import { Emitter } from './events.js';
+import { SoundStore } from './fetching.js';
 import { levelGain, measureLevel, parsePeaks, peakOf, summarize, summaryRange } from './level.js';
 import { clampSpeed } from './stretch.js';
 import { TimeMap } from './timemap.js';
@@ -26,6 +28,7 @@ export const TIMELINE_DEFAULTS = Object.freeze({
   aheadMs: 30_000,
   keepDecodedMs: 120_000,
   fetchConcurrency: 3,
+  fetchTimeoutMs: 60_000,
   maxDecodedMb: 64,
   packedGapMs: 250,
   packedSkipsInaudible: true,
@@ -183,8 +186,13 @@ export class RecordingTimeline extends Emitter {
     this._gen = 0;
     this._loadSeq = 0;
     this._active = new Set();
-    this._decodedBytes = 0;
-    this._fetching = 0;
+    /** The clips' sounds: on their way, and held decoded. */
+    this._sounds = new SoundStore({
+      limitMs: () => this.options.fetchTimeoutMs,
+      dropped: (c) => this._post({ type: 'drop', gen: this._gen, id: c.id }),
+    });
+    /** The newest end among the clips heard (null: none); undefined: to be worked out again. */
+    this._newest = null;
     this._tick = 0;
     this._follow = false;
     this._followTimer = null;
@@ -652,6 +660,7 @@ export class RecordingTimeline extends Emitter {
     this._filter = typeof filter === 'function' ? filter : null;
     this._clips = [];
     this._byId = new Map();
+    this._newest = undefined;
     this._newestStartSeen = sinceMs;
     for (const e of entries) this._take(e);
     this._sortClips();
@@ -659,10 +668,11 @@ export class RecordingTimeline extends Emitter {
     this._markerKeys = new Set();
     this._addMarkers(markers);
     this._markersUntil = untilMs;
-    this._decodedBytes = 0;
     this._realPos = sinceMs;
     this._holding = null;
     this._rebuildMaps();
+    // (The old window's sounds still on their way are given up, their places free.)
+    this._sounds.clear();
     this._updateActive();
     if (this._node) {
       this._post({ type: 'reset', gen: this._gen, seq: this._seq });
@@ -694,9 +704,10 @@ export class RecordingTimeline extends Emitter {
       had.entry = e;
       had.startMs = t[0];
       had.endMs = t[1];
+      this._newest = undefined;
       had.serverPeaks = undefined;
       if (grew) {
-        if (had.state === 'ready') this._evict(had);
+        if (had.state === 'ready') this._sounds.evict(had);
         else if (had.state === 'loading') had.reload = true;
         had.summary = null;
       } else if (had.state === 'ready' && had.level && (e.loudness_db ?? null) !== (old.loudness_db ?? null)) {
@@ -720,6 +731,7 @@ export class RecordingTimeline extends Emitter {
     const c = this._newClip(e);
     this._clips.push(c);
     this._byId.set(c.id, c);
+    this._newest = undefined;
     return c;
   }
 
@@ -728,14 +740,6 @@ export class RecordingTimeline extends Emitter {
   _estimateBytes(c) {
     const rate = (this._host.ctx && this._host.ctx.sampleRate) || 48000;
     return Math.ceil(((c.endMs - c.startMs) * rate) / 1000) * 4;
-  }
-
-  _evict(c) {
-    if (c.state !== 'ready') return;
-    this._post({ type: 'drop', gen: this._gen, id: c.id });
-    this._decodedBytes -= c.bytes;
-    c.bytes = 0;
-    c.state = 'idle';
   }
 
   /** Fetches what the playhead will need, lets go of what it is far from. */
@@ -756,77 +760,69 @@ export class RecordingTimeline extends Emitter {
       c.lastUsed = tick;
       wanted.push(c);
     }
-    // Far from the playhead: let go.
-    for (const c of this._clips) {
-      if (c.state !== 'ready' || this._active.has(c)) continue;
+    // Far from the playhead: let go. (Only the decoded ones are looked at: a window may
+    // have thousands of clips, and this runs ten times a second.)
+    for (const c of this._sounds.ready) {
+      if (this._active.has(c)) continue;
       const ps = map.toPlayback(c.startMs);
       const pe = map.toPlayback(c.endMs);
       const dist = ps > pos ? ps - pos : pe < pos ? pos - pe : 0;
-      if (dist > o.keepDecodedMs) this._evict(c);
+      if (dist > o.keepDecodedMs) this._sounds.evict(c);
     }
     const cap = o.maxDecodedMb * 1024 * 1024;
     const protect = new Set(wanted);
     for (const c of wanted) {
-      if (this._fetching >= o.fetchConcurrency) break;
+      if (this._sounds.fetching >= o.fetchConcurrency) break;
       if (c.state !== 'idle') continue;
       const need = this._estimateBytes(c);
-      if (this._decodedBytes + need > cap) this._evictFor(need, protect, cap);
+      if (this._sounds.bytes + need > cap) this._evictFor(need, protect, cap);
       // Over the cap even so: only the clip nearest the playhead may still come.
-      if (this._decodedBytes + need > cap && (this._fetching > 0 || c !== wanted.find((x) => x.state !== 'ready'))) break;
+      if (this._sounds.bytes + need > cap && (this._sounds.fetching > 0 || c !== wanted.find((x) => x.state !== 'ready'))) break;
       this._fetch(c);
     }
   }
 
   /** The least recently near clips let go until `need` more bytes fit. */
   _evictFor(need, protect, cap) {
-    const xs = this._clips
-      .filter((c) => c.state === 'ready' && !protect.has(c) && !this._active.has(c))
-      .sort((a, b) => a.lastUsed - b.lastUsed);
+    const xs = [...this._sounds.ready]
+      .filter((c) => !protect.has(c) && !this._active.has(c))
+      .sort((a, b) => a.lastUsed - b.lastUsed || a.startMs - b.startMs);
     for (const c of xs) {
-      if (this._decodedBytes + need <= cap) break;
-      this._evict(c);
+      if (this._sounds.bytes + need <= cap) break;
+      this._sounds.evict(c);
     }
   }
 
-  async _fetch(c) {
+  _fetch(c) {
     const gen = this._gen;
-    c.state = 'loading';
-    c.error = null;
-    this._fetching++;
-    let stage = 'fetch-failed';
-    try {
-      const data = await toArrayBuffer(await this._soundFn(c.entry));
-      if (gen !== this._gen || this._closed) return;
-      stage = 'decode-failed';
-      const audio = await decode(this._host.ctx, data);
-      if (gen !== this._gen || this._closed || this._byId.get(c.id) !== c) return;
-      if (c.reload) {
-        c.reload = false;
-        c.state = 'idle';
-        return;
-      }
-      const pcm = mono(audio);
-      const rate = audio.sampleRate || this._host.ctx.sampleRate;
-      c.summary = summarize(pcm, rate, this.options.waveformPerS);
-      c.level = this._levelOf(c.entry, pcm, rate);
-      c.gain = levelGain(c.level, this._levelOpts());
-      c.bytes = pcm.byteLength;
-      this._decodedBytes += c.bytes;
-      c.state = 'ready';
-      this._post({ type: 'pcm', gen, id: c.id, pcm, level: c.gain }, [pcm.buffer]);
-    } catch (e) {
-      if (gen !== this._gen || this._closed) return;
-      c.state = 'failed';
-      c.error = errText(e);
-      // It keeps its place on both axes; the player plays silence there.
-      this._post({ type: 'failed', gen, id: c.id });
-      const what = stage === 'fetch-failed' ? 'fetched' : 'decoded';
-      this.emit('error', new VoiceError(`recording ${c.id} could not be ${what}: ${errText(e)}`, stage, { entry: c.entry, cause: e }));
-      this._updateActive();
-    } finally {
-      this._fetching--;
-      if (gen === this._gen && !this._closed) this._schedule();
-    }
+    this._sounds.fetch(c, {
+      get: async (signal) => toArrayBuffer(await this._soundFn(c.entry, { signal })),
+      decode: (data) => decode(this._host.ctx, data),
+      take: (audio) => {
+        if (c.reload) {
+          c.reload = false;
+          return null;
+        }
+        const pcm = mono(audio);
+        const rate = audio.sampleRate || this._host.ctx.sampleRate;
+        c.summary = summarize(pcm, rate, this.options.waveformPerS);
+        c.level = this._levelOf(c.entry, pcm, rate);
+        c.gain = levelGain(c.level, this._levelOpts());
+        return {
+          bytes: pcm.byteLength,
+          post: () => this._post({ type: 'pcm', gen, id: c.id, pcm, level: c.gain }, [pcm.buffer]),
+        };
+      },
+      failed: (e, stage) => {
+        this._newest = undefined;
+        // It keeps its place on both axes; the player plays silence there.
+        this._post({ type: 'failed', gen, id: c.id });
+        const what = stage === 'fetch-failed' ? 'fetched' : 'decoded';
+        this.emit('error', new VoiceError(`recording ${c.id} could not be ${what}: ${errText(e)}`, stage, { entry: c.entry, cause: e }));
+        this._updateActive();
+      },
+      after: () => this._schedule(),
+    });
   }
 
   // ------------------------------------------------------------------ the transport
@@ -964,6 +960,7 @@ export class RecordingTimeline extends Emitter {
   }
 
   _audibilityChanged() {
+    this._newest = undefined;
     if (!this._window) return;
     this._rebuildMaps();
     this._postTable();
@@ -986,10 +983,17 @@ export class RecordingTimeline extends Emitter {
 
   // ------------------------------------------------------------------ following the live end
 
+  /**
+   * The newest end among the clips heard, or null. Kept: every report of the playhead asks
+   * for it, and it only changes with the clips, what is muted, or a sound that failed.
+   */
   _newestEnd() {
-    let e = null;
-    for (const c of this._clips) if (this._heardOk(c) && (e === null || c.endMs > e)) e = c.endMs;
-    return e;
+    if (this._newest === undefined) {
+      let e = null;
+      for (const c of this._clips) if (this._heardOk(c) && (e === null || c.endMs > e)) e = c.endMs;
+      this._newest = e;
+    }
+    return this._newest;
   }
 
   _setLive(v) {
@@ -1182,18 +1186,19 @@ export class RecordingTimeline extends Emitter {
 
   // ------------------------------------------------------------------ the end
 
-  /** Lets go of everything: the player, the decoded sound, the timers (and a context it made). */
+  /** Lets go of everything: fetches cancelled, the player, the decoded sound, the timers (and a context it made). */
   close() {
     if (this._closed) return;
     this._host.close();
     this._closed = true;
+    this._sounds.clear();
+    this._newest = null;
     clearInterval(this._followTimer);
     this._followTimer = null;
     this._clips = [];
     this._byId = new Map();
     this._active = new Set();
     this._markers = [];
-    this._decodedBytes = 0;
     this._playing = false;
     this._setState('stopped', { why: 'closed' });
   }

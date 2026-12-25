@@ -86,6 +86,26 @@ pub struct QueryState {
     pub rows: usize,
 }
 
+/// How a scheduled query's run ended ([`Engine::run_once`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ran {
+    /// Done (or failed, and said): again at its next turn.
+    Done,
+    /// A cursor read a full page: again at once.
+    More,
+    /// Not run: another run of the same cursor is still going.
+    Busy,
+}
+
+/// A cursor whose other run is still going (the engine's before a reload or a restart)
+/// is tried again after this long, or at its next turn when that comes first: one read
+/// every hour skipped a whole hour.
+const BUSY_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(5)
+};
+
 /// The SQL module: its queries' threads, and requests.
 pub struct Engine {
     cfg: SqlConfig,
@@ -192,13 +212,19 @@ impl Engine {
         let mut latest: HashMap<String, Json> = HashMap::new();
         loop {
             // A cursor with a full page runs again at once (a backlog), a few times.
+            let mut ran = Ran::Done;
             for _ in 0..20 {
-                let again = self.run_once(&q, &mut latest);
-                if !again || stop.load(std::sync::atomic::Ordering::Relaxed) {
+                ran = self.run_once(&q, &mut latest);
+                if ran != Ran::More || stop.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
             }
-            if crate::link::modules::wait_or_stop(&stop, self.every(&q)) {
+            let every = self.every(&q);
+            let wait = match ran {
+                Ran::Busy => every.min(BUSY_RETRY),
+                Ran::Done | Ran::More => every,
+            };
+            if crate::link::modules::wait_or_stop(&stop, wait) {
                 return;
             }
         }
@@ -261,18 +287,17 @@ impl Engine {
         })
     }
 
-    /// Runs a scheduled query once and sends what it found. `true`: run again at once (a
-    /// cursor read a full page).
-    pub(super) fn run_once(&self, q: &Query, latest: &mut HashMap<String, Json>) -> bool {
+    /// Runs a scheduled query once and sends what it found.
+    pub(super) fn run_once(&self, q: &Query, latest: &mut HashMap<String, Json>) -> Ran {
         let zone = &self.cfg.zone;
         let cursor_file = self.dir.join(cursor_file(&q.name));
         // One run of a cursor at a time: after a reload the old engine's run may still be
         // going (it stops between runs), and both read the same cursor and sent the same
-        // rows. This one tries again at its next turn.
+        // rows. This one tries again soon ([`BUSY_RETRY`]).
         let _running = if q.kind == Kind::Cursor {
             match CursorRun::take(&cursor_file) {
                 Some(g) => Some(g),
-                None => return false,
+                None => return Ran::Busy,
             }
         } else {
             None
@@ -282,7 +307,7 @@ impl Engine {
                 Ok(c) => c,
                 Err(why) => {
                     self.failed(q, Fail::Error(why));
-                    return false;
+                    return Ran::Done;
                 }
             }
         } else {
@@ -305,7 +330,7 @@ impl Engine {
             Ok(t) => t,
             Err(f) => {
                 self.failed(q, f);
-                return false;
+                return Ran::Done;
             }
         };
         let rows = table.rows.len();
@@ -442,7 +467,11 @@ impl Engine {
         } else {
             self.failed(q, Fail::Error("the outbox didn't take the result".into()));
         }
-        sent_ok && full && q.kind == Kind::Cursor
+        if sent_ok && full && q.kind == Kind::Cursor {
+            Ran::More
+        } else {
+            Ran::Done
+        }
     }
 
     fn emit(&self, q: &Query, m: Json) -> bool {

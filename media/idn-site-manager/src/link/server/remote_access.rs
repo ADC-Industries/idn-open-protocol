@@ -5,9 +5,10 @@
 
 use super::*;
 use crate::link::{ddns, tunnel};
+use crate::saved::{Kept, read_kept, unread};
 
 /// The DDNS updater's setting (as `IDN_DDNS…` say it).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DdnsAccess {
     /// `dyndns2`, `cloudflare` or `duckdns`.
     pub provider: String,
@@ -34,8 +35,35 @@ pub struct DdnsAccess {
     pub ipv6: bool,
 }
 
+impl std::fmt::Debug for DdnsAccess {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            provider,
+            hosts,
+            server,
+            user,
+            token: _,
+            token_set,
+            check_s,
+            ipv6,
+        } = self;
+        f.debug_struct("DdnsAccess")
+            .field("provider", provider)
+            .field("hosts", hosts)
+            .field("server", server)
+            .field("user", user)
+            .field("token", &idn_common::secret::hidden(&self.token))
+            .field("token_set", token_set)
+            .field("check_s", check_s)
+            .field("ipv6", ipv6)
+            .finish()
+    }
+}
+
 /// The tunnel's setting (as `IDN_TUNNEL…` say it).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TunnelAccess {
     /// `token` (one made in Cloudflare's dashboard) or `quick` (a throwaway name).
     pub mode: String,
@@ -48,6 +76,25 @@ pub struct TunnelAccess {
     /// The public name a token tunnel serves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+}
+
+impl std::fmt::Debug for TunnelAccess {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            mode,
+            token: _,
+            token_set,
+            host,
+        } = self;
+        f.debug_struct("TunnelAccess")
+            .field("mode", mode)
+            .field("token", &idn_common::secret::hidden(&self.token))
+            .field("token_set", token_set)
+            .field("host", host)
+            .finish()
+    }
 }
 
 /// Everything that makes the site reachable from off site.
@@ -72,6 +119,10 @@ pub struct RemoteAccess {
     /// Remote sites' and off-site machines' media (§SM.17.1).
     #[serde(default)]
     pub site_media: SiteMedia,
+    /// Why the saved DDNS and tunnel tokens can't be read now (read only): whether one is
+    /// set isn't known then, and a change is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_error: Option<String>,
 }
 
 /// DDNS and tunnel as set through the API, kept with the link's settings (their tokens in
@@ -98,13 +149,29 @@ struct RemoteTokens {
     tunnel: Option<String>,
 }
 
+/// The tokens in the state folder `dir` (none saved: none). The error: they can't be read
+/// now, and stay as they are (they were moved away without a word, and DDNS and the tunnel
+/// were off from the next start).
+fn read_tokens(dir: &std::path::Path, log_name: Option<&str>) -> io::Result<RemoteTokens> {
+    match read_kept(&dir.join(REMOTE_TOKENS), |b| serde_json::from_slice(b).ok()) {
+        Kept::Read(t) => Ok(t.unwrap_or_default()),
+        Kept::Damaged(why) => {
+            log_as(
+                log_name,
+                &format!("site manager: the remote access tokens: {why}"),
+            );
+            Ok(RemoteTokens::default())
+        }
+        Kept::Unread(why) => {
+            let no = unread(&format!("the remote access tokens: {why}"));
+            Err(no.code.io(no.text))
+        }
+    }
+}
+
 impl SavedRemote {
-    /// As saved, with the tokens from their file.
-    fn with_tokens(&self, dir: &std::path::Path) -> SavedRemote {
-        let t: RemoteTokens = idn_common::fsutil::load_json(&dir.join(REMOTE_TOKENS))
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+    /// As saved, with the tokens `t`.
+    fn with_tokens(&self, t: RemoteTokens) -> SavedRemote {
         let mut r = self.clone();
         if let Some(d) = r.ddns.as_mut() {
             d.token = t.ddns;
@@ -115,6 +182,14 @@ impl SavedRemote {
         r
     }
 }
+
+/// One change of the remote access setting at a time, from the tokens there are read to the
+/// change taken up: two at once kept one's tokens beside the other's settings, and a token
+/// then went to another provider.
+static CHANGING: Mutex<()> = Mutex::new(());
+
+/// How long after a start that couldn't read the tokens they are tried again, and again.
+const TOKENS_AGAIN: Duration = Duration::from_secs(10);
 
 /// How a service is reached from off site.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -257,7 +332,14 @@ impl SiteManager {
     pub fn remote_access(&self) -> RemoteAccess {
         let s = self.saved_settings();
         let r = self.reach();
-        let (ddns, tunnel) = self.remote_saved_or_env(&s);
+        let ((ddns, tunnel), tokens_error) = match self.remote_saved_or_env(&s) {
+            Ok(r) => (r, None),
+            // (The settings all the same, without the tokens.)
+            Err(e) => {
+                let r = s.remote.clone().unwrap_or_default();
+                ((r.ddns, r.tunnel), Some(e.to_string()))
+            }
+        };
         RemoteAccess {
             quic_public: r.public.clone(),
             stun: r.stun.clone(),
@@ -265,22 +347,20 @@ impl SiteManager {
             ddns: ddns.as_ref().map(DdnsAccess::shown),
             tunnel: tunnel.as_ref().map(TunnelAccess::shown),
             site_media: s.site_media.clone().unwrap_or_default(),
+            tokens_error,
         }
     }
 
     /// Changes the remote access setting as a whole (checked first: nothing changes when
     /// any part is wrong), kept in one write of the settings to the site's store (the
     /// tokens in their own private file first); each part takes effect at once, once kept.
-    /// A DDNS or tunnel token left out keeps the one there is. (It was applied part by
+    /// A DDNS or tunnel token left out keeps the one there is; while those can't be read, any
+    /// change is refused. (It was applied part by
     /// part: a write error half way left some parts changed and the caller told it failed.)
     pub fn set_remote_access(&self, mut ra: RemoteAccess) -> io::Result<()> {
-        // One change at a time, from the tokens there are read to the change taken up: two
-        // at once kept one's tokens beside the other's settings, and a token then went to
-        // another provider.
-        static ONE: Mutex<()> = Mutex::new(());
-        let _one = ONE.lock_ok();
+        let _one = CHANGING.lock_ok();
         let saved = self.saved_settings();
-        let (old_ddns, old_tunnel) = self.remote_saved_or_env(&saved);
+        let (old_ddns, old_tunnel) = self.remote_saved_or_env(&saved)?;
         // A DDNS token left out is kept only for the same provider, server and user: one
         // given for another provider, or sent to another server, would give it out.
         if let Some(d) = ra.ddns.as_mut()
@@ -324,7 +404,15 @@ impl SiteManager {
         // The settings not written, the tokens before are put back: a token never stays
         // beside settings it wasn't given for.
         let tokens_at = self.0.cfg.data_dir.join(REMOTE_TOKENS);
-        let tokens_before = std::fs::read(&tokens_at).ok();
+        let tokens_before = match std::fs::read(&tokens_at) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            // (They couldn't be put back.)
+            Err(e) => {
+                let no = unread(&format!("{}: {e}", tokens_at.display()));
+                return Err(no.code.io(no.text));
+            }
+        };
         let t = RemoteTokens {
             ddns: ra.ddns.as_ref().and_then(|d| d.token.clone()),
             tunnel: ra.tunnel.as_ref().and_then(|t| t.token.clone()),
@@ -371,19 +459,22 @@ impl SiteManager {
     }
 
     /// DDNS and tunnel as saved through the API, else as the start settings say (the API's
-    /// win, §SM.2.6).
-    fn remote_saved_or_env(&self, s: &SavedSettings) -> (Option<DdnsAccess>, Option<TunnelAccess>) {
-        match s
-            .remote
-            .as_ref()
-            .map(|r| r.with_tokens(&self.0.cfg.data_dir))
-        {
-            Some(r) => (r.ddns, r.tunnel),
+    /// win, §SM.2.6). The error: saved, and their tokens can't be read now.
+    fn remote_saved_or_env(
+        &self,
+        s: &SavedSettings,
+    ) -> io::Result<(Option<DdnsAccess>, Option<TunnelAccess>)> {
+        let cfg = &self.0.cfg;
+        Ok(match &s.remote {
+            Some(r) => {
+                let r = r.with_tokens(read_tokens(&cfg.data_dir, cfg.log_name.as_deref())?);
+                (r.ddns, r.tunnel)
+            }
             None => (
-                self.0.cfg.off_site.ddns.as_ref().map(DdnsAccess::of),
-                self.0.cfg.off_site.tunnel.as_ref().map(TunnelAccess::of),
+                cfg.off_site.ddns.as_ref().map(DdnsAccess::of),
+                cfg.off_site.tunnel.as_ref().map(TunnelAccess::of),
             ),
-        }
+        })
     }
 
     /// The start settings' DDNS updater and tunnel taken into the saved settings, once:
@@ -441,7 +532,8 @@ impl SiteManager {
     /// The DDNS and tunnel settings to start with: the saved ones; none saved yet, the
     /// start settings', taken into the saved settings first
     /// ([`import_remote_once`](Self::import_remote_once)). A saved one that no longer reads
-    /// (a provider gone) is logged and off.
+    /// (a provider gone) is logged and off. With tokens that can't be read now neither runs
+    /// yet: tried again every [`TOKENS_AGAIN`] until they can.
     pub(super) fn remote_at_start(&self) -> (Option<ddns::Settings>, Option<tunnel::Settings>) {
         let cfg = &self.0.cfg;
         if self.saved_settings().remote.is_none()
@@ -449,30 +541,72 @@ impl SiteManager {
         {
             self.import_remote_once();
         }
-        let s = self.saved_settings();
-        let Some(r) = s.remote.map(|r| r.with_tokens(&self.0.cfg.data_dir)) else {
-            return (
-                self.0.cfg.off_site.ddns.clone(),
-                self.0.cfg.off_site.tunnel.clone(),
-            );
+        if self.saved_settings().remote.is_none() {
+            return (cfg.off_site.ddns.clone(), cfg.off_site.tunnel.clone());
+        }
+        self.saved_remote().unwrap_or_else(|e| {
+            self.log(&format!(
+                "site manager: remote access: DDNS and the tunnel wait for their tokens: {e}"
+            ));
+            self.keep_task(self.0.rt.spawn(self.clone().remote_when_read()));
+            (None, None)
+        })
+    }
+
+    /// The saved DDNS and tunnel taken up once their tokens can be read, after a start that
+    /// couldn't read them.
+    async fn remote_when_read(self) {
+        loop {
+            tokio::time::sleep(TOKENS_AGAIN).await;
+            let me = self.clone();
+            // (The read tries again a few times, waiting in between.)
+            let done = tokio::task::spawn_blocking(move || me.remote_taken_up()).await;
+            if done.unwrap_or(true) {
+                return;
+            }
+        }
+    }
+
+    /// The saved DDNS and tunnel run, but one a change made meanwhile runs already; whether
+    /// their tokens could be read.
+    fn remote_taken_up(&self) -> bool {
+        let _one = CHANGING.lock_ok();
+        let Ok((d, t)) = self.saved_remote() else {
+            return false;
         };
+        if self.stopping() {
+            return true;
+        }
+        self.log("site manager: remote access: the tokens can be read again");
+        if self.0.ddns_task.lock_ok().is_none() {
+            self.run_ddns(d);
+        }
+        if self.0.tunnel_task.lock_ok().is_none() {
+            self.run_tunnel(t);
+        }
+        true
+    }
+
+    /// The saved DDNS and tunnel settings to run. The error: their tokens can't be read now.
+    fn saved_remote(&self) -> io::Result<(Option<ddns::Settings>, Option<tunnel::Settings>)> {
+        let (d, t) = self.remote_saved_or_env(&self.saved_settings())?;
         let http = self
             .0
             .cfg
             .listen
             .http
             .unwrap_or_else(|| ([127, 0, 0, 1], idn_common::ports::SITE_MANAGER_HTTP).into());
-        let d = r.ddns.as_ref().and_then(|d| {
+        let d = d.as_ref().and_then(|d| {
             d.settings()
                 .inspect_err(|e| self.log(&format!("ddns: {e}")))
                 .ok()
         });
-        let t = r.tunnel.as_ref().and_then(|t| {
+        let t = t.as_ref().and_then(|t| {
             t.settings(http, self.cloudflared())
                 .inspect_err(|e| self.log(&format!("tunnel: {e}")))
                 .ok()
         });
-        (d, t)
+        Ok((d, t))
     }
 
     /// Runs the DDNS updater with `d` in place of the one running (`None`: off).
@@ -577,6 +711,26 @@ impl SiteManager {
 mod tests {
     use super::*;
 
+    /// Tokens that can't be read (a folder where their file is) stay where they are and are
+    /// an error, not "none set"; damaged ones are set aside.
+    #[test]
+    fn tokens_that_cant_be_read_stay() {
+        let d = idn_common::testing::TempDir::new("idn-sm-remote-tokens");
+        let file = d.join(REMOTE_TOKENS);
+        assert!(read_tokens(&d, None).unwrap().tunnel.is_none());
+        std::fs::create_dir(&file).unwrap();
+        assert!(read_tokens(&d, None).is_err());
+        assert!(file.is_dir());
+        assert!(idn_common::fsutil::set_aside_copies(&file).is_empty());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, br#"{"tunnel": "t0ken"}"#).unwrap();
+        let t = read_tokens(&d, None).unwrap();
+        assert_eq!(t.tunnel.as_deref(), Some("t0ken"));
+        std::fs::write(&file, b"{\"tunn").unwrap();
+        assert!(read_tokens(&d, None).unwrap().tunnel.is_none());
+        assert_eq!(idn_common::fsutil::set_aside_copies(&file).len(), 1);
+    }
+
     /// A tunnel set through the API has no program of its own: the one its host said is
     /// run; none said, it is looked for.
     #[test]
@@ -596,5 +750,26 @@ mod tests {
         if idn_common::switches::value("IDN_CLOUDFLARED").is_none() {
             assert_eq!(t.settings(http, None).unwrap().program, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn a_debug_line_has_no_secret() {
+        let ddns = DdnsAccess {
+            token: Some("hunter2".into()),
+            ..Default::default()
+        };
+        let line = format!("{:?}", ddns);
+        assert!(!line.contains("hunter2"), "{line}");
+        let tunnel = TunnelAccess {
+            token: Some("hunter2".into()),
+            ..Default::default()
+        };
+        let line = format!("{:?}", tunnel);
+        assert!(!line.contains("hunter2"), "{line}");
     }
 }

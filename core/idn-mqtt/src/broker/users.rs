@@ -48,30 +48,18 @@ impl Broker {
         Ok(out)
     }
 
-    pub(super) fn check_login(&self, name: &str, password: &str) -> bool {
-        let hash = self.db_read(|r| r.get(USERS, name)).ok().flatten();
-        // An unknown name is checked against a stand-in, so it takes as long as a known
-        // one: the time doesn't tell which names exist.
-        static STAND_IN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        match hash {
-            Some(h) => idn_web::verify_password(&h, password),
-            None => {
-                let h =
-                    STAND_IN.get_or_init(|| idn_web::hash_password("stand-in").unwrap_or_default());
-                let _ = idn_web::verify_password(h, password);
-                false
-            }
-        }
+    /// Whether `password` is `name`'s: [`LoginRefused::Busy`] when the users can't be
+    /// read now.
+    pub(super) fn check_login(&self, name: &str, password: &str) -> Result<(), LoginRefused> {
+        judge(self.db_read(|r| r.get(USERS, name)), password)
     }
 
-    /// A login's check: a turn among the password checks first (at most four at once,
-    /// each on a blocking thread), then the try counted against the address and the name
-    /// ([`Logins`]: 5 wrong an address, 20 a name, in a minute), then the check. Counted in
-    /// the turn, so a machine whose programs all log in at once isn't refused the right
-    /// password for tries of its own still waiting, and CONNECTs sent
-    /// at once can't all pass the count before any has failed. Refused with what the
-    /// CONNACK says: a login that got no turn in time, or whose check failed to run, as
-    /// "server busy", its password not called wrong (nothing stays counted).
+    /// A login's check: the try counted against the address ([`Logins`]: 5 wrong in a
+    /// minute), then a turn among the password checks (at most four at once, each on a
+    /// blocking thread). A machine whose programs all log in at once isn't refused the
+    /// right password for tries of its own still being checked: they wait. Refused with
+    /// what the CONNACK says: a login that got no turn in time, or whose check failed to
+    /// run, as "server busy", its password not called wrong (nothing stays counted).
     pub(super) async fn login(
         &self,
         name: &str,
@@ -81,28 +69,57 @@ impl Broker {
         // An address that isn't one (not over TCP) is counted with every other such.
         let from = idn_common::net::ip_of_addr(remote);
         let (me, name, password) = (self.clone(), name.to_owned(), password.to_owned());
+        let who = name.clone();
         let checked = self
             .0
-            .checks
-            .run(move || {
-                let mut failed = false;
-                let r: Result<(), LoginRefused> = me.0.logins.check_as(from, &name, || {
-                    let right = caught(|| me.check_login(&name, &password));
-                    failed = right.is_err();
-                    right
-                });
-                // (Failed to run: told apart from too many tries, and taken back.)
-                if failed {
-                    Err(NoCheck::Failed)
-                } else {
-                    Ok(r.is_ok())
-                }
+            .logins
+            .check_in_turn_async(from, Some(&who), &self.0.checks, move || {
+                me.check_login(&name, &password)
             })
             .await;
-        match checked {
-            Ok(Ok(true)) => Ok(()),
-            Ok(Ok(false)) => Err(ConnectReturnCode::BadUserNamePassword),
-            Ok(Err(_)) | Err(NoCheck::Busy | NoCheck::Failed) => Err(ConnectReturnCode::ServerBusy),
+        checked.map_err(|e| match e {
+            LoginRefused::Busy => ConnectReturnCode::ServerBusy,
+            LoginRefused::Wrong | LoginRefused::TooMany => ConnectReturnCode::BadUserNamePassword,
+        })
+    }
+}
+
+/// What a login's password is against the users' answer for its name. A store that gave
+/// none couldn't check it: the password isn't called wrong (every device was refused, and
+/// soon locked out, while the database was away).
+fn judge(hash: io::Result<Option<String>>, password: &str) -> Result<(), LoginRefused> {
+    let Ok(hash) = hash else {
+        return Err(LoginRefused::Busy);
+    };
+    // An unknown name is checked against a stand-in, so it takes as long as a known
+    // one: the time doesn't tell which names exist.
+    static STAND_IN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let right = match hash {
+        Some(h) => idn_web::verify_password(&h, password),
+        None => {
+            let h = STAND_IN.get_or_init(|| idn_web::hash_password("stand-in").unwrap_or_default());
+            let _ = idn_web::verify_password(h, password);
+            false
         }
+    };
+    right.then_some(()).ok_or(LoginRefused::Wrong)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A user store that gives no answer is "busy", not a wrong password.
+    #[test]
+    fn a_store_that_does_not_answer_is_not_a_wrong_password() {
+        let away = Err(io::Error::other("the database is away"));
+        assert_eq!(judge(away, "a long password"), Err(LoginRefused::Busy));
+        assert_eq!(judge(Ok(None), "a long password"), Err(LoginRefused::Wrong));
+        let hash = idn_web::hash_password("a long password").unwrap();
+        assert_eq!(judge(Ok(Some(hash.clone())), "a long password"), Ok(()));
+        assert_eq!(
+            judge(Ok(Some(hash)), "another password"),
+            Err(LoginRefused::Wrong)
+        );
     }
 }

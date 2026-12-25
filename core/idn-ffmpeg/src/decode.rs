@@ -270,7 +270,8 @@ pub(crate) use idn_open_protocol::codec::line_refused;
 pub(super) struct FfDecoder {
     pub(super) dec: ffi::Decoder,
     pub(super) codec: Codec,
-    /// The GPU decoder (kept open as long as the decoder), for moving to the GPU.
+    /// The GPU decoder, for moving to the GPU: kept open as long as the decoder, or until
+    /// the GPU can't decode this video.
     pub(super) hw: Option<Arc<ffi::HwDecode>>,
     /// The time between access units.
     pub(super) pace: Pace,
@@ -348,6 +349,7 @@ impl FfDecoder {
             Way::Software => {
                 self.dec = ffi::Decoder::open(codec_id(self.codec), None)?;
                 self.retire_downloads();
+                self.let_surfaces_go();
                 idn_open_protocol::log::log(&line_moved(self.codec.name(), way, None));
             }
         }
@@ -363,6 +365,15 @@ impl FfDecoder {
         self.choice.gpu_failed();
         self.want = None;
         self.gpu_refused = true;
+        self.let_surfaces_go();
+        // Not taken again: the GPU's decoder is let go with it.
+        self.hw = None;
+    }
+
+    /// Off the GPU: the decoder's surfaces imported there, and the pool they are from, let
+    /// go (made again on a move back). They stayed in the GPU's memory while software
+    /// decoded.
+    fn let_surfaces_go(&mut self) {
         #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
         {
             self.gpu = None;
@@ -502,19 +513,14 @@ impl VideoDecoder for FfDecoder {
                 Ok(pic) => {
                     let (w, h) = (pic.planes[0].width as usize, pic.planes[0].height as usize);
                     let (full_range, matrix) = colour_of(f);
-                    let empty = |pw: usize, ph: usize| Plane {
-                        width: pw,
-                        height: ph,
-                        data: Vec::new(),
-                    };
                     // (4:2:0 or 4:2:2, as decoded.)
-                    let (cw, ch) = (pic.planes[1].width as usize, pic.planes[1].height as usize);
+                    let planes = crate::gpu_planes::plane_sizes(&pic);
                     self.last_gpu = Some(pic);
                     self.measure(size, t0.elapsed().as_secs_f64(), c0);
                     return Ok(Some(Decoded {
                         width: w,
                         height: h,
-                        planes: vec![empty(w, h), empty(cw, ch), empty(cw, ch)],
+                        planes,
                         full_range,
                         matrix,
                         pts: Some(*pts),

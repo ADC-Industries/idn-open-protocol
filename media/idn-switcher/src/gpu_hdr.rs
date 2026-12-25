@@ -70,6 +70,7 @@ impl HdrPath {
         let src = include_str!("compose.wgsl")
             .replace("const HDR: bool = false;", "const HDR: bool = true;")
             .replace("const S: f32 = 1.0;", "const S: f32 = 256.0;");
+        let src = idn_open_protocol::scale::TAPS_WGSL.to_owned() + &src;
         use idn_open_protocol::gpu::{Bind, compute_pipeline, compute_pipelines};
         let [compose] = compute_pipelines(device, "compose hdr", src, compose_layout, ["main"]);
         let (lift, lift_layout) = compute_pipeline(

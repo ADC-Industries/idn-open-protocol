@@ -2,6 +2,7 @@
 //! automatic choice of one ("auto"), measured on this machine.
 
 use crate::{Engine, EngineConfig, Gpu, choose_device};
+use idn_common::speech;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,81 +10,22 @@ use std::time::Duration;
 
 /// Where the models come from: whisper.cpp's own, on Hugging Face, at a fixed commit
 /// (its last, 2024-10-29) so the files can't change under us; each is checked against
-/// [`MODEL_PINS`] too. New pins: `scripts/dev/model-hashes.sh`.
+/// its pin too ([`model_pin`]). New pins: `scripts/dev/model-hashes.sh`.
 pub const MODELS: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/";
-/// Each model's exact size and SHA-256 (Hugging Face's own record of the file at that
-/// commit, looked up 2026-11-10).
-pub const MODEL_PINS: [(&str, u64, &str); 9] = [
-    (
-        "tiny.en",
-        77_704_715,
-        "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f",
-    ),
-    (
-        "base.en",
-        147_964_211,
-        "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
-    ),
-    (
-        "small.en",
-        487_614_201,
-        "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d",
-    ),
-    (
-        "medium.en",
-        1_533_774_781,
-        "cc37e93478338ec7700281a7ac30a10128929eb8f427dda2e865faa8f6da4356",
-    ),
-    (
-        "large-v3-turbo",
-        1_624_555_275,
-        "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
-    ),
-    // Every language (Spanish or Korean services on a CPU-only box had
-    // nothing that kept up), at the same commit.
-    (
-        "tiny",
-        77_691_713,
-        "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
-    ),
-    (
-        "base",
-        147_951_465,
-        "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
-    ),
-    (
-        "small",
-        487_601_967,
-        "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
-    ),
-    (
-        "medium",
-        1_533_763_059,
-        "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208",
-    ),
-];
-/// The models offered: name, size in MB (about), what it is for. Those ending `.en` hear
-/// English only (and do it a little better than the others of their size); the rest hear
-/// every language ([`model_speaks`]).
-pub const MODEL_LIST: [(&str, u32, &str); 9] = [
-    ("tiny.en", 75, "English: fastest, least accurate"),
-    ("base.en", 142, "English: a small machine"),
-    ("small.en", 466, "English: a good CPU (8 threads or more)"),
-    ("medium.en", 1500, "English: a GPU, or a very fast CPU"),
-    (
-        "large-v3-turbo",
-        1600,
-        "every language: a GPU (RTX 3060 or newer), the most accurate",
-    ),
-    ("tiny", 75, "every language: fastest, least accurate"),
-    ("base", 142, "every language: a small machine"),
-    (
-        "small",
-        466,
-        "every language: a good CPU (8 threads or more)",
-    ),
-    ("medium", 1500, "every language: a GPU, or a very fast CPU"),
-];
+/// The models offered: name, size in MB (about), what it is for
+/// ([`idn_common::speech::MODELS`]). Those ending `.en` hear English only (and do it a
+/// little better than the others of their size); the rest hear every language
+/// ([`model_speaks`]).
+pub const MODEL_LIST: [(&str, u32, &str); speech::MODELS.len()] = {
+    let mut out = [("", 0, ""); speech::MODELS.len()];
+    let mut i = 0;
+    while i < out.len() {
+        let m = &speech::MODELS[i];
+        out[i] = (m.name, m.mb, m.about);
+        i += 1;
+    }
+    out
+};
 
 /// Common languages of services, for a host's picker: whisper's code
 /// ([`EngineConfig::lang`]) and the language's name in English. Whisper hears about 100;
@@ -273,10 +215,7 @@ pub fn auto_choose_stop(
 
 /// A model's file name.
 pub fn model_file(name: &str) -> Option<String> {
-    MODEL_LIST
-        .iter()
-        .any(|(n, _, _)| *n == name)
-        .then(|| format!("ggml-{name}.bin"))
+    speech::model(name).map(|m| format!("ggml-{}.bin", m.name))
 }
 
 /// Model `name` in `dir`, downloaded first if it isn't there (`progress`: bytes, size).
@@ -304,10 +243,7 @@ pub fn ensure_model_stop(
     progress: &mut dyn FnMut(u64, Option<u64>),
     stop: &Arc<AtomicBool>,
 ) -> Result<PathBuf, String> {
-    let file = model_file(name).ok_or(format!(
-        "model {name:?}: one of {}",
-        MODEL_LIST.map(|m| m.0).join(", ")
-    ))?;
+    let file = model_file(name).ok_or(format!("model {name:?}: one of {}", speech::names()))?;
     let pin = model_pin(name).ok_or(format!("model {name:?}: no pinned hash"))?;
     let path = dir.join(&file);
     if path.exists() {
@@ -356,10 +292,10 @@ pub fn ensure_model_stop(
 
 /// Model `name`'s pinned size and SHA-256.
 pub fn model_pin(name: &str) -> Option<idn_web::httpc::Expected> {
-    let (_, size, hex) = MODEL_PINS.iter().find(|(n, _, _)| *n == name)?;
-    let sha256: [u8; 32] = idn_common::hex::unhex(hex)?.try_into().ok()?;
+    let m = speech::model(name)?;
+    let sha256: [u8; 32] = idn_common::hex::unhex(m.sha256)?.try_into().ok()?;
     Some(idn_web::httpc::Expected {
-        size: *size,
+        size: m.bytes,
         sha256,
     })
 }
@@ -467,7 +403,10 @@ mod tests {
         for (name, _, _) in MODEL_LIST {
             let p = model_pin(name).unwrap_or_else(|| panic!("{name}: no pin"));
             assert!(p.size > 1_000_000);
+            assert_eq!(model_file(name), Some(format!("ggml-{name}.bin")));
         }
+        assert_eq!(MODEL_LIST[0].0, "tiny.en");
+        assert_eq!(MODEL_LIST[8], ("medium", 1500, speech::MODELS[8].about));
         assert!(MODELS.contains("/resolve/") && !MODELS.contains("/main/"));
         let dir = idn_common::testing::TempDir::new("captions-pin");
         let path = dir.join("ggml-test.bin");

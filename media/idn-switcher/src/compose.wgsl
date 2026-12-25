@@ -97,8 +97,37 @@ fn inside(l: Layer, plane: u32, i: u32, row: u32) -> vec3<i32> {
     return vec3<i32>(select(0, 1, ok), i32(i) - i32(x0), i32(row) - i32(y0));
 }
 
-// A layer's plane (3: alpha) at index (i, j) of its rectangle, bilinear with the CPU's
-// 8-bit weights.
+// (`taps`, `tap_index`, `tap_weight` and `averaged` come first, from
+// idn_open_protocol::scale::TAPS_WGSL: the CPU's taps.)
+
+// A plane of `pw` × `ph` from sample `off` scaled below half size along an axis or both:
+// the mean of what one sample at (`fx`, `fy`) covers, `sx` × `sy` of them.
+fn sample_averaged(off: u32, pw: u32, ph: u32, fx: f32, fy: f32, sx: f32, sy: f32) -> f32 {
+    let tx = taps(fx, sx, pw);
+    let ty = taps(fy, sy, ph);
+    var sum = 0.0;
+    var total = 0.0;
+    for (var j = 0u; j < ty.count; j++) {
+        let row = off + tap_index(ty, j) * pw;
+        var across = 0.0;
+        var weights = 0.0;
+        for (var i = 0u; i < tx.count; i++) {
+            let w = tap_weight(tx, i);
+            across += rd(row + tap_index(tx, i)) * w;
+            weights += w;
+        }
+        let w = tap_weight(ty, j);
+        sum += across * w;
+        total += weights * w;
+    }
+    if HDR {
+        return sum / total;
+    }
+    return floor(sum / total + 0.5);
+}
+
+// A layer's plane (3: alpha) at index (i, j) of its rectangle, scaled as the CPU scales
+// it: bilinear with 8-bit weights, averaged below half size.
 fn sample(l: Layer, plane: u32, i: i32, j: i32) -> f32 {
     let chroma = plane == 1u || plane == 2u;
     let pw = select(l.size.x, l.size.z, chroma);
@@ -121,6 +150,11 @@ fn sample(l: Layer, plane: u32, i: i32, j: i32) -> f32 {
     let fph = f32(ph);
     let fx = clamp(l.crop.x * fpw + (f32(i) + 0.5) * (l.crop.z - l.crop.x) * fpw / ow - 0.5, 0.0, fpw - 1.0);
     let fy = clamp(l.crop.y * fph + (f32(j) + 0.5) * (l.crop.w - l.crop.y) * fph / oh - 0.5, 0.0, fph - 1.0);
+    let sx = (l.crop.z - l.crop.x) * fpw / ow;
+    let sy = (l.crop.w - l.crop.y) * fph / oh;
+    if averaged(sx) || averaged(sy) {
+        return sample_averaged(off, pw, ph, fx, fy, sx, sy);
+    }
     let xa = u32(floor(fx));
     let ya = u32(floor(fy));
     let wx = round((fx - floor(fx)) * 256.0);
@@ -178,9 +212,34 @@ fn preview_bus(plane: u32, i: u32, row: u32) -> f32 {
     return sample(l, 3u, p.y, p.z);
 }
 
+// As `sample_averaged`, of the preview's bus picture (`sw` × `sh` samples of `plane`).
+fn zoomed_averaged(plane: u32, sw: u32, sh: u32, fx: f32, fy: f32, sx: f32, sy: f32) -> f32 {
+    let tx = taps(fx, sx, sw);
+    let ty = taps(fy, sy, sh);
+    var sum = 0.0;
+    var total = 0.0;
+    for (var j = 0u; j < ty.count; j++) {
+        let row = tap_index(ty, j);
+        var across = 0.0;
+        var weights = 0.0;
+        for (var i = 0u; i < tx.count; i++) {
+            let w = tap_weight(tx, i);
+            across += preview_bus(plane, tap_index(tx, i), row) * w;
+            weights += w;
+        }
+        let w = tap_weight(ty, j);
+        sum += across * w;
+        total += weights * w;
+    }
+    if HDR {
+        return sum / total;
+    }
+    return floor(sum / total + 0.5);
+}
+
 // A zoom's preview at index (i, j) of its rectangle (`g.zoom`): the whole bus picture
-// (`preview_bus`, the program's size) scaled into it, bilinear with the CPU's 8-bit
-// weights, as compose.rs scales the bus picture.
+// (`preview_bus`, the program's size) scaled into it as compose.rs scales the bus picture:
+// bilinear with the CPU's 8-bit weights, averaged below half size.
 fn zoomed(plane: u32, i: u32, j: u32) -> f32 {
     let chroma = plane == 1u || plane == 2u;
     let sw = select(g.size.x, g.size.z, chroma);
@@ -189,6 +248,11 @@ fn zoomed(plane: u32, i: u32, j: u32) -> f32 {
     let oh = u32(g.zoom.w);
     let fx = clamp((f32(i) + 0.5) * f32(sw) / f32(ow) - 0.5, 0.0, f32(sw - 1u));
     let fy = clamp((f32(j) + 0.5) * f32(sh) / f32(oh) - 0.5, 0.0, f32(sh - 1u));
+    let sx = f32(sw) / f32(ow);
+    let sy = f32(sh) / f32(oh);
+    if averaged(sx) || averaged(sy) {
+        return zoomed_averaged(plane, sw, sh, fx, fy, sx, sy);
+    }
     let xa = u32(floor(fx));
     let ya = u32(floor(fy));
     let wx = round((fx - floor(fx)) * 256.0);

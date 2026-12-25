@@ -108,12 +108,31 @@ fn client_config(creds: &Creds) -> io::Result<quinn::ClientConfig> {
 // Receiver side: the QUIC server.
 
 /// What a receiver advertises for one control session (§E.8.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Offer {
     pub port: u16,
     pub video_id: u32,
     pub audio_id: u32,
     pub token: [u8; 16],
+}
+
+impl std::fmt::Debug for Offer {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            port,
+            video_id,
+            audio_id,
+            token: _,
+        } = self;
+        f.debug_struct("Offer")
+            .field("port", port)
+            .field("video_id", video_id)
+            .field("audio_id", audio_id)
+            .field("token", &idn_common::secret::Hidden)
+            .finish()
+    }
 }
 
 impl Offer {

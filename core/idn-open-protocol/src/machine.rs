@@ -630,6 +630,12 @@ impl PicHead {
         Some(out)
     }
 
+    /// The bytes of its 8-bit planes.
+    #[cfg(feature = "gpu")]
+    fn samples(&self) -> usize {
+        self.sizes.iter().map(|&(w, h)| w * h).sum()
+    }
+
     fn empty_planes(&self) -> Vec<Plane> {
         self.sizes
             .iter()
@@ -674,11 +680,29 @@ pub fn get_picture(ring: &Ring, seq: u64, precise: bool) -> Option<Shared> {
     })
 }
 
+/// Picture `seq` without its samples, when the source has it in its GPU ring too (§E.27):
+/// what is needed to take it from there. `None`: it isn't in that ring, is gone, or has
+/// 16-bit planes and `precise` asks for them. (Its samples were copied into memory first,
+/// every time, and thrown away once the GPU had copied it.)
+#[cfg(feature = "gpu")]
+pub(crate) fn get_picture_in_gpu_ring(ring: &Ring, seq: u64, precise: bool) -> Option<Shared> {
+    ring.read(seq, |r, at, used| {
+        let head = pic_head(r, at, used)?;
+        if head.gpu.is_none() || (precise && head.has_precise) {
+            return None;
+        }
+        let samples = if head.gpu_only { 0 } else { head.samples() };
+        let planes = head.empty_planes();
+        head.picture(r, planes, at + PIC_HEAD + samples, at + used, false)
+    })
+}
+
 /// Picture `seq` from its ring for an input that draws on the GPU: its planes copied from
 /// the ring straight into the GPU's staging memory (`up`), the picture's planes then
-/// empty, with no copy in this process's memory first. A picture the source has in its
-/// GPU ring too (§E.27) comes as [`get_picture`] has it, with no upload; so does one with
-/// 16-bit planes when `precise` asks for them.
+/// empty, with no copy in this process's memory first. A picture the source has in its GPU
+/// ring too (§E.27) is taken from there first ([`get_picture_in_gpu_ring`]); from here when
+/// that failed. One in the GPU ring only, or with 16-bit planes when `precise` asks for
+/// them, comes as [`get_picture`] has it, with no upload.
 #[cfg(feature = "gpu")]
 pub(crate) fn get_picture_gpu(
     ring: &Ring,
@@ -691,10 +715,10 @@ pub(crate) fn get_picture_gpu(
         let head = pic_head(r, at, used)?;
         let end = at + used;
         let mut p = at + PIC_HEAD;
-        if head.gpu.is_some() || (precise && head.has_precise) {
+        if head.gpu_only || (precise && head.has_precise) {
             return None;
         }
-        let planes_end = head.sizes.iter().map(|&(w, h)| w * h).sum::<usize>() + p;
+        let planes_end = head.samples() + p;
         if planes_end > end || end > r.len() {
             return None;
         }

@@ -32,15 +32,27 @@ pub(crate) struct Known {
     pub(super) meta: Mutex<Option<KeptMeta>>,
 }
 
-/// The background work: its stop, its thread, and what it changed and hasn't written.
+/// The background work: its stop, its threads, and what it changed and hasn't written.
 pub(crate) struct Work {
     pub(crate) stop: Arc<AtomicBool>,
     pub(super) worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The thread that reads the files for their ends and SHA-256s, whether it has files to
+    /// read now, and those that couldn't be read, by item: when.
+    pub(super) hasher: Mutex<Option<std::thread::JoinHandle<()>>>,
+    pub(super) hashing: AtomicBool,
+    pub(super) hash_failed: Mutex<BTreeMap<String, Instant>>,
     /// The index or the facts changed in the background and aren't written yet; and
     /// when they last were.
     pub(super) index_dirty: AtomicBool,
     pub(super) facts_dirty: AtomicBool,
     pub(super) saved_at: Mutex<Instant>,
+    /// Why the index's last write failed (`None`: it didn't), said in the log once.
+    pub(super) save_error: Mutex<Option<String>>,
+    /// Why the library's folder can't be looked at again now, said in the log once.
+    pub(super) folder_error: Mutex<Option<String>>,
+    /// As if FFmpeg's programs were not on this machine.
+    #[cfg(test)]
+    pub(super) no_programs: AtomicBool,
 }
 
 /// Preview copies made here.

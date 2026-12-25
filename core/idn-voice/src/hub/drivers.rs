@@ -28,6 +28,7 @@ impl Hub {
             switches = d.take_switches();
         }
         let (h, before, moved) = {
+            let _records = self.records.lock_ok();
             let mut hs = self.hs.lock_ok();
             let id = handset_id(&hs, key).ok_or_else(|| format!("no handset {}", key.trim()))?;
             let mut moved: Vec<Handset> = Vec::new();

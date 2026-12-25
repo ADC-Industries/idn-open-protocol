@@ -9,22 +9,28 @@ impl SiteManager {
     /// Checks a login against the site's users (§SM.3.1); `None` if the name or password
     /// is wrong. No name, or `admin`: the built-in administrator, whose password is the
     /// site password (`IDN_SITE_PASSWORD`, the
-    /// `admin-password` command).
+    /// `admin-password` command). `None` too while the users or the site password can't
+    /// be read.
     pub fn verify_user(&self, name: &str, password: &str) -> Option<Role> {
-        let site = crate::site_password_hash(self.data_dir());
         self.0
             .users
-            .verify(name, password, site.as_deref())
+            .check_login(name, password, || {
+                crate::read_site_password_hash(self.data_dir())
+            })
+            .ok()
             .map(|(_, r)| r)
     }
 
     /// A user's stored password hash (`admin`: the site password's), for IDN Voice's
-    /// password stamp: its logins and sessions end when it changes.
+    /// password stamp: its logins and sessions end when it changes. `None`: no such user
+    /// or no password, or it can't be read now.
     pub fn password_hash(&self, name: &str) -> Option<String> {
         if name.is_empty() || name == crate::users::ADMIN {
-            return crate::site_password_hash(self.data_dir());
+            return crate::read_site_password_hash(self.data_dir())
+                .ok()
+                .flatten();
         }
-        self.0.users.password_hash(name)
+        self.0.users.password_hash(name).ok().flatten()
     }
 
     /// Adds or changes a user ([`crate::site_api::user_set`], the one way both APIs do
@@ -38,9 +44,25 @@ impl SiteManager {
 
     /// Sets the site password ([`crate::users::set_site_password`]: the built-in
     /// administrator's tokens withdrawn) and sends it to the store's copy of the folder at
-    /// once.
+    /// once. Refused while the stored one can't be read.
     pub fn set_admin_password(&self, password: &str) -> io::Result<()> {
         crate::users::set_site_password(
+            &self.0.authority,
+            self.data_dir(),
+            &self.0.store,
+            password,
+            self.0.cfg.log_name.as_deref(),
+        )?;
+        self.files_changed();
+        Ok(())
+    }
+
+    /// The site password given at the program's start by whoever runs it
+    /// (`IDN_SITE_PASSWORD`): as [`set_admin_password`](Self::set_admin_password), but a
+    /// stored one that can't be read is replaced ([`crate::users::reset_site_password`]).
+    /// Not for a request from a panel or an API.
+    pub fn reset_admin_password(&self, password: &str) -> io::Result<()> {
+        crate::users::reset_site_password(
             &self.0.authority,
             self.data_dir(),
             &self.0.store,

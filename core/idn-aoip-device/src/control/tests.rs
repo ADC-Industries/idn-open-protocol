@@ -263,6 +263,8 @@ fn an_exchange_takes_only_its_own_reply() {
             Err("no answer".to_owned())
         );
         assert!(start.elapsed() >= Duration::from_millis(190));
+    } else {
+        idn_common::testing::skip("network", "no second loopback address (127.0.0.2)");
     }
     drop(device);
     // Nothing comes: no answer after one wait.

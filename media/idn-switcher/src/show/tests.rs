@@ -9,11 +9,14 @@ fn a_desk_snapshot_goes_to_an_ipv6_osc_address() {
     desk.set_read_timeout(Some(std::time::Duration::from_secs(2)))
         .unwrap();
     let port = desk.local_addr().unwrap().port();
-    super::run_external(&super::Action::Mixer {
-        desk: String::new(),
-        url: format!("osc://[::1]:{port}"),
-        snapshot: "Sermon".into(),
-    })
+    super::run_external(
+        &super::Action::Mixer {
+            desk: String::new(),
+            url: format!("osc://[::1]:{port}"),
+            snapshot: "Sermon".into(),
+        },
+        false,
+    )
     .unwrap();
     let mut buf = [0u8; 256];
     let (n, _) = desk.recv_from(&mut buf).unwrap();
@@ -52,6 +55,29 @@ fn a_rearranged_show_keeps_its_places() {
         &[Some(3), Some(0), Some(1), Some(2)],
     );
     assert_eq!((r.current.map(|c| c.0), r.next), (Some(3), Some(0)));
+}
+
+/// A show's version follows its content, and the runner's is always its show's.
+#[test]
+fn the_shows_version_follows_its_content() {
+    let mut s = super::Show::default();
+    let a = s.version();
+    s.name = "Sunday".into();
+    assert_ne!(a, s.version());
+    assert!(s.version() < 1 << 53);
+    let mut r = super::Runner::new(super::Show::default());
+    assert_eq!(r.version(), a);
+    r.rename("Sunday".into());
+    assert_eq!(r.version(), s.version());
+    s.source = "A plan".into();
+    r.replace(s.clone());
+    assert_eq!(r.version(), s.version());
+    s.cues.push(super::Cue::default());
+    r.rearrange(s.clone(), &[None]);
+    assert_eq!(r.version(), s.version());
+    // (Firing a cue is no edit.)
+    r.fire(0);
+    assert_eq!(r.version(), s.version());
 }
 
 /// One action this build can't read costs that action, not the show.
@@ -221,7 +247,7 @@ fn mixer_actions_by_desk_or_address() {
     let by_name = json!({"do": "mixer", "desk": "FOH (Mixer)", "snapshot": "Sermon"});
     let a = Action::from_json(&by_name).unwrap();
     assert_eq!(a.to_json(), by_name);
-    assert!(run_external(&a).is_err());
+    assert!(run_external(&a, false).is_err());
     let by_url = json!({"do": "mixer", "url": "http://10.0.0.5:29214", "snapshot": "Band"});
     assert_eq!(Action::from_json(&by_url).unwrap().to_json(), by_url);
     // The address only: the action's own path is added.
@@ -260,11 +286,14 @@ fn osc_and_mixer_actions_reach_the_network() {
     let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let to = rx.local_addr().unwrap().to_string();
-    run_external(&Action::Mixer {
-        desk: String::new(),
-        url: format!("osc://{to}"),
-        snapshot: "Speech".into(),
-    })
+    run_external(
+        &Action::Mixer {
+            desk: String::new(),
+            url: format!("osc://{to}"),
+            snapshot: "Speech".into(),
+        },
+        false,
+    )
     .unwrap();
     let mut buf = [0u8; 512];
     let (n, _) = rx.recv_from(&mut buf).unwrap();
@@ -275,11 +304,14 @@ fn osc_and_mixer_actions_reach_the_network() {
         vec![idn_open_protocol::osc::Arg::Str("Speech".into())]
     );
     // A web request to nowhere says where it failed.
-    let e = run_external(&Action::Http {
-        method: "POST".into(),
-        url: "http://127.0.0.1:9/x".into(),
-        body: String::new(),
-    })
+    let e = run_external(
+        &Action::Http {
+            method: "POST".into(),
+            url: "http://127.0.0.1:9/x".into(),
+            body: String::new(),
+        },
+        false,
+    )
     .unwrap_err();
     assert!(e.starts_with("http://127.0.0.1:9/x"), "{e}");
 }

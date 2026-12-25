@@ -1,5 +1,9 @@
-//! How IDN writes a name as one level of an MQTT topic (idn-site-manager.md §SM.6). Two rules,
-//! for two kinds of name:
+//! IDN's MQTT topics (idn-site-manager.md §SM.6): every `idn/…` path is made and read
+//! here. A machine's own are `idn/<machine>/…` ([`status`], [`value`], [`message`], …;
+//! `machine` is its topic level), the Site Manager's `idn/site/…`; what a client publishes
+//! for the Site Manager to act on is read by [`act`].
+//!
+//! And how a name is written as one level of a topic. Two rules, for two kinds of name:
 //!
 //! - [`level`]: a name kept as it is written (a Voice channel's, a service's or file's a
 //!   Node reports the health of, a value's): only what can't be in a level is escaped.
@@ -16,12 +20,135 @@ use std::borrow::Cow;
 /// The site's event topic (idn-site-manager.md §SM.6.2): one JSON object per event in
 /// one schema (the audit, enrolments, dead letters…), written by the Site Manager alone.
 pub const SITE_EVENTS: &str = "idn/site/events";
+/// The site's machines, retained: `[{"name", "topic", "fingerprint", "kind", "online"}]`.
+pub const SITE_MACHINES: &str = "idn/site/machines";
+/// How many items the site's applications refused, retained: `{"open", "dropped"}`.
+pub const SITE_DEAD_LETTERS: &str = "idn/site/dead-letters";
+/// On a Node's own broker: a file the Site Manager sent has come.
+pub const LOCAL_FILE: &str = "idn/local/file";
+/// The filter for every machine's [`report`].
+pub const REPORTS: &str = "idn/+/report";
 /// The value a Node sends of where its update is (`{"state", "version", "error", …}`;
 /// idn-site-manager.md §SM.9.3), as a machine's topic `idn/<machine>/v/node/update`.
 pub const NODE_UPDATE: &str = "node/update";
 /// The value naming the product a machine runs, its carrier (`{"product"}`, empty: none;
 /// idn-site-manager.md §SM.9.3, idn-node.md), sent whenever it changes.
 pub const NODE_CARRIER: &str = "node/carrier";
+
+/// Voice's topic `rest` (`presence`, `cmd/message`, …): `idn/site/voice/<rest>`.
+pub fn site_voice(rest: &str) -> String {
+    format!("idn/site/voice/{rest}")
+}
+
+/// Whether a machine is connected, and its details (retained): `idn/<machine>/status`.
+pub fn status(machine: &str) -> String {
+    format!("idn/{machine}/status")
+}
+
+/// A machine as the machine list shows it (retained): `idn/<machine>/report`.
+pub fn report(machine: &str) -> String {
+    format!("idn/{machine}/report")
+}
+
+/// The machine whose [`report`] `topic` is; `None` for any other topic (the Site
+/// Manager's own level is no machine).
+pub fn report_of(topic: &str) -> Option<&str> {
+    topic
+        .strip_prefix("idn/")?
+        .strip_suffix("/report")
+        .filter(|m| !m.is_empty() && *m != "site")
+}
+
+/// A machine's newest value `point` (its name as topic levels; retained):
+/// `idn/<machine>/v/<point>`. With the start of a name, the start of those values' topics.
+pub fn value(machine: &str, point: &str) -> String {
+    format!("idn/{machine}/v/{point}")
+}
+
+/// The filter for all of a machine's values.
+pub fn values(machine: &str) -> String {
+    value(machine, "#")
+}
+
+/// The machine and the value's name of a [`value`]'s topic; `None` for any other topic.
+pub fn value_of(topic: &str) -> Option<(&str, &str)> {
+    let (machine, rest) = topic.strip_prefix("idn/")?.split_once('/')?;
+    Some((machine, rest.strip_prefix("v/")?))
+}
+
+/// A message a machine sent: `idn/<machine>/m/<type>`.
+pub fn message(machine: &str, kind: &str) -> String {
+    format!("idn/{machine}/m/{kind}")
+}
+
+/// A file a machine sent: `idn/<machine>/f/<type>`.
+pub fn file(machine: &str, kind: &str) -> String {
+    format!("idn/{machine}/f/{kind}")
+}
+
+/// A message of a machine's own broker, bridged up: `idn/<machine>/local/<topic>`.
+pub fn local(machine: &str, topic: &str) -> String {
+    format!("idn/{machine}/local/{topic}")
+}
+
+/// A machine's request to the application: `idn/<machine>/req/<type>`.
+pub fn request(machine: &str, kind: &str) -> String {
+    format!("idn/{machine}/req/{kind}")
+}
+
+/// Where a machine's request `id` is answered: `idn/<machine>/res/<id>` (read by [`act`]).
+pub fn response(machine: &str, id: &str) -> String {
+    format!("idn/{machine}/res/{id}")
+}
+
+/// Whether only the Site Manager writes `topic`: its own, what machines sent, their status
+/// and reports.
+pub fn reserved(topic: &str) -> bool {
+    let mut l = topic.split('/');
+    if l.next() != Some("idn") {
+        return false;
+    }
+    l.next() == Some("site")
+        || matches!(
+            l.next(),
+            Some("status" | "report" | "v" | "m" | "f" | "req" | "chat-in" | "local")
+        )
+}
+
+/// What a client asks of the Site Manager by publishing to a machine's topic ([`act`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Act<'a> {
+    /// `idn/<machine>/cmd/<type>`: a command to the machine, its type's further levels
+    /// joined by dots (`cmd/plant/scan` is `plant.scan`).
+    Command { machine: &'a str, kind: String },
+    /// `idn/<machine>/res/<id>`: the answer to the machine's request.
+    Answer { machine: &'a str, id: &'a str },
+    /// `idn/<machine>/nack/<id>`: an item of the machine's refused.
+    Nack { machine: &'a str, id: &'a str },
+    /// `idn/<machine>/to/<topic>`: to be published as `topic` on the machine's own broker.
+    Down { machine: &'a str, topic: &'a str },
+}
+
+/// Reads a topic the Site Manager acts on; `None` for any other.
+pub fn act(topic: &str) -> Option<Act<'_>> {
+    let (machine, rest) = topic.strip_prefix("idn/")?.split_once('/')?;
+    let (what, rest) = rest.split_once('/')?;
+    // (An id is one level: what follows it is passed over.)
+    let id = rest.split('/').next().unwrap_or(rest);
+    match what {
+        "cmd" => Some(Act::Command {
+            machine,
+            kind: rest.replace('/', "."),
+        }),
+        "res" => Some(Act::Answer { machine, id }),
+        "nack" => Some(Act::Nack { machine, id }),
+        "to" => Some(Act::Down {
+            machine,
+            topic: rest,
+        }),
+        _ => None,
+    }
+}
 
 /// Characters a level can't have, or shouldn't: the level separator `/`, the wildcards `+`
 /// and `#`, NUL, and the control characters MQTT says not to send (U+0001–U+001F,
@@ -157,6 +284,83 @@ fn start_of(fingerprint: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every topic, letter for letter: programs outside this code subscribe to them.
+    #[test]
+    fn the_topics_are_these() {
+        let m = unique_machine_level("Booth/2", "ff99aa88bb77", |t| t == "booth-2");
+        for (made, is) in [
+            (SITE_EVENTS.to_owned(), "idn/site/events"),
+            (SITE_MACHINES.to_owned(), "idn/site/machines"),
+            (SITE_DEAD_LETTERS.to_owned(), "idn/site/dead-letters"),
+            (LOCAL_FILE.to_owned(), "idn/local/file"),
+            (REPORTS.to_owned(), "idn/+/report"),
+            (site_voice("presence"), "idn/site/voice/presence"),
+            (site_voice("cmd/message"), "idn/site/voice/cmd/message"),
+            (status(&m), "idn/booth-2-ff99aa/status"),
+            (report(&m), "idn/booth-2-ff99aa/report"),
+            (value(&m, NODE_UPDATE), "idn/booth-2-ff99aa/v/node/update"),
+            (value(&m, NODE_CARRIER), "idn/booth-2-ff99aa/v/node/carrier"),
+            (value(&m, "health/"), "idn/booth-2-ff99aa/v/health/"),
+            (values(&m), "idn/booth-2-ff99aa/v/#"),
+            (
+                message(&m, "batch.ticket"),
+                "idn/booth-2-ff99aa/m/batch.ticket",
+            ),
+            (file(&m, "scan.pdf"), "idn/booth-2-ff99aa/f/scan.pdf"),
+            (
+                local(&m, "plc/temp 1"),
+                "idn/booth-2-ff99aa/local/plc/temp 1",
+            ),
+            (
+                request(&m, "customers.lookup"),
+                "idn/booth-2-ff99aa/req/customers.lookup",
+            ),
+            (response(&m, "0a1b"), "idn/booth-2-ff99aa/res/0a1b"),
+        ] {
+            assert_eq!(made, is);
+        }
+    }
+
+    /// What is read from a topic, and what isn't one of that kind.
+    #[test]
+    fn topics_are_read_back() {
+        assert_eq!(report_of("idn/booth-2/report"), Some("booth-2"));
+        for t in [
+            "idn/site/report",
+            "idn//report",
+            "idn/a/status",
+            "x/a/report",
+            "idn/report",
+        ] {
+            assert_eq!(report_of(t), None, "{t}");
+        }
+        assert_eq!(value_of("idn/a/v/silo/3/v/x"), Some(("a", "silo/3/v/x")));
+        for t in ["idn/a/m/v/x", "idn/a/v", "idn/a", "plc/a/v/x"] {
+            assert_eq!(value_of(t), None, "{t}");
+        }
+        let command = |kind: &str| {
+            Some(Act::Command {
+                machine: "a",
+                kind: kind.into(),
+            })
+        };
+        assert_eq!(act("idn/a/cmd/plant/scan"), command("plant.scan"));
+        assert_eq!(act("idn/a/cmd/plant.scan"), command("plant.scan"));
+        assert_eq!(act("idn/a/cmd/"), command(""));
+        let (machine, id) = ("a", "7f");
+        assert_eq!(act(&response("a", "7f")), Some(Act::Answer { machine, id }));
+        assert_eq!(act("idn/a/res/7f/more"), Some(Act::Answer { machine, id }));
+        assert_eq!(act("idn/a/nack/7f"), Some(Act::Nack { machine, id }));
+        let topic = "setpoint/silo3";
+        assert_eq!(
+            act("idn/a/to/setpoint/silo3"),
+            Some(Act::Down { machine, topic })
+        );
+        for t in ["idn/a/cmd", "idn/a/v/x", "x/a/cmd/y", "idn/cmd/y"] {
+            assert_eq!(act(t), None, "{t}");
+        }
+    }
 
     /// Names kept as written: Voice's channels, a Node's services and files, values.
     #[test]

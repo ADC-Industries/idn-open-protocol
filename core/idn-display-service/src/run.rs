@@ -2,6 +2,7 @@
 //! restart, the network API's switch.
 
 use super::*;
+use idn_display_proto::proto::Fallback;
 
 impl Service {
     /// Runs a typed command for `by`.
@@ -17,6 +18,17 @@ impl Service {
         } = &c
         {
             return self.tv_command(screen, *power, *input, *volume, *steps, *mute);
+        }
+        // A fallback's files looked for outside the lock too (a media folder on a share that
+        // stopped answering held up every other command and the state).
+        if let Command::Settings {
+            screen,
+            fallback: Some(f),
+            ..
+        } = &c
+        {
+            self.resolve(&self.inner.lock_ok(), screen)?;
+            self.fallback_there(f)?;
         }
         let mut g = self.inner.lock_ok();
         match c {
@@ -67,9 +79,6 @@ impl Service {
                 decode_limit,
             } => {
                 let name = self.resolve(&g, &screen)?;
-                // Its files checked only when the fallback is given: a saved logo gone
-                // since doesn't block a rotation.
-                let new_fallback = fallback.is_some();
                 let mut s = g
                     .saved
                     .get(&name)
@@ -121,24 +130,6 @@ impl Service {
                     s.decode_limit = d.trim().to_ascii_lowercase();
                 }
                 s.check()?;
-                if new_fallback && !s.fallback.logo.trim().is_empty() {
-                    let p = self.allowed(&s.fallback.logo)?;
-                    if !p.is_file() || !crate::is_picture(&p) {
-                        return Err(format!(
-                            "fallback: logo {}: a PNG or JPEG file",
-                            p.display()
-                        ));
-                    }
-                }
-                if new_fallback
-                    && (s.fallback.show == Show::Slideshow
-                        || !s.fallback.slideshow.trim().is_empty())
-                {
-                    let p = self.allowed(&s.fallback.slideshow)?;
-                    if !p.is_dir() {
-                        return Err(format!("fallback: slideshow {}: a folder", p.display()));
-                    }
-                }
                 let old = g.saved.get(&name).cloned();
                 // (An entry made only for a change, as for the feed.)
                 if old.as_ref().map(|o| o.settings.clone()).unwrap_or_default() != s {
@@ -273,6 +264,29 @@ impl Service {
             }
             Command::Tv { .. } => unreachable!("run above, outside the lock"),
         }
+    }
+
+    /// Whether a fallback given is one a screen can show: its values, and its files where
+    /// they may be. (A saved one isn't looked at again: a logo gone since doesn't block a
+    /// rotation. Looks at the disk: never with `inner` held.)
+    fn fallback_there(&self, f: &Fallback) -> Result<(), String> {
+        f.check()?;
+        if !f.logo.trim().is_empty() {
+            let p = self.allowed(&f.logo)?;
+            if !p.is_file() || !crate::is_picture(&p) {
+                return Err(format!(
+                    "fallback: logo {}: a PNG or JPEG file",
+                    p.display()
+                ));
+            }
+        }
+        if f.show == Show::Slideshow || !f.slideshow.trim().is_empty() {
+            let p = self.allowed(&f.slideshow)?;
+            if !p.is_dir() {
+                return Err(format!("fallback: slideshow {}: a folder", p.display()));
+            }
+        }
+        Ok(())
     }
 
     /// A screen's number (from 1, as listed) and name, for identify.

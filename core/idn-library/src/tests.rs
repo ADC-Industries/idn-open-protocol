@@ -1,27 +1,8 @@
 use super::*;
 
-/// An upload is pushed again after a cut on the way, never after a refusal; the waits
-/// between grow and stay short.
+/// The waits before an upload cut is pushed again grow and stay short.
 #[test]
-fn only_a_cut_upload_is_pushed_again() {
-    use io::ErrorKind as K;
-    for k in [
-        K::ConnectionReset,
-        K::ConnectionAborted,
-        K::TimedOut,
-        K::UnexpectedEof,
-    ] {
-        assert!(is_cut(k), "{k:?}");
-    }
-    for k in [
-        K::PermissionDenied,
-        K::InvalidInput,
-        K::NotFound,
-        K::StorageFull,
-        K::Other,
-    ] {
-        assert!(!is_cut(k), "{k:?}");
-    }
+fn the_waits_between_pushes_grow_and_stay_short() {
     let waits: Vec<u64> = (0..6).map(|n| retry_wait(n).as_secs()).collect();
     assert_eq!(waits, [1, 2, 4, 8, 8, 8]);
     assert_eq!(retry_wait(u32::MAX), UPLOAD_RETRY_WAIT_MOST);

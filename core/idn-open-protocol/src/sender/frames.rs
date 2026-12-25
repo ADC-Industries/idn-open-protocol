@@ -585,8 +585,9 @@ pub(super) fn fit_size((fw, fh): (usize, usize), w: &Wants) -> (usize, usize) {
     if let Some((mw, mh)) = w.size {
         let s = (mw as f64 / fw.max(1) as f64).min(mh as f64 / fh.max(1) as f64);
         if s < 1.0 {
-            let even = |v: f64| (v.round() as usize).max(16) & !1;
-            let (tw, th) = (even(fw as f64 * s).min(fw), even(fh as f64 * s).min(fh));
+            let inside = Some((mw as usize, mh as usize));
+            let (tw, th) = crate::scale::fit_within((fw, fh), inside, 16);
+            let (tw, th) = (tw.min(fw), th.min(fh));
             // An exact fraction of the picture up to 3% larger than asked instead (a 1080p
             // camera to a switcher's 476 × 268 multiview tile: 480 × 270): the whole-block
             // means are the scaler's fast path (the weighted one took a test camera from

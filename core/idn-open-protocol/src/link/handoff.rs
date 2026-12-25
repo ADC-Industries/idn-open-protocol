@@ -17,7 +17,7 @@ pub const SITE_TRUST: &str = "site.trust";
 const MAX_LINE: usize = 4096;
 
 /// What a hand-off connection is for, and who is at the far end.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Handoff {
     /// The secret the listening side gave the connecting one.
     pub token: String,
@@ -33,6 +33,27 @@ pub struct Handoff {
     /// Its address (`ip:port`).
     #[serde(default)]
     pub addr: String,
+}
+
+impl std::fmt::Debug for Handoff {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            token: _,
+            service,
+            name,
+            fingerprint,
+            addr,
+        } = self;
+        f.debug_struct("Handoff")
+            .field("token", &idn_common::secret::Hidden)
+            .field("service", service)
+            .field("name", name)
+            .field("fingerprint", fingerprint)
+            .field("addr", addr)
+            .finish()
+    }
 }
 
 impl Handoff {

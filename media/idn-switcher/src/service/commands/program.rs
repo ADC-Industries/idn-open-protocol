@@ -4,6 +4,24 @@
 use super::*;
 use crate::service::kept_program::Part;
 
+/// The transition a command's body gives, the program's and a mix's alike: its kind
+/// ("mix" when not said), with a luma's pattern, softness and direction, and its duration
+/// (1 s when not said). `kinds`: the answer to a kind there isn't.
+fn transition_of(c: &Call<'_>, kinds: &str) -> Result<(Kind, f32), String> {
+    let name = c.v["kind"].as_str().unwrap_or("mix");
+    let soft = c.f("soft", 0.05);
+    let kind = if name == "luma" {
+        Kind::Luma {
+            pattern: c.id("pattern")?,
+            soft: soft.clamp(0.0, 1.0),
+            invert: c.v["invert"].as_bool().unwrap_or(false),
+        }
+    } else {
+        Kind::parse(name, soft).ok_or(kinds)?
+    };
+    Ok((kind, c.f("duration", 1.0)))
+}
+
 impl Service {
     /// An input to preview.
     pub(super) fn cmd_preview(&self, c: &Call<'_>) -> Result<Value, String> {
@@ -32,22 +50,11 @@ impl Service {
 
     /// The transition: {"kind", "duration", "soft"; a luma's "pattern", "invert"}.
     pub(super) fn cmd_transition(&self, c: &Call<'_>) -> Result<Value, String> {
-        let v = c.v;
-        let name = v["kind"].as_str().unwrap_or("mix");
-        let kind = if name == "luma" {
-            Kind::Luma {
-                pattern: c.id("pattern")?,
-                soft: c.f("soft", 0.05).clamp(0.0, 1.0),
-                invert: v["invert"].as_bool().unwrap_or(false),
-            }
-        } else {
-            Kind::parse(name, c.f("soft", 0.05)).ok_or(
-                "kind: cut, mix, fade, wipe-left|right|up|down|circle, zoom, luma, stinger-1…8",
-            )?
-        };
-        done(self.set_program_part(Part::Transition, || {
-            c.sw.transition(kind, c.f("duration", 1.0))
-        }))
+        let (kind, duration) = transition_of(
+            c,
+            "kind: cut, mix, fade, wipe-left|right|up|down|circle, zoom, luma, stinger-1…8",
+        )?;
+        done(self.set_program_part(Part::Transition, || c.sw.transition(kind, duration)))
     }
 
     /// A stinger slot (§S.14): {"n": 1–8, "input": id or label, "duration": s, "cut": s},
@@ -173,17 +180,7 @@ impl Service {
     /// A mix's transition: {"mix", "kind", "duration", "soft"; a luma's "pattern",
     /// "invert"}.
     pub(super) fn cmd_mix_transition(&self, c: &Call<'_>) -> Result<Value, String> {
-        let v = c.v;
-        let name = v["kind"].as_str().unwrap_or("mix");
-        let kind = if name == "luma" {
-            Kind::Luma {
-                pattern: c.id("pattern")?,
-                soft: c.f("soft", 0.05).clamp(0.0, 1.0),
-                invert: v["invert"].as_bool().unwrap_or(false),
-            }
-        } else {
-            Kind::parse(name, c.f("soft", 0.05)).ok_or("kind: cut, mix, fade, wipe-…, luma")?
-        };
-        done(c.sw.mix_transition(c.id("mix")?, kind, c.f("duration", 1.0)))
+        let (kind, duration) = transition_of(c, "kind: cut, mix, fade, wipe-…, luma")?;
+        done(c.sw.mix_transition(c.id("mix")?, kind, duration))
     }
 }

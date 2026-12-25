@@ -15,6 +15,7 @@ use super::*;
 use crate::encode::FfEncoder;
 use crate::mux::{AacEncoder, Muxer, StreamSpec};
 use idn_open_protocol::codec::{Codec, EncoderConfig, VideoEncoder};
+use idn_open_protocol::scale::fit_within;
 use idn_open_protocol::shq::{Fourcc, Plane};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -268,7 +269,7 @@ impl Job<'_> {
             } else {
                 (w, h)
             };
-            let size = fit((dw, dh), cfg.max_size);
+            let size = fit_within((dw, dh), cfg.max_size, 2);
             let rate = pick_rate(
                 cfg.frame_rate,
                 rate_of(s.frame_rate),
@@ -786,21 +787,6 @@ fn open_video(
     Ok((e, b.label()))
 }
 
-/// `(w, h)` fitted inside `max` (never larger), its shape kept, even sides.
-fn fit((w, h): (usize, usize), max: Option<(usize, usize)>) -> (usize, usize) {
-    let (w, h) = match max {
-        Some((mw, mh)) if mw > 0 && mh > 0 && (w > mw || h > mh) => {
-            let k = (mw as f64 / w as f64).min(mh as f64 / h as f64);
-            (
-                ((w as f64 * k).round() as usize).max(2),
-                ((h as f64 * k).round() as usize).max(2),
-            )
-        }
-        _ => (w, h),
-    };
-    ((w & !1).max(2), (h & !1).max(2))
-}
-
 /// The output's frame rate: the one asked for, else the source's average as the nearest
 /// common rate within 2 %, else as it is (in thousandths), 1 to 120.
 fn pick_rate(want: Option<(u32, u32)>, avg: f64, base: f64) -> (u32, u32) {
@@ -1000,11 +986,22 @@ mod tests {
 
     #[test]
     fn sizes_fit_and_stay_even() {
-        assert_eq!(fit((1920, 1080), None), (1920, 1080));
-        assert_eq!(fit((3840, 2160), Some((1920, 1080))), (1920, 1080));
-        assert_eq!(fit((1080, 1920), Some((1920, 1080))), (608, 1080));
-        assert_eq!(fit((1280, 720), Some((1920, 1080))), (1280, 720));
-        assert_eq!(fit((721, 481), None), (720, 480));
+        assert_eq!(fit_within((1920, 1080), None, 2), (1920, 1080));
+        assert_eq!(
+            fit_within((3840, 2160), Some((1920, 1080)), 2),
+            (1920, 1080)
+        );
+        assert_eq!(fit_within((1080, 1920), Some((1920, 1080)), 2), (608, 1080));
+        assert_eq!(fit_within((1280, 720), Some((1920, 1080)), 2), (1280, 720));
+        assert_eq!(fit_within((721, 481), None, 2), (720, 480));
+        assert_eq!(fit_within((721, 481), Some((1920, 1080)), 2), (720, 480));
+        assert_eq!(fit_within((1366, 768), Some((1280, 720)), 2), (1280, 720));
+        // Down to 2, no further; a limit of nothing is none.
+        assert_eq!(fit_within((100, 8), Some((50, 50)), 2), (50, 4));
+        assert_eq!(fit_within((3000, 1), Some((300, 300)), 2), (300, 2));
+        assert_eq!(fit_within((10, 10), Some((50, 50)), 2), (10, 10));
+        assert_eq!(fit_within((1, 1), None, 2), (2, 2));
+        assert_eq!(fit_within((721, 481), Some((0, 0)), 2), (720, 480));
     }
 
     #[test]

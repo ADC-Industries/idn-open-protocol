@@ -264,6 +264,8 @@ pub(crate) async fn run(sh: Arc<Shared>, mut close: watch::Receiver<bool>) {
                 sh.emit(Event::Error {
                     what: None,
                     error: why.clone(),
+                    code: None,
+                    channel: None,
                 });
                 sh.emit(Event::Closed { why });
                 break;
@@ -311,6 +313,24 @@ mod tests {
         }
         b.reset();
         assert!(b.next() <= RETRY_FIRST);
+    }
+
+    /// The waits of the cases the browser library's tests read too.
+    #[test]
+    fn the_back_off_of_the_shared_cases() {
+        let rules = crate::rules::part("backoff");
+        assert_eq!(rules["lived_ms"], LIVED.as_millis() as u64);
+        assert_eq!(rules["random_part"], RETRY_JITTER);
+        let mut b = backoff();
+        for (i, w) in rules["waits"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(w["failures"], i + 1, "one wait a failure, in order");
+            let ms = b.next().as_secs_f64() * 1_000.0;
+            let (most, least) = (
+                w["most_ms"].as_f64().unwrap(),
+                w["least_ms"].as_f64().unwrap(),
+            );
+            assert!(ms <= most + 1e-3 && ms >= least - 1e-3, "{ms} for {w}");
+        }
     }
 
     /// Taken just after connecting: the first two in a row are this client's own

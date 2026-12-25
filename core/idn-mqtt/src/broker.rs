@@ -1,10 +1,10 @@
 //! The broker (the `broker` feature); the crate's own documentation says what it does.
 
 use idn_common::sync::LockOk as _;
-use idn_web::limits::caught;
-use idn_web::{LoginRefused, Logins, NoCheck, PasswordChecks};
+use idn_web::{LoginRefused, Logins, PasswordChecks};
 mod v311;
 
+use crate::topic::{Act, reserved};
 use bytes::{Bytes, BytesMut};
 use idn_store::{Store, Table};
 use rumqttc::v5::mqttbytes::v5::{
@@ -581,22 +581,6 @@ fn queue_key(client: &str, seq: u64) -> Vec<u8> {
     k
 }
 
-/// Topics only the Site Manager writes (its own, what machines sent, their status and
-/// reports).
-fn reserved(topic: &str) -> bool {
-    let l: Vec<&str> = topic.split('/').collect();
-    if l.first() != Some(&"idn") {
-        return false;
-    }
-    if l.get(1) == Some(&"site") {
-        return true;
-    }
-    matches!(
-        l.get(2),
-        Some(&("status" | "report" | "v" | "m" | "f" | "req" | "chat-in" | "local"))
-    )
-}
-
 impl Broker {
     /// Opens the Site Manager's broker in the redb file `path`; it reads [`Hook`]s from
     /// the receiver.
@@ -661,9 +645,11 @@ impl Broker {
             checks: PasswordChecks::default(),
             // No per-name limit: machine accounts are shared by many programs (one still
             // retrying an old password kept the updated ones out), and their passwords are
-            // machine-made.
+            // machine-made. Many may wait: a machine's programs all connect at once after
+            // a restart.
             logins: Logins::new(idn_web::LoginLimits {
                 per_name: usize::MAX,
+                waiting: 1024,
                 ..Default::default()
             }),
             held: Mutex::new(None),
@@ -869,20 +855,16 @@ impl Broker {
             }
             return Some(rx);
         }
-        let l: Vec<&str> = m.topic.split('/').collect();
-        if l.first() != Some(&"idn") || l.len() < 4 {
-            return None;
-        }
+        let act = crate::topic::act(&m.topic)?;
         // Commands over MQTT are off unless the Site Manager turns them on
         // ([`Broker::set_commands`]): what a client publishes to a command topic is
         // carried like any other message and nothing acts on it. Said once, so an
         // upgraded site that still publishes commands has something to read.
         if !self.commands() {
-            if matches!(l[2], "cmd" | "res" | "nack" | "to")
-                && !self
-                    .0
-                    .said_commands_off
-                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+            if !self
+                .0
+                .said_commands_off
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
             {
                 idn_open_protocol::log::log(&format!(
                     "mqtt: {}: MQTT commands are off (IDN_MQTT_COMMANDS); what is \
@@ -892,41 +874,35 @@ impl Broker {
             }
             return None;
         }
-        let machine = l[1].to_owned();
-        match l[2] {
-            "cmd" => {
+        let msg = m.clone();
+        let hook = match act {
+            Act::Command { machine, kind } => {
                 let (saved, rx) = Saved::new();
                 let _ = self.0.hooks.send(Hook::Command {
-                    machine,
-                    kind: l[3..].join("."),
-                    msg: m.clone(),
+                    machine: machine.to_owned(),
+                    kind,
+                    msg,
                     saved,
                 });
                 return Some(rx);
             }
-            "res" => {
-                let _ = self.0.hooks.send(Hook::Answer {
-                    machine,
-                    id: l[3].to_owned(),
-                    msg: m.clone(),
-                });
-            }
-            "nack" => {
-                let _ = self.0.hooks.send(Hook::Nack {
-                    machine,
-                    id: l[3].to_owned(),
-                    msg: m.clone(),
-                });
-            }
-            "to" => {
-                let _ = self.0.hooks.send(Hook::Down {
-                    machine,
-                    topic: l[3..].join("/"),
-                    msg: m.clone(),
-                });
-            }
-            _ => {}
-        }
+            Act::Answer { machine, id } => Hook::Answer {
+                machine: machine.to_owned(),
+                id: id.to_owned(),
+                msg,
+            },
+            Act::Nack { machine, id } => Hook::Nack {
+                machine: machine.to_owned(),
+                id: id.to_owned(),
+                msg,
+            },
+            Act::Down { machine, topic } => Hook::Down {
+                machine: machine.to_owned(),
+                topic: topic.to_owned(),
+                msg,
+            },
+        };
+        let _ = self.0.hooks.send(hook);
         None
     }
 

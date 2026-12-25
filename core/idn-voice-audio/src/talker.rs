@@ -17,7 +17,8 @@
 
 use crate::SAMPLES_PER_MS;
 use crate::jitter::{DEFAULT_UNIT, DESK_CONCEAL_MS, Jitter, Policy, Pop};
-use crate::opus::{Decoder, packet_samples};
+use crate::ogg::packet_samples;
+use crate::opus::Decoder;
 use std::io;
 
 /// Frames played per splice at most (5 in, 4 out: 1.25×).

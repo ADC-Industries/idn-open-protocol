@@ -137,39 +137,40 @@ fn recordings_only_in_the_allowed_folders() {
     let root = idn_common::testing::TempDir::new("switcher-rec-in");
     let other = idn_common::testing::TempDir::new("switcher-rec-out");
     let roots = vec![root.to_path_buf()];
+    let own = root.join("files");
     let inside = root.join("service.mp4");
-    let p = recording_path(&inside.to_string_lossy(), None, &roots)
+    let p = recording_path(&inside.to_string_lossy(), &own, &roots)
         .unwrap()
         .keep();
     assert_eq!(p.file_name().unwrap(), "service.mp4");
     std::fs::write(&p, b"x").unwrap();
-    let again = recording_path(&inside.to_string_lossy(), None, &roots)
+    let again = recording_path(&inside.to_string_lossy(), &own, &roots)
         .unwrap()
         .keep();
     assert_eq!(again.file_name().unwrap(), "service (2).mp4");
-    let e = recording_path(&other.join("x.mp4").to_string_lossy(), None, &roots).unwrap_err();
+    let e = recording_path(&other.join("x.mp4").to_string_lossy(), &own, &roots).unwrap_err();
     assert!(e.contains("not in the switcher's"), "{e}");
     let up = root
         .join("..")
         .join(other.file_name().unwrap())
         .join("x.mp4");
-    assert!(recording_path(&up.to_string_lossy(), None, &roots).is_err());
-    assert!(recording_path("/", None, &roots).is_err());
-    assert!(recording_path(" ", None, &roots).is_err());
+    assert!(recording_path(&up.to_string_lossy(), &own, &roots).is_err());
+    assert!(recording_path("/", &own, &roots).is_err());
+    assert!(recording_path(" ", &own, &roots).is_err());
     // A name alone, or with a folder below, goes in the recordings folder, made for it.
     let set = root.join("set");
-    let p = recording_path("sunday/late.mkv", Some(&set), &roots)
+    let p = recording_path("sunday/late.mkv", &set, &roots)
         .unwrap()
         .keep();
     assert!(p.ends_with("set/sunday/late.mkv") && p.parent().unwrap().is_dir());
     // A recording that couldn't start leaves no empty file; one written to, or there
     // before, stays.
-    let failed = recording_path("failed.mp4", Some(&set), &roots).unwrap();
+    let failed = recording_path("failed.mp4", &set, &roots).unwrap();
     let path = failed.path().to_path_buf();
     assert!(path.is_file());
     drop(failed);
     assert!(!path.exists());
-    let begun = recording_path("begun.mp4", Some(&set), &roots).unwrap();
+    let begun = recording_path("begun.mp4", &set, &roots).unwrap();
     let path = begun.path().to_path_buf();
     std::fs::write(&path, b"x").unwrap();
     drop(begun);
@@ -258,8 +259,8 @@ fn waits(svc: &Service, uid: &str) -> bool {
 }
 
 /// The uids in the saved inputs, in their order.
-fn saved_uids() -> Vec<Value> {
-    let saved = super::saved::load_saved_list(SOURCES_FILE).unwrap_or_default();
+fn saved_uids(svc: &Service) -> Vec<Value> {
+    let saved = svc.store.list(SOURCES_FILE).unwrap_or_default();
     saved.iter().map(|x| x["uid"].clone()).collect()
 }
 
@@ -307,7 +308,7 @@ fn an_input_that_could_not_be_made_is_tried_again() {
     assert_eq!(svc.unrestored.lock_ok().len(), 1);
     assert!(problem().is_some());
     svc.save_sources();
-    assert_eq!(saved_uids(), ["low", "late", "top"]);
+    assert_eq!(saved_uids(&svc), ["low", "late", "top"]);
     svc.save_scenes();
     let saved: Value =
         serde_json::from_slice(&std::fs::read(dir.join(SCENES_FILE)).unwrap()).unwrap();
@@ -320,7 +321,7 @@ fn an_input_that_could_not_be_made_is_tried_again() {
     assert_eq!(svc.sw.input_by_uid("late"), Some(late));
     assert!(!waits(&svc, "late"));
     assert_eq!(ids(), [1, 2, 3]);
-    assert_eq!(saved_uids(), ["low", "late", "top"]);
+    assert_eq!(saved_uids(&svc), ["low", "late", "top"]);
     assert!(svc.unrestored.lock_ok().is_empty());
     assert!(problem().is_none());
     assert!(svc.unplaced_items.lock_ok().is_empty());
@@ -355,7 +356,7 @@ fn a_waiting_shot_is_never_out_of_the_saved_inputs() {
         });
         let kept = (0..30).all(|_| {
             svc.save_sources();
-            let saved = super::saved::load_saved_list(SOURCES_FILE).unwrap_or_default();
+            let saved = svc.store.list(SOURCES_FILE).unwrap_or_default();
             saved.iter().any(|x| x["uid"] == "shot")
         });
         done.store(true, Ordering::Relaxed);
@@ -395,7 +396,7 @@ fn saves_wait_for_the_one_under_way() {
         ("timers", Service::save_timers),
     ];
     std::thread::scope(|s| {
-        let under_way = svc.saving.lock_ok();
+        let under_way = svc.store.saving();
         let svc = &svc;
         let all: Vec<_> = saves
             .iter()
@@ -426,7 +427,7 @@ fn the_shows_files_are_the_shows_here() {
     .unwrap();
     let svc = small_service(&dir);
     let cmd = |name: &str, v: Value| svc.command(name, &v).unwrap();
-    let kept = || super::saved::load_saved_value(SHOW_FILE).unwrap();
+    let kept = || svc.store.value(SHOW_FILE).unwrap();
     cmd("show_new", json!({"name": "One"}));
     assert_eq!(kept()["name"], "One");
     cmd("show_save", json!({"name": "Two"}));
@@ -475,7 +476,7 @@ fn a_retry_never_runs_into_a_setup_being_loaded() {
         scene.iter().flatten().map(|l| l.id).collect()
     };
     let saved_layers = || -> Vec<usize> {
-        let saved = super::saved::load_saved_list(SCENES_FILE).unwrap_or_default();
+        let saved = svc.store.list(SCENES_FILE).unwrap_or_default();
         let items = saved.iter().map(|s| s["items"].as_array());
         items.map(|i| i.map_or(0, Vec::len)).collect()
     };
@@ -490,7 +491,7 @@ fn a_retry_never_runs_into_a_setup_being_loaded() {
         let loads: Vec<_> = (0..5)
             .map(|_| {
                 svc.setup_load("Sunday")
-                    .map(|()| (layers("one"), layers("two"), saved_layers()))
+                    .map(|_| (layers("one"), layers("two"), saved_layers()))
             })
             .collect();
         // (Before any assert: a failed one would wait for that thread for ever.)
@@ -600,7 +601,17 @@ fn a_retry_makes_nothing_of_an_older_setup_or_once_closed() {
         loaded.set(Some(svc.setup_load("New")));
         files.make_ready(x, &|| false)
     });
-    assert_eq!(loaded.take(), Some(Ok(())));
+    // (Its own is waited for, and the load's answer says so.)
+    let missing = loaded.take().unwrap().unwrap();
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert_eq!(
+        (
+            &missing[0]["part"],
+            &missing[0]["name"],
+            &missing[0]["waiting"]
+        ),
+        (&json!("input"), &json!("new"), &json!(true))
+    );
     assert!(svc.sw.input_by_uid("old").is_none());
     let waiting: Vec<Value> = svc
         .unrestored
@@ -635,7 +646,7 @@ fn a_waiting_input_is_renamed_and_removed_as_any() {
     .unwrap();
     let svc = small_service(&dir);
     let id = || svc.sw.input_by_uid("one").unwrap();
-    let saved = || super::saved::load_saved_list(SOURCES_FILE).unwrap_or_default();
+    let saved = || svc.store.list(SOURCES_FILE).unwrap_or_default();
     svc.command("rename_input", &json!({"id": id(), "label": "New"}))
         .unwrap();
     let mut renamed = saved_folder("one");
@@ -704,7 +715,7 @@ fn an_input_brought_back_while_it_is_tried_stays() {
         }
     ));
     assert_eq!(id(), Some(now));
-    assert_eq!(saved_uids(), ["one"]);
+    assert_eq!(saved_uids(&svc), ["one"]);
     svc.close(Duration::from_secs(1));
 }
 
@@ -864,13 +875,19 @@ fn a_silent_server_holds_up_nothing() {
     assert_eq!(said, ["Film", "Logo"]);
     // Saved meanwhile: as they were, in their places.
     svc.save_sources();
-    let kept = super::saved::load_saved_list(SOURCES_FILE).unwrap_or_default();
+    let kept = svc.store.list(SOURCES_FILE).unwrap_or_default();
     assert_eq!(kept[..2], saved.as_array().unwrap()[..2]);
-    assert_eq!(saved_uids(), ["film", "logo", "red"]);
+    assert_eq!(saved_uids(&svc), ["film", "logo", "red"]);
     // A setup with such an input.
     let t = Instant::now();
-    assert_eq!(svc.setup_load("Other"), Ok(()));
+    let missing = svc.setup_load("Other").unwrap();
     assert!(t.elapsed() < quick, "the load: {:?}", t.elapsed());
+    assert!(
+        missing
+            .iter()
+            .any(|m| m["part"] == "input" && m["waiting"] == true),
+        "{missing:?}"
+    );
     assert!(svc.sw.input_by_uid("film").is_none());
     assert!(waits(&svc, "other") && !waits(&svc, "blue"));
     assert_eq!(svc.unrestored.lock_ok().len(), 1);
@@ -996,7 +1013,7 @@ fn an_input_whose_server_answers_late_comes_in_at_its_place() {
     assert!(source["waiting"].is_null(), "{source}");
     assert!(svc.unrestored_problems().is_empty());
     svc.save_sources();
-    assert_eq!(saved_uids(), ["film", "red"]);
+    assert_eq!(saved_uids(&svc), ["film", "red"]);
     svc.close(Duration::from_secs(1));
 }
 
@@ -1032,7 +1049,7 @@ fn inputs_that_look_the_same_are_each_made() {
     // Kept in the file while they wait.
     svc.save_sources();
     assert!(uids.iter().all(|uid| waits(&svc, uid)));
-    assert_eq!(saved_uids(), uids);
+    assert_eq!(saved_uids(&svc), uids);
     make_folder(&dir, "Same");
     retry(&svc);
     assert!(svc.unrestored.lock_ok().is_empty());
@@ -1040,7 +1057,7 @@ fn inputs_that_look_the_same_are_each_made() {
         uids.iter()
             .all(|uid| svc.sw.input_by_uid(uid).is_some() && !waits(&svc, uid))
     );
-    assert_eq!(saved_uids(), uids);
+    assert_eq!(saved_uids(&svc), uids);
     let scene = svc.sw.input_by_uid("scene").unwrap();
     let ids: Vec<u32> = svc.sw.scene(scene).unwrap().iter().map(|l| l.id).collect();
     assert_eq!(ids, [1, 2, 3]);
@@ -1077,6 +1094,163 @@ fn admin_settings_need_more_than_a_token() {
     }
     assert_eq!(super::http::admin_permits(&token, "cut"), Ok(()));
     assert_eq!(super::http::admin_permits(&token, "stream_add"), Ok(()));
+}
+
+/// Who may run each command, written out: an administrator's (never a site token's, nor a
+/// cue's), those no cue runs (the show's own and Planning Center's), and those a cue may. A
+/// new command is put here by hand.
+#[test]
+fn who_may_run_each_command() {
+    const ADMIN: &[&str] = &[
+        "destination_save",
+        "destination_remove",
+        "address_whole",
+        "pco_login",
+        "pco_logout",
+    ];
+    const NOT_IN_CUES: &[&str] = &[
+        "cue_go",
+        "cue_back",
+        "cue_standby",
+        "cue_fire",
+        "show_set",
+        "cue_add",
+        "cue_update",
+        "cue_delete",
+        "cue_move",
+        "show_new",
+        "show_load",
+        "show_save",
+        "show_delete",
+        "pco_plans",
+        "pco_import",
+    ];
+    const IN_CUES: &[&str] = &[
+        "starter",
+        "undo",
+        "redo",
+        "add_input",
+        "list",
+        "list_items",
+        "media",
+        "filters",
+        "camera",
+        "ptz",
+        "virtual_view",
+        "slideshow",
+        "slide",
+        "keep_active",
+        "remove_input",
+        "rename_input",
+        "input_delay",
+        "title",
+        "title_fields",
+        "title_row",
+        "title_field_add",
+        "title_template",
+        "timer",
+        "scene_item_sound",
+        "scene_items",
+        "scene_layer_visible",
+        "global_layer",
+        "global_layer_remove",
+        "scene_snapshot",
+        "multiview_layout",
+        "multiview",
+        "publish_program",
+        "compositor_chroma",
+        "clock",
+        "preview",
+        "program",
+        "cut",
+        "auto",
+        "tbar",
+        "transition",
+        "stinger",
+        "ftb",
+        "caption",
+        "captions",
+        "add_mix",
+        "remove_mix",
+        "mix_program",
+        "mix_preview",
+        "mix_cut",
+        "mix_auto",
+        "mix_transition",
+        "audio",
+        "monitor",
+        "monitor_solo",
+        "screen",
+        "stream_add",
+        "format",
+        "go_live",
+        "iso_add",
+        "stream_pause",
+        "stream_remove",
+        "setup_save",
+        "setup_load",
+        "setup_delete",
+    ];
+    let mut told: Vec<&str> = [ADMIN, NOT_IN_CUES, IN_CUES].concat();
+    told.sort_unstable();
+    let mut names = Command::NAMES.to_vec();
+    names.sort_unstable();
+    assert_eq!(told, names);
+    for cmd in Command::NAMES {
+        let admin = crate::show::ADMIN_COMMANDS.contains(cmd);
+        assert_eq!(admin, ADMIN.contains(cmd), "{cmd}: an administrator's");
+        let cue = crate::show::cue_may_run(cmd);
+        assert_eq!(cue.is_ok(), IN_CUES.contains(cmd), "{cmd}: in a cue");
+        if let Err(e) = cue {
+            assert_eq!(
+                e,
+                format!("a cue can't run {cmd} (the show's own or an administrator's command)")
+            );
+        }
+    }
+    assert_eq!(crate::show::ADMIN_COMMANDS.len(), ADMIN.len());
+}
+
+/// The program's transition and a mix's are read alike, a luma's pattern by label too; a
+/// kind there isn't is refused by each with what it takes.
+#[test]
+fn transitions_are_read_alike() {
+    let dir = idn_common::testing::TempDir::new("switcher-transitions");
+    let svc = small_service(&dir);
+    let cmd = |name: &str, v: Value| svc.command(name, &v);
+    let wipe =
+        cmd("add_input", json!({"colour": "#808080", "label": "Wipe"})).unwrap()["id"].clone();
+    let mix = cmd(
+        "add_mix",
+        json!({"width": 320, "height": 180, "name": "Side"}),
+    )
+    .unwrap()["id"]
+        .clone();
+    for body in [
+        json!({}),
+        json!({"kind": "wipe-left", "soft": 0.2, "duration": 2.0}),
+        json!({"kind": "luma", "pattern": wipe, "soft": 3.0, "invert": true, "duration": 0.5}),
+    ] {
+        cmd("transition", body.clone()).unwrap();
+        let mut of_mix = body.clone();
+        of_mix["mix"] = mix.clone();
+        cmd("mix_transition", of_mix).unwrap();
+        let st = svc.state();
+        let keys = ["kind", "duration", "soft", "luma"];
+        assert!(st["transition"]["kind"].is_string(), "{}", st["transition"]);
+        for k in keys {
+            assert_eq!(
+                st["transition"][k], st["mixes"][0]["transition"][k],
+                "{body}: {k}"
+            );
+        }
+    }
+    let no = json!({"kind": "swirl", "mix": mix});
+    let e = cmd("transition", no.clone()).unwrap_err();
+    assert!(e.contains("stinger-1…8"), "{e}");
+    let e = cmd("mix_transition", no).unwrap_err();
+    assert_eq!(e, "kind: cut, mix, fade, wipe-…, luma");
+    svc.close(Duration::from_secs(1));
 }
 
 /// Undo covers the setup's edits and nothing of the live show (§S.28), as each command's
@@ -1210,5 +1384,248 @@ fn a_stream_size_an_encoder_cant_take_is_refused() {
     ] {
         let e = of(bad).unwrap_err();
         assert!(e.contains("even number from 64"), "{bad}: {e}");
+    }
+}
+
+/// Two services in one process: each has its own folder, for its files and what it shows of
+/// them.
+#[test]
+fn two_services_each_have_their_own_folder() {
+    let (a_dir, b_dir) = (
+        idn_common::testing::TempDir::new("switcher-two-a"),
+        idn_common::testing::TempDir::new("switcher-two-b"),
+    );
+    let (a, b) = (small_service(&a_dir), small_service(&b_dir));
+    assert_eq!(
+        (a.dir(), b.dir()),
+        (a_dir.to_path_buf(), b_dir.to_path_buf())
+    );
+    let timer = |svc: &Service, name: &str| {
+        svc.command(
+            "timer",
+            &json!({"name": name, "action": "set", "mode": "up"}),
+        )
+        .unwrap();
+    };
+    timer(&a, "First");
+    timer(&b, "Second");
+    a.command("setup_save", &json!({"name": "Mine"})).unwrap();
+    let names = |svc: &Service| svc.store.list(TIMERS_FILE).unwrap()[0]["name"].clone();
+    assert_eq!((names(&a), names(&b)), (json!("First"), json!("Second")));
+    let setups = |svc: &Service| svc.state()["setups"]["list"].clone();
+    assert_eq!((setups(&a), setups(&b)), (json!(["Mine"]), json!([])));
+    a.close(Duration::from_secs(1));
+    b.close(Duration::from_secs(1));
+}
+
+/// A file that can't be saved is among the problems until it is.
+#[test]
+fn a_save_that_fails_is_a_problem_until_one_works() {
+    let dir = idn_common::testing::TempDir::new("switcher-save-fails");
+    let svc = small_service(&dir);
+    // (A folder in the file's place, not empty: nothing can take its name.)
+    std::fs::create_dir_all(dir.join(TIMERS_FILE).join("in-the-way")).unwrap();
+    let set = |name: &str| {
+        let v = json!({"name": name, "action": "set", "mode": "up"});
+        svc.command("timer", &v).unwrap();
+        let st = svc.state();
+        let problems = st["problems"].as_array().unwrap().iter();
+        problems
+            .filter(|p| p["problem"] == "state_not_saved")
+            .map(|p| p["file"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(set("One"), [TIMERS_FILE]);
+    assert_eq!(set("Two"), [TIMERS_FILE]);
+    std::fs::remove_dir_all(dir.join(TIMERS_FILE)).unwrap();
+    assert!(set("Three").is_empty());
+    assert_eq!(svc.store.list(TIMERS_FILE).unwrap().len(), 3);
+    svc.close(Duration::from_secs(1));
+}
+
+/// The state shows what the files have now, whichever command wrote them.
+#[test]
+fn the_state_follows_the_saved_files() {
+    let dir = idn_common::testing::TempDir::new("switcher-state-files");
+    let svc = small_service(&dir);
+    let cmd = |name: &str, v: Value| svc.command(name, &v).unwrap();
+    let shown = || {
+        let st = svc.state();
+        json!([
+            st["setups"]["list"],
+            st["setups"]["current"],
+            st["show"]["saved"],
+            st["destinations"].as_array().unwrap().len()
+        ])
+    };
+    assert_eq!(shown(), json!([[], null, [], 0]));
+    cmd("setup_save", json!({"name": "Sunday"}));
+    cmd("show_save", json!({"name": "Early"}));
+    let body = json!({"url": "rtmp://h/live/key"});
+    let id = cmd("destination_save", json!({"name": "Church", "body": body}))["id"].clone();
+    assert_eq!(shown(), json!([["Sunday"], "Sunday", ["Early"], 1]));
+    cmd("setup_delete", json!({"name": "Sunday"}));
+    cmd("show_delete", json!({"name": "Early"}));
+    cmd("destination_remove", json!({"id": id}));
+    assert_eq!(shown(), json!([[], "Sunday", [], 0]));
+    // The show's version: of the show as it is.
+    let version = |svc: &Service| svc.state()["show"]["version"].clone();
+    let was = version(&svc);
+    cmd("cue_add", json!({}));
+    assert_ne!(version(&svc), was);
+    let now = svc.show.lock_ok().show.version();
+    assert_eq!(version(&svc), json!(now));
+    svc.close(Duration::from_secs(1));
+}
+
+/// A setup's load answers each part that isn't here as it was saved, and whether it may
+/// still come; a whole one, nothing.
+#[test]
+fn a_setups_load_answers_what_is_missing() {
+    let dir = idn_common::testing::TempDir::new("switcher-setup-missing");
+    let layer =
+        |uid: &str| json!({"id": 1, "source": {"input": uid}, "rect": [0.0, 0.0, 1.0, 1.0]});
+    let red = json!({"uid": "red", "label": "Red", "colour": "#ff0000"});
+    let whole = json!({"name": "Whole", "files": {
+        SOURCES_FILE: [red],
+        SCENES_FILE: [{"uid": "one", "label": "One", "items": [layer("red")]}],
+        TIMERS_FILE: [{"name": "Start", "mode": "up"}],
+    }});
+    let part = json!({"name": "Part", "files": {
+        SOURCES_FILE: [red, saved_folder("late")],
+        SCENES_FILE: [{"uid": "one", "label": "One", "items": [layer("gone")]}],
+        MIXES_FILE: [{"name": "Tiny", "width": 1, "height": 1}],
+        TIMERS_FILE: [{"name": "a:b", "mode": "up"}],
+        FILTERS_FILE: {"red": [{"type": "lut", "file": dir.join("nope.cube")}]},
+    }});
+    std::fs::create_dir_all(dir.join(SETUPS_DIR)).unwrap();
+    for (name, setup) in [("Whole.json", whole), ("Part.json", part)] {
+        std::fs::write(dir.join(SETUPS_DIR).join(name), setup.to_string()).unwrap();
+    }
+    let svc = small_service(&dir);
+    let load = |name: &str| svc.command("setup_load", &json!({"name": name})).unwrap();
+    assert_eq!(load("Whole"), json!({"missing": []}));
+    let answer = load("Part");
+    let missing = answer["missing"].as_array().unwrap();
+    for (part, name, waiting) in [
+        ("input", "late", true),
+        ("scene", "One", true),
+        ("mix", "Tiny", false),
+        ("timer", "a:b", false),
+    ] {
+        let found = missing.iter().find(|m| m["part"] == part);
+        let found = found.unwrap_or_else(|| panic!("no {part}: {answer}"));
+        assert_eq!(found["name"], name);
+        assert_eq!(found["waiting"], waiting, "{found}");
+        assert!(!found["error"].as_str().unwrap().is_empty());
+    }
+    // (Its filter is given on a thread: in the answer, or a problem soon after.)
+    let noted = || {
+        let st = svc.state();
+        let mut problems = st["problems"].as_array().unwrap().iter();
+        problems.any(|p| p["problem"] == "setting_not_restored" && p["label"] == "Red")
+    };
+    let end = Instant::now() + Duration::from_secs(20);
+    while !noted() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(noted());
+    assert_eq!(load("Whole"), json!({"missing": []}));
+    svc.close(Duration::from_secs(1));
+}
+
+/// A setup saved has the filters just set, and no longer those just cleared, without a
+/// wait for the thread that keeps them.
+#[test]
+fn a_setup_saved_has_the_settings_just_made() {
+    let dir = idn_common::testing::TempDir::new("switcher-setup-flush");
+    let svc = small_service(&dir);
+    let cmd = |name: &str, v: Value| svc.command(name, &v).unwrap();
+    let id = cmd("add_input", json!({"label": "Red", "colour": "#ff0000"}))["id"].clone();
+    let uid = svc.sw.uid_of(id.as_u64().unwrap() as u32).unwrap();
+    for k in 0..5 {
+        for filters in [json!([{"type": "correct"}]), json!([])] {
+            cmd("filters", json!({"id": id, "filters": filters}));
+            cmd("setup_save", json!({"name": "Now"}));
+            let setup: Value = svc.store.load("setups/Now.json").unwrap();
+            let kept = &setup["files"][FILTERS_FILE][uid.as_str()];
+            assert_eq!(
+                kept.as_array().map_or(0, Vec::len),
+                filters.as_array().unwrap().len(),
+                "{k}: {setup}"
+            );
+        }
+    }
+    svc.close(Duration::from_secs(1));
+}
+
+/// A setup not to be read whole isn't saved in part: a file of it that is there but can't be
+/// read is the answer, and the setup saved before under that name stays.
+#[test]
+fn a_setup_is_not_saved_without_a_file_that_cannot_be_read() {
+    let dir = idn_common::testing::TempDir::new("switcher-setup-unread");
+    let svc = small_service(&dir);
+    let save = || svc.command("setup_save", &json!({"name": "Now"}));
+    save().unwrap();
+    let setup = dir.join(SETUPS_DIR).join("Now.json");
+    let before = std::fs::read(&setup).unwrap();
+    // (A folder in the file's place, not empty: neither written nor read.)
+    let _ = std::fs::remove_file(dir.join(SCENES_FILE));
+    std::fs::create_dir_all(dir.join(SCENES_FILE).join("in-the-way")).unwrap();
+    let e = save().unwrap_err();
+    assert!(e.contains(SCENES_FILE), "{e}");
+    assert_eq!(std::fs::read(&setup).unwrap(), before);
+    std::fs::remove_dir_all(dir.join(SCENES_FILE)).unwrap();
+    save().unwrap();
+    svc.close(Duration::from_secs(1));
+}
+
+/// Loading a setup without a control for a camera that stays takes the control away, and
+/// says nothing of the inputs that can't have one of the settings.
+#[test]
+fn a_setup_without_a_cameras_control_clears_it() {
+    let dir = idn_common::testing::TempDir::new("switcher-setup-camera");
+    let svc = small_service(&dir);
+    let cmd = |name: &str, v: Value| svc.command(name, &v).unwrap();
+    let add = |label: &str| cmd("add_input", json!({"label": label, "colour": "#ff0000"}));
+    let id = add("Cam")["id"].clone();
+    add("Other");
+    cmd("setup_save", json!({"name": "Plain"}));
+    let control = json!({"visca": "udp", "address": "127.0.0.1:9"});
+    cmd("camera", json!({"id": id, "control": control}));
+    let camera = || {
+        let st = svc.sw.state();
+        let mut inputs = st["inputs"].as_array().unwrap().iter();
+        inputs.find(|i| i["id"] == id).unwrap()["camera"].clone()
+    };
+    assert!(!camera().is_null());
+    let answer = cmd("setup_load", json!({"name": "Plain"}));
+    assert_eq!(answer, json!({"missing": []}));
+    // (Given and cleared on threads, a moment after.)
+    let end = Duration::from_secs(20);
+    assert!(idn_common::testing::wait_until(end, || camera().is_null()));
+    let kept = || svc.store.load::<Value>(CAMERAS_FILE);
+    let empty = || kept().is_none_or(|v| v == json!({}));
+    assert!(idn_common::testing::wait_until(end, empty));
+    assert!(svc.unapplied.lock_ok().is_empty());
+    svc.close(Duration::from_secs(1));
+}
+
+/// A change made just before the close is in the files when it returns: the inputs'
+/// settings and the mixes.
+#[test]
+fn a_change_just_before_the_close_is_saved() {
+    let dir = idn_common::testing::TempDir::new("switcher-close-saves");
+    let svc = small_service(&dir);
+    let cmd = |name: &str, v: Value| svc.command(name, &v).unwrap();
+    let id = cmd("add_input", json!({"label": "Red", "colour": "#ff0000"}))["id"].clone();
+    let uid = svc.sw.uid_of(id.as_u64().unwrap() as u32).unwrap();
+    for k in 1..=4 {
+        cmd("input_delay", json!({"id": id, "sound_ms": k * 10}));
+        svc.sw.add_mix(&format!("Mix {k}"), 320, 180).unwrap();
+        svc.close(Duration::from_secs(1));
+        let delays: Value = svc.store.load(AUDIO_OFFSETS_FILE).unwrap();
+        assert_eq!(delays[uid.as_str()]["sound_ms"], k * 10, "{delays}");
+        assert_eq!(svc.store.list(MIXES_FILE).unwrap().len(), k as usize);
     }
 }

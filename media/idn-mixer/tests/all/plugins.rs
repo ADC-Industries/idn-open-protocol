@@ -249,6 +249,50 @@ fn a_plugin_outside_the_plugin_folders_is_not_loaded() {
     );
 }
 
+/// A plugin whose file is away takes its strip's plugins out, is named by its place, and is
+/// tried again by itself once the file is back: no edit, the host not started again.
+#[test]
+fn a_plugin_whose_file_comes_back_is_loaded_again() {
+    let (host, key) = setup();
+    let (path, id) = key
+        .strip_prefix("clap:")
+        .and_then(|k| k.rsplit_once('#'))
+        .unwrap();
+    let there = PathBuf::from(path);
+    let away = there.with_file_name(format!("comes-back.{}.clap", std::process::id()));
+    let _ = std::fs::remove_file(&away);
+    let plugins = Plugins::new(idn_plugin_host::host_program_at(host))
+        .with_retry(Duration::from_millis(1), Duration::from_millis(1));
+    let mut s = Settings::new(2);
+    let late = format!("clap:{}#{id}", away.display());
+    for (key, name) in [(key.clone(), "Here"), (late, "Away")] {
+        s.channels[0].inserts.push(Insert {
+            key,
+            name: name.into(),
+            ..Default::default()
+        });
+    }
+    let (_, chains) = plugins.apply(&s, false);
+    assert!(chains.is_empty());
+    let errors = plugins.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["index"], 1);
+    assert_eq!(errors[0]["name"], "Away");
+    let pid = plugins.host_pid();
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(!plugins.retry_due(), "its file isn't there");
+    std::fs::copy(&there, &away).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let due = plugins.retry_due();
+    let (_, chains) = plugins.apply(&s, false);
+    let errors = plugins.errors();
+    let _ = std::fs::remove_file(&away);
+    assert!(due, "its file is back");
+    assert_eq!(chains.len(), 1, "{errors:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(plugins.host_pid(), pid, "the same host");
+}
+
 /// A plugin added to a strip whose other plugin can't be loaded stays (the strip's error
 /// is the other's, as before): it was taken out again, with the other's error.
 /// One that can't be loaded itself is still taken out.

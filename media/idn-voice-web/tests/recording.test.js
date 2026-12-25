@@ -248,6 +248,25 @@ test('a seek cancels the fetches the new window does not need; late answers are 
   );
 });
 
+test('a segment that never comes is given up after the time limit, its place free for the next', async () => {
+  const signals = new Map();
+  const make = pcmFrom({ b: () => 0.2 });
+  const h = player({
+    // (A page that doesn't heed the signal.)
+    sound: (id, fromMs, toMs, o) => {
+      signals.set(id, o.signal);
+      return id === 'b' ? make(id, fromMs, toMs) : new Promise(() => {});
+    },
+    options: { fetchConcurrency: 1, fetchTimeoutMs: 20 },
+  });
+  const errors = [];
+  h.p.on('error', (e) => errors.push([e.code, e.trackId]));
+  h.p.load({ mode: 'tracks', durationMs: 1000, segmentMs: 1000, tracks: [{ id: 'a' }, { id: 'b' }] });
+  await ready(h, SR * 2);
+  assert.deepEqual(errors, [['fetch-failed', 'a']]);
+  assert.deepEqual([signals.get('a').aborted, signals.get('b').aborted], [true, false]);
+});
+
 // ---------------------------------------------------------------- playing in step
 
 test('tracks stay sample-locked: one waits for another, then through seeks and speed changes', async () => {

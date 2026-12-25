@@ -59,10 +59,8 @@ fn on_air(sw: &Switcher) -> Value {
 
 /// Leaves what is on air for the start that follows at once: written just before the
 /// switcher restarts itself, never otherwise.
-pub(super) fn keep_on_air(sw: &Switcher) {
-    if let Err(e) = Service::write_state_file(ON_AIR_FILE, &on_air(sw)) {
-        idn_open_protocol::log::log(&format!("switcher: the program after the restart: {e}"));
-    }
+pub(super) fn keep_on_air(sw: &Switcher, store: &store::Store) {
+    store.keep(ON_AIR_FILE, &on_air(sw));
 }
 
 impl Service {
@@ -118,7 +116,7 @@ impl Service {
     pub(super) fn save_program(&self) {
         let mut written = self.kept_program.written.lock_ok();
         let now = self.program_to_keep();
-        if *written != now && Self::write_state_file(PROGRAM_FILE, &now).is_ok() {
+        if *written != now && self.store.keep(PROGRAM_FILE, &now) {
             *written = now;
         }
     }
@@ -209,10 +207,10 @@ impl Service {
     /// can't be (an input not here, a card that won't open, no Node yet) is said, and kept
     /// as it was saved.
     pub(super) fn restore_program(&self) {
-        let Some(doc) = super::saved::load_saved_value(PROGRAM_FILE) else {
+        let Some(doc) = self.store.value(PROGRAM_FILE) else {
             return;
         };
-        let mut notes = self.apply_live(&doc);
+        let mut notes: Vec<String> = self.apply_live(&doc).into_iter().map(|n| n.0).collect();
         let audio = &doc["audio"];
         if audio.is_object() {
             let gain = audio["gain_db"].as_f64().unwrap_or(0.0) as f32;
@@ -250,10 +248,10 @@ impl Service {
     /// longer than `within` ago; else the program stays black. The file goes either way: it
     /// serves one start.
     pub(super) fn restore_on_air(&self, within: Duration) {
-        let Some(was) = super::saved::load_saved_value(ON_AIR_FILE) else {
+        let Some(was) = self.store.value(ON_AIR_FILE) else {
             return;
         };
-        if let Err(e) = std::fs::remove_file(state_dir().join(ON_AIR_FILE)) {
+        if let Err(e) = self.store.remove(ON_AIR_FILE) {
             idn_open_protocol::log::log(&format!("switcher: {ON_AIR_FILE}: {e}"));
         }
         let now = idn_common::epoch::now().as_secs();

@@ -25,6 +25,7 @@ use crate::stretch::{SPEED_MAX, SPEED_MIN, Stretch};
 use idn_common::pcm::Pcm;
 use idn_common::sync::LockOk as _;
 use idn_common::wav::WavWriter;
+use idn_library::recording::{NamedFiles, PARTS_MAX, RecordingFolder, part_path};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fs::File;
@@ -64,22 +65,15 @@ pub use wav::{Format, WavIn};
 /// of 3-byte and of 4-byte samples).
 const PART_BYTES: u64 = 0xFFFF_0000;
 /// The manifest in a recording's folder.
-pub const SESSION: &str = "session.json";
+pub use idn_library::recording::SESSION;
 /// The desk's settings as the recording started, as a snapshot holds them.
 pub const DESK: &str = "desk.json";
 /// The desk's settings as it stopped.
 pub const DESK_END: &str = "desk-end.json";
 
-/// The id of the recording in `dir`: made as it was recorded, in its [`SESSION`], and its
-/// own wherever its folder goes and whatever it is named. `None`: it has none (made by
-/// another program), or not one that can be a folder's name.
+/// The id of the recording in `dir` ([`RecordingFolder::id`]).
 pub fn id_of(dir: &Path) -> Option<String> {
-    let b = idn_common::fsutil::read_capped(&dir.join(SESSION), 1 << 20).ok()?;
-    let v: Value = serde_json::from_slice(&b).ok()?;
-    v["id"]
-        .as_str()
-        .filter(|i| (8..=64).contains(&i.len()) && i.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .map(str::to_owned)
+    RecordingFolder::new(dir).id()
 }
 
 /// The recordings under `root`, newest first: each folder's name, start, length, tracks.
@@ -116,11 +110,6 @@ pub fn recordings_by_time(root: &Path) -> Vec<(std::time::SystemTime, Value)> {
                 ),
                 Err(_) => return None,
             };
-            // The site time of its first sample, when the desk had the site clock.
-            let start = std::fs::read(dir.join(SESSION))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .map_or(Value::Null, |v| v["start_site_ns"].clone());
             let modified = e
                 .metadata()
                 .and_then(|m| m.modified())
@@ -136,12 +125,13 @@ pub fn recordings_by_time(root: &Path) -> Vec<(std::time::SystemTime, Value)> {
                     "bytes": facts["bytes"],
                     "format": facts["format"],
                     "start": facts["start"],
-                    "start_site_ns": start,
+                    // The site time of its first sample, when the desk had the site clock.
+                    "start_site_ns": facts["start_site_ns"],
                     "markers": markers::listing(&dir),
                     "peaks": has_peaks(&dir),
                     "moves": dir.join(moves::FILE).is_file(),
-                    "mixes": moves::listing(&dir, None),
-                    "edits": edit::listing(&dir, None),
+                    "mixes": NamedFiles::Mix.listing(&dir, None),
+                    "edits": NamedFiles::Edit.listing(&dir, None),
                 }),
             ))
         })
@@ -150,40 +140,10 @@ pub fn recordings_by_time(root: &Path) -> Vec<(std::time::SystemTime, Value)> {
     list
 }
 
-/// The tracks of the recording in `dir`, each with its number and its first file: by its
-/// `session.json`, each track's channel; else its WAV files by name, numbered from 1.
-pub fn track_files(dir: &Path) -> io::Result<Vec<(usize, PathBuf)>> {
-    if let Ok(b) = std::fs::read(dir.join(SESSION)) {
-        let v: Value = serde_json::from_slice(&b).map_err(idn_common::err::invalid_data)?;
-        let mut out = Vec::new();
-        for t in v["tracks"].as_array().into_iter().flatten() {
-            let file = t["file"].as_str().unwrap_or("");
-            // A file in the session's folder only.
-            if file.is_empty() || file.contains(['/', '\\', ':', '\0']) || file == ".." {
-                continue;
-            }
-            let n = t["channel"].as_u64().map_or(out.len() + 1, |n| n as usize);
-            out.push((n, dir.join(file)));
-        }
-        return Ok(out);
-    }
-    let mut wavs: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")))
-        .filter(|p| !later_part(p))
-        .collect();
-    wavs.sort();
-    Ok(wavs
-        .into_iter()
-        .enumerate()
-        .map(|(i, p)| (i + 1, p))
-        .collect())
-}
-
 /// Whether every track of the recording in `dir` has its peaks file.
 pub fn has_peaks(dir: &Path) -> bool {
-    track_files(dir)
+    RecordingFolder::new(dir)
+        .track_files()
         .is_ok_and(|t| !t.is_empty() && t.iter().all(|(_, f)| peaks::path_for(f).is_file()))
 }
 
@@ -207,13 +167,8 @@ impl Parts {
         let first = WavIn::open(path)?;
         let (channels, rate) = (first.channels, first.rate);
         let mut parts = vec![first];
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        for n in 2.. {
-            let next = path.with_file_name(format!("{stem} part {n}.wav"));
-            match WavIn::open(&next) {
+        for n in 2..=PARTS_MAX {
+            match WavIn::open(&part_path(path, n)) {
                 Ok(w) if w.channels == channels && w.rate == rate => parts.push(w),
                 _ => break,
             }
@@ -263,14 +218,8 @@ impl Parts {
     /// it is no longer `growing`) as [`WavIn::look`] takes it, `by_size` or not.
     fn look(&mut self, growing: bool, by_size: bool) {
         let last = self.parts.len().saturating_sub(1);
-        let first = self.parts[0].path.clone();
-        let stem = first
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        while self.parts.len() < PARTS_MAX {
-            let next = first.with_file_name(format!("{stem} part {}.wav", self.parts.len() + 1));
-            match WavIn::open(&next) {
+        for n in self.parts.len() as u32 + 1..=PARTS_MAX {
+            match WavIn::open(&part_path(&self.parts[0].path, n)) {
                 Ok(w) if w.channels == self.channels && w.rate == self.rate => self.parts.push(w),
                 _ => break,
             }
@@ -281,21 +230,6 @@ impl Parts {
         }
         self.frames = self.parts.iter().map(|w| w.frames).sum();
     }
-}
-
-/// Parts of one track looked for, at most.
-const PARTS_MAX: usize = 1000;
-
-/// `"<stem> part N"` (N from 2) beside a `<stem>.wav`: a later part of that track, not a
-/// track of its own (one with no first part is a track: another recorder's "Bass part
-/// 2.wav" was hidden).
-fn later_part(p: &Path) -> bool {
-    let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
-        return false;
-    };
-    stem.rsplit_once(" part ").is_some_and(|(base, n)| {
-        n.parse::<u32>().is_ok_and(|n| n >= 2) && p.with_file_name(format!("{base}.wav")).exists()
-    })
 }
 
 /// A recording another desk is making is taken as ended once nothing of it changed for
@@ -318,7 +252,7 @@ pub fn being_made(dir: &Path) -> bool {
 /// its growing mark still there, nothing of it changed within [`GONE_AFTER`]. Its
 /// tracks' headers may say less than they hold.
 fn left_unfinished(dir: &Path) -> bool {
-    dir.join(idn_library::recording::LOCK).is_file() && !being_made(dir)
+    !RecordingFolder::new(dir).finished() && !being_made(dir)
 }
 
 /// A track of a recording to play: its file, as its parts (`None` while the file isn't

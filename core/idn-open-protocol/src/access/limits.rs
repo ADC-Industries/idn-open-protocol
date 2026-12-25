@@ -28,17 +28,22 @@ pub struct LoginLimits {
     /// using up a name's count (tries from many addresses) doesn't keep its owner out on
     /// the address they use.
     pub known_for: Duration,
+    /// How many tries from one address (an IPv6 one's /64) may wait at once for others of
+    /// theirs to be checked ([`Logins::check_in_turn`]), and eight times as many from all
+    /// addresses together: one more is refused as [`LoginRefused::Busy`].
+    pub waiting: usize,
 }
 
 impl Default for LoginLimits {
     /// 5 an address and 20 a name in a minute; an address that logged in as a name
-    /// passes that name's limit for a day.
+    /// passes that name's limit for a day. 32 tries of an address wait at once.
     fn default() -> Self {
         LoginLimits {
             per_address: 5,
             per_name: 20,
             window: Duration::from_secs(60),
             known_for: Duration::from_secs(24 * 3600),
+            waiting: 32,
         }
     }
 }
@@ -48,10 +53,17 @@ impl Default for LoginLimits {
 pub enum LoginRefused {
     /// No such user, or the wrong password (the try stays counted).
     Wrong,
-    /// Too many tries lately, from the address or for the name, or no check could be made
-    /// ([`NoCheck`]): not checked (answered 429, so a right password isn't called wrong).
+    /// Too many wrong tries lately, from the address or for the name: not checked
+    /// (answered 429, so a right password isn't called wrong).
     TooMany,
+    /// No check could be made now: no turn in time, too many waiting, or the check failed
+    /// to run ([`NoCheck`]). Not the caller's fault, and not counted (answered 503 with
+    /// [`LOGIN_BUSY`]).
+    Busy,
 }
+
+/// What a person is told of a login refused as [`LoginRefused::Busy`].
+pub const LOGIN_BUSY: &str = "busy: try again in a moment";
 
 /// What a login's check says: `Some`/`true` right, `None`/`false` wrong, or (a check
 /// with its own limits, as Voice's host) a [`LoginRefused`] of its own.
@@ -207,16 +219,72 @@ fn addrs(ip: IpAddr) -> Vec<Key> {
 /// at the address's limit, and an IPv6 address's /64 at the name's; this machine's own
 /// logins are never held to a name's limit.
 ///
-/// Where many clients on one address log in at once (a machine's programs to the MQTT
-/// broker), take a [`PasswordChecks`] turn first and [`attempt`](Self::attempt) in it:
-/// the tries still being checked are then at most the turns, and the right password isn't
-/// refused for tries of its own still running. Elsewhere attempt first, so a refused try
-/// doesn't wait for a turn.
+/// The tries being checked and the failures together never pass a limit, so tries sent at
+/// once can't slip under it. One that finds the limit filled by tries still being checked
+/// waits for one of them to end ([`check_in_turn`](Self::check_in_turn)): many right
+/// logins at once from one address all get in. Only failures refuse as
+/// [`LoginRefused::TooMany`].
 pub struct Logins {
     limits: LoginLimits,
-    failures: Mutex<HashMap<Key, VecDeque<Instant>>>,
+    failures: Mutex<HashMap<Key, Tries>>,
+    /// Told each time a try's check ends.
+    ended: tokio::sync::Notify,
+    /// The tries waiting for another's check to end.
+    line: ConnSlots,
     /// (address, name) that logged in, and when.
     known: Mutex<HashMap<(IpAddr, String), Instant>>,
+}
+
+/// What is counted against one [`Key`].
+#[derive(Default)]
+struct Tries {
+    /// When each failure was.
+    failed: VecDeque<Instant>,
+    /// Tries whose check hasn't ended.
+    checking: usize,
+}
+
+impl Tries {
+    fn all(&self) -> usize {
+        self.failed.len() + self.checking
+    }
+}
+
+/// A try being checked, counted against its keys until dropped; then a failure if it was
+/// `tried` (also when its check panicked or its caller stopped waiting for it), else
+/// nothing.
+struct Try<'a> {
+    logins: &'a Logins,
+    keys: Vec<Key>,
+    tried: bool,
+}
+
+impl Drop for Try<'_> {
+    fn drop(&mut self) {
+        {
+            let mut f = self.logins.failures.lock_ok();
+            for k in &self.keys {
+                let Some(t) = f.get_mut(k) else { continue };
+                t.checking = t.checking.saturating_sub(1);
+                if self.tried {
+                    t.failed.push_back(Instant::now());
+                }
+                if t.all() == 0 {
+                    f.remove(k);
+                }
+            }
+        }
+        self.logins.ended.notify_waiters();
+    }
+}
+
+/// Whether a try may be checked now.
+enum Room<'a> {
+    Taken(Try<'a>),
+    /// Not until another try's check ends.
+    Later,
+    /// The failures alone fill a limit.
+    Full,
 }
 
 impl Default for Logins {
@@ -231,6 +299,8 @@ impl Logins {
         Logins {
             limits,
             failures: Mutex::default(),
+            ended: tokio::sync::Notify::new(),
+            line: ConnSlots::new(limits.waiting.saturating_mul(8), limits.waiting),
             known: Mutex::default(),
         }
     }
@@ -250,13 +320,13 @@ impl Logins {
 
     /// Drops failures older than the window, and keys left with none (else addresses that
     /// stopped trying are kept for ever).
-    fn forget_old(&self, f: &mut HashMap<Key, VecDeque<Instant>>) {
+    fn forget_old(&self, f: &mut HashMap<Key, Tries>) {
         let window = self.limits.window;
-        f.retain(|_, q| {
-            while q.front().is_some_and(|t| t.elapsed() > window) {
-                q.pop_front();
+        f.retain(|_, t| {
+            while t.failed.front().is_some_and(|at| at.elapsed() > window) {
+                t.failed.pop_front();
             }
-            !q.is_empty()
+            t.all() > 0
         });
     }
 
@@ -266,7 +336,7 @@ impl Logins {
         self.forget_old(&mut f);
         addrs(ip)
             .iter()
-            .all(|k| f.get(k).is_none_or(|q| q.len() < self.limit(k)))
+            .all(|k| f.get(k).is_none_or(|t| t.all() < self.limit(k)))
     }
 
     /// Counts a try against every key, if each is under its limit: whether it may go on.
@@ -275,13 +345,13 @@ impl Logins {
         self.forget_old(&mut f);
         if keys
             .iter()
-            .any(|k| f.get(k).is_some_and(|q| q.len() >= self.limit(k)))
+            .any(|k| f.get(k).is_some_and(|t| t.all() >= self.limit(k)))
         {
             return false;
         }
         let now = Instant::now();
         for k in keys {
-            f.entry(k.clone()).or_default().push_back(now);
+            f.entry(k.clone()).or_default().failed.push_back(now);
         }
         true
     }
@@ -296,20 +366,20 @@ impl Logins {
     /// the name is over its limit (then neither is counted). An address that logged in as
     /// the name lately, and this machine, are held to the address's limit only.
     pub fn attempt_as(&self, ip: IpAddr, name: &str) -> bool {
-        self.count_as(ip, name).is_some()
+        self.count(&self.keys(ip, Some(name)))
     }
 
-    /// [`attempt_as`](Self::attempt_as), saying whether the name was counted too (not
-    /// when this address logged in as it lately, nor from this machine: then the
-    /// address's own limit only); `None` when refused. One decision, so a login known in
-    /// between can't make the take-back differ from the count.
-    fn count_as(&self, ip: IpAddr, name: &str) -> Option<bool> {
-        if is_local(ip) || self.knows(ip, name) {
-            return self.count(&addrs(ip)).then_some(false);
-        }
+    /// What a try from `ip` as `name` counts against: the name too, unless this address
+    /// logged in as it lately or is this machine (then the address's own limit only).
+    fn keys(&self, ip: IpAddr, name: Option<&str>) -> Vec<Key> {
         let mut keys = addrs(ip);
-        keys.push(Self::name_key(name));
-        self.count(&keys).then_some(true)
+        if let Some(n) = name
+            && !is_local(ip)
+            && !self.knows(ip, n)
+        {
+            keys.push(Self::name_key(n));
+        }
+        keys
     }
 
     fn knows(&self, ip: IpAddr, name: &str) -> bool {
@@ -322,10 +392,10 @@ impl Logins {
     }
 
     /// Takes back the newest try counted against `key` (this one's).
-    fn take_back(f: &mut HashMap<Key, VecDeque<Instant>>, key: &Key) {
-        if let Some(q) = f.get_mut(key) {
-            q.pop_back();
-            if q.is_empty() {
+    fn take_back(f: &mut HashMap<Key, Tries>, key: &Key) {
+        if let Some(t) = f.get_mut(key) {
+            t.failed.pop_back();
+            if t.all() == 0 {
                 f.remove(key);
             }
         }
@@ -336,7 +406,7 @@ impl Logins {
     pub fn failed(&self, ip: IpAddr) {
         let mut f = self.failures.lock_ok();
         for k in addrs(ip) {
-            f.entry(k).or_default().push_back(Instant::now());
+            f.entry(k).or_default().failed.push_back(Instant::now());
         }
     }
 
@@ -368,42 +438,64 @@ impl Logins {
 }
 
 /// A login whole: the try counted (refused, unchecked, when over a limit), the check,
-/// and a right one's try taken back. Every password login goes through one of these, so a
+/// and a try not found wrong taken back. Every password login goes through one of these, so a
 /// new login path can't forget the limiter (each had "attempt, verify, succeeded" wired
 /// by hand; refactor 2026-12-02). `name`: counted per name too ([`attempt_as`](
 /// Self::attempt_as)); `None`: per address only.
 impl Logins {
-    /// The try counted; whether its name was counted too (not when this address logged in
-    /// as it lately: then only the address is).
-    fn begin(&self, ip: IpAddr, name: Option<&str>) -> Result<bool, LoginRefused> {
-        match name {
-            Some(n) => self.count_as(ip, n),
-            None => self.attempt(ip).then_some(false),
+    /// The try counted, if there is room for it: the look and the count in one step.
+    fn take(&self, ip: IpAddr, name: Option<&str>) -> Room<'_> {
+        let keys = self.keys(ip, name);
+        let mut f = self.failures.lock_ok();
+        self.forget_old(&mut f);
+        let over =
+            |n: fn(&Tries) -> usize| keys.iter().any(|k| f.get(k).map_or(0, n) >= self.limit(k));
+        if over(|t| t.failed.len()) {
+            return Room::Full;
         }
-        .ok_or(LoginRefused::TooMany)
+        if over(Tries::all) {
+            return Room::Later;
+        }
+        for k in &keys {
+            f.entry(k.clone()).or_default().checking += 1;
+        }
+        Room::Taken(Try {
+            logins: self,
+            keys,
+            tried: false,
+        })
     }
 
-    /// A right one's try taken back from the counts it was made on only (
-    /// taking one back from a name it wasn't counted on removed another's
-    /// failure); a try the check refused unchecked (`TooMany` from within) taken back
-    /// too: no password was checked. Only a right one makes the address known for the
-    /// name.
+    /// [`take`](Self::take), waiting while only tries still being checked are in the way
+    /// (for ever: the caller sets the time). Refused as `TooMany` once failures fill a
+    /// limit, and as `Busy` when the address has too many waiting already.
+    async fn take_waiting(&self, ip: IpAddr, name: Option<&str>) -> Result<Try<'_>, LoginRefused> {
+        let mut in_line = None;
+        loop {
+            // (Made before the look: a try that ends in between wakes it too.)
+            let ended = self.ended.notified();
+            match self.take(ip, name) {
+                Room::Taken(t) => return Ok(t),
+                Room::Full => return Err(LoginRefused::TooMany),
+                Room::Later => {}
+            }
+            if in_line.is_none() {
+                in_line = Some(self.line.take(ip).ok_or(LoginRefused::Busy)?);
+            }
+            ended.await;
+        }
+    }
+
+    /// The end of try `t` with what its check said: only a wrong password stays counted,
+    /// and only a right one makes the address known for the name.
     fn end<T>(
         &self,
         ip: IpAddr,
         name: Option<&str>,
-        named: bool,
+        mut t: Try<'_>,
         r: Result<T, LoginRefused>,
     ) -> Result<T, LoginRefused> {
-        if matches!(r, Ok(_) | Err(LoginRefused::TooMany)) {
-            let mut f = self.failures.lock_ok();
-            for k in addrs(ip) {
-                Self::take_back(&mut f, &k);
-            }
-            if let Some(n) = name.filter(|_| named) {
-                Self::take_back(&mut f, &Self::name_key(n));
-            }
-        }
+        t.tried = matches!(r, Err(LoginRefused::Wrong));
         if r.is_ok()
             && let Some(n) = name
             && let Key::Name(k) = Self::name_key(n)
@@ -415,16 +507,36 @@ impl Logins {
         r
     }
 
+    /// A try checked on this thread at once: `Busy` where it would have to wait for
+    /// another's check.
+    fn check_now<T, V: LoginVerdict<T>>(
+        &self,
+        ip: IpAddr,
+        name: Option<&str>,
+        verify: impl FnOnce() -> V,
+    ) -> Result<T, LoginRefused> {
+        let mut t = match self.take(ip, name) {
+            Room::Taken(t) => t,
+            Room::Later => return Err(LoginRefused::Busy),
+            Room::Full => return Err(LoginRefused::TooMany),
+        };
+        // (Counted if `verify` panics.)
+        t.tried = true;
+        let r = verify().verdict();
+        self.end(ip, name, t, r)
+    }
+
     /// A password login from `ip` (per address only): `verify` (the slow check) only when
     /// under the limit. A password without a user name (a LAN password) is
     /// [`check_as`](Self::check_as) with the name "", so it has the name's limit too.
+    /// Never waits for another try's check (refused as [`LoginRefused::Busy`] instead):
+    /// for a check made within a turn of another part's, which a wait would hold.
     pub fn check<T, V: LoginVerdict<T>>(
         &self,
         ip: IpAddr,
         verify: impl FnOnce() -> V,
     ) -> Result<T, LoginRefused> {
-        let named = self.begin(ip, None)?;
-        self.end(ip, None, named, verify().verdict())
+        self.check_now(ip, None, verify)
     }
 
     /// [`check`](Self::check) as user `name` (per address and per name).
@@ -434,31 +546,51 @@ impl Logins {
         name: &str,
         verify: impl FnOnce() -> V,
     ) -> Result<T, LoginRefused> {
-        let named = self.begin(ip, Some(name))?;
-        self.end(ip, Some(name), named, verify().verdict())
+        self.check_now(ip, Some(name), verify)
     }
 
-    /// [`check`](Self::check) from async code: `verify` awaited only when under the limit
-    /// (the try counted before it waits for a [`PasswordChecks`] turn, so a refused try
-    /// doesn't wait for one).
-    pub async fn check_async<T, V: LoginVerdict<T>>(
+    /// A password login from `ip` (as user `name`: per name too) on this thread (one of its
+    /// own, as [`PasswordChecks::run_blocking`]'s): the try counted, then `verify` (the slow
+    /// check) in a turn of `checks`. While other tries still being checked fill a limit it
+    /// waits for them, then for its turn, no longer than the longest wait of `checks` in
+    /// all: past that it is [`LoginRefused::Busy`]. A try over a limit is refused at once,
+    /// and never waits for a turn.
+    pub fn check_in_turn<T, V: LoginVerdict<T>>(
         &self,
         ip: IpAddr,
-        verify: impl std::future::Future<Output = V>,
+        name: Option<&str>,
+        checks: &PasswordChecks,
+        verify: impl FnOnce() -> V,
     ) -> Result<T, LoginRefused> {
-        let named = self.begin(ip, None)?;
-        self.end(ip, None, named, verify.await.verdict())
+        let since = Instant::now();
+        let t =
+            wait_on(self.take_waiting(ip, name), checks.wait).unwrap_or(Err(LoginRefused::Busy))?;
+        let left = checks.wait.saturating_sub(since.elapsed());
+        let r = checks.run_blocking_within(left, verify).verdict();
+        self.end(ip, name, t, r)
     }
 
-    /// [`check_as`](Self::check_as) from async code (as [`check_async`](Self::check_async)).
-    pub async fn check_as_async<T, V: LoginVerdict<T>>(
+    /// [`check_in_turn`](Self::check_in_turn) from async code, `verify` on a blocking thread
+    /// (as [`PasswordChecks::run`]). A caller that stops waiting before its turn leaves
+    /// nothing counted; during its check, a failure.
+    pub async fn check_in_turn_async<T, V: LoginVerdict<T> + Send + 'static>(
         &self,
         ip: IpAddr,
-        name: &str,
-        verify: impl std::future::Future<Output = V>,
+        name: Option<&str>,
+        checks: &PasswordChecks,
+        verify: impl FnOnce() -> V + Send + 'static,
     ) -> Result<T, LoginRefused> {
-        let named = self.begin(ip, Some(name))?;
-        self.end(ip, Some(name), named, verify.await.verdict())
+        let since = Instant::now();
+        let mut t = tokio::time::timeout(checks.wait, self.take_waiting(ip, name))
+            .await
+            .unwrap_or(Err(LoginRefused::Busy))?;
+        let left = checks.wait.saturating_sub(since.elapsed());
+        let Ok(turn) = checks.turn(left).await else {
+            return Err(LoginRefused::Busy);
+        };
+        t.tried = true;
+        let r = PasswordChecks::run_in(turn, verify).await.verdict();
+        self.end(ip, name, t, r)
     }
 }
 
@@ -565,12 +697,12 @@ pub fn caught<T>(check: impl FnOnce() -> T) -> Result<T, NoCheck> {
 }
 
 /// A check that ran says what it says; one that got no turn, or panicked, is
-/// [`TooMany`](LoginRefused::TooMany) (its try taken back: no password was found wrong).
+/// [`Busy`](LoginRefused::Busy) (its try taken back: no password was found wrong).
 impl<T, V: LoginVerdict<T>> LoginVerdict<T> for Result<V, NoCheck> {
     fn verdict(self) -> Result<T, LoginRefused> {
         match self {
             Ok(v) => v.verdict(),
-            Err(NoCheck::Busy | NoCheck::Failed) => Err(LoginRefused::TooMany),
+            Err(NoCheck::Busy | NoCheck::Failed) => Err(LoginRefused::Busy),
         }
     }
 }
@@ -608,13 +740,26 @@ impl PasswordChecks {
         &self,
         check: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, NoCheck> {
-        // The turn goes into the blocking task: a caller that stops waiting (a client gone
-        // mid-login) can't free it while the check still runs.
-        let turn = match tokio::time::timeout(self.wait, self.turns.clone().acquire_owned()).await {
-            Ok(Ok(turn)) => turn,
+        let turn = self.turn(self.wait).await?;
+        Self::run_in(turn, check).await
+    }
+
+    /// A turn, waited for `wait` at most.
+    async fn turn(&self, wait: Duration) -> Result<tokio::sync::OwnedSemaphorePermit, NoCheck> {
+        match tokio::time::timeout(wait, self.turns.clone().acquire_owned()).await {
+            Ok(Ok(turn)) => Ok(turn),
             // (The turns are never closed.)
-            Ok(Err(_)) | Err(_) => return Err(NoCheck::Busy),
-        };
+            Ok(Err(_)) | Err(_) => Err(NoCheck::Busy),
+        }
+    }
+
+    /// `check` on a blocking thread, in `turn`. The turn goes into the blocking task: a
+    /// caller that stops waiting (a client gone mid-login) can't free it while the check
+    /// still runs.
+    async fn run_in<T: Send + 'static>(
+        turn: tokio::sync::OwnedSemaphorePermit,
+        check: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, NoCheck> {
         tokio::task::spawn_blocking(move || {
             let _turn = turn;
             check()
@@ -628,7 +773,16 @@ impl PasswordChecks {
     /// [`NoCheck::Busy`] when none came in time, [`NoCheck::Failed`] when it panicked. (The
     /// panic ended the connection's thread, and the try stayed counted.)
     pub fn run_blocking<T>(&self, check: impl FnOnce() -> T) -> Result<T, NoCheck> {
-        let Some(Ok(_turn)) = wait_on(self.turns.acquire(), self.wait) else {
+        self.run_blocking_within(self.wait, check)
+    }
+
+    /// [`run_blocking`](Self::run_blocking) with `wait` as the longest wait.
+    fn run_blocking_within<T>(
+        &self,
+        wait: Duration,
+        check: impl FnOnce() -> T,
+    ) -> Result<T, NoCheck> {
+        let Some(Ok(_turn)) = wait_on(self.turns.acquire(), wait) else {
             return Err(NoCheck::Busy);
         };
         caught(check)

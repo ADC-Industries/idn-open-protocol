@@ -6,9 +6,13 @@ use super::*;
 /// 2160p.
 const SLIDE_CACHE_BYTES: usize = 128 << 20;
 
+/// How long after a picture couldn't be read it is read again, while it is still the one
+/// to show. (Its tests don't wait that long.)
+const SLIDE_RETRY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 5000 });
+
 /// A slideshow input's worker: shows the picture at its place, read ahead of time, cut or
 /// cross-faded; moves on by itself while playing. A picture that can't be read leaves the
-/// last one showing, its error in the state.
+/// last one showing, its error in the state, and is read again every [`SLIDE_RETRY`].
 pub(super) fn slideshow_worker(
     slot: &Arc<Slot>,
     shared: &std::sync::Weak<Shared>,
@@ -59,7 +63,6 @@ pub(super) fn slideshow_worker(
         }
         Ok(f)
     };
-    let set = |f: Arc<Frame>| store(slot, f, None);
     let bump_state = || {
         if let Some(sh) = shared.upgrade() {
             let mut s = sh.state.lock_ok();
@@ -70,7 +73,30 @@ pub(super) fn slideshow_worker(
     let fade_frames = (show.fade as f64 / period.as_secs_f64()).round() as u32;
     let (mut shown, mut current): (Option<usize>, Option<Arc<Frame>>) = (None, None);
     let mut ahead: Option<(usize, Arc<Frame>)> = None;
+    // Shows a picture read, over the one showing now: false when the input is stopped.
+    let show_next = |next: Arc<Frame>, current: &mut Option<Arc<Frame>>| -> bool {
+        if let Some(cur) = current.as_ref().filter(|_| fade_frames > 1) {
+            for k in 1..fade_frames {
+                if slot.link.stop.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let t0 = Instant::now();
+                let mixed = mix_frames(cur, &next, k * 256 / fade_frames);
+                store(slot, Arc::new(mixed), None);
+                std::thread::sleep(period.saturating_sub(t0.elapsed()));
+            }
+        }
+        store(slot, next.clone(), None);
+        *current = Some(next);
+        ctl.run.lock_ok().error = None;
+        if !slot.status.connected.swap(true, Ordering::Relaxed) {
+            slot.status.running.store(true, Ordering::Relaxed);
+        }
+        true
+    };
     let mut since = Instant::now();
+    // When the picture to show couldn't be read, the last time.
+    let mut failed: Option<Instant> = None;
     while !slot.link.stop.load(Ordering::Relaxed) {
         let (place, order) = {
             let r = ctl.run.lock_ok();
@@ -83,24 +109,15 @@ pub(super) fn slideshow_worker(
             };
             match next {
                 Ok(next) => {
-                    if let Some(cur) = current.as_ref().filter(|_| fade_frames > 1) {
-                        for k in 1..fade_frames {
-                            if slot.link.stop.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            let t0 = Instant::now();
-                            set(Arc::new(mix_frames(cur, &next, k * 256 / fade_frames)));
-                            std::thread::sleep(period.saturating_sub(t0.elapsed()));
-                        }
+                    if !show_next(next, &mut current) {
+                        return;
                     }
-                    set(next.clone());
-                    current = Some(next);
-                    ctl.run.lock_ok().error = None;
-                    if !slot.status.connected.swap(true, Ordering::Relaxed) {
-                        slot.status.running.store(true, Ordering::Relaxed);
-                    }
+                    failed = None;
                 }
-                Err(e) => ctl.run.lock_ok().error = Some(e),
+                Err(e) => {
+                    ctl.run.lock_ok().error = Some(e);
+                    failed = Some(Instant::now());
+                }
             }
             shown = Some(place);
             since = Instant::now();
@@ -111,6 +128,32 @@ pub(super) fn slideshow_worker(
                 ahead = load(p, &order).ok().map(|f| (p, f));
             }
             continue;
+        }
+        // One that couldn't be read is read again, its time to show going on: a show that
+        // turns moves past one that stays bad. (It was never read again while it was the one
+        // to show: a logo away for a moment at the start stayed black.)
+        let due = turns_itself(&ctl.run.lock_ok(), show) && since.elapsed() >= every;
+        if !due && failed.is_some_and(|at| at.elapsed() >= SLIDE_RETRY) {
+            let next = load(place, &order);
+            if ctl.run.lock_ok().index != place {
+                continue;
+            }
+            match next {
+                Ok(next) => {
+                    if !show_next(next, &mut current) {
+                        return;
+                    }
+                    failed = None;
+                    bump_state();
+                }
+                Err(e) => {
+                    failed = Some(Instant::now());
+                    let was = ctl.run.lock_ok().error.replace(e.clone());
+                    if was.as_ref() != Some(&e) {
+                        bump_state();
+                    }
+                }
+            }
         }
         let r = ctl.run.lock_ok();
         let turns = turns_itself(&r, show);
@@ -237,5 +280,72 @@ mod tests {
         // Another picture to go to, or an end to reach: at once.
         assert_eq!(wait(2, true), Duration::ZERO);
         assert_eq!(wait(1, false), Duration::ZERO);
+    }
+
+    /// A slideshow of `pictures`, each for `every` seconds, read with `loader`.
+    fn showing(pictures: &[&str], every: f32, loader: PictureLoader) -> (Switcher, u32) {
+        let sw = Switcher::start(SwitcherConfig {
+            name: "SlideRetry".into(),
+            width: 320,
+            height: 180,
+            fps: (30, 1),
+            mdns: Some(false),
+            gpu: false,
+            ..Default::default()
+        })
+        .unwrap();
+        sw.set_picture_loader(loader);
+        let show = Slideshow {
+            pictures: pictures.iter().map(|p| p.to_string()).collect(),
+            every,
+            fade: 0.0,
+            looped: true,
+            shuffle: false,
+        };
+        let id = sw.add_input("Slides", Source::Slideshow(show)).unwrap();
+        (sw, id)
+    }
+
+    /// The only picture of a slideshow, away for a moment as it starts, comes once it can
+    /// be read.
+    #[test]
+    fn a_picture_that_failed_once_is_read_again() {
+        let reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let r = reads.clone();
+        let loader = move |_: &str| match r.fetch_add(1, Ordering::Relaxed) {
+            0 => Err("away".to_owned()),
+            _ => Ok(Frame::solid(320, 180, Ycc::WHITE)),
+        };
+        let (sw, id) = showing(&["logo.png"], 0.0, Arc::new(loader));
+        let slot = sw.slot(id).unwrap();
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(10),
+            || slot.status.connected.load(Ordering::Relaxed)
+        ));
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        let ctl = sw.shared.media.slides.lock_ok()[&id].clone();
+        assert_eq!(ctl.run.lock_ok().error, None);
+    }
+
+    /// A slideshow that turns by itself moves past a picture that can never be read, though
+    /// it is read again meanwhile.
+    #[test]
+    fn a_turning_show_moves_past_a_bad_picture() {
+        let bad = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let b = bad.clone();
+        let loader = move |p: &str| {
+            if p == "bad.png" {
+                b.fetch_add(1, Ordering::Relaxed);
+                return Err("damaged".to_owned());
+            }
+            Ok(Frame::solid(320, 180, Ycc::WHITE))
+        };
+        let (sw, id) = showing(&["bad.png", "good.png"], 0.6, Arc::new(loader));
+        let slot = sw.slot(id).unwrap();
+        // (Only the good one connects it.)
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(10),
+            || slot.status.connected.load(Ordering::Relaxed) && bad.load(Ordering::Relaxed) >= 2
+        ));
     }
 }

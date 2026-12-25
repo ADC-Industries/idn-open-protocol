@@ -31,9 +31,6 @@ use std::time::Duration;
 
 pub use up::{Progress, dir, from_files, stage};
 
-/// A package's pieces, as fetched (the Site Manager's limit is 5 MB).
-const PIECE: usize = 4 << 20;
-
 /// The file in the Node's state that keeps the registered carrier (readable by the Node's
 /// account only: its command runs as the Node).
 pub const CARRIER_FILE: &str = "update-carrier.json";
@@ -538,11 +535,11 @@ fn piece_url(base: &str, offset: u64, len: usize, token: &str) -> String {
     format!("{base}?offset={offset}&len={len}&token={token}")
 }
 
-/// How the trust connection's way fetches a package: [`PIECE`]s, the rest as
-/// [`up::FetchOptions`] has it.
+/// How the trust connection's way fetches a package: in the largest pieces the Site
+/// Manager's store of releases gives, the rest as [`up::FetchOptions`] has it.
 pub fn site_manager_fetch() -> up::FetchOptions {
     up::FetchOptions {
-        piece: PIECE,
+        piece: release::Store::PIECE,
         ..Default::default()
     }
 }

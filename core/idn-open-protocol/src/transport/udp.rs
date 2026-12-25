@@ -1,7 +1,7 @@
 //! UDP unicast and multicast media packets (spec §6.3, §6.4): 7-byte packet header,
 //! 15+1 XOR forward error correction, and message reassembly.
 
-use crate::frame::{Frame, FrameError, Limits};
+use crate::frame::{Frame, FrameError, HEADER_LEN, Header, Limits};
 use crate::scramble::TABLE_K;
 use std::collections::BTreeMap;
 
@@ -117,7 +117,7 @@ enum Packet {
 }
 
 impl Packets {
-    /// Cuts `msg` and sends its packets to `to` (see [`send_batch`](super::send_batch) for
+    /// Cuts `msg` and sends its packets to `to` (see [`send_pieces`](super::send_pieces) for
     /// the batching and the errors). `seq` is advanced past the packets, as by
     /// [`packetize`].
     pub(crate) fn send_message(
@@ -219,101 +219,16 @@ impl Packets {
             .collect()
     }
 
-    /// Sends the packets of the last [`cut`](Self::cut), which was of this same `msg`.
-    /// On Linux in batches of up to 64 per system call (`sendmmsg`), each datagram from
-    /// its two pieces; elsewhere one by one. Errors as [`send_batch`](super::send_batch).
+    /// Sends the packets of the last [`cut`](Self::cut), which was of this same `msg`,
+    /// each datagram from its two pieces. Batching and errors as
+    /// [`send_pieces`](super::send_pieces).
     fn send(
         &self,
         sock: &std::net::UdpSocket,
         to: std::net::SocketAddr,
         msg: &[u8],
     ) -> std::io::Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            let addr = socket2::SockAddr::from(to);
-            let mut first_err = None;
-            for chunk in self.list.chunks(64) {
-                // Two iovecs a packet, in packet order; not moved once the headers below
-                // point into it.
-                let mut iov: Vec<libc::iovec> = chunk
-                    .iter()
-                    .flat_map(|p| self.pieces(msg, p))
-                    .map(|s| libc::iovec {
-                        iov_base: s.as_ptr() as *mut libc::c_void,
-                        iov_len: s.len(),
-                    })
-                    .collect();
-                let mut msgs: Vec<libc::mmsghdr> = iov
-                    .as_chunks_mut::<2>()
-                    .0
-                    .iter_mut()
-                    .map(|v| {
-                        // SAFETY: a zeroed msghdr is valid; the fields set below point
-                        // into `addr` and `iov`, which outlive the call.
-                        let mut h: libc::mmsghdr = unsafe { std::mem::zeroed() };
-                        h.msg_hdr.msg_name = addr.as_ptr() as *mut libc::c_void;
-                        h.msg_hdr.msg_namelen = addr.len();
-                        h.msg_hdr.msg_iov = v.as_mut_ptr();
-                        h.msg_hdr.msg_iovlen = 2;
-                        h
-                    })
-                    .collect();
-                let mut done = 0;
-                while done < msgs.len() {
-                    // SAFETY: `msgs[done..]` are valid headers (see above); the pieces
-                    // they point to (`msg`, `self`) are borrowed for the whole call.
-                    let n = unsafe {
-                        libc::sendmmsg(
-                            sock.as_raw_fd(),
-                            msgs[done..].as_mut_ptr(),
-                            (msgs.len() - done) as libc::c_uint,
-                            0,
-                        )
-                    };
-                    if n < 0 {
-                        let e = std::io::Error::last_os_error();
-                        if e.kind() == std::io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        // This packet is lost (FEC or the next frame covers it): go on.
-                        first_err.get_or_insert(e);
-                        done += 1;
-                    } else {
-                        done += n as usize;
-                    }
-                }
-            }
-            match first_err {
-                Some(e) => Err(e),
-                None => Ok(()),
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            // No gathering send here: each data packet is put together in one reused
-            // buffer (no allocation per packet).
-            let mut one = Vec::with_capacity(MAX_PACKET);
-            let mut first_err = None;
-            for p in &self.list {
-                let [a, b] = self.pieces(msg, p);
-                let d: &[u8] = if b.is_empty() {
-                    a
-                } else {
-                    one.clear();
-                    one.extend_from_slice(a);
-                    one.extend_from_slice(b);
-                    &one
-                };
-                if let Err(e) = sock.send_to(d, to) {
-                    first_err.get_or_insert(e);
-                }
-            }
-            match first_err {
-                Some(e) => Err(e),
-                None => Ok(()),
-            }
-        }
+        super::send_pieces(sock, to, &self.list, |p| self.pieces(msg, p))
     }
 }
 
@@ -393,7 +308,9 @@ pub struct UdpReassembler {
     /// cannot declare every packet before it lost.
     top: [u64; JUMP_CONFIRM],
     groups: BTreeMap<u64, Group>,
-    msg: Vec<u8>,
+    /// Buffers of the packets done with, for the next ones (at most [`SPARES`]).
+    spares: Vec<Vec<u8>>,
+    msg: Assembly,
     in_msg: bool,
     /// Between a message given up (counted) and the next one's first packet; so too before
     /// the stream's first message.
@@ -421,6 +338,8 @@ const MAX_BEHIND: u64 = 256;
 /// stream follows it: one late, duplicated or forged packet must not reset it.
 const JUMP_CONFIRM: usize = 3;
 const JUMP_SPREAD: u64 = 64;
+/// Packet buffers kept for reuse: a few groups' worth.
+const SPARES: usize = 64;
 
 impl UdpReassembler {
     pub fn new(id: u32, limits: Limits) -> Self {
@@ -430,7 +349,8 @@ impl UdpReassembler {
             next: None,
             top: [0; JUMP_CONFIRM],
             groups: BTreeMap::new(),
-            msg: Vec::new(),
+            spares: Vec::new(),
+            msg: Assembly::default(),
             in_msg: false,
             broken: true,
             jump: Vec::new(),
@@ -509,8 +429,8 @@ impl UdpReassembler {
             self.groups.clear();
             self.next = Some(start);
             self.top = [0; JUMP_CONFIRM];
-            for (j, d) in jump {
-                self.insert(j, d);
+            for (j, d) in &jump {
+                self.insert(*j, d);
             }
             self.drain(out);
             return;
@@ -519,22 +439,37 @@ impl UdpReassembler {
         if s < next {
             return; // late duplicate
         }
-        self.insert(s, d.to_vec());
+        self.insert(s, d);
         self.drain(out);
     }
 
-    fn insert(&mut self, s: u64, d: Vec<u8>) {
+    fn insert(&mut self, s: u64, d: &[u8]) {
         if !self.top.contains(&s)
             && let Some(i) = self.top.iter().position(|&t| s > t)
         {
             self.top.copy_within(i..JUMP_CONFIRM - 1, i + 1);
             self.top[i] = s;
         }
+        // Into the buffer of a packet done with, when there is one: no allocation per
+        // packet.
+        let mut buf = self.spares.pop().unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(d);
         let g = self.groups.entry(s / 16).or_default();
-        if is_parity(s) {
-            g.parity = Some(d);
+        let slot = if is_parity(s) {
+            &mut g.parity
         } else {
-            g.data[(s % 16) as usize] = Some(d);
+            &mut g.data[(s % 16) as usize]
+        };
+        if let Some(old) = slot.replace(buf) {
+            self.spare(old);
+        }
+    }
+
+    /// Keeps a packet's buffer for a later packet.
+    fn spare(&mut self, buf: Vec<u8>) {
+        if self.spares.len() < SPARES {
+            self.spares.push(buf);
         }
     }
 
@@ -542,8 +477,12 @@ impl UdpReassembler {
         loop {
             let next = self.next.unwrap();
             if is_parity(next) {
-                // Group finished: forget it.
-                self.groups.remove(&(next / 16));
+                // Group finished: forget it, its packets' buffers kept for the next ones.
+                if let Some(g) = self.groups.remove(&(next / 16)) {
+                    for p in g.data.into_iter().chain([g.parity]).flatten() {
+                        self.spare(p);
+                    }
+                }
                 self.next = Some(next + 1);
                 continue;
             }
@@ -578,10 +517,8 @@ impl UdpReassembler {
                     // (The fields by themselves: `p` borrows the groups.)
                     self.stats.dropped_messages += u64::from(!self.broken);
                     self.broken = true;
-                    self.in_msg = false;
-                    self.msg.clear();
                 }
-                self.msg.clear();
+                self.msg.start(self.wrap);
                 self.in_msg = true;
                 self.broken = false;
             }
@@ -596,43 +533,110 @@ impl UdpReassembler {
                 self.msg.clear();
                 continue;
             }
-            self.msg.extend_from_slice(&p[HEADER..]);
+            self.msg.push(&p[HEADER..]);
             if flags & FLAG_LAST != 0 {
                 self.in_msg = false;
                 self.stats.messages += 1;
-                out.push(match self.wrap {
-                    Some(stream) => {
-                        let mut payload = Vec::with_capacity(1 + self.msg.len());
-                        payload.push(stream);
-                        payload.extend_from_slice(&self.msg);
-                        Ok(Frame {
-                            kind: crate::mcast::MESSAGE_KIND,
-                            scrambled: false,
-                            version: 0,
-                            ext: Vec::new(),
-                            payload,
-                        })
-                    }
-                    // The message's buffer becomes the frame's (no copy).
-                    None => parse_owned(std::mem::take(&mut self.msg), &self.limits),
-                });
-                self.msg.clear();
+                out.push(self.msg.finish(&self.limits));
             }
         }
     }
 }
 
-/// [`parse_message`] taking the buffer: the payload stays where it is.
-pub fn parse_owned(m: Vec<u8>, limits: &Limits) -> Result<Frame, FrameError> {
-    let Some(hb) = m.get(..crate::frame::HEADER_LEN) else {
-        return Err(FrameError::BadText);
-    };
-    let h = crate::frame::Header::parse(hb.try_into().unwrap());
-    let n = h.check(limits)?;
-    if crate::frame::HEADER_LEN + n != m.len() {
-        return Err(FrameError::BadText);
+/// Room made for a payload when its header says so before its bytes are there (a peer
+/// could say any length and then not follow); more once a message that long has come.
+const TRUSTED_LEN: usize = 1 << 20;
+
+/// One media message put together from the packets (or chunks) it came in. Its header and
+/// extension header are kept apart as they arrive, so the payload is written once, straight
+/// into the buffer the [`Frame`] then has. (The whole message in one buffer had its payload
+/// moved down past the headers.)
+#[derive(Default)]
+pub(super) struct Assembly {
+    /// Bytes of the message so far.
+    len: usize,
+    /// The header and extension header, up to `need` bytes.
+    head: Vec<u8>,
+    need: usize,
+    header: Option<Header>,
+    payload: Vec<u8>,
+    /// Handed on unparsed ([`UdpReassembler::wrap`]).
+    raw: bool,
+    /// The last payload's length: room for the next one.
+    last: usize,
+}
+
+impl Assembly {
+    /// Begins a message; what was there of another is forgotten. With `wrap` it is handed
+    /// on unparsed, that byte in front of it.
+    pub(super) fn start(&mut self, wrap: Option<u8>) {
+        self.clear();
+        self.need = HEADER_LEN;
+        self.raw = wrap.is_some();
+        if let Some(stream) = wrap {
+            self.payload.reserve_exact(self.last);
+            self.payload.push(stream);
+        }
     }
-    Ok(Frame::from_buffer(h, m, crate::frame::HEADER_LEN))
+
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+        self.head.clear();
+        self.header = None;
+        self.payload.clear();
+    }
+
+    /// Bytes of the message so far.
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The message's next bytes.
+    pub(super) fn push(&mut self, mut d: &[u8]) {
+        self.len += d.len();
+        while !self.raw && !d.is_empty() && self.head.len() < self.need {
+            let (h, rest) = d.split_at((self.need - self.head.len()).min(d.len()));
+            self.head.extend_from_slice(h);
+            d = rest;
+            if self.header.is_none()
+                && let Ok(hb) = <&[u8; HEADER_LEN]>::try_from(&self.head[..])
+            {
+                let h = Header::parse(hb);
+                self.need = HEADER_LEN.saturating_add(h.hdr_len as usize);
+                self.payload
+                    .reserve_exact((h.data_len as usize).min(self.last.max(TRUSTED_LEN)));
+                self.header = Some(h);
+            }
+        }
+        self.payload.extend_from_slice(d);
+    }
+
+    /// The whole message as a frame.
+    pub(super) fn finish(&mut self, limits: &Limits) -> Result<Frame, FrameError> {
+        let payload = std::mem::take(&mut self.payload);
+        self.last = payload.len();
+        if self.raw {
+            return Ok(Frame {
+                kind: crate::mcast::MESSAGE_KIND,
+                scrambled: false,
+                version: 0,
+                ext: Vec::new(),
+                payload,
+            });
+        }
+        let Some(h) = self.header.take() else {
+            return Err(FrameError::BadText);
+        };
+        h.check(limits)?;
+        if self.head.len() != self.need || payload.len() != h.data_len as usize {
+            return Err(FrameError::BadText);
+        }
+        Ok(Frame::from_parts(
+            h,
+            self.head[HEADER_LEN..].to_vec(),
+            payload,
+        ))
+    }
 }
 
 /// Parses one reassembled media message: a complete §1.2 frame.

@@ -30,6 +30,12 @@ impl std::fmt::Debug for Passphrase {
     }
 }
 
+impl Drop for Passphrase {
+    fn drop(&mut self) {
+        idn_common::secret::wipe(&mut self.0);
+    }
+}
+
 impl From<&str> for Passphrase {
     fn from(p: &str) -> Passphrase {
         Passphrase(p.to_owned())
@@ -45,6 +51,12 @@ pub struct Secret(pub String);
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Secret(…)")
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        idn_common::secret::wipe(&mut self.0);
     }
 }
 

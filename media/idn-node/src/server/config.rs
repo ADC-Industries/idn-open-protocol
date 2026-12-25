@@ -5,7 +5,7 @@ use super::*;
 
 /// The machine settings (§N.1), kept in `node.toml` in the state directory (readable by
 /// the service only: it holds the passphrase).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Settings {
     /// The device name (default: the host name).
     pub name: String,
@@ -94,6 +94,94 @@ pub struct Settings {
     /// Locked by the site (N4, idn-site-manager.md §SM.3): settings, services and routes change only from
     /// the Site Manager.
     pub site_lock: bool,
+}
+
+impl std::fmt::Debug for Settings {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            name,
+            name_set,
+            server,
+            site,
+            interface,
+            psk: _,
+            require,
+            panel_port,
+            saved_ports,
+            lan_password: _,
+            auto_site,
+            lan_port,
+            video,
+            audio,
+            capture,
+            sitelink,
+            aes67,
+            listen,
+            data,
+            omt,
+            captions,
+            netaudio,
+            routers,
+            sitemanager,
+            apps,
+            services_off,
+            services_now,
+            keep_awake,
+            clock,
+            sites,
+            audio_rate,
+            approve_programs,
+            link_requests,
+            programs,
+            panel_pin: _,
+            panel_site_only,
+            site_lock,
+        } = self;
+        f.debug_struct("Settings")
+            .field("name", name)
+            .field("name_set", name_set)
+            .field("server", server)
+            .field("site", site)
+            .field("interface", interface)
+            .field("psk", &idn_common::secret::hidden(&self.psk))
+            .field("require", require)
+            .field("panel_port", panel_port)
+            .field("saved_ports", saved_ports)
+            .field(
+                "lan_password",
+                &idn_common::secret::hidden(&self.lan_password),
+            )
+            .field("auto_site", auto_site)
+            .field("lan_port", lan_port)
+            .field("video", video)
+            .field("audio", audio)
+            .field("capture", capture)
+            .field("sitelink", sitelink)
+            .field("aes67", aes67)
+            .field("listen", listen)
+            .field("data", data)
+            .field("omt", omt)
+            .field("captions", captions)
+            .field("netaudio", netaudio)
+            .field("routers", routers)
+            .field("sitemanager", sitemanager)
+            .field("apps", apps)
+            .field("services_off", services_off)
+            .field("services_now", services_now)
+            .field("keep_awake", keep_awake)
+            .field("clock", clock)
+            .field("sites", sites)
+            .field("audio_rate", audio_rate)
+            .field("approve_programs", approve_programs)
+            .field("link_requests", link_requests)
+            .field("programs", programs)
+            .field("panel_pin", &idn_common::secret::hidden(&self.panel_pin))
+            .field("panel_site_only", panel_site_only)
+            .field("site_lock", site_lock)
+            .finish()
+    }
 }
 
 /// A program allowed or blocked by the operator (§N.8.1), by its executable's path.
@@ -239,7 +327,7 @@ pub const LAN_PANEL_PORT: u16 = idn_common::ports::NODE_LAN_API;
 
 /// A change of settings: `None` leaves a setting as it is; for the optional ones,
 /// `Some(None)` clears it.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Change {
     pub name: Option<String>,
     /// Ask before new programs use the machine's identity (§N.8.1).
@@ -321,4 +409,132 @@ pub struct Change {
     pub clock_priority: Option<Option<u8>>,
     /// The machine's own sample rate; `Some(None)`: the site's again.
     pub audio_rate: Option<Option<u32>>,
+}
+
+impl std::fmt::Debug for Change {
+    /// Secrets never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Every field named: a new one is weighed here.)
+        let Self {
+            name,
+            approve_programs,
+            link_requests,
+            program,
+            server,
+            interface,
+            passphrase: _,
+            require,
+            lan_password: _,
+            lan_password_hash: _,
+            panel_pin: _,
+            panel_pin_hash: _,
+            panel_site_only,
+            from_site,
+            site_lock,
+            services_off,
+            auto_site,
+            video,
+            audio,
+            capture,
+            sitelink,
+            aes67,
+            listen,
+            data,
+            omt,
+            captions,
+            netaudio,
+            routers,
+            sitemanager,
+            apps,
+            sites,
+            service,
+            service_now,
+            service_auto,
+            keep_awake,
+            clock,
+            clock_domain,
+            clock_protocol,
+            clock_priority,
+            audio_rate,
+        } = self;
+        f.debug_struct("Change")
+            .field("name", name)
+            .field("approve_programs", approve_programs)
+            .field("link_requests", link_requests)
+            .field("program", program)
+            .field("server", server)
+            .field("interface", interface)
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(idn_common::secret::hidden),
+            )
+            .field("require", require)
+            .field(
+                "lan_password",
+                &self.lan_password.as_ref().map(idn_common::secret::hidden),
+            )
+            .field(
+                "lan_password_hash",
+                &self
+                    .lan_password_hash
+                    .as_ref()
+                    .map(idn_common::secret::hidden),
+            )
+            .field(
+                "panel_pin",
+                &self.panel_pin.as_ref().map(idn_common::secret::hidden),
+            )
+            .field(
+                "panel_pin_hash",
+                &self.panel_pin_hash.as_ref().map(idn_common::secret::hidden),
+            )
+            .field("panel_site_only", panel_site_only)
+            .field("from_site", from_site)
+            .field("site_lock", site_lock)
+            .field("services_off", services_off)
+            .field("auto_site", auto_site)
+            .field("video", video)
+            .field("audio", audio)
+            .field("capture", capture)
+            .field("sitelink", sitelink)
+            .field("aes67", aes67)
+            .field("listen", listen)
+            .field("data", data)
+            .field("omt", omt)
+            .field("captions", captions)
+            .field("netaudio", netaudio)
+            .field("routers", routers)
+            .field("sitemanager", sitemanager)
+            .field("apps", apps)
+            .field("sites", sites)
+            .field("service", service)
+            .field("service_now", service_now)
+            .field("service_auto", service_auto)
+            .field("keep_awake", keep_awake)
+            .field("clock", clock)
+            .field("clock_domain", clock_domain)
+            .field("clock_protocol", clock_protocol)
+            .field("clock_priority", clock_priority)
+            .field("audio_rate", audio_rate)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn a_debug_line_has_no_secret() {
+        let change = Change {
+            passphrase: Some(Some("hunter2".into())),
+            lan_password: Some(Some("hunter2".into())),
+            lan_password_hash: Some(Some("hunter2".into())),
+            panel_pin: Some(Some("hunter2".into())),
+            panel_pin_hash: Some(Some("hunter2".into())),
+            ..Default::default()
+        };
+        let line = format!("{:?}", change);
+        assert!(!line.contains("hunter2"), "{line}");
+    }
 }
